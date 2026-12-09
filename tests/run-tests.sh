@@ -375,6 +375,102 @@ test_named_run_persists_until_rm() {
   fi
 }
 
+probe_pid1_reaping() {
+  local name="$1"
+  local expected="$2"
+  local probe
+  probe="$(cat <<'GUEST'
+set -euo pipefail
+expected="$1"
+pid="$(sh -c 'sleep 30 </dev/null >/dev/null 2>&1 & echo "$!"')"
+status="/proc/$pid/status"
+for ((attempt = 0; attempt < 50; attempt++)); do
+  if grep -Eq '^PPid:[[:space:]]+1$' "$status" 2>/dev/null; then
+    kill -TERM "$pid"
+    break
+  fi
+  sleep 0.1
+done
+if [ "$attempt" -eq 50 ]; then
+  printf 'Child %s was not adopted by PID 1\n' "$pid" >&2
+  exit 1
+fi
+
+for ((attempt = 0; attempt < 50; attempt++)); do
+  if [ "$expected" = reaped ] && [ ! -e "$status" ]; then
+    exit 0
+  fi
+  if [ "$expected" = zombie ] && grep -Eq '^State:[[:space:]]+Z' "$status" 2>/dev/null; then
+    exit 0
+  fi
+  sleep 0.1
+done
+printf 'Expected child %s to be %s\n' "$pid" "$expected" >&2
+cat "$status" >&2 || true
+exit 1
+GUEST
+)"
+  run_capture "$AGENTCTL" exec --name "$name" --no-tty -- bash -c "$probe" bash "$expected"
+  assert_status 0
+}
+
+test_pid1_reaps_zombies() {
+  begin_test "new containers reap zombies after start and restart"
+
+  local name workdir
+  name="$(unique_name pid1)"
+  workdir="$(new_workdir)"
+  register_dir_cleanup "$workdir"
+  register_container_cleanup "$name"
+  ensure_agent_plain_image
+
+  run_capture "$AGENTCTL" run --name "$name" --image agent-plain --workdir "$workdir" --cmd true
+  assert_status 0
+  run_capture "$AGENTCTL" start --name "$name"
+  assert_status 0
+  probe_pid1_reaping "$name" reaped
+
+  run_capture "$AGENTCTL" stop --name "$name"
+  assert_status 0
+  if container_running "$name"; then
+    fail "Expected $name to stop"
+  fi
+  run_capture "$AGENTCTL" start --name "$name"
+  assert_status 0
+  probe_pid1_reaping "$name" reaped
+}
+
+test_upgrade_enables_zombie_reaping() {
+  begin_test "upgrading a sleep-only container enables zombie reaping and preserves state"
+
+  local name workdir
+  name="$(unique_name pid1-upgrade)"
+  workdir="$(new_workdir)"
+  register_dir_cleanup "$workdir"
+  register_container_cleanup "$name"
+  ensure_agent_plain_image
+
+  # Reproduce the previous creation flags using the same image as the target.
+  run_capture "$CONTAINER_CMD" create -t --name "$name" \
+    --mount "type=bind,src=$workdir,dst=/workdir" agent-plain sh -c 'sleep infinity'
+  assert_status 0
+  run_capture "$CONTAINER_CMD" start "$name"
+  assert_status 0
+  run_capture "$AGENTCTL" exec --name "$name" --no-tty -- sh -ec '
+    mkdir -p "$HOME/.codex"
+    echo upgrade-ok >"$HOME/.codex/upgrade-smoke.txt"
+  '
+  assert_status 0
+  probe_pid1_reaping "$name" zombie
+
+  run_capture "$AGENTCTL" upgrade --name "$name" --image agent-plain --no-backup --no-restore
+  assert_status 0
+  run_capture "$AGENTCTL" exec --name "$name" --no-tty -- cat /home/coder/.codex/upgrade-smoke.txt
+  assert_status 0
+  assert_contains "upgrade-ok"
+  probe_pid1_reaping "$name" reaped
+}
+
 test_build_rebuild_stops_buildkit() {
   begin_test "build --rebuild stops buildkit after a successful build"
   local versioned_image
@@ -2262,6 +2358,8 @@ main() {
 
   run_selected_test test_temp_run_removes_container "run --temp removes the named container" smoke
   run_selected_test test_named_run_persists_until_rm "named run persists until explicit removal" smoke
+  run_selected_test test_pid1_reaps_zombies "new containers reap zombies after start and restart" smoke
+  run_selected_test test_upgrade_enables_zombie_reaping "upgrading a sleep-only container enables zombie reaping and preserves state" full
   run_selected_test test_build_rebuild_stops_buildkit "build --rebuild stops buildkit after a successful build" full
   run_selected_test test_images_prune_preserves_container_referenced_digest "images prune preserves every ref for a stopped container digest" full
   run_selected_test test_upgrade_no_backup_preserves_state "upgrade --no-backup preserves state without creating backup images" full

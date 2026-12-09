@@ -218,10 +218,18 @@ dependencies:
 - `run --reset-config` restores image-owned config, model metadata, and `AGENTS.md`
 - `refresh --overwrite-config` restores image-owned config, model metadata, and `AGENTS.md`
 
-The default tier is an eight-test smoke suite for quick lifecycle feedback:
+The default tier runs smoke tests for quick lifecycle feedback.
 
 ```bash
 bash tests/run-tests.sh
+```
+
+The focused zombie regression verifies orphan reaping after start and restart.
+It also upgrades a container whose PID 1 is `sleep infinity` and checks that
+the upgraded container reaps children and retains saved Codex state.
+
+```bash
+bash tests/run-tests.sh --tier full --filter zombie
 ```
 
 Before a release, runtime upgrade, or compatibility sign-off, run the full
@@ -360,10 +368,9 @@ bash tests/run-integration-tests.sh --tier full --filter tagged-apk
 ```
 
 This test requires macOS with Apple's `container` CLI. It uses `agentctl run --cmd true`
-to create the container with a long-running internal `sleep infinity` command, then
-starts it again and runs assertions with `agentctl exec --no-tty`. The image's default
-command is not used for this smoke because `agent.sh run` launches a runtime and is not a
-daemon.
+to create the container with a long-running internal `sleep infinity` command under
+Apple's PID 1 init, then starts it again and runs assertions with
+`agentctl exec --no-tty`. The image's default `agent.sh run` launches a runtime.
 
 To exercise the optional Claude tool-home assertions, rebuild the image with Claude
 included first:
