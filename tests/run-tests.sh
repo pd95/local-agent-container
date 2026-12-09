@@ -630,7 +630,7 @@ test_upgrade_no_backup_preserves_state() {
 }
 
 test_upgrade_restores_tagged_apk_packages_through_recovery() {
-  begin_test "upgrade defers and restores tagged APK packages through recovery"
+  begin_test "upgrade defers tagged APK packages and restores them interactively or with --restore=all"
   local name
   local workdir
   local main_repository
@@ -703,6 +703,12 @@ printf "AGENTCTL_COMMUNITY_REPOSITORY=%s\n" "$community_repository"
   assert_status 0
   assert_contains "Recovery summary: 4 restored, 0 failed, 0 deferred."
 
+  run_capture "$CONTAINER_CMD" exec "$name" sh -lc 'apk info -e nano && apk info -e tree'
+  assert_status 0
+
+  run_capture "$AGENTCTL" upgrade --name "$name" --image agent-plain --no-backup --restore=all
+  assert_status 0
+  assert_contains "Recovery summary: 4 restored, 0 failed, 0 deferred."
   run_capture "$CONTAINER_CMD" exec "$name" sh -lc 'apk info -e nano && apk info -e tree'
   assert_status 0
 }
@@ -2363,7 +2369,7 @@ main() {
   run_selected_test test_build_rebuild_stops_buildkit "build --rebuild stops buildkit after a successful build" full
   run_selected_test test_images_prune_preserves_container_referenced_digest "images prune preserves every ref for a stopped container digest" full
   run_selected_test test_upgrade_no_backup_preserves_state "upgrade --no-backup preserves state without creating backup images" full
-  run_selected_test test_upgrade_restores_tagged_apk_packages_through_recovery "upgrade defers and restores tagged APK packages through recovery" full
+  run_selected_test test_upgrade_restores_tagged_apk_packages_through_recovery "upgrade defers tagged APK packages and restores them interactively or with --restore=all" full
   run_selected_test test_upgrade_recovery_unavailable_dpkg_and_stopped_status "upgrade recovery skips unavailable DPKG requests and preserves stopped state" full
   run_selected_test test_upgrade_batches_dpkg_recovery "upgrade restores DPKG packages in one recovery transaction" full
   run_selected_test test_upgrade_with_backup_creates_recovery_image "upgrade creates a backup image by default" full

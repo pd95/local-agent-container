@@ -2836,6 +2836,7 @@ Options:
   --dry-run           Show the planned upgrade actions without recreating the container
   --overwrite-config  Replace ~/.codex/config.toml, default profiles, and local_models.json from the upgraded image and recreate ~/.codex/AGENTS.md as a symlink
   --restore           Restore all default-compatible recovery actions without prompting
+  --restore=all       Restore all selectable actions, including repository changes
   --no-restore        Do not prompt for recovery; save a resumable recovery plan
   --restore-version-policy MODE  mixed (default), latest, or locked
   --package-details   Show complete dependency-level package differences during preflight
@@ -10550,7 +10551,7 @@ upgrade_cmd() {
   local preflight_target_manifest=""
   local inspect_info=""
   local upgrade_package_reinstall_commands=""
-  local restore_requested=0
+  local restore_selection=""
   local restore_deferred=0
   local restore_policy="mixed"
   local package_warning_mode="summary"
@@ -10659,7 +10660,8 @@ upgrade_cmd() {
       --no-backup) no_backup=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       --overwrite-config) overwrite_config=1; shift ;;
-      --restore) restore_requested=1; shift ;;
+      --restore) restore_selection=default; shift ;;
+      --restore=all) restore_selection=all; shift ;;
       --no-restore) restore_deferred=1; shift ;;
       --restore-version-policy) [ "$#" -ge 2 ] || die "Missing value for --restore-version-policy"; restore_policy="$2"; shift 2 ;;
       --package-details) package_warning_mode="detailed"; shift ;;
@@ -10672,7 +10674,7 @@ upgrade_cmd() {
     die "Invalid --shm-size: $shm_size (use a size such as 512M, 1.5G, or 2GiB)"
   fi
   case "$restore_policy" in mixed|latest|locked) ;; *) die "Invalid --restore-version-policy: $restore_policy" ;; esac
-  [ "$restore_requested" -eq 0 ] || [ "$restore_deferred" -eq 0 ] || die "Cannot combine --restore with --no-restore"
+  [ -z "$restore_selection" ] || [ "$restore_deferred" -eq 0 ] || die "Cannot combine --restore or --restore=all with --no-restore"
   [ "$ssh_enable_requested" -eq 0 ] || [ "$ssh_disable_requested" -eq 0 ] || die "Cannot combine --ssh with --no-ssh"
   [ "$mcp_enable_requested" -eq 0 ] || [ "$mcp_disable_requested" -eq 0 ] || die "Cannot combine --enable-mcp with --disable-mcp"
   [ "$mcp_port_requested" -eq 0 ] || mcp_validate_port "$MCP_PORT"
@@ -11196,9 +11198,10 @@ upgrade_cmd() {
   if [ -n "$recovery_ledger" ] && [ -n "$recovery_target_manifest" ]; then
     recovery_plan="$(recovery_plan_json "$recovery_ledger" "$recovery_target_manifest" "$restore_policy" "$image")"
     recovery_ledger="$(recovery_append_plan "$recovery_ledger" "$recovery_plan")"
-    recovery_write_ledger "$target_name" "$recovery_ledger"
-    if [ "$restore_requested" -eq 1 ]; then
-      recovery_selected="$(recovery_selected_ids "$recovery_plan" all)"
+    recovery_write_ledger "$target_name" "$recovery_ledger" \
+      || die "Unable to save upgrade recovery ledger in $target_name"
+    if [ -n "$restore_selection" ]; then
+      recovery_selected="$(recovery_selected_ids "$recovery_plan" "$restore_selection")"
     elif [ "$restore_deferred" -eq 0 ] && [ -t 0 ] && [ -t 2 ]; then
       recovery_selected="$(recovery_selected_ids "$recovery_plan" interactive)"
     fi
@@ -11211,7 +11214,8 @@ upgrade_cmd() {
         recovery_apply_status=$?
       fi
       recovery_ledger="$(recovery_mark_action_results "$recovery_ledger" "$RECOVERY_RESTORED_IDS" "$RECOVERY_FAILED_IDS")"
-      recovery_write_ledger "$target_name" "$recovery_ledger"
+      recovery_write_ledger "$target_name" "$recovery_ledger" \
+        || die "Unable to save upgrade recovery results in $target_name"
       local recovery_result_plan=""
       recovery_result_plan="$(printf '%s' "$recovery_ledger" | jq -c '.plans[-1]')"
       recovery_print_summary "$recovery_result_plan"
@@ -11300,7 +11304,29 @@ recovery_ledger_json() {
 recovery_write_ledger() {
   local name="$1"
   local ledger="$2"
-  write_container_file_content "$name" "$RECOVERY_LEDGER_FILE" "$ledger" "coder:coder" "600"
+  local temporary=""
+  temporary="$("$CONTAINER_CMD" exec -u 0 "$name" sh -ec '
+    mkdir -p "${1%/*}"
+    umask 077
+    mktemp "$1.XXXXXX"
+  ' sh "$RECOVERY_LEDGER_FILE")" || return 1
+
+  # Keep the saved ledger until the host sees a successful, valid transfer.
+  if printf '%s\n' "$ledger" | "$CONTAINER_CMD" exec -i -u 0 "$name" sh -ec '
+    cat >"$1"
+    jq -es "length == 1 and .[0].ledger_schema_version == 1" "$1" >/dev/null
+  ' sh "$temporary" &&
+    "$CONTAINER_CMD" exec -u 0 "$name" sh -ec '
+      test ! -d "$2"
+      chmod 600 "$1"
+      chown coder:coder "$1"
+      mv -f "$1" "$2"
+    ' sh "$temporary" "$RECOVERY_LEDGER_FILE"; then
+    return 0
+  fi
+
+  "$CONTAINER_CMD" exec -u 0 "$name" rm -f "$temporary" >/dev/null 2>&1 || true
+  return 1
 }
 
 recovery_source_manifest_json() {
@@ -11445,7 +11471,7 @@ recovery_prepare_upgrade_from_export_root() {
   record_id="$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM:-0}"
   parent_id="$(printf '%s' "$existing" | jq -r '(.records // [])[-1].record_id // empty')"
   source="$(jq -c --arg record_id "$record_id" --arg parent_id "$parent_id" '. + {record_id:$record_id, parent_record_id:(if $parent_id == "" then null else $parent_id end)}' <<<"$source")"
-  ledger="$(jq -cn --argjson existing "$existing" --argjson source "$source" '{ledger_schema_version:1, records:(($existing.records // []) + [$source]), plans:($existing.plans // [])}')"
+  ledger="$(recovery_append_source "$existing" "$source")"
   printf '%s\n' "$ledger"
 }
 
@@ -11474,15 +11500,20 @@ recovery_prepare_upgrade() {
   parent_id="$(printf '%s' "$existing" | jq -r '(.records // [])[-1].record_id // empty')"
   source="$(jq -c --arg record_id "$record_id" --arg parent_id "$parent_id" \
     '. + {record_id: $record_id, parent_record_id: (if $parent_id == "" then null else $parent_id end)}' <<<"$source")"
-  ledger="$(jq -cn --argjson existing "$existing" --argjson source "$source" \
-    '{ledger_schema_version: 1,
-      records: (($existing.records // []) + [$source]),
-      plans: ($existing.plans // [])}')"
-  recovery_write_ledger "$name" "$ledger"
+  ledger="$(recovery_append_source "$existing" "$source")"
+  recovery_write_ledger "$name" "$ledger" || die "Unable to save upgrade recovery ledger in $name"
   if [ "$was_running" -eq 0 ]; then
     stop_existing_container_safely "$name" >/dev/null
   fi
   printf '%s\n' "$ledger"
+}
+
+recovery_append_source() {
+  printf '%s\n' "$1" "$2" | jq -cs '
+    . as [$ledger, $source]
+    | {ledger_schema_version: 1,
+       records: (($ledger.records // []) + [$source]),
+       plans: ($ledger.plans // [])}'
 }
 
 recovery_plan_json() {
@@ -11527,15 +11558,16 @@ recovery_plan_json() {
       "$(apk_repository_tags_json "$default_repository_lines_json")")"
   fi
 
-  jq -cn --argjson ledger "$ledger" --argjson target "$target_manifest" \
-    --argjson managed_python "$managed_python_packages" --argjson managed_os "$managed_os_packages" \
-    --argjson source_apk_repositories "$source_repositories_json" --argjson target_apk_repositories "$target_repositories_json" \
-    --argjson unresolved_apk_tags "$unresolved_repository_tags_json" --arg policy "$policy" '
+  # Recovery history and package inventories can exceed the host exec argument limit.
+  printf '%s\n' "$ledger" "$target_manifest" "$managed_python_packages" "$managed_os_packages" \
+    "$source_repositories_json" "$target_repositories_json" "$unresolved_repository_tags_json" \
+    | jq -cs --arg policy "$policy" '
     def python_minor: try (capture("^Python (?<major>[0-9]+)\\.(?<minor>[0-9]+)") | (.major + "." + .minor)) catch "";
     def package_without_constraint: sub("[<>=~].*$"; "");
     def package_base: package_without_constraint | split("@")[0];
     def package_tag: package_without_constraint | if contains("@") then split("@")[1] else "" end;
-    ($ledger.records[-1]) as $source
+    . as [$ledger, $target, $managed_python, $managed_os, $source_apk_repositories, $target_apk_repositories, $unresolved_apk_tags]
+    | ($ledger.records[-1]) as $source
     | ($source.system // {}) as $source_system
     | ($target.system // $target) as $target_system
     | ($source_system.package_manager // "unknown") as $source_pm
@@ -11645,10 +11677,8 @@ recovery_plan_json() {
 }
 
 recovery_append_plan() {
-  local ledger="$1"
-  local plan="$2"
-  jq -cn --argjson ledger "$ledger" --argjson plan "$plan" \
-    '$ledger + {plans: (($ledger.plans // []) + [$plan])}'
+  printf '%s\n' "$1" "$2" | jq -cs '
+    . as [$ledger, $plan] | $ledger + {plans: (($ledger.plans // []) + [$plan])}'
 }
 
 recovery_mark_selected_restored() {
@@ -11657,8 +11687,9 @@ recovery_mark_selected_restored() {
   local selected_json='[]'
 
   selected_json="$(printf '%s\n' "$selected_ids" | sed '/^$/d' | jq -R . | jq -s .)"
-  jq -cn --argjson ledger "$ledger" --argjson selected "$selected_json" \
-    '$ledger | .plans[-1].actions |= map(. as $action | if ($selected | index($action.id)) != null then .status = "restored" else . end)'
+  printf '%s\n' "$ledger" "$selected_json" | jq -cs '
+    . as [$ledger, $selected]
+    | $ledger | .plans[-1].actions |= map(. as $action | if ($selected | index($action.id)) != null then .status = "restored" else . end)'
 }
 
 recovery_mark_action_results() {
@@ -11666,8 +11697,9 @@ recovery_mark_action_results() {
   local restored_json='[]' failed_json='[]'
   restored_json="$(printf '%s\n' "$restored_ids" | sed '/^$/d' | jq -R . | jq -s .)"
   failed_json="$(printf '%s\n' "$failed_ids" | sed '/^$/d' | jq -R . | jq -s .)"
-  jq -cn --argjson ledger "$ledger" --argjson restored "$restored_json" --argjson failed "$failed_json" \
-    '$ledger | .plans[-1].actions |= map(. as $action |
+  printf '%s\n' "$ledger" "$restored_json" "$failed_json" | jq -cs '
+    . as [$ledger, $restored, $failed]
+    | $ledger | .plans[-1].actions |= map(. as $action |
       if ($restored | index($action.id)) != null then .status = "restored"
       elif ($failed | index($action.id)) != null then .status = "failed"
       else . end)'
@@ -11759,11 +11791,12 @@ recovery_selected_ids() {
   local mode="$2"
   local answer="" table=""
 
-  if [ "$mode" = all ]; then
-    printf '%s' "$plan" | jq -r '.actions[]? | select((.status == "pending" or .status == "failed") and .default_selected) | .id'
-    return 0
-  fi
-  [ "$mode" = interactive ] || return 0
+  case "$mode" in
+    default) recovery_ids_for_interactive_answer "$plan" "" ""; return $? ;;
+    all) recovery_ids_for_interactive_answer "$plan" "" all; return $? ;;
+    interactive) ;;
+    *) return 0 ;;
+  esac
   if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
     recovery_print_plan "$plan"
     return 0
@@ -12027,7 +12060,7 @@ recovery_apply_selected() {
 
 # Scope EXIT/signal traps to this command, including early read-only returns.
 upgrade_restore_cmd() (
-  local name="" interactive=0 all=0 status_only=0 history=0 dry_run=0 policy="mixed" ledger="" plan="" selected="" dismiss_id=""
+  local name="" interactive=0 all=0 status_only=0 history=0 dry_run=0 replan=0 policy="mixed" ledger="" plan="" selected="" dismiss_id=""
   local policy_set=0 modes=0 temporary_start_attempted=0 recovery_apply_status=0 presence=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -12037,18 +12070,19 @@ upgrade_restore_cmd() (
       --status) status_only=1; shift ;;
       --history) history=1; shift ;;
       --dry-run) dry_run=1; shift ;;
+      --replan) replan=1; shift ;;
       --dismiss) [ "$#" -ge 2 ] && [ -n "$2" ] || die "Missing value for --dismiss"; dismiss_id="$2"; shift 2 ;;
       --restore-version-policy) [ "$#" -ge 2 ] || die "Missing value for --restore-version-policy"; policy="$2"; policy_set=1; shift 2 ;;
-      --help) echo "Usage: $CLI_NAME upgrade restore --name NAME [--interactive|--all-compatible|--status|--history|--dry-run|--dismiss ITEM_ID]"; return 0 ;;
+      --help) echo "Usage: $CLI_NAME upgrade restore --name NAME [--interactive|--all-compatible|--status|--history|--dry-run|--replan|--dismiss ITEM_ID] [--restore-version-policy MODE]"; return 0 ;;
       *) die "Unknown upgrade restore option: $1" ;;
     esac
   done
   case "$policy" in mixed|latest|locked) ;; *) die "Invalid --restore-version-policy: $policy" ;; esac
-  modes=$((interactive + all + status_only + history + dry_run))
+  modes=$((interactive + all + status_only + history + dry_run + replan))
   [ -z "$dismiss_id" ] || modes=$((modes + 1))
   [ "$modes" -le 1 ] || die "Cannot combine upgrade restore modes"
   if [ "$policy_set" -eq 1 ] && { [ "$status_only" -eq 1 ] || [ "$history" -eq 1 ] || [ "$dry_run" -eq 1 ] || [ -n "$dismiss_id" ]; }; then
-    die "--restore-version-policy requires a recovery installation"
+    die "--restore-version-policy requires a recovery installation or --replan"
   fi
   require_container
   [ -n "$name" ] || name="$(default_name "$DEFAULT_NAME_PREFIX")"
@@ -12103,6 +12137,32 @@ upgrade_restore_cmd() (
     and all(.plans[]; (.actions | type == "array") and all(.actions[]; type == "object" and (.id | type == "string") and (.status | type == "string")))
   ' >/dev/null 2>&1 || die "Invalid or unsupported upgrade recovery ledger in $name"
   if [ "$history" -eq 1 ]; then printf '%s' "$ledger" | jq -r '.records[]? | [.record_id, .source_image, .target_image, .captured_at] | @tsv'; return 0; fi
+  if [ "$replan" -eq 1 ]; then
+    local source_record_id="" planned_record_id="" target_image="" target_manifest=""
+    source_record_id="$(printf '%s' "$ledger" | jq -r '.records[-1].record_id // empty')"
+    [ -n "$source_record_id" ] || die "No source inventory found in $name"
+    planned_record_id="$(printf '%s' "$ledger" | jq -r '.plans[-1].source_record_id // empty')"
+    if [ "$source_record_id" = "$planned_record_id" ]; then
+      echo "A recovery plan already exists for the latest source inventory in $name"
+      return 0
+    fi
+    target_image="$(printf '%s' "$ledger" | jq -r '.records[-1].target_image // empty')"
+    target_manifest="$(run_agent_sh_in_container "$name" recovery manifest)" \
+      || die "Unable to capture recovery manifest from $name"
+    printf '%s' "$target_manifest" | jq -e '.manifest_schema_version == 1' >/dev/null \
+      || die "Invalid recovery manifest from $name"
+    plan="$(recovery_plan_json "$ledger" "$target_manifest" "$policy" "$target_image")" \
+      || die "Unable to rebuild the upgrade recovery plan for $name"
+    ledger="$(recovery_append_plan "$ledger" "$plan")" \
+      || die "Unable to append the upgrade recovery plan for $name"
+    recovery_write_ledger "$name" "$ledger" || die "Unable to save upgrade recovery ledger in $name"
+    printf 'Recovery plan saved for %s. Resume with: %s upgrade restore --name %s --interactive' "$name" "$CLI_NAME" "$name"
+    if [ "$policy_set" -eq 1 ]; then
+      printf ' --restore-version-policy %s' "$policy"
+    fi
+    printf '\n'
+    return 0
+  fi
   plan="$(printf '%s' "$ledger" | jq -c '.plans[-1] // empty')"
   [ -n "$plan" ] || die "No recovery plan found in $name"
   if [ -n "$dismiss_id" ]; then
@@ -12114,7 +12174,7 @@ upgrade_restore_cmd() (
     return 0
   fi
   if [ "$status_only" -eq 1 ] || [ "$dry_run" -eq 1 ]; then recovery_print_plan "$plan"; return 0; fi
-  if [ "$all" -eq 1 ]; then selected="$(recovery_selected_ids "$plan" all)"; else selected="$(recovery_selected_ids "$plan" interactive)"; fi
+  if [ "$all" -eq 1 ]; then selected="$(recovery_selected_ids "$plan" default)"; else selected="$(recovery_selected_ids "$plan" interactive)"; fi
   if [ -n "$selected" ]; then
     recovery_apply_selected "$name" "$plan" "$selected" "$policy" || recovery_apply_status=$?
     ledger="$(recovery_mark_action_results "$ledger" "$RECOVERY_RESTORED_IDS" "$RECOVERY_FAILED_IDS")" \
