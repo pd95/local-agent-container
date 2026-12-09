@@ -4159,6 +4159,7 @@ runtime_state_inventory_from_tar() {
   '
 }
 
+# Tar omits Unix sockets, and the archive inventory only counts non-directories.
 runtime_state_inventory_from_root() {
   local home_dir="$1"
   local runtime=""
@@ -4174,21 +4175,23 @@ runtime_state_inventory_from_root() {
       codex)
         count="$(find "$home_dir/.codex" \
           \( -path "$home_dir/.codex/packages" -o -path "$home_dir/.codex/packages/*" \) -prune -o \
-          ! -type d -print 2>/dev/null | wc -l | tr -d '[:space:]')"
+          ! -type d ! -type s -print 2>/dev/null | wc -l | tr -d '[:space:]')"
         ;;
       claude)
-        count="$(find "$home_dir/.claude" ! -type d -print 2>/dev/null | wc -l | tr -d '[:space:]')"
-        [ ! -e "$home_dir/.claude.json" ] || count=$((count + 1))
+        count="$(find "$home_dir/.claude" ! -type d ! -type s -print 2>/dev/null | wc -l | tr -d '[:space:]')"
+        if [ -e "$home_dir/.claude.json" ] && { [ -L "$home_dir/.claude.json" ] || [ ! -S "$home_dir/.claude.json" ]; }; then
+          count=$((count + 1))
+        fi
         ;;
       opencode)
         count="$(find "$home_dir/.config/opencode" "$home_dir/.local/share/opencode" \
-          ! -type d -print 2>/dev/null | wc -l | tr -d '[:space:]')"
+          ! -type d ! -type s -print 2>/dev/null | wc -l | tr -d '[:space:]')"
         ;;
       pi)
-        count="$(find "$home_dir/.pi/agent" ! -type d -print 2>/dev/null | wc -l | tr -d '[:space:]')"
+        count="$(find "$home_dir/.pi/agent" ! -type d ! -type s -print 2>/dev/null | wc -l | tr -d '[:space:]')"
         ;;
       qwen)
-        count="$(find "$home_dir/.qwen" ! -type d -print 2>/dev/null | wc -l | tr -d '[:space:]')"
+        count="$(find "$home_dir/.qwen" ! -type d ! -type s -print 2>/dev/null | wc -l | tr -d '[:space:]')"
         ;;
     esac
     printf '%s\t%s\n' "$runtime" "${count:-0}"
@@ -4207,7 +4210,7 @@ runtime_state_inventory_from_container() {
 home=/home/coder
 installed_only="$1"
 count_tree() {
-  find "$@" ! -type d -print 2>/dev/null | wc -l | tr -d "[:space:]"
+  find "$@" ! -type d ! -type s -print 2>/dev/null | wc -l | tr -d "[:space:]"
 }
 for runtime in codex claude opencode pi qwen; do
   if [ "$installed_only" -eq 1 ] && ! command -v "$runtime" >/dev/null 2>&1; then
@@ -4218,11 +4221,13 @@ for runtime in codex claude opencode pi qwen; do
     codex)
       count="$(find "$home/.codex" \
         \( -path "$home/.codex/packages" -o -path "$home/.codex/packages/*" \) -prune -o \
-        ! -type d -print 2>/dev/null | wc -l | tr -d "[:space:]")"
+        ! -type d ! -type s -print 2>/dev/null | wc -l | tr -d "[:space:]")"
       ;;
     claude)
       count="$(count_tree "$home/.claude")"
-      [ ! -e "$home/.claude.json" ] || count=$((count + 1))
+      if [ -e "$home/.claude.json" ] && { [ -L "$home/.claude.json" ] || [ ! -S "$home/.claude.json" ]; }; then
+        count=$((count + 1))
+      fi
       ;;
     opencode)
       count="$(count_tree "$home/.config/opencode" "$home/.local/share/opencode")"
@@ -4362,7 +4367,7 @@ backup_codex_config_from_export() {
         .codex)
           (
             cd "$home_dir" || exit 1
-            find .codex \( -path .codex/packages -o -path '.codex/packages/*' \) -prune -o ! -type d -print
+            find .codex \( -path .codex/packages -o -path '.codex/packages/*' \) -prune -o ! -type d ! -type s -print
           ) >>"$paths_file"
           ;;
         *)
@@ -4665,7 +4670,7 @@ for path in \
   if [ -e "$path" ]; then
     case "$path" in
       .codex)
-        find .codex \( -path .codex/packages -o -path ".codex/packages/*" \) -prune -o ! -type d -print
+        find .codex \( -path .codex/packages -o -path ".codex/packages/*" \) -prune -o ! -type d ! -type s -print
         ;;
       *)
         printf "%s\n" "$path"
