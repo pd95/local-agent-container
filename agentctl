@@ -3230,12 +3230,29 @@ images_print_metadata() {
   local refs="$1"
   local images_json="$2"
   local rows=""
+  local ref resolved_ref
+  local lookups=""
 
-  rows="$(printf '%s' "$images_json" | jq -r --arg targets "$refs" '
+  # Resolve managed stable tags before matching names that Apple displays identically.
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    resolved_ref=""
+    case "$ref" in
+      *[:@/]*) ;;
+      *)
+        if is_codex_image_family "$ref"; then
+          resolved_ref="$(image_unambiguous_reference "$ref:latest")"
+        fi
+        ;;
+    esac
+    lookups+="$ref"$'\t'"$resolved_ref"$'\n'
+  done <<<"$refs"
+
+  rows="$(printf '%s' "$images_json" | jq -r --arg lookups "$lookups" '
       def norm:
         if type == "string" then sub("^docker\\.io/library/"; "") else "" end;
-      def ref:
-        (.reference // .configuration.name // .configuration.reference // "") | norm;
+      def raw_ref:
+        .reference // .configuration.name // .configuration.reference // "";
       def target_refs($target):
         if ($target | contains("@")) or ($target | split("/")[-1] | contains(":"))
         then [$target]
@@ -3249,10 +3266,15 @@ images_print_metadata() {
         elif . >= 1024 then (. / 1024 | round_one_decimal | tostring) + " KiB"
         else tostring + " B"
         end;
-      (if type != "array" then error("invalid image list") else . end) as $images
-      | ($targets | split("\n") | map(select(length > 0)))[] as $target
-      | (target_refs($target)) as $candidate_refs
-      | ([$images[] | select(type == "object") | select(ref as $ref | $candidate_refs | index($ref))][0] // {}) as $image
+      (if type != "array" then error("invalid image list") else map(select(type == "object")) end) as $images
+      | ($lookups | split("\n")[] | select(length > 0) | split("\t")) as [$target, $resolved]
+      | target_refs($target) as $candidate_refs
+      | (if $resolved == "" then null
+         else [$images[] | select(raw_ref == $resolved)][0]
+         end) as $exact
+      | ($exact // (if $resolved == "" or $resolved == ($target + ":latest") then
+           [$images[] | select((raw_ref | norm) as $ref | $candidate_refs | index($ref))][0]
+         else null end) // {}) as $image
       | ($image.configuration // $image) as $configuration
       | ($configuration.descriptor // $image.descriptor // {}) as $descriptor
       | ($image.variants // []) as $variants
