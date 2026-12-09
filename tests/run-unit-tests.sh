@@ -12895,10 +12895,10 @@ test_upgrade_recovery_repository_compatibility() {
                       (.kind == "apt-source" and $pm == "dpkg")
                    then "requires-confirmation" else "incompatible" end))
     ' >/dev/null || fail "Repository compatibility failed for $pm: $plan"
-    run_capture recovery_selected_ids "$plan" all
+    run_capture recovery_selected_ids "$plan" default
     assert_status 0
     [ -z "$RUN_OUTPUT" ] || fail "Repositories must require explicit confirmation"
-    run_capture recovery_ids_for_interactive_answer "$plan" "" all
+    run_capture recovery_selected_ids "$plan" all
     assert_status 0
     if [ "$pm" = dpkg ]; then
       assert_not_contains "apk-repository:"
@@ -12995,7 +12995,7 @@ test_upgrade_recovery_plan_keeps_inherited_tagged_packages_gated() {
       and .default_selected == false)
     and any(.actions[]; .id == "apk-repository:@edgecommunity https://dl-cdn.alpinelinux.org/alpine/edge/community")
   ' >/dev/null || fail "Expected inherited tagged package to remain gated, got: $RUN_OUTPUT"
-  run_capture recovery_selected_ids "$RUN_OUTPUT" all
+  run_capture recovery_selected_ids "$RUN_OUTPUT" default
   assert_status 0
   [ -z "$RUN_OUTPUT" ] || fail "Expected inherited tagged package to remain excluded from automatic recovery, got: $RUN_OUTPUT"
 }
@@ -16840,6 +16840,100 @@ test_upgrade_restore_preserves_stopped_and_running_state() {
   if grep -Eq '^(managed-start|stop|relay-stop|remote-quiesce)' "$restore_dir/calls"; then fail "Running-container inspection changed lifecycle"; fi
 }
 
+test_upgrade_restore_replans_large_interrupted_ledger() {
+  begin_test "upgrade restore rebuilds and saves a missing plan from large recovery records"
+  load_agentctl_functions
+  local restore_dir large_manifest ledger source
+  setup_upgrade_restore_fixture
+  run_agent_sh_in_container() {
+    [ "$*" = 'unit-test-container recovery manifest' ] || fail "Unexpected manifest request: $*"
+    printf '%s\n' "$large_manifest"
+  }
+
+  # Exceed macOS's total argument limit and Linux's per-argument limit.
+  large_manifest="$(jq -cn '{
+    manifest_schema_version: 1, system: {package_manager: "dpkg", requested_packages: []},
+    package_details: [range(10000) | {name: ("fixture-package-" + tostring), version: "1.0"}]
+  }')"
+  ledger="$(jq -c '.plans[0].source_record_id = "older"' "$restore_dir/ledger")"
+  source="$(jq -c '. + {record_id: "older"}' <<<"$large_manifest")"
+  ledger="$(recovery_append_source "$ledger" "$source")"
+  source="$(jq -c '. + {record_id: "interrupted", system: (.system + {requested_packages: ["fixture-package-1"]})}' <<<"$large_manifest")"
+  ledger="$(recovery_append_source "$ledger" "$source")"
+  printf '%s\n' "$ledger" >"$restore_dir/ledger"
+
+  run_capture upgrade_restore_cmd --name unit-test-container --replan --restore-version-policy locked
+  assert_status 0
+  assert_contains "Recovery plan saved"
+  assert_contains "upgrade restore --name unit-test-container --interactive --restore-version-policy locked"
+  [ ! -f "$restore_dir/running" ] || fail "Replanning left the stopped container running"
+  if grep -Fxq apply "$restore_dir/calls"; then fail "Replanning installed packages"; fi
+  jq -e '
+    (.records | map(.record_id)) == ["older", "interrupted"]
+    and (.plans | length) == 2
+    and .plans[-1].source_record_id == "interrupted"
+    and .plans[-1].policy == "locked"
+    and any(.plans[-1].actions[]; .id == "os:dpkg:fixture-package-1" and .status == "pending")
+  ' "$restore_dir/ledger" >/dev/null || fail "Replanning lost source history or package intent"
+  run_capture upgrade_restore_cmd --name unit-test-container --all-compatible --restore-version-policy locked
+  assert_status 0
+  jq -e 'any(.plans[-1].actions[]; .id == "runtime:example" and .status == "restored")' \
+    "$restore_dir/ledger" >/dev/null || fail "Restore could not update the large ledger"
+
+  run_capture upgrade_restore_cmd --name unit-test-container --replan
+  assert_status 0
+  assert_contains "A recovery plan already exists"
+  jq -e '(.plans | length) == 2' "$restore_dir/ledger" >/dev/null || fail "Replanning duplicated the current plan"
+}
+
+test_recovery_write_ledger_preserves_previous_state_on_transfer_failure() {
+  begin_test "recovery only replaces the ledger after a successful interactive stdin transfer"
+  load_agentctl_functions
+  local ledger_dir transfer_failure
+  local original='{"ledger_schema_version":1,"records":[],"plans":[]}'
+  local updated='{"ledger_schema_version":1,"records":[{"record_id":"new"}],"plans":[]}'
+  ledger_dir="$(new_workdir)"
+  register_dir_cleanup "$ledger_dir"
+  RECOVERY_LEDGER_FILE="$ledger_dir/ledger.json"
+  mkdir "$ledger_dir/bin"
+  printf '%s\n' '#!/bin/sh' 'test "$1" = coder:coder' >"$ledger_dir/bin/chown"
+  chmod +x "$ledger_dir/bin/chown"
+
+  CONTAINER_CMD=container
+  container() {
+    local interactive=0
+    [ "$1" = exec ] || fail "Unexpected container command: $*"
+    shift
+    if [ "$1" = -i ]; then interactive=1; shift; fi
+    [ "$1 $2 $3" = "-u 0 unit-test-container" ] || fail "Unexpected container exec target: $*"
+    shift 3
+    if [[ "$*" == *'cat >'* ]]; then
+      [ "$interactive" -eq 1 ] || fail "Ledger transfer must attach stdin"
+      if [ "$transfer_failure" = truncated ]; then
+        cat >/dev/null
+        printf '%s' '{"ledger_schema_version":' | "$@"
+        return
+      fi
+      "$@" || return $?
+      if [ "$transfer_failure" = transport ]; then return 45; fi
+      return 0
+    fi
+    PATH="$ledger_dir/bin:$PATH" "$@"
+  }
+
+  printf '%s\n' "$original" >"$RECOVERY_LEDGER_FILE"
+  for transfer_failure in transport truncated; do
+    run_capture recovery_write_ledger unit-test-container "$updated"
+    assert_status 1
+    [ "$(cat "$RECOVERY_LEDGER_FILE")" = "$original" ] || fail "Failed transfer changed the saved ledger"
+    [ -z "$(find "$ledger_dir" -name 'ledger.json.*')" ] || fail "Failed transfer left a temporary ledger"
+  done
+  transfer_failure=""
+  run_capture recovery_write_ledger unit-test-container "$updated"
+  assert_status 0
+  [ "$(cat "$RECOVERY_LEDGER_FILE")" = "$updated" ] || fail "Successful transfer did not replace the ledger"
+}
+
 test_upgrade_restore_dry_run_and_conflicting_options_do_not_mutate() {
   begin_test "upgrade restore dry-run stays stopped and conflicting modes fail before mutation"
   load_agentctl_functions
@@ -17224,19 +17318,20 @@ test_upgrade_recovery_restore_selects_failed_actions() {
 
   run_capture recovery_selected_ids \
     '{"actions":[{"id":"os:apk:tree","kind":"os-package","name":"tree","default_selected":true,"status":"failed"}]}' \
-    all
+    default
   assert_status 0
   [ "$RUN_OUTPUT" = "os:apk:tree" ] \
     || fail "Expected --all-compatible recovery to retry failed default action, got: $RUN_OUTPUT"
 }
 
 test_upgrade_recovery_interactive_all_confirms_repository_actions() {
-  begin_test "upgrade recovery interactive all includes confirmation-required actions"
+  begin_test "upgrade --restore=all selects the same actions as interactive all"
 
   load_agentctl_functions
 
-  local plan='{"actions":[{"id":"os:apk:tree","default_selected":true,"status":"pending"},{"id":"apk-repository:@edge https://example.test","default_selected":false,"status":"requires-confirmation"},{"id":"os:apk:nano@edge","default_selected":false,"status":"requires-confirmation"},{"id":"manual:repo","default_selected":false,"status":"manual-required"}]}'
+  local plan='{"actions":[{"id":"os:apk:tree","default_selected":true,"status":"pending"},{"id":"apk-repository:@edge https://example.test","default_selected":false,"status":"requires-confirmation"},{"id":"os:apk:nano@edge","default_selected":false,"status":"requires-confirmation"},{"id":"manual:repo","default_selected":false,"status":"manual-required"},{"id":"os:dpkg:sqlite3","default_selected":false,"status":"incompatible"}]}'
   local table=$'os:apk:tree\tpackage\napk-repository:@edge https://example.test\trepository\nos:apk:nano@edge\ttagged package'
+  local all_selected
 
   run_capture recovery_ids_for_interactive_answer "$plan" "$table" ""
   assert_status 0
@@ -17247,6 +17342,15 @@ test_upgrade_recovery_interactive_all_confirms_repository_actions() {
   assert_status 0
   [ "$RUN_OUTPUT" = $'os:apk:tree\napk-repository:@edge https://example.test\nos:apk:nano@edge' ] \
     || fail "Expected explicit all to include confirmation-required actions, got: $RUN_OUTPUT"
+  all_selected="$RUN_OUTPUT"
+
+  run_capture recovery_selected_ids "$plan" all
+  assert_status 0
+  [ "$RUN_OUTPUT" = "$all_selected" ] || fail "Expected --restore=all to match interactive all"
+
+  run_capture "$AGENTCTL" upgrade --restore=all --no-restore
+  assert_status 1
+  assert_contains "Cannot combine --restore or --restore=all with --no-restore"
 }
 
 test_upgrade_recovery_reports_export_capture_limitations() {
@@ -17735,6 +17839,8 @@ main() {
   run_selected_test test_upgrade_recovery_dpkg_filters_unavailable_requests "test_upgrade_recovery_dpkg_filters_unavailable_requests"
   run_selected_test test_upgrade_recovery_dpkg_locked_missing_version_preserves_installed_state "test_upgrade_recovery_dpkg_locked_missing_version_preserves_installed_state"
   run_selected_test test_upgrade_restore_preserves_stopped_and_running_state "test_upgrade_restore_preserves_stopped_and_running_state"
+  run_selected_test test_upgrade_restore_replans_large_interrupted_ledger "test_upgrade_restore_replans_large_interrupted_ledger"
+  run_selected_test test_recovery_write_ledger_preserves_previous_state_on_transfer_failure "test_recovery_write_ledger_preserves_previous_state_on_transfer_failure"
   run_selected_test test_upgrade_restore_dry_run_and_conflicting_options_do_not_mutate "test_upgrade_restore_dry_run_and_conflicting_options_do_not_mutate"
   run_selected_test test_upgrade_restore_failures_cleanup_and_report_distinct_errors "test_upgrade_restore_failures_cleanup_and_report_distinct_errors"
   run_selected_test test_upgrade_restore_interrupt_cleans_up "test_upgrade_restore_interrupt_cleans_up"

@@ -231,8 +231,9 @@ including entries deferred during an earlier image transition.
 When attached to a terminal, `agentctl upgrade` offers to restore compatible
 items near completion. OS packages use the target repository's current version;
 compatible Python packages use their captured version by default. For scripts,
-use `--restore` to accept defaults or `--no-restore` to defer. Resume later
-with:
+use `--restore` to accept defaults, `--restore=all` to select every action
+offered by the interactive `all` choice, or `--no-restore` to defer.
+Resume later with:
 
 ```bash
 agentctl upgrade restore --name my-project --interactive
@@ -295,13 +296,22 @@ cleaning up its temporary startup. Successful selected actions return 0 even
 when unselected failures remain in the saved plan. Inspection returns 0 when
 the inspection succeeds; operational errors return nonzero.
 
-Tagged APK packages are not selected by `--restore` or `--all-compatible` when
-their repository is absent from the target. Use interactive recovery to review
-and select both the repository and its dependent packages; entering `all`
-explicitly confirms every listed confirmation-required action, while pressing
-Return accepts only the recommended compatible actions. Known Alpine edge
-repository tags can be reconstructed; unknown tags remain manual recovery
-items so agentctl never guesses a private repository URL.
+If recreation restored user state but was interrupted before saving a plan,
+use `agentctl upgrade restore --name my-project --replan` on the replacement.
+This builds the missing plan from the saved source inventory and the current
+container's manifest. Then run `agentctl upgrade restore --name my-project
+--interactive` to select actions, or use `--all-compatible` to accept defaults.
+If you pass `--restore-version-policy` when replanning, pass the same policy
+when restoring.
+
+Tagged APK packages require confirmation when their repository is absent from
+the target. Use `--restore=all` during upgrade to authorize repository changes
+and their dependent packages. In the interactive menu, select the repository
+and dependent packages individually or enter `all` to authorize every selectable
+action. Plain `--restore`, `--all-compatible`, and pressing Return select the
+recommended actions. Incompatible entries and entries that require manual
+recovery remain in the recovery plan. Known Alpine edge repository tags can be
+reconstructed. Unknown tags remain manual recovery items.
 
 The version policy controls package restoration:
 
@@ -318,10 +328,10 @@ are incompatible with Debian targets, and APT sources are incompatible with Alpi
 targets. This also applies to actions inherited from earlier upgrades. Saved
 repository actions are checked again before writing target configuration.
 
-Custom repositories are recorded without credentials and require an explicit
-interactive selection before they are enabled. Package-manager transitions retain OS items as pending rather
-than guessing a cross-distribution package mapping. The backup image remains
-the recovery path for arbitrary filesystem state.
+Custom repositories are recorded without credentials and require explicit
+authorization before they are enabled. Package-manager transitions retain OS
+items as pending rather than guessing a cross-distribution package mapping.
+The backup image remains the recovery path for arbitrary filesystem state.
 
 When an upgrade must capture a stopped container from its exported filesystem,
 the recovery plan explicitly marks APT source configuration and exact Python
