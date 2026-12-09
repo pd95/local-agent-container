@@ -107,8 +107,22 @@ different curated image.
 In short:
 
 - `refresh`: keep the same container and update managed files in place
-- `upgrade`: recreate the container with a different image and preserve user
-  state
+- `upgrade`: recreate the container from its existing image or a different
+  image and preserve user state
+
+### Enable process reaping in an existing container
+
+New containers created by `agentctl` use Apple's init process as PID 1 to reap
+orphaned child processes. Update the host checkout and run the following command
+to recreate an older container from its existing image.
+
+```bash
+agentctl upgrade --name my-project
+```
+
+The upgrade uses the normal backup flow and requires no image rebuild. Stopping
+the old container clears the zombies that have already accumulated. The
+recreated container reaps orphaned processes as they exit.
 
 ## Upgrade examples
 

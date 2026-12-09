@@ -2484,6 +2484,10 @@ test_run_container_passes_shared_memory_size_to_create() {
 
   run_capture run_container unit-test-container agent-plain 0 0 "" "" 0 "$TEST_ROOT" "" "" "" 0 0 1GiB "" 0 true
   assert_status 0
+  case "$create_log" in
+    "-t --init "*'agent-plain sh -c sleep infinity '*) ;;
+    *) fail "Expected --init before the image and keepalive command, got: $create_log" ;;
+  esac
   printf '%s\n' "$create_log" | grep -Fq -- "--shm-size 1GiB" \
     || fail "Expected shared-memory create flag, got: $create_log"
 }
@@ -11296,7 +11300,7 @@ EOF
 
   run_capture bash "$unit_script"
   assert_status 0
-  grep -Fq -- 'create -t -m 4G --name unit-auth-container' "$create_log_file" || fail "Expected Claude auth container to request 4G memory"
+  grep -Fq -- 'create -t --init -m 4G --name unit-auth-container' "$create_log_file" || fail "Expected Claude auth container to request init and 4G memory"
   grep -Fq 'bash /usr/local/bin/agent.sh runtime install claude' "$exec_log_file" || fail "Expected runtime install before Claude auth flow"
   grep -Fq 'bash -lc exec bash /usr/local/bin/agent.sh auth login claude' "$exec_log_file" || fail "Expected Claude auth login via agent.sh"
   [ -f "$stored_blob_file" ] || fail "Expected Claude auth blob to be written to fake keychain"
@@ -11817,6 +11821,25 @@ EOF
   assert_status 0
 }
 
+test_upgrade_requires_init_before_touching_source() {
+  begin_test "upgrade requires exact init support before touching the source container"
+
+  load_agentctl_functions
+  require_container() { :; }
+  container_exists() { [ "$1" = unit-test-container ]; }
+  remote_control_lock_acquire() { fail "Upgrade must reject missing init before acquiring locks"; }
+  CONTAINER_CMD=container
+  container() {
+    [ "$*" = 'create --help' ] || fail "Upgrade must reject missing init before running: $*"
+    printf '  --init-image <image>  Set the VM init image\n'
+  }
+
+  upgrade_without_init() { ( upgrade_cmd --name unit-test-container --no-backup ); }
+  run_capture upgrade_without_init
+  assert_status 1
+  assert_contains "Container recreation requires 'container create --init'"
+}
+
 test_run_rejects_resource_flags_for_existing_container() {
   begin_test "run rejects --cpu/--mem for existing containers"
 
@@ -11877,6 +11900,7 @@ test_upgrade_rejects_no_backup_for_legacy_source() {
 set -euo pipefail
 . "$harness"
 require_container() { return 0; }
+require_container_init_support() { return 0; }
 default_name() { printf 'unit-test-container\n'; }
 container_exists() { [ "\$1" = "unit-test-container" ]; }
 container_running() { return 1; }
@@ -11962,6 +11986,10 @@ test_upgrade_uses_explicit_resource_overrides() {
 
   CONTAINER_CMD=container
   container() {
+    if [ "$*" = 'create --help' ]; then
+      printf '  --init                 Reap orphaned processes\n'
+      return 0
+    fi
     case "$1" in
       inspect)
         printf '{}\n'
@@ -12000,6 +12028,7 @@ test_upgrade_uses_explicit_resource_overrides() {
   assert_contains $'Starting container for state backup: unit-test-container\n\nBacking up user state from unit-test-container'
   assert_contains $'Stopping container: unit-test-container\n\nExporting container state to image: unit-test-container-backup-20260406120000'
   assert_contains $'Exporting container state to image: unit-test-container-backup-20260406120000\n\nRemoving container: unit-test-container'
+  [[ "$create_args" = "-t --init "* ]] || fail "Expected upgrade create to enable init, got: $create_args"
   printf '%s\n' "$create_args" | grep -F -- "-c 6" >/dev/null || fail "Expected create args to include overridden cpu, got: $create_args"
   printf '%s\n' "$create_args" | grep -F -- "-m 12G" >/dev/null || fail "Expected create args to include overridden mem, got: $create_args"
   printf '%s\n' "$create_args" | grep -F -- "--shm-size 2GiB" >/dev/null || fail "Expected create args to include overridden shared-memory size, got: $create_args"
@@ -12122,6 +12151,7 @@ test_upgrade_can_rename_container_during_recreation() {
   local leftover_report_calls=0
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   require_container_backup_support() { return 0; }
   warn_upgrade_package_loss() { :; }
@@ -12213,6 +12243,7 @@ test_upgrade_export_failure_restarts_running_source() {
   local create_calls=0
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   require_container_backup_support() { return 0; }
   warn_upgrade_package_loss() { :; }
@@ -12299,6 +12330,7 @@ test_upgrade_copy_keeps_running_source_container() {
   local restored_name=""
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   warn_upgrade_package_loss() { :; }
   container_supports_state_contract() { return 0; }
@@ -12722,6 +12754,7 @@ test_upgrade_warns_about_added_packages_missing_from_target_image() {
   local rm_calls=0
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   require_container_backup_support() { return 0; }
   container_supports_state_contract() { return 0; }
@@ -13085,6 +13118,7 @@ test_upgrade_reinstalls_added_runtimes_and_features_in_target() {
   local user_call_log=""
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   warn_upgrade_package_loss() { :; }
   upgrade_added_runtimes_json() { printf '["claude"]\n'; }
@@ -13207,6 +13241,7 @@ test_upgrade_reinstalls_missing_default_runtime_after_restore() {
   local install_log=""
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   warn_upgrade_package_loss() { :; }
   upgrade_added_runtimes_json() { printf '[]\n'; }
@@ -13292,6 +13327,7 @@ test_upgrade_warns_and_clears_missing_preferred_runtime() {
   local cleared_name=""
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   warn_upgrade_package_loss() { :; }
   upgrade_added_runtimes_json() { printf '[]\n'; }
@@ -13367,6 +13403,7 @@ test_upgrade_uses_stored_baseline_when_current_image_is_missing() {
   local rm_calls=0
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   require_container_backup_support() { return 0; }
   container_supports_state_contract() { return 0; }
@@ -13475,6 +13512,7 @@ test_upgrade_accepts_workdir_override_when_original_mount_is_missing() {
   local rm_calls=0
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   require_container_backup_support() { return 0; }
   export_root_supports_state_contract() { return 0; }
@@ -13555,6 +13593,7 @@ test_upgrade_unpublishes_stale_mapping_without_starting_stopped_source() {
   local start_calls=0
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   require_container_backup_support() { return 0; }
   export_root_supports_state_contract() { return 0; }
@@ -13630,6 +13669,7 @@ EOF
   chmod +x "$export_root/usr/local/bin/agent.sh"
 
   require_container() { return 0; }
+  require_container_init_support() { return 0; }
   default_name() { printf 'unit-test-container\n'; }
   require_container_backup_support() { return 0; }
   container_exists() { [ "$1" = "unit-test-container" ]; }
@@ -13761,7 +13801,7 @@ test_image_system_manifest_removes_temp_container_after_success() {
     case "$1" in
       create)
         create_calls=$((create_calls + 1))
-        [ "$4" = "unit-manifest-temp" ] || fail "Expected temp container name, got: $*"
+        [ "$3 $4 $5" = "--init --name unit-manifest-temp" ] || fail "Expected named temp container with init, got: $*"
         ;;
       start)
         start_calls=$((start_calls + 1))
@@ -13814,7 +13854,7 @@ test_image_system_manifest_removes_temp_container_after_exec_failure() {
   container() {
     case "$1" in
       create)
-        [ "$4" = "unit-manifest-temp" ] || fail "Expected temp container name, got: $*"
+        [ "$3 $4 $5" = "--init --name unit-manifest-temp" ] || fail "Expected named temp container with init, got: $*"
         ;;
       start)
         [ "$2" = "unit-manifest-temp" ] || fail "Expected temp start, got: $*"
@@ -16414,7 +16454,7 @@ test_validate_backup_image_stops_validation_container_before_remove() {
         call_log="${call_log}rm $2"$'\n'
         ;;
       create)
-        call_log="${call_log}create $5"$'\n'
+        [ "$3 $6" = "--init agent-test-backup" ] || fail "Expected backup validation with init, got: $*"
         return 0
         ;;
       start)
@@ -17656,6 +17696,7 @@ main() {
   run_selected_test test_ls_keeps_row_when_inspect_fails "test_ls_keeps_row_when_inspect_fails"
   run_selected_test test_ls_handles_malformed_image_list_json "test_ls_handles_malformed_image_list_json"
   run_selected_test test_upgrade_backup_support_check "test_upgrade_backup_support_check"
+  run_selected_test test_upgrade_requires_init_before_touching_source "test_upgrade_requires_init_before_touching_source"
   run_selected_test test_run_rejects_resource_flags_for_existing_container "test_run_rejects_resource_flags_for_existing_container"
   run_selected_test test_upgrade_rejects_no_backup_for_legacy_source "test_upgrade_rejects_no_backup_for_legacy_source"
   run_selected_test test_upgrade_uses_explicit_resource_overrides "test_upgrade_uses_explicit_resource_overrides"

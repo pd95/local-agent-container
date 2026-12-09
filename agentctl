@@ -802,6 +802,12 @@ require_container_backup_support() {
   fi
 }
 
+require_container_init_support() {
+  if ! "$CONTAINER_CMD" create --help 2>/dev/null | grep -E '^[[:space:]]+--init([[:space:]]|$)' >/dev/null; then
+    die "Container recreation requires 'container create --init' to reap orphaned processes; upgrade the Apple container CLI"
+  fi
+}
+
 require_container_shm_size_support() {
   if ! container_help_contains --shm-size create; then
     die "Shared-memory sizing requires an Apple container runtime with 'container create --shm-size <size>' support"
@@ -952,7 +958,7 @@ validate_backup_image() {
   temp_name="$(sanitize_image_name "agentctl-backup-validate-$(date -u +%Y%m%d%H%M%S)-$$")"
 
   "$CONTAINER_CMD" rm "$temp_name" >/dev/null 2>&1 || true
-  if ! "$CONTAINER_CMD" create -t --name "$temp_name" "$backup_image" /bin/sh -c 'test -d /home/coder' >/dev/null; then
+  if ! "$CONTAINER_CMD" create -t --init --name "$temp_name" "$backup_image" /bin/sh -c 'test -d /home/coder' >/dev/null; then
     "$CONTAINER_CMD" rm "$temp_name" >/dev/null 2>&1 || true
     die "Backup image $backup_image was built but cannot create a validation container"
   fi
@@ -4086,7 +4092,7 @@ run_auth_flow() {
     die "Auth container already exists: $auth_name (remove it and retry)"
   fi
 
-  local -a auth_create_cmd=("$CONTAINER_CMD" create -t)
+  local -a auth_create_cmd=("$CONTAINER_CMD" create -t --init)
   if [ "$runtime" = "claude" ]; then
     auth_create_cmd+=(-m "$CLAUDE_MIN_INSTALL_MEM")
   fi
@@ -6146,7 +6152,7 @@ bootstrap_cmd() {
     [ -n "$image" ] || die "Container not found: $name (pass --image to create and bootstrap a new container)"
     validate_published_host_paths_for_start "$published_sockets"
     echo "Creating bootstrap container..." >&2
-    local create_cmd=("$CONTAINER_CMD" create -t)
+    local create_cmd=("$CONTAINER_CMD" create -t --init)
     if [ "$ssh_requested" -eq 1 ]; then
       require_container_ssh_support
       require_host_ssh_socket
@@ -8396,7 +8402,7 @@ image_system_manifest_json() {
   trap cleanup_system_manifest_container EXIT
   trap cleanup_system_manifest_container_on_signal INT TERM HUP
 
-  if ! "$CONTAINER_CMD" create -t --name "$temp_name" "$image" sh -c 'sleep infinity' >/dev/null; then
+  if ! "$CONTAINER_CMD" create -t --init --name "$temp_name" "$image" sh -c 'sleep infinity' >/dev/null; then
     trap - EXIT INT TERM HUP
     return 1
   fi
@@ -9300,7 +9306,7 @@ run_container() {
         require_host_ssh_socket
       fi
       echo "Creating container..." >&2
-      local create_cmd=("$CONTAINER_CMD" create -t)
+      local create_cmd=("$CONTAINER_CMD" create -t --init)
       if [ -n "$cpu" ]; then
         create_cmd+=(-c "$cpu")
       fi
@@ -10717,6 +10723,9 @@ upgrade_cmd() {
   if [ "$target_name" != "$name" ] && container_exists "$target_name"; then
     die "Target container name already exists: $target_name"
   fi
+  if [ "$dry_run" -eq 0 ]; then
+    require_container_init_support
+  fi
   remote_control_lock_acquire "$name"
   remote_control_owner="$name"
   mcp_lock_acquire "$name"
@@ -11114,7 +11123,7 @@ upgrade_cmd() {
     mcp_upgrade_relay_name="$target_name"
     mcp_create_lease "$target_name"
   fi
-  local create_cmd=("$CONTAINER_CMD" create -t)
+  local create_cmd=("$CONTAINER_CMD" create -t --init)
   if [ -n "$cpu" ]; then
     create_cmd+=(-c "$cpu")
   fi
@@ -12211,7 +12220,7 @@ rescue_cmd() {
   trap cleanup_rescue_container EXIT
   trap cleanup_rescue_container_on_signal INT TERM HUP
 
-  create_cmd=("$CONTAINER_CMD" create -t)
+  create_cmd=("$CONTAINER_CMD" create -t --init)
   if [ -n "$cpu" ]; then
     create_cmd+=(-c "$cpu")
   fi
