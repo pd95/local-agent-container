@@ -5084,6 +5084,43 @@ test_images_list_defaults_to_metadata_and_supports_raw_output() {
   assert_contains $'agent-plain\nagent-plain:20260718-180539\nagent-project-backup-20260718174529'
 }
 
+test_images_list_uses_resolved_latest_image_metadata() {
+  begin_test "images list reports the same latest reference as upgrade"
+
+  load_agentctl_functions
+  local image_rows='[
+    {"configuration":{"name":"agent-plain:latest","creationDate":"2026-11-05T22:24:18Z","descriptor":{"digest":"sha256:cafb4a5803c1","annotations":{"io.containerd.image.name":"docker.io/library/agent-plain:latest"}}}},
+    {"configuration":{"name":"docker.io/library/agent-plain:latest","creationDate":"2026-12-09T21:32:41Z","descriptor":{"digest":"sha256:b4d0a62c2f54"}}},
+    {"configuration":{"name":"docker.io/library/agent-plain:20261209-180417","creationDate":"2026-12-09T18:04:50Z","descriptor":{"digest":"sha256:0f591578bcf9"}}}
+  ]'
+
+  require_container() { :; }
+  parse_image_list() { printf '%s\n' agent-plain agent-plain agent-plain:20261209-180417; }
+  image_list_json() { printf '%s\n' "$image_rows"; }
+  mock_images_container() {
+    [ "$1 $2" = "image inspect" ] || return 1
+    printf '%s\n' "$image_rows" | jq -e --arg ref "$3" '
+      map(select(.configuration.name == $ref)) | select(length > 0)
+    '
+  }
+  CONTAINER_CMD=mock_images_container
+
+  run_capture images_list_cmd --image agent-plain
+  assert_status 0
+  assert_matches '^agent-plain +2026-12-09 21:32:41Z .* b4d0a62c2f54$'
+  assert_matches '^agent-plain:20261209-180417 +2026-12-09 18:04:50Z .* 0f591578bcf9$'
+  assert_not_contains "cafb4a5803c1"
+
+  run_capture images_list_cmd --image agent-plain --latest
+  assert_status 0
+  assert_matches '^agent-plain +2026-12-09 21:32:41Z .* b4d0a62c2f54$'
+
+  image_rows="$(printf '%s\n' "$image_rows" | jq 'map(select(.configuration.name != "docker.io/library/agent-plain:latest"))')"
+  run_capture images_list_cmd --image agent-plain
+  assert_status 0
+  assert_matches '^agent-plain +2026-11-05 22:24:18Z .* cafb4a5803c1$'
+}
+
 test_images_list_falls_back_to_refs_when_metadata_is_unavailable() {
   begin_test "images list falls back to refs when metadata is unavailable"
 
@@ -17638,6 +17675,7 @@ main() {
   run_selected_test test_images_print_sorted_keeps_compact_output "test_images_print_sorted_keeps_compact_output"
   run_selected_test test_images_print_metadata_uses_runtime_image_details "test_images_print_metadata_uses_runtime_image_details"
   run_selected_test test_images_list_defaults_to_metadata_and_supports_raw_output "test_images_list_defaults_to_metadata_and_supports_raw_output"
+  run_selected_test test_images_list_uses_resolved_latest_image_metadata "test_images_list_uses_resolved_latest_image_metadata"
   run_selected_test test_images_list_falls_back_to_refs_when_metadata_is_unavailable "test_images_list_falls_back_to_refs_when_metadata_is_unavailable"
   run_selected_test test_images_prune_keeps_refs_for_container_digests "test_images_prune_keeps_refs_for_container_digests"
   run_selected_test test_images_prune_without_containers_keeps_existing_behavior "test_images_prune_without_containers_keeps_existing_behavior"
