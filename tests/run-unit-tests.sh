@@ -10030,26 +10030,52 @@ test_verify_state_backup_inventory_rejects_omitted_runtime_state() {
 }
 
 test_verify_state_backup_inventory_accepts_complete_state_and_ignores_codex_packages() {
-  begin_test "upgrade backup inventory accepts complete runtime state without Codex packages"
+  begin_test "upgrade backup inventory accepts complete runtime state without Codex packages or sockets"
 
   load_agentctl_functions
 
   local temp_dir
   local backup_file
-  local expected_inventory
+  local expected_inventory root_inventory container_inventory
   temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/agentctl-state-inventory.XXXXXX")"
   register_dir_cleanup "$temp_dir"
   backup_file="$temp_dir/state.tar"
   mkdir -p \
     "$temp_dir/home/.codex/packages/standalone/current/bin" \
     "$temp_dir/home/.codex/sessions" \
+    "$temp_dir/home/.codex/app-server-daemon" \
     "$temp_dir/home/.config/opencode"
   printf '%s' 'auth' >"$temp_dir/home/.codex/auth.json"
   printf '%s' 'session' >"$temp_dir/home/.codex/sessions/session.jsonl"
   printf '%s' 'package' >"$temp_dir/home/.codex/packages/standalone/current/bin/codex"
   printf '%s' 'config' >"$temp_dir/home/.config/opencode/opencode.json"
-  tar -C "$temp_dir/home" -cf "$backup_file" .codex/auth.json .codex/sessions .config/opencode
-  expected_inventory=$'codex\t2\nclaude\t0\nopencode\t1\npi\t0\nqwen\t0'
+  ln -s missing.jsonl "$temp_dir/home/.codex/sessions/link.jsonl"
+  (
+    cd "$temp_dir/home"
+    # Use relative socket paths to fit Darwin's sockaddr_un limit.
+    python3 - .codex/app-server-daemon/daemon-updater.sock .config/opencode/server.sock <<'PYTHON'
+import socket
+import sys
+
+for path in sys.argv[1:]:
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(path)
+PYTHON
+  )
+  tar -C "$temp_dir/home" -cf "$backup_file" .codex/auth.json .codex/sessions .config/opencode/opencode.json
+  expected_inventory=$'codex\t3\nclaude\t0\nopencode\t1\npi\t0\nqwen\t0'
+
+  root_inventory="$(runtime_state_inventory_from_root "$temp_dir/home")"
+  [ "$root_inventory" = "$expected_inventory" ] || fail "Unexpected exported filesystem inventory: $root_inventory"
+
+  local CONTAINER_CMD=inventory_container
+  inventory_container() {
+    while [ "$1" != -lc ]; do shift; done
+    local script="${2/\/home\/coder/\"\$FIXTURE_HOME\"}"
+    FIXTURE_HOME="$temp_dir/home" sh -c "$script" "$3" "$4"
+  }
+  container_inventory="$(runtime_state_inventory_from_container unit-test-container 0)"
+  [ "$container_inventory" = "$expected_inventory" ] || fail "Unexpected live container inventory: $container_inventory"
 
   run_capture verify_state_backup_inventory "$expected_inventory" "$backup_file"
   assert_status 0
