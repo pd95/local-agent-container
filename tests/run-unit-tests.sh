@@ -2053,6 +2053,8 @@ test_socket_mapping_helpers_validate_parse_and_merge() {
   }
   [ "$(container_socket_mounts unit-test-container)" = "$requested" ] \
     || fail "Expected workdir and managed SSH relay mounts to be excluded"
+  [ "$(container_socket_mounts unit-test-container '' "$TEST_ROOT"$'\t/run/services/one.sock')" = "$requested" ] \
+    || fail "A directory replacement must leave an existing socket visible to collision checks"
 
   upgrade_socket_options_wrapper() { ( upgrade_cmd "$@" ); }
   run_capture upgrade_socket_options_wrapper --mount-socket
@@ -2097,6 +2099,7 @@ test_run_container_passes_socket_mount_as_one_exact_argument() {
   socket_path="$temp_dir/service socket.sock"
   python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$socket_path"
   SOCKET_MOUNTS_TEXT="$(parse_socket_mapping "$socket_path:/run/services/service socket.sock")"
+  DIRECTORY_MOUNTS_TEXT="$(parse_directory_mount "$temp_dir:/mnt/migration sources:ro")"
   create_args_file="$temp_dir/create-args"
   expected_mount="$socket_path:/run/services/service socket.sock"
 
@@ -2120,6 +2123,8 @@ test_run_container_passes_socket_mount_as_one_exact_argument() {
     || fail "Expected one exact socket volume argument; got: $(tr '\n' '|' <"$create_args_file")"
   [ "$(grep -Fxc -- '--volume' "$create_args_file")" -eq 1 ] \
     || fail "Expected one --volume flag for the socket mapping"
+  grep -Fx -- "type=bind,src=$(cd "$temp_dir" && pwd -P),dst=/mnt/migration sources,readonly" "$create_args_file" >/dev/null \
+    || fail "Expected an exact read-only directory mount argument"
   unset -f container
 }
 
@@ -12365,6 +12370,8 @@ test_upgrade_copy_keeps_running_source_container() {
   local rm_log=""
   local persisted_baseline_name=""
   local restored_name=""
+  local directory_source
+  directory_source="$(CDPATH= cd -- "$TEST_ROOT" && pwd -P)"
 
   require_container() { return 0; }
   require_container_init_support() { return 0; }
@@ -12403,7 +12410,9 @@ test_upgrade_copy_keeps_running_source_container() {
   container() {
     case "$1" in
       inspect)
-        printf '{}\n'
+        jq -cn --arg source "$directory_source" \
+          '{configuration:{mounts:[{source:$source,destination:"/mnt/sources",options:["ro"]},
+                                   {source:$source,destination:"/mnt/target",options:["rw"]}]}}'
         ;;
       create)
         shift
@@ -12442,6 +12451,10 @@ test_upgrade_copy_keeps_running_source_container() {
   printf '%s\n' "$create_args" | grep -F -- "--name copied-container" >/dev/null || fail "Expected create args to include copied container, got: $create_args"
   printf '%s\n' "$create_args" | grep -F -- "--network services,mtu=1400" >/dev/null \
     || fail "Expected copy to preserve network and MTU, got: $create_args"
+  printf '%s\n' "$create_args" | grep -F -- "--mount type=bind,src=$directory_source,dst=/mnt/sources,readonly" >/dev/null \
+    || fail "Expected copy to preserve read-only directory mount"
+  printf '%s\n' "$create_args" | grep -F -- "--mount type=bind,src=$directory_source,dst=/mnt/target " >/dev/null \
+    || fail "Expected copy to preserve writable directory mount"
   if printf '%s\n' "$create_args" | grep -F -- "mac=02:00:00:00:00:11" >/dev/null; then
     fail "Expected copy to allocate a fresh MAC, got: $create_args"
   fi
@@ -12653,7 +12666,7 @@ test_upgrade_copy_dry_run_reports_copy_plan() {
 test_upgrade_stopped_dry_run_does_not_start_source() {
   begin_test "stopped upgrade previews skip live and temporary-image inspection, including MCP and SSH"
   load_agentctl_functions
-  local dry_dir dry_workdir dry_ssh=false dry_published='' dry_mcp=0 dry_user_socket=0
+  local dry_dir dry_workdir dry_ssh=false dry_published='' dry_mcp=0 dry_user_socket=0 dry_missing_directory=0
   # Keep socket fixtures below the macOS Unix-socket path limit even when a
   # preceding test has supplied a long TMPDIR.
   dry_dir="$(mktemp -d /tmp/agentctl-dry.XXXXXX)"
@@ -12698,7 +12711,11 @@ test_upgrade_stopped_dry_run_does_not_start_source() {
         ;;
       inspect)
         jq -cn --arg root "$dry_dir" --argjson mcp "$dry_mcp" --argjson user "$dry_user_socket" \
-          '[{configuration:{mounts:([if $mcp == 1 then {source:($root+"/absent-mcp.sock"),destination:"/run/agentctl/mcp-host.sock"} else empty end] + [if $user == 1 then {source:($root+"/absent-user.sock"),destination:"/run/user.sock"} else empty end])}}]'
+          --argjson missing_directory "$dry_missing_directory" '[{configuration:{mounts:[
+            if $mcp == 1 then {source:($root+"/absent-mcp.sock"),destination:"/run/agentctl/mcp-host.sock"} else empty end,
+            if $user == 1 then {source:($root+"/absent-user.sock"),destination:"/run/user.sock"} else empty end,
+            if $missing_directory == 1 then {source:($root+"/old-project"),destination:"/mnt/project"} else empty end
+          ]}}]'
         ;;
       *) printf '%s\n' "$*" >>"$dry_dir/forbidden"; return 1 ;;
     esac
@@ -12769,6 +12786,13 @@ test_upgrade_stopped_dry_run_does_not_start_source() {
   assert_status 1
   assert_contains 'Cannot preserve extra mount'
   dry_user_socket=0
+  dry_missing_directory=1
+  run_capture preview_upgrade --mount "$dry_dir:/mnt/project:ro"
+  assert_status 0
+  assert_contains "Directory mounts (source, destination, mode):"
+  assert_contains "$(CDPATH= cd -- "$dry_dir" && pwd -P)"$'\t/mnt/project\tro'
+  assert_contains 'Config backup: export existing container filesystem'
+  dry_missing_directory=0
   dry_published="$dry_dir/published.sock"$'\t'"/run/published.sock"
   : >"$dry_dir/published.sock"
   run_capture preview_upgrade
@@ -14387,6 +14411,39 @@ test_doctor_excludes_managed_mcp_from_user_socket_failures() {
   assert_contains "no user-managed host Unix-socket mappings configured"
   assert_not_contains "host source unavailable"
   assert_not_contains "$MCP_GUEST_SOCKET"
+}
+
+test_doctor_checks_sockets_without_rejecting_directory_mounts() {
+  begin_test "doctor skips project directory mounts and still reports an unavailable host socket"
+
+  load_agentctl_functions
+  local fixture missing_socket=0
+  fixture="$(mktemp -d "${TMPDIR:-/tmp}/agentctl-doctor-mounts.XXXXXX")"
+  register_dir_cleanup "$fixture"
+  mkdir -p "$fixture/scratch" "$fixture/project one" "$fixture/project two"
+  CONTAINER_CMD=container
+  container() {
+    [ "$1" = inspect ] || fail "Unexpected container invocation: $*"
+    jq -nc --arg root "$fixture" --argjson missing "$missing_socket" '[{configuration:{mounts:[
+      {source:($root + "/scratch"),destination:"/workdir",type:{virtiofs:{}}},
+      {source:($root + "/project one"),destination:"/mnt/project-1",type:{virtiofs:{}}},
+      {source:($root + "/project two"),destination:"/mnt/project-2",type:{virtiofs:{}},options:["ro"]}
+    ] + (if $missing == 1 then [{source:($root + "/missing.sock"),destination:"/run/missing.sock",
+      type:{virtiofs:{}}}] else [] end)}}]'
+  }
+  container_running() { return 1; }
+
+  run_capture doctor_socket_mount_status unit-test-container
+  assert_status 0
+  assert_contains 'no user-managed host Unix-socket mappings configured'
+
+  missing_socket=1
+  run_capture doctor_socket_mount_status unit-test-container
+  assert_status 1
+  assert_contains "host mount source unavailable: $fixture/missing.sock"
+  assert_not_contains '/mnt/project-1'
+  assert_not_contains '/mnt/project-2'
+  unset -f container
 }
 
 test_mcp_runtime_paths_normalize_trailing_tmpdir_separator() {
@@ -17909,6 +17966,7 @@ main() {
   run_selected_test test_refresh_reset_config_applies_refreshed_codex_defaults "test_refresh_reset_config_applies_refreshed_codex_defaults"
   run_selected_test test_doctor_reports_state_permission_problems "test_doctor_reports_state_permission_problems"
   run_selected_test test_doctor_excludes_managed_mcp_from_user_socket_failures "test_doctor_excludes_managed_mcp_from_user_socket_failures"
+  run_selected_test test_doctor_checks_sockets_without_rejecting_directory_mounts "test_doctor_checks_sockets_without_rejecting_directory_mounts"
   run_selected_test test_mcp_runtime_paths_normalize_trailing_tmpdir_separator "test_mcp_runtime_paths_normalize_trailing_tmpdir_separator"
   run_selected_test test_mcp_lock_recreates_missing_runtime_directory "test_mcp_lock_recreates_missing_runtime_directory"
   run_selected_test test_mcp_lock_secures_existing_runtime_directory "test_mcp_lock_secures_existing_runtime_directory"

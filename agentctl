@@ -14,6 +14,7 @@ SYSTEM_BASELINE_MANIFEST_FILE="/etc/agentctl/system-manifest.json"
 RECOVERY_LEDGER_FILE="/home/coder/.config/agentctl/upgrade-recovery/ledger.json"
 SETPRIV_ARGS=(setpriv --inh-caps=-all --ambient-caps=-all --no-new-privs --)
 SOCKET_MOUNTS_TEXT=""
+DIRECTORY_MOUNTS_TEXT=""
 PUBLISHED_SOCKETS_TEXT=""
 SOCKET_PATH_MAX_BYTES=103
 MCP_DEFAULT_PORT=47123
@@ -1036,6 +1037,71 @@ container_extra_mounts() {
   '
 }
 
+parse_directory_mount() {
+  local value="$1" source="" target="" mode="" rest=""
+  source="${value%%:*}"
+  rest="${value#*:}"
+  target="${rest%%:*}"
+  mode="${rest#*:}"
+  case "$mode" in ro|rw) ;; *) die "--mount requires HOST_PATH:CONTAINER_PATH:ro or :rw" ;; esac
+  [ -n "$source" ] && [ -d "$source" ] || die "Directory mount source does not exist: $source"
+  source="$(CDPATH= cd -- "$source" && pwd -P)" || die "Unable to resolve directory mount source"
+  case "$target" in
+    /*) ;;
+    *) die "Directory mount destination must be absolute: $target" ;;
+  esac
+  case "$target/" in
+    //|*//*|*/./*|*/../*|/workdir/*|/home/|/home/coder/*|/run/|/run/agentctl/*|/var/|/var/host-services/*)
+      die "Invalid or reserved directory mount destination: $target"
+      ;;
+  esac
+  case "$target$source" in
+    *:*|*,*|*\\*) die "Unsupported character in directory mount path" ;;
+  esac
+  if printf '%s' "$target$source" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    die "Directory mount paths cannot contain control characters"
+  fi
+  printf '%s\t%s\t%s\n' "$source" "$target" "$mode"
+}
+
+validate_directory_mounts() {
+  local directories="$1" sockets="$2" source="" target="" mode="" seen=""
+  while IFS=$'\t' read -r source target mode; do
+    [ -n "$source" ] || continue
+    case "$seen" in *$'\n'"$target"$'\n'*) die "Duplicate directory mount destination: $target" ;; esac
+    socket_text_has_destination "$sockets" "$target" && die "Directory and socket mounts share destination: $target"
+    seen="$seen"$'\n'"$target"$'\n'
+  done <<<"$directories"
+}
+
+directory_mount_arguments() {
+  local source="" target="" mode="" options=""
+  while IFS=$'\t' read -r source target mode; do
+    [ -n "$source" ] || continue
+    options="type=bind,src=$source,dst=$target"
+    [ "$mode" != ro ] || options="$options,readonly"
+    printf '%s\n' "$options"
+  done <<<"$1"
+}
+
+container_directory_mounts() {
+  local mounts="" source="" target="" mode=""
+  mounts="$("$CONTAINER_CMD" inspect "$1" | jq -er '
+    (if type == "array" then .[0] else . end)
+    | (.configuration // .) as $config
+    | ($config.mounts // [])
+    | map([(.source // .src // .hostPath // ""), (.destination // .dst // .target // .containerPath // ""),
+      (if .readOnly == true or ((.options // []) | if type == "array" then . else split(",") end
+           | any(. == "ro" or . == "readonly")) then "ro" else "rw" end)] | @tsv)
+    | join("\n")
+  ')" || die "Unable to inspect directory mounts for $1"
+  while IFS=$'\t' read -r source target mode; do
+    [ -n "$source" ] && [ -d "$source" ] || continue
+    case "$target" in /workdir|/home/coder|/var/host-services/ssh-auth.sock|"$MCP_GUEST_SOCKET") continue ;; esac
+    parse_directory_mount "$source:$target:$mode" || return
+  done <<<"$mounts"
+}
+
 validate_socket_path() {
   local path="$1"
   local label="$2"
@@ -1674,6 +1740,7 @@ validate_requested_socket_mappings() {
 container_socket_mounts() {
   local name="$1"
   local removals="${2:-}"
+  local replacement_directories="${3:-}"
   local mounts=""
   local source=""
   local destination=""
@@ -1682,11 +1749,15 @@ container_socket_mounts() {
   while IFS=$'\t' read -r source destination; do
     [ -n "$source" ] && [ -n "$destination" ] || continue
     case "$destination" in /workdir|/home/coder|/var/host-services/ssh-auth.sock|"$MCP_GUEST_SOCKET") continue ;; esac
+    [ ! -d "$source" ] || continue
     if socket_text_has_destination "$removals" "$destination"; then
       continue
     fi
+    if ! host_path_exists "$source" && socket_text_has_destination "$replacement_directories" "$destination"; then
+      continue
+    fi
     if [ -L "$source" ] || [ ! -S "$source" ]; then
-      die "Cannot preserve extra mount $source -> $destination because its source cannot be proven to be a Unix socket; remove it with --unmount-socket $destination"
+      die "Cannot preserve extra mount $source -> $destination. Restore its source, replace a directory with --mount, or remove a socket with --unmount-socket $destination."
     fi
     validate_host_socket "$source"
     validate_socket_destination "$destination"
@@ -1704,6 +1775,7 @@ container_extra_mount_text() {
   while IFS=$'\t' read -r source destination; do
     [ -n "$source" ] && [ -n "$destination" ] || continue
     case "$destination" in /workdir|/home/coder|/var/host-services/ssh-auth.sock|"$MCP_GUEST_SOCKET") continue ;; esac
+    [ ! -d "$source" ] || continue
     printf '%s\t%s\n' "$source" "$destination"
   done <<<"$mounts"
 }
@@ -2632,6 +2704,7 @@ Options:
   --image NAME    Image to use (default: agent-plain)
   --workdir PATH  Host directory to mount at /workdir (default: cwd)
   --home PATH     Host directory to mount at /home/coder (requires new container)
+  --mount HOST_PATH:CONTAINER_PATH:ro|rw  Mount a host directory (repeatable)
   --mount-socket HOST_PATH:CONTAINER_PATH  Mount a host Unix socket (repeatable)
   --publish-socket HOST_PATH:CONTAINER_PATH  Publish a container Unix socket on the host (repeatable)
   --mcp VALUE         Expose a host stdio or fixed HTTP MCP upstream (repeatable)
@@ -2670,7 +2743,7 @@ It fails when the name already exists. Use $CLI_NAME upgrade to change image,
 mount, network, resource, SSH, socket, or managed MCP configuration later.
 
 Create accepts the persistent container options from $CLI_NAME run: --name,
---image, --workdir, --home, --mount-socket, --publish-socket, --mcp,
+--image, --workdir, --home, --mount, --mount-socket, --publish-socket, --mcp,
 --read-only, --cpu, --mem, --shm-size, --network, and --ssh. It also accepts
 --runtime and --install-runtime for initial runtime setup.
 EOF
@@ -2821,6 +2894,7 @@ Options:
   --mem SIZE          Memory limit for recreated container (default: preserve existing setting)
   --shm-size SIZE     Size of /dev/shm for recreated container (default: preserve explicit existing setting)
   --network NAME      Replace preserved network attachments (repeatable)
+  --mount HOST_PATH:CONTAINER_PATH:ro|rw  Add or replace a directory mount (repeatable)
   --mount-socket HOST_PATH:CONTAINER_PATH  Add or replace a socket mapping (repeatable)
   --unmount-socket CONTAINER_PATH  Remove a preserved socket mapping (repeatable)
   --publish-socket HOST_PATH:CONTAINER_PATH  Add or replace a published socket by host path (repeatable)
@@ -7000,9 +7074,13 @@ doctor_socket_mount_status() {
   while IFS=$'\t' read -r source destination; do
     [ -n "$source" ] && [ -n "$destination" ] || continue
     case "$destination" in /workdir|/home/coder|/var/host-services/ssh-auth.sock|"$MCP_GUEST_SOCKET") continue ;; esac
+    [ ! -d "$source" ] || continue
     configured=1
     printf '%s\n' "configured: $source -> $destination"
-    if [ -L "$source" ] || [ ! -S "$source" ]; then
+    if ! host_path_exists "$source"; then
+      printf '%s\n' "host mount source unavailable: $source"
+      status=1
+    elif [ -L "$source" ] || [ ! -S "$source" ]; then
       printf '%s\n' "host source unavailable or not a Unix socket: $source"
       status=1
     elif container_running "$name" && ! "$CONTAINER_CMD" exec "$name" sh -c '[ -S "$1" ]' sh "$destination" >/dev/null 2>&1; then
@@ -7396,7 +7474,7 @@ doctor_cmd() {
     echo "Doctor user-managed socket mappings in $name:" >&2
   else
     doctor_status=$?
-    echo "Doctor found a user-managed socket-mapping problem in $name:" >&2
+    echo "Doctor found an extra host mount problem in $name:" >&2
     status="$doctor_status"
     container_running "$name" || stopped_mount_problem=1
   fi
@@ -7417,7 +7495,7 @@ doctor_cmd() {
   fi
   printf '%s\n' "$mcp_output" | sed 's/^/  - /' >&2
   if [ "$stopped_mount_problem" -eq 1 ]; then
-    echo "Doctor will not start $name while a required user-managed host socket source is unavailable." >&2
+    echo "Doctor will not start $name while a required extra host mount is unavailable." >&2
     return "$status"
   fi
   if [ "$stopped_published_problem" -eq 1 ]; then
@@ -9253,6 +9331,7 @@ run_container() {
   local created=0
   local actual_name="$name"
   local socket_mount_arg=""
+  local directory_mount_arg=""
   local run_complete=0
   local started_with_managed_mcp=0
   local effective_socket_mappings="$SOCKET_MOUNTS_TEXT"
@@ -9356,6 +9435,10 @@ run_container() {
       if [ -n "$home_mount" ]; then
         create_cmd+=(--mount "type=bind,src=$home_mount,dst=/home/coder")
       fi
+      while IFS= read -r directory_mount_arg; do
+        [ -n "$directory_mount_arg" ] || continue
+        create_cmd+=(--mount "$directory_mount_arg")
+      done < <(directory_mount_arguments "$DIRECTORY_MOUNTS_TEXT")
       while IFS= read -r socket_mount_arg; do
         [ -n "$socket_mount_arg" ] || continue
         create_cmd+=(--volume "$socket_mount_arg")
@@ -9799,6 +9882,8 @@ run_cmd() {
   local stdio=0
   local ssh_requested=0
   local socket_mappings=""
+  local directory_mounts=""
+  local directory_mount=""
   local published_sockets=""
   local socket_mapping=""
   local mcp_value=""
@@ -9864,6 +9949,13 @@ run_cmd() {
         persistent_options_requested=1
         shift 2
         ;;
+      --mount)
+        [ "$#" -ge 2 ] || die "Missing value for --mount"
+        directory_mount="$(parse_directory_mount "$2")" || return
+        directory_mounts="${directory_mounts}${directory_mounts:+$'\n'}${directory_mount}"
+        persistent_options_requested=1
+        shift 2
+        ;;
       --publish-socket)
         [ "$#" -ge 2 ] || die "Missing value for --publish-socket"
         socket_mapping="$(parse_published_socket_mapping "$2")"
@@ -9878,9 +9970,11 @@ run_cmd() {
 
   require_container
   validate_requested_socket_mappings "$socket_mappings"
+  validate_directory_mounts "$directory_mounts" "$socket_mappings"
   validate_requested_published_sockets "$published_sockets"
   validate_published_container_collisions "$published_sockets" "$socket_mappings"
   SOCKET_MOUNTS_TEXT="$socket_mappings"
+  DIRECTORY_MOUNTS_TEXT="$directory_mounts"
   PUBLISHED_SOCKETS_TEXT="$published_sockets"
   if [ "${#networks[@]}" -gt 0 ]; then
     validate_network_selection "${networks[@]}"
@@ -10563,6 +10657,7 @@ upgrade_cmd() {
   local used_export_for_config_backup=0
   local backup_mode=""
   local source_requires_export=0
+  local missing_extra_mount=""
   local source_supports_state_contract=""
   local added_runtimes_json='[]'
   local added_features_json='[]'
@@ -10580,12 +10675,18 @@ upgrade_cmd() {
   local recovery_ledger=""
   local recovery_plan=""
   local -a requested_networks=()
+  local requested_directory_mounts=""
+  local current_directory_mounts=""
+  local target_directory_mounts=""
+  local directory_mount=""
+  local directory_mount_arg=""
   local requested_socket_mappings=""
   local removed_socket_mappings=""
   local current_socket_mappings=""
   local preserved_socket_mappings=""
   local target_socket_mappings=""
   local socket_mapping=""
+  local socket_source=""
   local socket_destination=""
   local socket_mount_arg=""
   local requested_published_sockets=""
@@ -10644,6 +10745,12 @@ upgrade_cmd() {
       --mem) mem="$2"; shift 2 ;;
       --shm-size) shm_size="$2"; shift 2 ;;
       --network) [ "$#" -ge 2 ] || die "Missing value for --network"; requested_networks+=("$2"); shift 2 ;;
+      --mount)
+        [ "$#" -ge 2 ] || die "Missing value for --mount"
+        directory_mount="$(parse_directory_mount "$2")" || return
+        requested_directory_mounts="${requested_directory_mounts}${requested_directory_mounts:+$'\n'}${directory_mount}"
+        shift 2
+        ;;
       --mount-socket)
         [ "$#" -ge 2 ] || die "Missing value for --mount-socket"
         socket_mapping="$(parse_socket_mapping "$2")"
@@ -10701,6 +10808,7 @@ upgrade_cmd() {
   [ "$mcp_enable_requested" -eq 0 ] || [ "$mcp_disable_requested" -eq 0 ] || die "Cannot combine --enable-mcp with --disable-mcp"
   [ "$mcp_port_requested" -eq 0 ] || mcp_validate_port "$MCP_PORT"
   validate_requested_socket_mappings "$requested_socket_mappings"
+  validate_directory_mounts "$requested_directory_mounts" "$requested_socket_mappings"
   validate_requested_socket_mappings "$removed_socket_mappings"
   validate_requested_published_sockets "$requested_published_sockets"
   validate_requested_published_sockets "$unpublished_sockets"
@@ -10783,9 +10891,20 @@ upgrade_cmd() {
   inspect_info="$("$CONTAINER_CMD" inspect "$name" 2>/dev/null | container_upgrade_info)"
   current_socket_mappings="$(container_extra_mount_text "$name")" \
     || die "Unable to inspect extra mounts for $name"
-  preserved_socket_mappings="$(container_socket_mounts "$name" "$removed_socket_mappings")" \
+  preserved_socket_mappings="$(container_socket_mounts "$name" "$removed_socket_mappings" \
+    "$(printf '%s\n' "$requested_directory_mounts" | cut -f1,2)")" \
     || die "Unable to preserve extra mounts for $name"
   target_socket_mappings="$(merge_socket_mappings "$preserved_socket_mappings" "$requested_socket_mappings")"
+  current_directory_mounts="$(container_directory_mounts "$name")" \
+    || die "Unable to preserve directory mounts for $name"
+  target_directory_mounts="$(printf '%s\n%s\n' "$current_directory_mounts" "$requested_directory_mounts" | awk -F '\t' '
+    NF == 3 {
+      if (!($2 in records)) order[++count] = $2
+      records[$2] = $0
+    }
+    END { for (i = 1; i <= count; i++) print records[order[i]] }
+  ')"
+  validate_directory_mounts "$target_directory_mounts" "$target_socket_mappings"
   current_published_sockets="$(container_published_sockets "$name")"
   target_published_sockets="$(merge_published_sockets "$current_published_sockets" "$unpublished_sockets" "$requested_published_sockets")"
   validate_requested_published_sockets "$current_published_sockets"
@@ -10866,6 +10985,15 @@ upgrade_cmd() {
     was_running=1
   fi
   if [ "$was_running" -eq 0 ]; then
+    while IFS= read -r socket_mapping; do
+      [ -n "$socket_mapping" ] || continue
+      socket_source="$(socket_mapping_source "$socket_mapping")"
+      if [ ! -e "$socket_source" ]; then
+        missing_extra_mount="$socket_source"
+        source_requires_export=1
+        break
+      fi
+    done <<<"$current_socket_mappings"
     while IFS= read -r published_mapping; do
       [ -n "$published_mapping" ] || continue
       published_host_path="$(socket_mapping_source "$published_mapping")"
@@ -10899,6 +11027,8 @@ upgrade_cmd() {
   elif [ "$was_running" -eq 0 ] && { { [ -n "$workdir_override" ] && [ ! -e "$current_workdir" ]; } || [ "$source_requires_export" -eq 1 ]; }; then
     if [ -n "$workdir_override" ] && [ ! -e "$current_workdir" ]; then
       warn "Skipping package-loss warning because original /workdir source does not exist and $name is stopped"
+    elif [ -n "$missing_extra_mount" ]; then
+      warn "Skipping live package-loss preflight because the stopped source has an unavailable host mount: $missing_extra_mount"
     else
       warn "Skipping live package-loss preflight because removed published socket mappings make stopped source startup unsafe"
     fi
@@ -10976,6 +11106,9 @@ upgrade_cmd() {
   fi
   if [ "$dry_run" -eq 1 ]; then
     echo "  MCP bridge: current=$mcp_current_enabled target=$mcp_target_enabled port=$MCP_PORT socket=$(mcp_socket_path "$target_name") definitions=$(mcp_dry_run_summary | paste -sd, -)" >&2
+    if [ -n "$target_directory_mounts" ]; then
+      printf 'Directory mounts (source, destination, mode):\n%s\n' "$target_directory_mounts"
+    fi
     print_upgrade_dry_run_summary \
       "$name" "$target_name" "$current_image" "$image" "$current_workdir" "$workdir" \
       "$mount_mode" "$current_cpu" "$cpu" "$current_mem" "$mem" "$current_shm_size" "$shm_size" "$was_running" \
@@ -11171,6 +11304,10 @@ upgrade_cmd() {
     --name "$target_name"
     --mount "$mount_opts"
   )
+  while IFS= read -r directory_mount_arg; do
+    [ -n "$directory_mount_arg" ] || continue
+    create_cmd+=(--mount "$directory_mount_arg")
+  done < <(directory_mount_arguments "$target_directory_mounts")
   while IFS= read -r socket_mount_arg; do
     [ -n "$socket_mount_arg" ] || continue
     create_cmd+=(--volume "$socket_mount_arg")

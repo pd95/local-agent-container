@@ -40,6 +40,23 @@ List even stopped containers:
 container ls -a
 ```
 
+## Mount project directories
+
+Use repeatable `--mount HOST_PATH:CONTAINER_PATH:ro|rw` options to share extra
+directories at stable guest paths. `--workdir` still sets the primary
+`/workdir` mount.
+
+```bash
+agentctl create --name agent-projects --workdir "$PWD" \
+  --mount "$HOME/Developer/projectA:/mnt/projectA:rw" \
+  --mount "$HOME/Developer/reference:/mnt/reference:ro"
+```
+
+Existing directory mounts keep their access modes during upgrade.
+Use `agentctl upgrade --name agent-projects --mount HOST_PATH:/mnt/projectA:rw`
+to replace a bind at that destination. If the old directory is missing, an
+upgrade of a stopped source captures its state from the stopped filesystem.
+
 ## Exec into a running container
 
 ```bash
