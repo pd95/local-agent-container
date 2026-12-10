@@ -5024,6 +5024,27 @@ test_host_test_filter_normalizes_case_hyphens_spaces_and_underscores() {
   TEST_START_ACTIVE="$original_start_active"
 }
 
+test_host_leak_snapshot_preserves_running_buildkit() {
+  begin_test "host leak snapshots omit only the stopped BuildKit support container"
+
+  local CONTAINER_CMD=fixture_container
+  local builder_state=stopped
+
+  fixture_container() {
+    [ "$1" = ls ] && [ "$2" = -a ] || fail "Unexpected container invocation: $*"
+    printf '%s\n' 'ID IMAGE OS ARCH STATE ADDR CPUS MEMORY STARTED'
+    printf 'buildkit ghcr.io/apple/container-builder-shim/builder:0.11.0 linux arm64 %s\n' "$builder_state"
+    printf '%s\n' 'fixture agent-plain linux arm64 stopped'
+  }
+
+  [ "$(snapshot_container_names)" = fixture ] || fail "Expected an ordinary stopped container to remain visible"
+  builder_state=running
+  [ "$(snapshot_container_names)" = $'buildkit\nfixture' ] || fail "Expected a running builder to remain visible"
+  builder_state=unknown
+  [ "$(snapshot_container_names)" = $'buildkit\nfixture' ] || fail "Expected an unknown builder state to remain visible"
+  unset -f fixture_container
+}
+
 test_upgrade_help_reports_package_detail_option() {
   begin_test "upgrade help reports opt-in package details"
 
@@ -10502,6 +10523,80 @@ test_agent_sh_state_import_with_empty_stdin_preserves_existing_state() {
     /bin/bash "$TEST_ROOT/agent.sh" state import </dev/null
 
   [ "$(cat "$temp_home/home/.codex/auth.json")" = "keep-me" ] || fail "Expected existing state to survive empty state import"
+}
+
+test_state_backup_keeps_mounted_home_boundary() {
+  begin_test "state backup passes mounted home boundaries to the portability worker"
+
+  load_agentctl_functions
+  local capture_dir
+  capture_dir="$(mktemp -d)"
+  register_dir_cleanup "$capture_dir"
+  mkdir "$capture_dir/home" "$capture_dir/other"
+  ln -s "$capture_dir/other" "$capture_dir/home/.codex"
+  require_container() { :; }
+  container_exists() { [ "$1" = source ]; }
+  container_running() { return 1; }
+  remote_control_lock_acquire() { :; }
+  remote_control_lock_release() { :; }
+  CONTAINER_CMD=container
+  container() {
+    [ "$1" = inspect ] && [ "$2" = source ] || return 1
+    jq -nc --arg home "$capture_dir/home" '{configuration:{mounts:[{source:$home,destination:"/home/coder"}]}}'
+  }
+  python3() {
+    [ "$3" = backup ] && [ "$4" = --mounted-home ] && [ "$5" = "$capture_dir/home" ] || return 1
+    printf '%s\n' 'mounted source boundary forwarded'
+  }
+  run_capture state_cmd backup --name source --out "$capture_dir/bundle.tar"
+  assert_status 0
+  assert_contains "mounted source boundary forwarded"
+  unset -f python3 container
+}
+
+test_state_restore_attaches_stdin_and_leaves_target_stopped() {
+  begin_test "state restore verifies before lifecycle changes and streams the scoped archive"
+
+  load_agentctl_functions
+  local restore_dir
+  restore_dir="$(mktemp -d)"
+  register_dir_cleanup "$restore_dir"
+  python3() {
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --out) printf '%s\n' 'history tar' >"$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s\n' '{"verified":true}'
+  }
+  require_container() { :; }
+  container_exists() { [ "$1" = target ]; }
+  container_running() { return 1; }
+  mcp_lock_acquire() { :; }
+  mcp_lock_release() { :; }
+  mcp_require_no_active_leases() { :; }
+  remote_control_lock_acquire() { :; }
+  remote_control_lock_release() { :; }
+  remote_control_registry_available() { return 1; }
+  start_existing_container_safely() { printf '%s\n' "start $1" >>"$restore_dir/ops"; }
+  stop_existing_container_safely() { printf '%s\n' "stop $1" >>"$restore_dir/ops"; }
+  refresh_container_file() { :; }
+  CONTAINER_CMD=container
+  container() {
+    [ "$1" = exec ] && [ "$2" = -i ] && [ "$3" = target ] || return 1
+    [ "${*: -3}" = "state import --codex-history" ] || return 1
+    [ "$(cat)" = "history tar" ] || return 1
+    printf '%s\n' 'import target' >>"$restore_dir/ops"
+  }
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 0
+  [ ! -e "$restore_dir/ops" ] || fail "Dry-run changed the container lifecycle"
+  run_capture state_restore_cmd --name target --plan fixture.json
+  assert_status 0
+  [ "$(cat "$restore_dir/ops")" = $'start target\nimport target\nstop target' ] \
+    || fail "Unexpected restore lifecycle"
+  unset -f python3 container
 }
 
 test_verify_restored_codex_state_passes_when_counts_match() {
@@ -17815,6 +17910,7 @@ main() {
   run_selected_test test_bootstrap_cmd_rejects_unsupported_base "test_bootstrap_cmd_rejects_unsupported_base"
   run_selected_test test_agentctl_wrapper_usage_banner "test_agentctl_wrapper_usage_banner"
   run_selected_test test_host_test_filter_normalizes_case_hyphens_spaces_and_underscores "test_host_test_filter_normalizes_case_hyphens_spaces_and_underscores"
+  run_selected_test test_host_leak_snapshot_preserves_running_buildkit "test_host_leak_snapshot_preserves_running_buildkit"
   run_selected_test test_upgrade_help_reports_package_detail_option "test_upgrade_help_reports_package_detail_option"
   run_selected_test test_refresh_help_reports_new_command "test_refresh_help_reports_new_command"
   run_selected_test test_bootstrap_help_reports_new_command "test_bootstrap_help_reports_new_command"
@@ -17954,6 +18050,8 @@ main() {
   run_selected_test test_agent_sh_state_import_uses_installed_runtime_hooks "test_agent_sh_state_import_uses_installed_runtime_hooks"
   run_selected_test test_agent_sh_state_import_preserves_image_owned_codex_packages "test_agent_sh_state_import_preserves_image_owned_codex_packages"
   run_selected_test test_agent_sh_state_import_with_empty_stdin_preserves_existing_state "test_agent_sh_state_import_with_empty_stdin_preserves_existing_state"
+  run_selected_test test_state_backup_keeps_mounted_home_boundary "test_state_backup_keeps_mounted_home_boundary"
+  run_selected_test test_state_restore_attaches_stdin_and_leaves_target_stopped "test_state_restore_attaches_stdin_and_leaves_target_stopped"
   run_selected_test test_verify_restored_codex_state_passes_when_counts_match "test_verify_restored_codex_state_passes_when_counts_match"
   run_selected_test test_verify_restored_codex_state_fails_when_counts_drop "test_verify_restored_codex_state_fails_when_counts_drop"
   run_selected_test test_verify_restored_claude_state_passes_when_counts_match "test_verify_restored_claude_state_passes_when_counts_match"

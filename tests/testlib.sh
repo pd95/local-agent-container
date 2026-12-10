@@ -124,7 +124,19 @@ container_running() {
 }
 
 snapshot_container_names() {
-  "$CONTAINER_CMD" ls -a 2>/dev/null | awk 'NR > 1 && NF > 0 { print $1 }' | sort -u
+  # Apple Container retains its stopped builder for later builds.
+  "$CONTAINER_CMD" ls -a 2>/dev/null | awk '
+    NR == 1 {
+      for (i = 1; i <= NF; i++) {
+        if (toupper($i) == "STATE" || toupper($i) == "STATUS") {
+          state = i
+          break
+        }
+      }
+      next
+    }
+    NF > 0 && !($1 == "buildkit" && state && tolower($state) == "stopped") { print $1 }
+  ' | sort -u
 }
 
 snapshot_image_refs() {

@@ -908,6 +908,96 @@ echo backup-image-rootfs-valid
   assert_contains "backup-image-rootfs-valid"
 }
 
+test_codex_state_migration_round_trip() {
+  begin_test "Codex state migration captures managed backups, preserves directory access, and restores into a fresh container"
+  local source target workdir sources destination backup_image report
+  local image="${AGENTCTL_TEST_CODEX_STATE_IMAGE:-agent-plain}"
+  local mount_check
+  python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
+    || fail "Codex state migration host test requires Python 3.11 or newer"
+  source="$(unique_name codex-state-source)"
+  target="$(unique_name codex-state-target)"
+  workdir="$(new_workdir)"
+  register_dir_cleanup "$workdir"
+  sources="$workdir/sources"
+  destination="$workdir/migration-output"
+  backup_image="${source}-backup-fixture"
+  register_container_cleanup "$source"
+  register_container_cleanup "$target"
+  register_backup_cleanup "$backup_image"
+  mkdir -p "$sources" "$destination"
+  printf '%s\n' 'read-only fixture' >"$sources/marker"
+  mount_check='
+    test "$(cat /mnt/migration-sources/marker)" = "read-only fixture"
+    if (printf unexpected >/mnt/migration-sources/write-attempt) 2>/dev/null; then
+      exit 1
+    fi
+    printf writable >/mnt/migration-output/writable
+  '
+
+  run_capture "$AGENTCTL" run --name "$source" --image "$image" --workdir "$workdir" \
+    --mount "$sources:/mnt/migration-sources:ro" --mount "$destination:/mnt/migration-output:rw" --cmd bash -ec '
+    version="$(codex --version)"
+    if [ "$version" != "codex-cli 0.175.0" ]; then
+      printf "Expected Codex 0.175.0 in the fixture image, got %s\n" "$version" >&2
+      exit 1
+    fi
+    archive="$HOME/.codex/sessions/2025/01/03"
+    mkdir -p "$archive"
+    cat >"$archive/rollout-2025-01-03T12-00-00-018ccb8b-4560-7000-8000-000000000001.jsonl" <<\EOF
+{"timestamp":"2025-01-03T12:00:00.000Z","type":"session_meta","payload":{"id":"018ccb8b-4560-7000-8000-000000000001","session_id":"018ccb8b-4560-7000-8000-000000000001","timestamp":"2025-01-03T12:00:00.000Z","cwd":"/workdir","originator":"codex_cli_rs","cli_version":"0.175.0","source":"cli","model_provider":"openai","history_mode":"legacy"}}
+{"timestamp":"2025-01-03T12:00:00.000Z","type":"event_msg","payload":{"type":"turn_started","turn_id":"fixture","started_at":1735905600}}
+{"timestamp":"2025-01-03T12:00:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Portable fixture conversation"}]}}
+{"timestamp":"2025-01-03T12:00:00.000Z","type":"event_msg","payload":{"type":"user_message","message":"Portable fixture conversation","kind":"plain"}}
+{"timestamp":"2025-01-03T12:00:00.000Z","type":"event_msg","payload":{"type":"turn_complete","turn_id":"fixture","completed_at":1735905601}}
+EOF
+    set -o pipefail
+    codex migrate-rollouts --apply --json | jq -e ".outcomes | length == 1 and all(.[]; .status == \"migrated\")"
+  '
+  assert_status 0
+
+  run_capture "$AGENTCTL" state backup --name "$source" --out "$sources/stopped.tar"
+  assert_status 0
+  run_capture "$AGENTCTL" upgrade --name "$source" --backup-image "$backup_image" --no-restore
+  assert_status 0
+  if container_running buildkit; then
+    fail "Backup image build left BuildKit running"
+  fi
+  run_capture "$AGENTCTL" run --name "$source" --cmd bash -ec "$mount_check"
+  assert_status 0
+  [ "$(cat "$destination/writable")" = writable ] || fail "Writable directory mount did not pass through"
+  [ ! -e "$sources/write-attempt" ] || fail "Read-only directory mount accepted a write"
+
+  report="$("$AGENTCTL" state inspect --image "$backup_image" --json)" || fail "Failed to inspect backup image"
+  printf '%s\n' "$report" | jq -e '.threads.count == 1 and .diagnostics == []' >/dev/null \
+    || fail "Backup image inspection did not find a consistent thread"
+  run_capture "$AGENTCTL" state backup --image "$backup_image" --out "$sources/image.tar"
+  assert_status 0
+
+  jq -n '{
+    schema_version: 1, runtime: "codex",
+    target: {base:"empty",output:"migration-output",codex_version:"0.175.0",guest_codex_home:"/home/coder/.codex"},
+    sources: [{id:"fixture",path:"sources/image.tar",path_mappings:[{from:"/workdir",to:"/mnt/migration-output"}]}]
+  }' >"$workdir/migration.json"
+  run_capture "$AGENTCTL" state migrate plan --manifest "$workdir/migration.json" --out "$workdir/plan.json"
+  assert_status 0
+  run_capture "$AGENTCTL" state migrate apply --plan "$workdir/plan.json"
+  assert_status 0
+  run_capture "$AGENTCTL" create --name "$target" --image "$image" --workdir "$workdir" \
+    --mount "$destination:/mnt/migration-output:rw"
+  assert_status 0
+  run_capture "$AGENTCTL" state restore --name "$target" --plan "$workdir/plan.json"
+  assert_status 0
+  assert_not_contains "preserve ownership"
+  if container_running "$target"; then
+    fail "Scoped restore left its previously stopped target running"
+  fi
+  report="$("$AGENTCTL" state inspect --name "$target" --show-paths --json)" || fail "Failed to inspect restored target"
+  printf '%s\n' "$report" | jq -e '
+    .threads.count == 1 and .threads.working_directories == ["/mnt/migration-output"] and .diagnostics == []
+  ' >/dev/null || fail "Restored Codex thread or its project path is missing"
+}
+
 test_upgrade_preflight_failure_keeps_container() {
   begin_test "upgrade preflight failure leaves the original container intact"
   local name
@@ -2354,6 +2444,7 @@ main() {
   log "Using agentctl implementation at $AGENTCTL_IMPL"
   log "Using container runtime command $CONTAINER_CMD"
   log "Running host test tier: $TEST_TIER"
+  log "macOS may prompt for Local Network access. Allow access if prompted so the networking checks can run."
   if [ -n "$TEST_FILTER" ]; then
     log "Filtering host tests by: $TEST_FILTER"
   fi
@@ -2374,6 +2465,7 @@ main() {
   run_selected_test test_upgrade_batches_dpkg_recovery "upgrade restores DPKG packages in one recovery transaction" full
   run_selected_test test_upgrade_with_backup_creates_recovery_image "upgrade creates a backup image by default" full
   run_selected_test test_upgrade_backup_restores_home_and_boots_rescue_image "upgrade backup restores home state and creates a bootable full-rootfs rescue image" full
+  run_selected_test test_codex_state_migration_round_trip "Codex state migration captures managed backups, preserves directory access, and restores into a fresh container" full
   run_selected_test test_upgrade_preflight_failure_keeps_container "upgrade preflight failure leaves the original container intact" full
   run_selected_test test_codex_defaults_cleanup "Codex defaults cleanup preserves active configuration until reset" smoke
   run_selected_test test_run_reset_config_restores_image_defaults "run --reset-config restores config, models, and AGENTS symlink" smoke

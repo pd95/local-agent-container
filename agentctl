@@ -2668,6 +2668,7 @@ Commands:
   mcp        Manage container MCP definitions and host credentials
   remote-control  Manage experimental Codex Remote Control
   system-manifest  Print a container package manifest
+  state      Inspect and capture portable Codex conversation state
   upgrade    Recreate a container from the latest image while preserving config
   rescue     Temporarily run a shell or command in a backup image
   auth       Run OpenAI device auth flow and store in Keychain
@@ -12410,6 +12411,139 @@ upgrade_restore_cmd() (
   return 0
 )
 
+state_restore_cmd() (
+  local helper="$SCRIPT_DIR/runtimes/codex-state.py" name="" plan="" scratch="" report=""
+  local started=0 dry_run=0 json=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --name) [ "$#" -ge 2 ] || die "Missing value for --name"; name="$2"; shift 2 ;;
+      --plan) [ "$#" -ge 2 ] || die "Missing value for --plan"; plan="$2"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      --json) json=1; shift ;;
+      --help|-h)
+        printf 'Usage: %s state restore --name NAME --plan PATH [--dry-run] [--json]\n' "$CLI_NAME"
+        return
+        ;;
+      *) die "Unknown state restore option: $1" ;;
+    esac
+  done
+  [ -n "$name" ] && [ -n "$plan" ] || die "State restore requires --name and --plan"
+  scratch="$(mktemp -d)"
+  trap '
+    if [ "$started" -eq 1 ]; then
+      stop_existing_container_safely "$name" >/dev/null || true
+    fi
+    mcp_lock_release
+    remote_control_lock_release
+    rm -rf -- "$scratch"
+  ' EXIT
+  report="$(python3 -B "$helper" migrate prepare-restore --plan "$plan" --out "$scratch/history.tar" --json)" || {
+    printf '%s\n' "$report" >&2
+    return 1
+  }
+  if [ "$dry_run" -eq 1 ]; then
+    if [ "$json" -eq 1 ]; then
+      printf '%s\n' "$report" | jq --arg name "$name" '. + {container:$name,dry_run:true}'
+    else
+      printf 'Verified migration plan for restore into %s\n' "$name"
+    fi
+    return
+  fi
+  require_container
+  container_exists "$name" || die "Container not found: $name"
+  remote_control_lock_acquire "$name"
+  mcp_lock_acquire "$name"
+  mcp_require_no_active_leases "$name" "state restore"
+  if container_running "$name"; then
+    die "Restore requires a stopped target container"
+  fi
+  if remote_control_registry_available "$name"; then
+    die "Restore requires a target without a Remote Control registration"
+  fi
+  start_existing_container_safely "$name" >/dev/null
+  started=1
+  refresh_container_file "$name" "$SCRIPT_DIR/agent.sh" "/usr/local/bin/agent.sh" "root:root" "755" >/dev/null
+  "$CONTAINER_CMD" exec -i "$name" "${SETPRIV_ARGS[@]}" bash /usr/local/bin/agent.sh state import --codex-history <"$scratch/history.tar"
+  stop_existing_container_safely "$name" >/dev/null
+  started=0
+  if [ "$json" -eq 1 ]; then
+    printf '%s\n' "$report" | jq --arg name "$name" '. + {container:$name,restored:true}'
+  else
+    printf 'Restored Codex history into %s\n' "$name"
+  fi
+)
+
+state_cmd() (
+  local helper="$SCRIPT_DIR/runtimes/codex-state.py"
+  local action="${1:-}" name="" image="" scratch="" archive="" home_source="" rescue_name="" source_option=--source
+  local -a options=()
+
+  command -v python3 >/dev/null 2>&1 || die "Install Python 3.11 or newer to use $CLI_NAME state"
+  case "$action" in
+    inspect|backup) shift ;;
+    restore) shift; state_restore_cmd "$@"; return ;;
+    *) exec python3 -B "$helper" "$@" ;;
+  esac
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --name) [ "$#" -ge 2 ] || die "Missing value for --name"; name="$2"; shift 2 ;;
+      --image) [ "$#" -ge 2 ] || die "Missing value for --image"; image="$2"; shift 2 ;;
+      --source|--codex-home)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        options+=("$1" "$2")
+        home_source=manual
+        shift 2
+        ;;
+      --help|-h) exec python3 -B "$helper" "$action" --help ;;
+      *) options+=("$1"); shift ;;
+    esac
+  done
+  if [ -z "$name$image" ]; then
+    exec python3 -B "$helper" "$action" ${options[@]+"${options[@]}"}
+  fi
+  [ -z "$name" ] || [ -z "$image" ] || die "Choose either --name or --image"
+  [ -z "$home_source" ] || die "Choose one state source"
+  require_container
+  scratch="$(mktemp -d)"
+  trap 'remote_control_lock_release; rm -rf -- "$scratch"' EXIT
+  archive="$scratch/codex-state.tar"
+  if [ -n "$image" ]; then
+    rescue_name="$(sanitize_container_name "agent-state-${scratch##*/}")"
+    (rescue_cmd --name "$rescue_name" --image "$image" --cmd sh -c '
+      [ ! -L /home ] && [ ! -L /home/coder ] || exit 1
+      cd /home/coder || exit 1
+      [ ! -L .codex ] || exit 1
+      set --
+      for path in .codex/sessions .codex/archived_sessions .codex/session_index.jsonl .codex/attachments .codex/*_[0-9]*.sqlite*; do
+        [ -e "$path" ] || continue
+        set -- "$@" "$path"
+      done
+      [ "$#" -gt 0 ] || exit 1
+      tar -cf - "$@"
+    ') >"$archive" || die "Unable to extract Codex state from backup image $image"
+  else
+    container_exists "$name" || die "Container not found: $name"
+    remote_control_lock_acquire "$name"
+    if container_running "$name"; then
+      die "Stop $name before capturing its Codex state, or inspect a local Codex home or backup image"
+    fi
+    home_source="$("$CONTAINER_CMD" inspect "$name" | container_extra_mounts | awk -F '\t' '$2 == "/home/coder" {print $1}')" \
+      || die "Unable to inspect the container home mount"
+    if [ -n "$home_source" ]; then
+      [ -d "$home_source/.codex" ] || die "The mounted Codex home is unavailable on the host"
+      source_option=--mounted-home
+      archive="$home_source"
+    else
+      export_container_for_upgrade "$name" "$archive" >&2
+      if container_export_is_oci_layout "$archive"; then
+        extract_export_root "$archive" "$scratch/root" || die "Unable to extract stopped container export"
+        archive="$scratch/root"
+      fi
+    fi
+  fi
+  python3 -B "$helper" "$action" "$source_option" "$archive" --original-codex-home /home/coder/.codex ${options[@]+"${options[@]}"}
+)
+
 rescue_cmd() {
   local image=""
   local name=""
@@ -13462,6 +13596,7 @@ case "$cmd" in
   mcp) shift; mcp_cmd "$@" ;;
   remote-control) shift; remote_control_cmd "$@" ;;
   system-manifest) shift; system_manifest_cmd "$@" ;;
+  state) shift; state_cmd "$@" ;;
   upgrade) shift; upgrade_cmd "$@" ;;
   rescue) shift; rescue_cmd "$@" ;;
   auth) shift; auth_cmd "$@" ;;
