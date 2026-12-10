@@ -239,6 +239,87 @@ test_run_config_wires_runtime_config_json() {
   fi
 }
 
+test_run_project_cwd_maps_the_current_host_directory() {
+  begin_test "run --project-cwd resolves nested mounts and preserves the guest path argument"
+
+  load_agentctl_functions
+  local fixture worktree
+  fixture="$(mktemp -d "${TMPDIR:-/tmp}/agentctl-project-cwd.XXXXXX")"
+  register_dir_cleanup "$fixture"
+  worktree="$fixture/project one"
+  mkdir -p "$worktree/docs/chapter one" "$fixture/project one-old"
+  ln -s "$worktree" "$fixture/project alias"
+  jq -n --arg root "$worktree" --arg home "$fixture" '[{configuration:{mounts:[
+    {source:$root,destination:"/workdir"},
+    {source:$root,destination:"/mnt/project"},
+    {source:($root + "/docs"),destination:"/mnt/nested docs"},
+    {source:$home,destination:"/home/coder"}
+  ]}}]' >"$fixture/inspect.json"
+
+  require_container() { :; }
+  container_exists() { return 0; }
+  container_network_names() { printf 'default\n'; }
+  CONTAINER_CMD=container
+  container() {
+    [ "$1" = inspect ] || fail "Unexpected container invocation: $*"
+    cat "$fixture/inspect.json"
+  }
+  run_container() {
+    printf 'pre <%s> post <%s> forced auth <%s>\n' "${10}" "${11}" "$RUN_FORCE_RUNTIME_AUTH"
+    shift 16
+    printf 'argument <%s>\n' "$@"
+  }
+  run_project() (
+    CDPATH= cd -- "$1"
+    shift
+    run_cmd --name unit-test-container "$@"
+  )
+
+  run_capture run_project "$fixture/project alias/docs/chapter one" --project-cwd
+  assert_status 0
+  assert_contains 'run --project-cwd "$5"'
+  assert_contains 'argument </mnt/nested docs/chapter one>'
+  assert_contains 'argument <AGENTCTL_RUNTIME_OVERRIDE=codex>'
+
+  run_capture run_project "$worktree" --project-cwd
+  assert_status 0
+  assert_contains 'argument </mnt/project>'
+
+  run_capture run_project "$worktree" --online --project-cwd
+  assert_status 0
+  assert_contains 'pre <run_pre_exec> post <run_post_exec> forced auth <0>'
+  assert_contains 'argument <online>'
+
+  run_capture run_project "$worktree" --runtime claude --project-cwd
+  assert_status 1
+  assert_contains '--project-cwd is available for Codex'
+
+  run_capture run_project "$fixture/project one-old" --project-cwd
+  assert_status 1
+  assert_contains 'outside the container'
+
+  jq --arg root "$worktree" '.[0].configuration.mounts += [{source:$root,destination:"/mnt/duplicate"}]' \
+    "$fixture/inspect.json" >"$fixture/duplicate.json"
+  mv "$fixture/duplicate.json" "$fixture/inspect.json"
+  run_capture run_project "$worktree" --project-cwd
+  assert_status 1
+  assert_contains 'matches multiple project mounts'
+
+  run_capture run_project "$worktree" --cmd codex resume --all
+  assert_status 0
+  assert_contains 'argument <resume>'
+  assert_not_contains --project-cwd
+
+  jq --arg root "$fixture/project one-old" '.[0].configuration.mounts += [
+    {source:$root,destination:"/mnt/nested docs/chapter one"}
+  ]' "$fixture/inspect.json" >"$fixture/shadowed.json"
+  mv "$fixture/shadowed.json" "$fixture/inspect.json"
+  run_capture run_project "$worktree/docs/chapter one" --project-cwd
+  assert_status 1
+  assert_contains 'A nested container mount covers the mapped project directory'
+  unset -f container
+}
+
 test_run_cmd_wires_ollama_host_to_custom_command() {
   begin_test "run_cmd wires Ollama host config and env into custom command"
 
@@ -7216,7 +7297,7 @@ test_agent_sh_codex_run_defaults_to_workdir_cd() {
 
   cat >"$fake_bin/codex" <<EOF
 #!/bin/sh
-printf 'CODEX_HOME=%s\nARGS=%s\n' "\$CODEX_HOME" "\$*" >"$run_log"
+printf 'CODEX_HOME=%s\nARGS=%s\nCWD=%s\n' "\$CODEX_HOME" "\$*" "\$(pwd -P)" >"$run_log"
 exit 0
 EOF
   chmod +x "$fake_bin/codex"
@@ -7230,6 +7311,18 @@ EOF
   grep -Fxq "CODEX_HOME=$temp_home/home/.codex" "$run_log" || fail "Expected codex run to use user CODEX_HOME"
   grep -Fxq -- 'ARGS=--cd /workdir --no-daemon' "$run_log" || fail "Expected Alpine Codex run to disable the native daemon and include --cd /workdir"
   assert_contains "Codex native background daemon is incompatible with Alpine"
+
+  mkdir "$temp_home/project dir"
+  run_agent_sh_capture_env "$temp_home" \
+    PATH="$fake_bin:/usr/bin:/bin" \
+    AGENTCTL_ALPINE_RELEASE_FILE="$alpine_release_file" \
+    AGENTCTL_RUN_MODE=online \
+    -- run --project-cwd "$temp_home/project dir"
+  assert_status 0
+  grep -Fxq "CWD=$(CDPATH= cd -- "$temp_home/project dir" && pwd -P)" "$run_log" \
+    || fail "Expected Codex to start in the mapped project directory"
+  grep -Fxq -- 'ARGS=-c tui.resume_cwd="session" --no-daemon' "$run_log" \
+    || fail "Expected Codex to resume in each session's directory"
 }
 
 test_agent_sh_codex_run_repairs_broken_bundled_rg() {
@@ -17568,6 +17661,7 @@ main() {
   run_selected_test test_shared_container_checks_drain_long_output "test_shared_container_checks_drain_long_output"
   run_selected_test test_upgrade_completion_test_helpers "test_upgrade_completion_test_helpers"
   run_selected_test test_run_config_wires_runtime_config_json "test_run_config_wires_runtime_config_json"
+  run_selected_test test_run_project_cwd_maps_the_current_host_directory "test_run_project_cwd_maps_the_current_host_directory"
   run_selected_test test_run_cmd_wires_ollama_host_to_custom_command "test_run_cmd_wires_ollama_host_to_custom_command"
   run_selected_test test_run_help_reports_generic_runtime_config "test_run_help_reports_generic_runtime_config"
   run_selected_test test_run_help_reports_runtime_options "test_run_help_reports_runtime_options"

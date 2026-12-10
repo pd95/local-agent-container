@@ -1102,6 +1102,43 @@ container_directory_mounts() {
   done <<<"$mounts"
 }
 
+project_cwd_for_mounts() {
+  local host_cwd="$1" mounts="$2" source="" destination="" mode="" mapped=""
+  local best="" best_destination="" best_length=-1 ambiguous=0
+  while IFS=$'\t' read -r source destination mode; do
+    [ -n "$source" ] && [ -d "$source" ] || continue
+    case "$destination" in
+      /|/home/coder|/home/coder/*|/var/host-services/*|/run/agentctl/*) continue ;;
+      /*) ;;
+      *) continue ;;
+    esac
+    source="$(CDPATH= cd -- "$source" && pwd -P)" || continue
+    source="${source%/}"
+    case "$host_cwd/" in "$source/"*) ;; *) continue ;; esac
+    mapped="${destination%/}${host_cwd#"$source"}"
+
+    if [ "${#source}" -gt "$best_length" ] ||
+      { [ "${#source}" -eq "$best_length" ] && [ "$best_destination" = /workdir ] && [ "$destination" != /workdir ]; }; then
+      best="$mapped"
+      best_destination="$destination"
+      best_length="${#source}"
+      ambiguous=0
+    elif [ "${#source}" -eq "$best_length" ] && [ "$destination" != /workdir ] && [ "$mapped" != "$best" ]; then
+      ambiguous=1
+    fi
+  done <<<"$mounts"
+  [ "$ambiguous" -eq 0 ] || die "The current host directory matches multiple project mounts. Choose a guest directory with --cmd codex -C DIRECTORY."
+  [ -n "$best" ] || die "The current host directory is outside the container's directory mounts"
+  while IFS=$'\t' read -r source destination mode; do
+    destination="${destination%/}"
+    [ "${#destination}" -gt "${#best_destination}" ] || continue
+    case "$best/" in
+      "$destination/"*) die "A nested container mount covers the mapped project directory: $best" ;;
+    esac
+  done <<<"$mounts"
+  printf '%s\n' "$best"
+}
+
 validate_socket_path() {
   local path="$1"
   local label="$2"
@@ -2703,6 +2740,7 @@ Options:
   --name NAME     Container name (default: agent-<dir>)
   --image NAME    Image to use (default: agent-plain)
   --workdir PATH  Host directory to mount at /workdir (default: cwd)
+  --project-cwd   Start Codex in the guest directory mapped from the current host directory
   --home PATH     Host directory to mount at /home/coder (requires new container)
   --mount HOST_PATH:CONTAINER_PATH:ro|rw  Mount a host directory (repeatable)
   --mount-socket HOST_PATH:CONTAINER_PATH  Mount a host Unix socket (repeatable)
@@ -9627,6 +9665,9 @@ run_mode() {
   if [ "${#cmd_override[@]}" -gt 0 ]; then
     cmd=(env "${cmd_env[@]}" "${cmd_override[@]}")
     shell=0
+  elif [ -n "$RUN_CODEX_PROJECT_CWD" ]; then
+    cmd=("$DEFAULT_LOGIN_SHELL" "-lc" "$launch_env exec bash /usr/local/bin/agent.sh run --project-cwd \"\$5\"" \
+      sh "$runtime_mode" "$runtime_config_json" "$model_override" "$ollama_host" "$RUN_CODEX_PROJECT_CWD")
   fi
   if [ -n "$RUN_SELECTED_RUNTIME" ]; then
     cmd=(env "AGENTCTL_RUNTIME_OVERRIDE=$RUN_SELECTED_RUNTIME" "${cmd[@]}")
@@ -9636,6 +9677,7 @@ run_mode() {
 }
 
 RUN_SELECTED_RUNTIME=""
+RUN_CODEX_PROJECT_CWD=""
 RUN_INSTALL_RUNTIME=0
 RUN_SYNC_RUNTIME_AUTH=0
 RUN_SYNC_POST_RUNTIME_AUTH=0
@@ -9819,7 +9861,7 @@ create_cmd() {
 
   for option in "$@"; do
     case "$option" in
-      --online|--auth|--update|--start-ollama|--debug-level|--log-requests|--request-log-dir|--shell|--cmd|--stdio|--temp|--reset-config|--yes|--model|-c|--config)
+      --online|--auth|--update|--start-ollama|--debug-level|--log-requests|--request-log-dir|--shell|--cmd|--stdio|--project-cwd|--temp|--reset-config|--yes|--model|-c|--config)
         die "Option $option is a run-session option and is not supported by create"
         ;;
     esac
@@ -9879,6 +9921,9 @@ run_cmd() {
   local network_text=""
   local home_mount=""
   local workdir=""
+  local project_cwd=0
+  local host_cwd=""
+  local project_mounts=""
   local stdio=0
   local ssh_requested=0
   local socket_mappings=""
@@ -9927,6 +9972,7 @@ run_cmd() {
       --temp) temp=1; shift ;;
       --read-only) read_only=1; persistent_options_requested=1; shift ;;
       --shell) shell=1; shell_set=1; shift ;;
+      --project-cwd) project_cwd=1; shift ;;
       --stdio) stdio=1; shift ;;
       -c|--config) runtime_config_entries+=("$2"); shift 2 ;;
       --cmd) shift; cmd_override_set=1; cmd_override=("$@"); break ;;
@@ -9986,6 +10032,11 @@ run_cmd() {
   if [ "$shell_set" -eq 1 ] && [ "$cmd_override_set" -eq 1 ]; then
     die "Cannot combine --shell with --cmd"
   fi
+  if [ "$project_cwd" -eq 1 ]; then
+    [ "$shell_set$cmd_override_set" = 00 ] || die "--project-cwd applies to the managed Codex launch"
+    [ "${runtime:-codex}" = codex ] || die "--project-cwd is available for Codex"
+    runtime=codex
+  fi
   if [ "$stdio" -eq 1 ] && [ "$cmd_override_set" -eq 0 ]; then
     die "--stdio requires --cmd"
   fi
@@ -10042,6 +10093,16 @@ run_cmd() {
   warn_legacy_compat_image_usage "$image"
   if [ -z "$name" ] && [ "$temp" -eq 0 ]; then
     name="$(default_name "$DEFAULT_NAME_PREFIX" "$workdir")"
+  fi
+  RUN_CODEX_PROJECT_CWD=""
+  if [ "$project_cwd" -eq 1 ]; then
+    host_cwd="$(pwd -P)" || die "Unable to resolve the current host directory"
+    project_mounts="$workdir"$'\t'"/workdir"$'\n'"$directory_mounts"
+    if [ -n "$name" ] && container_exists "$name"; then
+      project_mounts="$("$CONTAINER_CMD" inspect "$name" | container_extra_mounts)" \
+        || die "Unable to inspect directory mounts for $name"
+    fi
+    RUN_CODEX_PROJECT_CWD="$(project_cwd_for_mounts "$host_cwd" "$project_mounts")" || return
   fi
   if [ "$CREATE_MODE" -eq 0 ] && [ "$temp" -eq 0 ] && [ -n "$name" ] \
     && container_exists "$name" && [ "$persistent_options_requested" -eq 1 ]; then
