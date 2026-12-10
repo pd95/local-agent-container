@@ -197,6 +197,10 @@ For user-facing setup and product docs, start with:
 
 ## Automated host tests
 
+macOS may prompt for **Local Network** access during the host suite. Allow access
+if prompted so the networking checks can reach the temporary container and host
+services.
+
 The automated suite exercises the highest-risk container lifecycle flows without extra
 dependencies:
 
@@ -568,6 +572,32 @@ bash tests/run-unit-tests.sh
 
 Use the image-specific manual checks below when you need broader smoke coverage,
 interactive Codex validation, or image/toolchain verification that is not yet automated.
+
+## Codex state migration
+
+Run the portable-state and native migration tests with Python 3.11 or newer.
+The compressed fixtures require an available Zstandard decoder. The native
+test uses the `codex` executable on `PATH` and skips unless it is 0.175.0.
+
+```bash
+python3 -B tests/test-codex-state.py
+python3 -B tests/test-codex-state-native.py
+```
+
+On macOS, run the focused host round trip with an `agent-plain` image containing
+Codex 0.175.0. Set `AGENTCTL_TEST_CODEX_STATE_IMAGE` to use another fixture image
+with the pinned version.
+
+```bash
+bash tests/run-tests.sh --tier full --filter test_codex_state_migration_round_trip
+```
+
+The [migration verification guide](docs/codex-state-migration.md#8-verification-and-tests)
+also covers the signed-in resume check for account-scoped conversations.
+
+To verify `--project-cwd`, refresh the test container, enter a host subdirectory
+of a mounted project, and run `agentctl run --name NAME --online --project-cwd`.
+Check that Codex shows the guest mount path with the same subdirectory suffix.
 
 ## Manual stdio protocol bridge tests
 

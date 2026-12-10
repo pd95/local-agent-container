@@ -14,6 +14,7 @@ SYSTEM_BASELINE_MANIFEST_FILE="/etc/agentctl/system-manifest.json"
 RECOVERY_LEDGER_FILE="/home/coder/.config/agentctl/upgrade-recovery/ledger.json"
 SETPRIV_ARGS=(setpriv --inh-caps=-all --ambient-caps=-all --no-new-privs --)
 SOCKET_MOUNTS_TEXT=""
+DIRECTORY_MOUNTS_TEXT=""
 PUBLISHED_SOCKETS_TEXT=""
 SOCKET_PATH_MAX_BYTES=103
 MCP_DEFAULT_PORT=47123
@@ -1036,6 +1037,108 @@ container_extra_mounts() {
   '
 }
 
+parse_directory_mount() {
+  local value="$1" source="" target="" mode="" rest=""
+  source="${value%%:*}"
+  rest="${value#*:}"
+  target="${rest%%:*}"
+  mode="${rest#*:}"
+  case "$mode" in ro|rw) ;; *) die "--mount requires HOST_PATH:CONTAINER_PATH:ro or :rw" ;; esac
+  [ -n "$source" ] && [ -d "$source" ] || die "Directory mount source does not exist: $source"
+  source="$(CDPATH= cd -- "$source" && pwd -P)" || die "Unable to resolve directory mount source"
+  case "$target" in
+    /*) ;;
+    *) die "Directory mount destination must be absolute: $target" ;;
+  esac
+  case "$target/" in
+    //|*//*|*/./*|*/../*|/workdir/*|/home/|/home/coder/*|/run/|/run/agentctl/*|/var/|/var/host-services/*)
+      die "Invalid or reserved directory mount destination: $target"
+      ;;
+  esac
+  case "$target$source" in
+    *:*|*,*|*\\*) die "Unsupported character in directory mount path" ;;
+  esac
+  if printf '%s' "$target$source" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    die "Directory mount paths cannot contain control characters"
+  fi
+  printf '%s\t%s\t%s\n' "$source" "$target" "$mode"
+}
+
+validate_directory_mounts() {
+  local directories="$1" sockets="$2" source="" target="" mode="" seen=""
+  while IFS=$'\t' read -r source target mode; do
+    [ -n "$source" ] || continue
+    case "$seen" in *$'\n'"$target"$'\n'*) die "Duplicate directory mount destination: $target" ;; esac
+    socket_text_has_destination "$sockets" "$target" && die "Directory and socket mounts share destination: $target"
+    seen="$seen"$'\n'"$target"$'\n'
+  done <<<"$directories"
+}
+
+directory_mount_arguments() {
+  local source="" target="" mode="" options=""
+  while IFS=$'\t' read -r source target mode; do
+    [ -n "$source" ] || continue
+    options="type=bind,src=$source,dst=$target"
+    [ "$mode" != ro ] || options="$options,readonly"
+    printf '%s\n' "$options"
+  done <<<"$1"
+}
+
+container_directory_mounts() {
+  local mounts="" source="" target="" mode=""
+  mounts="$("$CONTAINER_CMD" inspect "$1" | jq -er '
+    (if type == "array" then .[0] else . end)
+    | (.configuration // .) as $config
+    | ($config.mounts // [])
+    | map([(.source // .src // .hostPath // ""), (.destination // .dst // .target // .containerPath // ""),
+      (if .readOnly == true or ((.options // []) | if type == "array" then . else split(",") end
+           | any(. == "ro" or . == "readonly")) then "ro" else "rw" end)] | @tsv)
+    | join("\n")
+  ')" || die "Unable to inspect directory mounts for $1"
+  while IFS=$'\t' read -r source target mode; do
+    [ -n "$source" ] && [ -d "$source" ] || continue
+    case "$target" in /workdir|/home/coder|/var/host-services/ssh-auth.sock|"$MCP_GUEST_SOCKET") continue ;; esac
+    parse_directory_mount "$source:$target:$mode" || return
+  done <<<"$mounts"
+}
+
+project_cwd_for_mounts() {
+  local host_cwd="$1" mounts="$2" source="" destination="" mode="" mapped=""
+  local best="" best_destination="" best_length=-1 ambiguous=0
+  while IFS=$'\t' read -r source destination mode; do
+    [ -n "$source" ] && [ -d "$source" ] || continue
+    case "$destination" in
+      /|/home/coder|/home/coder/*|/var/host-services/*|/run/agentctl/*) continue ;;
+      /*) ;;
+      *) continue ;;
+    esac
+    source="$(CDPATH= cd -- "$source" && pwd -P)" || continue
+    source="${source%/}"
+    case "$host_cwd/" in "$source/"*) ;; *) continue ;; esac
+    mapped="${destination%/}${host_cwd#"$source"}"
+
+    if [ "${#source}" -gt "$best_length" ] ||
+      { [ "${#source}" -eq "$best_length" ] && [ "$best_destination" = /workdir ] && [ "$destination" != /workdir ]; }; then
+      best="$mapped"
+      best_destination="$destination"
+      best_length="${#source}"
+      ambiguous=0
+    elif [ "${#source}" -eq "$best_length" ] && [ "$destination" != /workdir ] && [ "$mapped" != "$best" ]; then
+      ambiguous=1
+    fi
+  done <<<"$mounts"
+  [ "$ambiguous" -eq 0 ] || die "The current host directory matches multiple project mounts. Choose a guest directory with --cmd codex -C DIRECTORY."
+  [ -n "$best" ] || die "The current host directory is outside the container's directory mounts"
+  while IFS=$'\t' read -r source destination mode; do
+    destination="${destination%/}"
+    [ "${#destination}" -gt "${#best_destination}" ] || continue
+    case "$best/" in
+      "$destination/"*) die "A nested container mount covers the mapped project directory: $best" ;;
+    esac
+  done <<<"$mounts"
+  printf '%s\n' "$best"
+}
+
 validate_socket_path() {
   local path="$1"
   local label="$2"
@@ -1415,24 +1518,28 @@ mcp_lock_release() {
 }
 
 mcp_lease_count() {
-  local name="$1" file="" lease_pid="" lease_token="" current_token="" count=0 pattern
+  local name="$1" keep_stale="${2:-0}" file="" lease_pid="" lease_token="" current_token="" count=0 pattern
   pattern="$(mcp_runtime_dir)/mcp-$(mcp_identity_hash "$name").lease."
   for file in "${pattern}"*.json; do
     [ -e "$file" ] || continue
     if [ -L "$file" ] || [ ! -f "$file" ]; then die "Unsafe managed MCP lease collision: $file"; fi
     lease_pid="$(jq -r '.owner_pid // empty' "$file" 2>/dev/null)"
-    case "$lease_pid" in ''|*[!0-9]*) rm -f "$file"; continue ;; esac
-    if ! kill -0 "$lease_pid" 2>/dev/null; then rm -f "$file"; continue; fi
-    lease_token="$(jq -r '.owner_token // empty' "$file" 2>/dev/null)"; current_token="$(mcp_process_token "$lease_pid")"
-    if [ -n "$lease_token" ] && [ -n "$current_token" ] && [ "$lease_token" != "$current_token" ]; then rm -f "$file"; continue; fi
-    count=$((count+1))
+    if [[ "$lease_pid" =~ ^[0-9]+$ ]] && kill -0 "$lease_pid" 2>/dev/null; then
+      lease_token="$(jq -r '.owner_token // empty' "$file" 2>/dev/null)"
+      current_token="$(mcp_process_token "$lease_pid")"
+      if [ -z "$lease_token" ] || [ -z "$current_token" ] || [ "$lease_token" = "$current_token" ]; then
+        count=$((count+1))
+        continue
+      fi
+    fi
+    if [ "$keep_stale" -eq 0 ]; then rm -f "$file"; fi
   done
   printf '%s\n' "$count"
 }
 
 mcp_require_no_active_leases() {
   local name="$1" action="$2" count
-  count="$(mcp_lease_count "$name")"
+  count="$(mcp_lease_count "$name" "${3:-0}")" || return 1
   [ "$count" -eq 0 ] || die "Cannot $action container $name while $count managed MCP lease(s) are active"
 }
 
@@ -1674,6 +1781,7 @@ validate_requested_socket_mappings() {
 container_socket_mounts() {
   local name="$1"
   local removals="${2:-}"
+  local replacement_directories="${3:-}"
   local mounts=""
   local source=""
   local destination=""
@@ -1682,11 +1790,15 @@ container_socket_mounts() {
   while IFS=$'\t' read -r source destination; do
     [ -n "$source" ] && [ -n "$destination" ] || continue
     case "$destination" in /workdir|/home/coder|/var/host-services/ssh-auth.sock|"$MCP_GUEST_SOCKET") continue ;; esac
+    [ ! -d "$source" ] || continue
     if socket_text_has_destination "$removals" "$destination"; then
       continue
     fi
+    if ! host_path_exists "$source" && socket_text_has_destination "$replacement_directories" "$destination"; then
+      continue
+    fi
     if [ -L "$source" ] || [ ! -S "$source" ]; then
-      die "Cannot preserve extra mount $source -> $destination because its source cannot be proven to be a Unix socket; remove it with --unmount-socket $destination"
+      die "Cannot preserve extra mount $source -> $destination. Restore its source, replace a directory with --mount, or remove a socket with --unmount-socket $destination."
     fi
     validate_host_socket "$source"
     validate_socket_destination "$destination"
@@ -1704,6 +1816,7 @@ container_extra_mount_text() {
   while IFS=$'\t' read -r source destination; do
     [ -n "$source" ] && [ -n "$destination" ] || continue
     case "$destination" in /workdir|/home/coder|/var/host-services/ssh-auth.sock|"$MCP_GUEST_SOCKET") continue ;; esac
+    [ ! -d "$source" ] || continue
     printf '%s\t%s\n' "$source" "$destination"
   done <<<"$mounts"
 }
@@ -2559,6 +2672,7 @@ Commands:
   mcp        Manage container MCP definitions and host credentials
   remote-control  Manage experimental Codex Remote Control
   system-manifest  Print a container package manifest
+  state      Inspect and capture portable Codex conversation state
   upgrade    Recreate a container from the latest image while preserving config
   rescue     Temporarily run a shell or command in a backup image
   auth       Run OpenAI device auth flow and store in Keychain
@@ -2631,7 +2745,9 @@ Options:
   --name NAME     Container name (default: agent-<dir>)
   --image NAME    Image to use (default: agent-plain)
   --workdir PATH  Host directory to mount at /workdir (default: cwd)
+  --project-cwd   Start Codex in the guest directory mapped from the current host directory
   --home PATH     Host directory to mount at /home/coder (requires new container)
+  --mount HOST_PATH:CONTAINER_PATH:ro|rw  Mount a host directory (repeatable)
   --mount-socket HOST_PATH:CONTAINER_PATH  Mount a host Unix socket (repeatable)
   --publish-socket HOST_PATH:CONTAINER_PATH  Publish a container Unix socket on the host (repeatable)
   --mcp VALUE         Expose a host stdio or fixed HTTP MCP upstream (repeatable)
@@ -2670,7 +2786,7 @@ It fails when the name already exists. Use $CLI_NAME upgrade to change image,
 mount, network, resource, SSH, socket, or managed MCP configuration later.
 
 Create accepts the persistent container options from $CLI_NAME run: --name,
---image, --workdir, --home, --mount-socket, --publish-socket, --mcp,
+--image, --workdir, --home, --mount, --mount-socket, --publish-socket, --mcp,
 --read-only, --cpu, --mem, --shm-size, --network, and --ssh. It also accepts
 --runtime and --install-runtime for initial runtime setup.
 EOF
@@ -2821,6 +2937,7 @@ Options:
   --mem SIZE          Memory limit for recreated container (default: preserve existing setting)
   --shm-size SIZE     Size of /dev/shm for recreated container (default: preserve explicit existing setting)
   --network NAME      Replace preserved network attachments (repeatable)
+  --mount HOST_PATH:CONTAINER_PATH:ro|rw  Add or replace a directory mount (repeatable)
   --mount-socket HOST_PATH:CONTAINER_PATH  Add or replace a socket mapping (repeatable)
   --unmount-socket CONTAINER_PATH  Remove a preserved socket mapping (repeatable)
   --publish-socket HOST_PATH:CONTAINER_PATH  Add or replace a published socket by host path (repeatable)
@@ -7000,9 +7117,13 @@ doctor_socket_mount_status() {
   while IFS=$'\t' read -r source destination; do
     [ -n "$source" ] && [ -n "$destination" ] || continue
     case "$destination" in /workdir|/home/coder|/var/host-services/ssh-auth.sock|"$MCP_GUEST_SOCKET") continue ;; esac
+    [ ! -d "$source" ] || continue
     configured=1
     printf '%s\n' "configured: $source -> $destination"
-    if [ -L "$source" ] || [ ! -S "$source" ]; then
+    if ! host_path_exists "$source"; then
+      printf '%s\n' "host mount source unavailable: $source"
+      status=1
+    elif [ -L "$source" ] || [ ! -S "$source" ]; then
       printf '%s\n' "host source unavailable or not a Unix socket: $source"
       status=1
     elif container_running "$name" && ! "$CONTAINER_CMD" exec "$name" sh -c '[ -S "$1" ]' sh "$destination" >/dev/null 2>&1; then
@@ -7396,7 +7517,7 @@ doctor_cmd() {
     echo "Doctor user-managed socket mappings in $name:" >&2
   else
     doctor_status=$?
-    echo "Doctor found a user-managed socket-mapping problem in $name:" >&2
+    echo "Doctor found an extra host mount problem in $name:" >&2
     status="$doctor_status"
     container_running "$name" || stopped_mount_problem=1
   fi
@@ -7417,7 +7538,7 @@ doctor_cmd() {
   fi
   printf '%s\n' "$mcp_output" | sed 's/^/  - /' >&2
   if [ "$stopped_mount_problem" -eq 1 ]; then
-    echo "Doctor will not start $name while a required user-managed host socket source is unavailable." >&2
+    echo "Doctor will not start $name while a required extra host mount is unavailable." >&2
     return "$status"
   fi
   if [ "$stopped_published_problem" -eq 1 ]; then
@@ -9253,6 +9374,7 @@ run_container() {
   local created=0
   local actual_name="$name"
   local socket_mount_arg=""
+  local directory_mount_arg=""
   local run_complete=0
   local started_with_managed_mcp=0
   local effective_socket_mappings="$SOCKET_MOUNTS_TEXT"
@@ -9356,6 +9478,10 @@ run_container() {
       if [ -n "$home_mount" ]; then
         create_cmd+=(--mount "type=bind,src=$home_mount,dst=/home/coder")
       fi
+      while IFS= read -r directory_mount_arg; do
+        [ -n "$directory_mount_arg" ] || continue
+        create_cmd+=(--mount "$directory_mount_arg")
+      done < <(directory_mount_arguments "$DIRECTORY_MOUNTS_TEXT")
       while IFS= read -r socket_mount_arg; do
         [ -n "$socket_mount_arg" ] || continue
         create_cmd+=(--volume "$socket_mount_arg")
@@ -9544,6 +9670,9 @@ run_mode() {
   if [ "${#cmd_override[@]}" -gt 0 ]; then
     cmd=(env "${cmd_env[@]}" "${cmd_override[@]}")
     shell=0
+  elif [ -n "$RUN_CODEX_PROJECT_CWD" ]; then
+    cmd=("$DEFAULT_LOGIN_SHELL" "-lc" "$launch_env exec bash /usr/local/bin/agent.sh run --project-cwd \"\$5\"" \
+      sh "$runtime_mode" "$runtime_config_json" "$model_override" "$ollama_host" "$RUN_CODEX_PROJECT_CWD")
   fi
   if [ -n "$RUN_SELECTED_RUNTIME" ]; then
     cmd=(env "AGENTCTL_RUNTIME_OVERRIDE=$RUN_SELECTED_RUNTIME" "${cmd[@]}")
@@ -9553,6 +9682,7 @@ run_mode() {
 }
 
 RUN_SELECTED_RUNTIME=""
+RUN_CODEX_PROJECT_CWD=""
 RUN_INSTALL_RUNTIME=0
 RUN_SYNC_RUNTIME_AUTH=0
 RUN_SYNC_POST_RUNTIME_AUTH=0
@@ -9736,7 +9866,7 @@ create_cmd() {
 
   for option in "$@"; do
     case "$option" in
-      --online|--auth|--update|--start-ollama|--debug-level|--log-requests|--request-log-dir|--shell|--cmd|--stdio|--temp|--reset-config|--yes|--model|-c|--config)
+      --online|--auth|--update|--start-ollama|--debug-level|--log-requests|--request-log-dir|--shell|--cmd|--stdio|--project-cwd|--temp|--reset-config|--yes|--model|-c|--config)
         die "Option $option is a run-session option and is not supported by create"
         ;;
     esac
@@ -9796,9 +9926,14 @@ run_cmd() {
   local network_text=""
   local home_mount=""
   local workdir=""
+  local project_cwd=0
+  local host_cwd=""
+  local project_mounts=""
   local stdio=0
   local ssh_requested=0
   local socket_mappings=""
+  local directory_mounts=""
+  local directory_mount=""
   local published_sockets=""
   local socket_mapping=""
   local mcp_value=""
@@ -9842,6 +9977,7 @@ run_cmd() {
       --temp) temp=1; shift ;;
       --read-only) read_only=1; persistent_options_requested=1; shift ;;
       --shell) shell=1; shell_set=1; shift ;;
+      --project-cwd) project_cwd=1; shift ;;
       --stdio) stdio=1; shift ;;
       -c|--config) runtime_config_entries+=("$2"); shift 2 ;;
       --cmd) shift; cmd_override_set=1; cmd_override=("$@"); break ;;
@@ -9864,6 +10000,13 @@ run_cmd() {
         persistent_options_requested=1
         shift 2
         ;;
+      --mount)
+        [ "$#" -ge 2 ] || die "Missing value for --mount"
+        directory_mount="$(parse_directory_mount "$2")" || return
+        directory_mounts="${directory_mounts}${directory_mounts:+$'\n'}${directory_mount}"
+        persistent_options_requested=1
+        shift 2
+        ;;
       --publish-socket)
         [ "$#" -ge 2 ] || die "Missing value for --publish-socket"
         socket_mapping="$(parse_published_socket_mapping "$2")"
@@ -9878,9 +10021,11 @@ run_cmd() {
 
   require_container
   validate_requested_socket_mappings "$socket_mappings"
+  validate_directory_mounts "$directory_mounts" "$socket_mappings"
   validate_requested_published_sockets "$published_sockets"
   validate_published_container_collisions "$published_sockets" "$socket_mappings"
   SOCKET_MOUNTS_TEXT="$socket_mappings"
+  DIRECTORY_MOUNTS_TEXT="$directory_mounts"
   PUBLISHED_SOCKETS_TEXT="$published_sockets"
   if [ "${#networks[@]}" -gt 0 ]; then
     validate_network_selection "${networks[@]}"
@@ -9891,6 +10036,11 @@ run_cmd() {
   fi
   if [ "$shell_set" -eq 1 ] && [ "$cmd_override_set" -eq 1 ]; then
     die "Cannot combine --shell with --cmd"
+  fi
+  if [ "$project_cwd" -eq 1 ]; then
+    [ "$shell_set$cmd_override_set" = 00 ] || die "--project-cwd applies to the managed Codex launch"
+    [ "${runtime:-codex}" = codex ] || die "--project-cwd is available for Codex"
+    runtime=codex
   fi
   if [ "$stdio" -eq 1 ] && [ "$cmd_override_set" -eq 0 ]; then
     die "--stdio requires --cmd"
@@ -9948,6 +10098,16 @@ run_cmd() {
   warn_legacy_compat_image_usage "$image"
   if [ -z "$name" ] && [ "$temp" -eq 0 ]; then
     name="$(default_name "$DEFAULT_NAME_PREFIX" "$workdir")"
+  fi
+  RUN_CODEX_PROJECT_CWD=""
+  if [ "$project_cwd" -eq 1 ]; then
+    host_cwd="$(pwd -P)" || die "Unable to resolve the current host directory"
+    project_mounts="$workdir"$'\t'"/workdir"$'\n'"$directory_mounts"
+    if [ -n "$name" ] && container_exists "$name"; then
+      project_mounts="$("$CONTAINER_CMD" inspect "$name" | container_extra_mounts)" \
+        || die "Unable to inspect directory mounts for $name"
+    fi
+    RUN_CODEX_PROJECT_CWD="$(project_cwd_for_mounts "$host_cwd" "$project_mounts")" || return
   fi
   if [ "$CREATE_MODE" -eq 0 ] && [ "$temp" -eq 0 ] && [ -n "$name" ] \
     && container_exists "$name" && [ "$persistent_options_requested" -eq 1 ]; then
@@ -10563,6 +10723,7 @@ upgrade_cmd() {
   local used_export_for_config_backup=0
   local backup_mode=""
   local source_requires_export=0
+  local missing_extra_mount=""
   local source_supports_state_contract=""
   local added_runtimes_json='[]'
   local added_features_json='[]'
@@ -10580,12 +10741,18 @@ upgrade_cmd() {
   local recovery_ledger=""
   local recovery_plan=""
   local -a requested_networks=()
+  local requested_directory_mounts=""
+  local current_directory_mounts=""
+  local target_directory_mounts=""
+  local directory_mount=""
+  local directory_mount_arg=""
   local requested_socket_mappings=""
   local removed_socket_mappings=""
   local current_socket_mappings=""
   local preserved_socket_mappings=""
   local target_socket_mappings=""
   local socket_mapping=""
+  local socket_source=""
   local socket_destination=""
   local socket_mount_arg=""
   local requested_published_sockets=""
@@ -10644,6 +10811,12 @@ upgrade_cmd() {
       --mem) mem="$2"; shift 2 ;;
       --shm-size) shm_size="$2"; shift 2 ;;
       --network) [ "$#" -ge 2 ] || die "Missing value for --network"; requested_networks+=("$2"); shift 2 ;;
+      --mount)
+        [ "$#" -ge 2 ] || die "Missing value for --mount"
+        directory_mount="$(parse_directory_mount "$2")" || return
+        requested_directory_mounts="${requested_directory_mounts}${requested_directory_mounts:+$'\n'}${directory_mount}"
+        shift 2
+        ;;
       --mount-socket)
         [ "$#" -ge 2 ] || die "Missing value for --mount-socket"
         socket_mapping="$(parse_socket_mapping "$2")"
@@ -10701,6 +10874,7 @@ upgrade_cmd() {
   [ "$mcp_enable_requested" -eq 0 ] || [ "$mcp_disable_requested" -eq 0 ] || die "Cannot combine --enable-mcp with --disable-mcp"
   [ "$mcp_port_requested" -eq 0 ] || mcp_validate_port "$MCP_PORT"
   validate_requested_socket_mappings "$requested_socket_mappings"
+  validate_directory_mounts "$requested_directory_mounts" "$requested_socket_mappings"
   validate_requested_socket_mappings "$removed_socket_mappings"
   validate_requested_published_sockets "$requested_published_sockets"
   validate_requested_published_sockets "$unpublished_sockets"
@@ -10783,9 +10957,20 @@ upgrade_cmd() {
   inspect_info="$("$CONTAINER_CMD" inspect "$name" 2>/dev/null | container_upgrade_info)"
   current_socket_mappings="$(container_extra_mount_text "$name")" \
     || die "Unable to inspect extra mounts for $name"
-  preserved_socket_mappings="$(container_socket_mounts "$name" "$removed_socket_mappings")" \
+  preserved_socket_mappings="$(container_socket_mounts "$name" "$removed_socket_mappings" \
+    "$(printf '%s\n' "$requested_directory_mounts" | cut -f1,2)")" \
     || die "Unable to preserve extra mounts for $name"
   target_socket_mappings="$(merge_socket_mappings "$preserved_socket_mappings" "$requested_socket_mappings")"
+  current_directory_mounts="$(container_directory_mounts "$name")" \
+    || die "Unable to preserve directory mounts for $name"
+  target_directory_mounts="$(printf '%s\n%s\n' "$current_directory_mounts" "$requested_directory_mounts" | awk -F '\t' '
+    NF == 3 {
+      if (!($2 in records)) order[++count] = $2
+      records[$2] = $0
+    }
+    END { for (i = 1; i <= count; i++) print records[order[i]] }
+  ')"
+  validate_directory_mounts "$target_directory_mounts" "$target_socket_mappings"
   current_published_sockets="$(container_published_sockets "$name")"
   target_published_sockets="$(merge_published_sockets "$current_published_sockets" "$unpublished_sockets" "$requested_published_sockets")"
   validate_requested_published_sockets "$current_published_sockets"
@@ -10866,6 +11051,15 @@ upgrade_cmd() {
     was_running=1
   fi
   if [ "$was_running" -eq 0 ]; then
+    while IFS= read -r socket_mapping; do
+      [ -n "$socket_mapping" ] || continue
+      socket_source="$(socket_mapping_source "$socket_mapping")"
+      if [ ! -e "$socket_source" ]; then
+        missing_extra_mount="$socket_source"
+        source_requires_export=1
+        break
+      fi
+    done <<<"$current_socket_mappings"
     while IFS= read -r published_mapping; do
       [ -n "$published_mapping" ] || continue
       published_host_path="$(socket_mapping_source "$published_mapping")"
@@ -10899,6 +11093,8 @@ upgrade_cmd() {
   elif [ "$was_running" -eq 0 ] && { { [ -n "$workdir_override" ] && [ ! -e "$current_workdir" ]; } || [ "$source_requires_export" -eq 1 ]; }; then
     if [ -n "$workdir_override" ] && [ ! -e "$current_workdir" ]; then
       warn "Skipping package-loss warning because original /workdir source does not exist and $name is stopped"
+    elif [ -n "$missing_extra_mount" ]; then
+      warn "Skipping live package-loss preflight because the stopped source has an unavailable host mount: $missing_extra_mount"
     else
       warn "Skipping live package-loss preflight because removed published socket mappings make stopped source startup unsafe"
     fi
@@ -10976,6 +11172,9 @@ upgrade_cmd() {
   fi
   if [ "$dry_run" -eq 1 ]; then
     echo "  MCP bridge: current=$mcp_current_enabled target=$mcp_target_enabled port=$MCP_PORT socket=$(mcp_socket_path "$target_name") definitions=$(mcp_dry_run_summary | paste -sd, -)" >&2
+    if [ -n "$target_directory_mounts" ]; then
+      printf 'Directory mounts (source, destination, mode):\n%s\n' "$target_directory_mounts"
+    fi
     print_upgrade_dry_run_summary \
       "$name" "$target_name" "$current_image" "$image" "$current_workdir" "$workdir" \
       "$mount_mode" "$current_cpu" "$cpu" "$current_mem" "$mem" "$current_shm_size" "$shm_size" "$was_running" \
@@ -11171,6 +11370,10 @@ upgrade_cmd() {
     --name "$target_name"
     --mount "$mount_opts"
   )
+  while IFS= read -r directory_mount_arg; do
+    [ -n "$directory_mount_arg" ] || continue
+    create_cmd+=(--mount "$directory_mount_arg")
+  done < <(directory_mount_arguments "$target_directory_mounts")
   while IFS= read -r socket_mount_arg; do
     [ -n "$socket_mount_arg" ] || continue
     create_cmd+=(--volume "$socket_mount_arg")
@@ -12210,6 +12413,168 @@ upgrade_restore_cmd() (
   recovery_report_outstanding "$name" "$plan"
   [ "$recovery_apply_status" -eq 0 ] || return 1
   return 0
+)
+
+state_restore_check_stopped_target() {
+  local name="$1" status=""
+  container_exists "$name" || die "Container not found: $name"
+  status="$("$CONTAINER_CMD" inspect "$name" 2>/dev/null | jq -er '
+    (if type == "array" then .[0] else . end)
+    | (.status | if type == "object" then .state else . end)
+    | strings | select(length > 0)
+  ')" || die "Unable to determine restore target state: $name"
+  [ "$status" = stopped ] || die "Restore requires a stopped target container (state: $status)"
+}
+
+state_restore_cmd() (
+  local helper="$SCRIPT_DIR/runtimes/codex-state.py" name="" plan="" scratch="" report=""
+  local registry_path="" published_sockets=""
+  local started=0 dry_run=0 json=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --name) [ "$#" -ge 2 ] || die "Missing value for --name"; name="$2"; shift 2 ;;
+      --plan) [ "$#" -ge 2 ] || die "Missing value for --plan"; plan="$2"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      --json) json=1; shift ;;
+      --help|-h)
+        printf 'Usage: %s state restore --name NAME --plan PATH [--dry-run] [--json]\n' "$CLI_NAME"
+        printf '%s\n' 'Restore checks the bundle structurally. Use state migrate verify --native for App Server verification.'
+        printf '%s\n' 'Dry-run checks the stopped destination from the host. Guest checks run during restore.'
+        return
+        ;;
+      *) die "Unknown state restore option: $1" ;;
+    esac
+  done
+  [ -n "$name" ] && [ -n "$plan" ] || die "State restore requires --name and --plan"
+  require_container
+  state_restore_check_stopped_target "$name"
+  if [ "$dry_run" -eq 1 ]; then
+    registry_path="$(remote_control_registry_path "$name")" || return 1
+    if host_path_exists "$registry_path"; then
+      die "Restore requires a target without a Remote Control registration"
+    fi
+    mcp_require_no_active_leases "$name" "state restore" 1 || return 1
+    published_sockets="$(container_published_sockets "$name")" || return 1
+    validate_published_host_paths_for_start "$published_sockets"
+  fi
+  scratch="$(mktemp -d)"
+  trap '
+    if [ "$started" -eq 1 ]; then
+      stop_existing_container_safely "$name" >/dev/null || true
+    fi
+    if [ "$dry_run" -eq 0 ]; then
+      mcp_lock_release
+      remote_control_lock_release
+    fi
+    rm -rf -- "$scratch"
+  ' EXIT
+  report="$(python3 -B "$helper" migrate prepare-restore --plan "$plan" --out "$scratch/history.tar" --json)" || {
+    printf '%s\n' "$report" >&2
+    return 1
+  }
+  if [ "$dry_run" -eq 1 ]; then
+    if [ "$json" -eq 1 ]; then
+      printf '%s\n' "$report" | jq --arg name "$name" '. + {
+        container:$name, dry_run:true, destination_preflight:"host",
+        guest_checks_pending:["codex_version", "codex_and_sqlite_home", "existing_history", "running_codex_processes"]
+      }'
+    else
+      printf 'Structural verification and host preflight passed for %s.\n' "$name"
+      printf '%s\n' 'Starting the guest is required to check the Codex version, Codex and SQLite homes, existing history, and running Codex processes.'
+      printf '%s\n' 'Native App Server verification is separate (state migrate verify --native).'
+    fi
+    return
+  fi
+  remote_control_lock_acquire "$name"
+  mcp_lock_acquire "$name"
+  state_restore_check_stopped_target "$name"
+  mcp_require_no_active_leases "$name" "state restore" || return 1
+  if remote_control_registry_available "$name"; then
+    die "Restore requires a target without a Remote Control registration"
+  fi
+  start_existing_container_safely "$name" >/dev/null
+  started=1
+  refresh_container_file "$name" "$SCRIPT_DIR/agent.sh" "/usr/local/bin/agent.sh" "root:root" "755" >/dev/null
+  "$CONTAINER_CMD" exec -i "$name" "${SETPRIV_ARGS[@]}" bash /usr/local/bin/agent.sh state import --codex-history <"$scratch/history.tar"
+  stop_existing_container_safely "$name" >/dev/null
+  started=0
+  if [ "$json" -eq 1 ]; then
+    printf '%s\n' "$report" | jq --arg name "$name" '. + {container:$name,restored:true,destination_preflight:"host_and_guest"}'
+  else
+    printf 'Restored Codex history into %s after structural verification.\n' "$name"
+    printf '%s\n' 'Native App Server verification is separate (state migrate verify --native).'
+  fi
+)
+
+state_cmd() (
+  local helper="$SCRIPT_DIR/runtimes/codex-state.py"
+  local action="${1:-}" name="" image="" scratch="" archive="" home_source="" rescue_name="" source_option=--source
+  local -a options=()
+
+  command -v python3 >/dev/null 2>&1 || die "Install Python 3.11 or newer to use $CLI_NAME state"
+  case "$action" in
+    inspect|backup) shift ;;
+    restore) shift; state_restore_cmd "$@"; return ;;
+    *) exec python3 -B "$helper" "$@" ;;
+  esac
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --name) [ "$#" -ge 2 ] || die "Missing value for --name"; name="$2"; shift 2 ;;
+      --image) [ "$#" -ge 2 ] || die "Missing value for --image"; image="$2"; shift 2 ;;
+      --source|--codex-home)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        options+=("$1" "$2")
+        home_source=manual
+        shift 2
+        ;;
+      --help|-h) exec python3 -B "$helper" "$action" --help ;;
+      *) options+=("$1"); shift ;;
+    esac
+  done
+  if [ -z "$name$image" ]; then
+    exec python3 -B "$helper" "$action" ${options[@]+"${options[@]}"}
+  fi
+  [ -z "$name" ] || [ -z "$image" ] || die "Choose either --name or --image"
+  [ -z "$home_source" ] || die "Choose one state source"
+  require_container
+  scratch="$(mktemp -d)"
+  trap 'remote_control_lock_release; rm -rf -- "$scratch"' EXIT
+  archive="$scratch/codex-state.tar"
+  if [ -n "$image" ]; then
+    rescue_name="$(sanitize_container_name "agent-state-${scratch##*/}")"
+    (rescue_cmd --name "$rescue_name" --image "$image" --cmd sh -c '
+      [ ! -L /home ] && [ ! -L /home/coder ] || exit 1
+      cd /home/coder || exit 1
+      [ ! -L .codex ] || exit 1
+      set --
+      for path in .codex/sessions .codex/archived_sessions .codex/session_index.jsonl .codex/attachments .codex/*_[0-9]*.sqlite*; do
+        [ -e "$path" ] || continue
+        set -- "$@" "$path"
+      done
+      [ "$#" -gt 0 ] || exit 1
+      tar -cf - "$@"
+    ') >"$archive" || die "Unable to extract Codex state from backup image $image"
+  else
+    container_exists "$name" || die "Container not found: $name"
+    remote_control_lock_acquire "$name"
+    if container_running "$name"; then
+      die "Stop $name before capturing its Codex state, or inspect a local Codex home or backup image"
+    fi
+    home_source="$("$CONTAINER_CMD" inspect "$name" | container_extra_mounts | awk -F '\t' '$2 == "/home/coder" {print $1}')" \
+      || die "Unable to inspect the container home mount"
+    if [ -n "$home_source" ]; then
+      [ -d "$home_source/.codex" ] || die "The mounted Codex home is unavailable on the host"
+      source_option=--mounted-home
+      archive="$home_source"
+    else
+      export_container_for_upgrade "$name" "$archive" >&2
+      if container_export_is_oci_layout "$archive"; then
+        extract_export_root "$archive" "$scratch/root" || die "Unable to extract stopped container export"
+        archive="$scratch/root"
+      fi
+    fi
+  fi
+  python3 -B "$helper" "$action" "$source_option" "$archive" --original-codex-home /home/coder/.codex ${options[@]+"${options[@]}"}
 )
 
 rescue_cmd() {
@@ -13264,6 +13629,7 @@ case "$cmd" in
   mcp) shift; mcp_cmd "$@" ;;
   remote-control) shift; remote_control_cmd "$@" ;;
   system-manifest) shift; system_manifest_cmd "$@" ;;
+  state) shift; state_cmd "$@" ;;
   upgrade) shift; upgrade_cmd "$@" ;;
   rescue) shift; rescue_cmd "$@" ;;
   auth) shift; auth_cmd "$@" ;;

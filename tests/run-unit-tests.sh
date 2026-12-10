@@ -239,6 +239,87 @@ test_run_config_wires_runtime_config_json() {
   fi
 }
 
+test_run_project_cwd_maps_the_current_host_directory() {
+  begin_test "run --project-cwd resolves nested mounts and preserves the guest path argument"
+
+  load_agentctl_functions
+  local fixture worktree
+  fixture="$(mktemp -d "${TMPDIR:-/tmp}/agentctl-project-cwd.XXXXXX")"
+  register_dir_cleanup "$fixture"
+  worktree="$fixture/project one"
+  mkdir -p "$worktree/docs/chapter one" "$fixture/project one-old"
+  ln -s "$worktree" "$fixture/project alias"
+  jq -n --arg root "$worktree" --arg home "$fixture" '[{configuration:{mounts:[
+    {source:$root,destination:"/workdir"},
+    {source:$root,destination:"/mnt/project"},
+    {source:($root + "/docs"),destination:"/mnt/nested docs"},
+    {source:$home,destination:"/home/coder"}
+  ]}}]' >"$fixture/inspect.json"
+
+  require_container() { :; }
+  container_exists() { return 0; }
+  container_network_names() { printf 'default\n'; }
+  CONTAINER_CMD=container
+  container() {
+    [ "$1" = inspect ] || fail "Unexpected container invocation: $*"
+    cat "$fixture/inspect.json"
+  }
+  run_container() {
+    printf 'pre <%s> post <%s> forced auth <%s>\n' "${10}" "${11}" "$RUN_FORCE_RUNTIME_AUTH"
+    shift 16
+    printf 'argument <%s>\n' "$@"
+  }
+  run_project() (
+    CDPATH= cd -- "$1"
+    shift
+    run_cmd --name unit-test-container "$@"
+  )
+
+  run_capture run_project "$fixture/project alias/docs/chapter one" --project-cwd
+  assert_status 0
+  assert_contains 'run --project-cwd "$5"'
+  assert_contains 'argument </mnt/nested docs/chapter one>'
+  assert_contains 'argument <AGENTCTL_RUNTIME_OVERRIDE=codex>'
+
+  run_capture run_project "$worktree" --project-cwd
+  assert_status 0
+  assert_contains 'argument </mnt/project>'
+
+  run_capture run_project "$worktree" --online --project-cwd
+  assert_status 0
+  assert_contains 'pre <run_pre_exec> post <run_post_exec> forced auth <0>'
+  assert_contains 'argument <online>'
+
+  run_capture run_project "$worktree" --runtime claude --project-cwd
+  assert_status 1
+  assert_contains '--project-cwd is available for Codex'
+
+  run_capture run_project "$fixture/project one-old" --project-cwd
+  assert_status 1
+  assert_contains 'outside the container'
+
+  jq --arg root "$worktree" '.[0].configuration.mounts += [{source:$root,destination:"/mnt/duplicate"}]' \
+    "$fixture/inspect.json" >"$fixture/duplicate.json"
+  mv "$fixture/duplicate.json" "$fixture/inspect.json"
+  run_capture run_project "$worktree" --project-cwd
+  assert_status 1
+  assert_contains 'matches multiple project mounts'
+
+  run_capture run_project "$worktree" --cmd codex resume --all
+  assert_status 0
+  assert_contains 'argument <resume>'
+  assert_not_contains --project-cwd
+
+  jq --arg root "$fixture/project one-old" '.[0].configuration.mounts += [
+    {source:$root,destination:"/mnt/nested docs/chapter one"}
+  ]' "$fixture/inspect.json" >"$fixture/shadowed.json"
+  mv "$fixture/shadowed.json" "$fixture/inspect.json"
+  run_capture run_project "$worktree/docs/chapter one" --project-cwd
+  assert_status 1
+  assert_contains 'A nested container mount covers the mapped project directory'
+  unset -f container
+}
+
 test_run_cmd_wires_ollama_host_to_custom_command() {
   begin_test "run_cmd wires Ollama host config and env into custom command"
 
@@ -2053,6 +2134,8 @@ test_socket_mapping_helpers_validate_parse_and_merge() {
   }
   [ "$(container_socket_mounts unit-test-container)" = "$requested" ] \
     || fail "Expected workdir and managed SSH relay mounts to be excluded"
+  [ "$(container_socket_mounts unit-test-container '' "$TEST_ROOT"$'\t/run/services/one.sock')" = "$requested" ] \
+    || fail "A directory replacement must leave an existing socket visible to collision checks"
 
   upgrade_socket_options_wrapper() { ( upgrade_cmd "$@" ); }
   run_capture upgrade_socket_options_wrapper --mount-socket
@@ -2097,6 +2180,7 @@ test_run_container_passes_socket_mount_as_one_exact_argument() {
   socket_path="$temp_dir/service socket.sock"
   python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$socket_path"
   SOCKET_MOUNTS_TEXT="$(parse_socket_mapping "$socket_path:/run/services/service socket.sock")"
+  DIRECTORY_MOUNTS_TEXT="$(parse_directory_mount "$temp_dir:/mnt/migration sources:ro")"
   create_args_file="$temp_dir/create-args"
   expected_mount="$socket_path:/run/services/service socket.sock"
 
@@ -2120,6 +2204,8 @@ test_run_container_passes_socket_mount_as_one_exact_argument() {
     || fail "Expected one exact socket volume argument; got: $(tr '\n' '|' <"$create_args_file")"
   [ "$(grep -Fxc -- '--volume' "$create_args_file")" -eq 1 ] \
     || fail "Expected one --volume flag for the socket mapping"
+  grep -Fx -- "type=bind,src=$(cd "$temp_dir" && pwd -P),dst=/mnt/migration sources,readonly" "$create_args_file" >/dev/null \
+    || fail "Expected an exact read-only directory mount argument"
   unset -f container
 }
 
@@ -4938,6 +5024,27 @@ test_host_test_filter_normalizes_case_hyphens_spaces_and_underscores() {
   TEST_START_ACTIVE="$original_start_active"
 }
 
+test_host_leak_snapshot_preserves_running_buildkit() {
+  begin_test "host leak snapshots omit only the stopped BuildKit support container"
+
+  local CONTAINER_CMD=fixture_container
+  local builder_state=stopped
+
+  fixture_container() {
+    [ "$1" = ls ] && [ "$2" = -a ] || fail "Unexpected container invocation: $*"
+    printf '%s\n' 'ID IMAGE OS ARCH STATE ADDR CPUS MEMORY STARTED'
+    printf 'buildkit ghcr.io/apple/container-builder-shim/builder:0.11.0 linux arm64 %s\n' "$builder_state"
+    printf '%s\n' 'fixture agent-plain linux arm64 stopped'
+  }
+
+  [ "$(snapshot_container_names)" = fixture ] || fail "Expected an ordinary stopped container to remain visible"
+  builder_state=running
+  [ "$(snapshot_container_names)" = $'buildkit\nfixture' ] || fail "Expected a running builder to remain visible"
+  builder_state=unknown
+  [ "$(snapshot_container_names)" = $'buildkit\nfixture' ] || fail "Expected an unknown builder state to remain visible"
+  unset -f fixture_container
+}
+
 test_upgrade_help_reports_package_detail_option() {
   begin_test "upgrade help reports opt-in package details"
 
@@ -7211,7 +7318,7 @@ test_agent_sh_codex_run_defaults_to_workdir_cd() {
 
   cat >"$fake_bin/codex" <<EOF
 #!/bin/sh
-printf 'CODEX_HOME=%s\nARGS=%s\n' "\$CODEX_HOME" "\$*" >"$run_log"
+printf 'CODEX_HOME=%s\nARGS=%s\nCWD=%s\n' "\$CODEX_HOME" "\$*" "\$(pwd -P)" >"$run_log"
 exit 0
 EOF
   chmod +x "$fake_bin/codex"
@@ -7225,6 +7332,18 @@ EOF
   grep -Fxq "CODEX_HOME=$temp_home/home/.codex" "$run_log" || fail "Expected codex run to use user CODEX_HOME"
   grep -Fxq -- 'ARGS=--cd /workdir --no-daemon' "$run_log" || fail "Expected Alpine Codex run to disable the native daemon and include --cd /workdir"
   assert_contains "Codex native background daemon is incompatible with Alpine"
+
+  mkdir "$temp_home/project dir"
+  run_agent_sh_capture_env "$temp_home" \
+    PATH="$fake_bin:/usr/bin:/bin" \
+    AGENTCTL_ALPINE_RELEASE_FILE="$alpine_release_file" \
+    AGENTCTL_RUN_MODE=online \
+    -- run --project-cwd "$temp_home/project dir"
+  assert_status 0
+  grep -Fxq "CWD=$(CDPATH= cd -- "$temp_home/project dir" && pwd -P)" "$run_log" \
+    || fail "Expected Codex to start in the mapped project directory"
+  grep -Fxq -- 'ARGS=-c tui.resume_cwd="session" --no-daemon' "$run_log" \
+    || fail "Expected Codex to resume in each session's directory"
 }
 
 test_agent_sh_codex_run_repairs_broken_bundled_rg() {
@@ -10406,6 +10525,177 @@ test_agent_sh_state_import_with_empty_stdin_preserves_existing_state() {
   [ "$(cat "$temp_home/home/.codex/auth.json")" = "keep-me" ] || fail "Expected existing state to survive empty state import"
 }
 
+test_state_backup_keeps_mounted_home_boundary() {
+  begin_test "state backup passes mounted home boundaries to the portability worker"
+
+  load_agentctl_functions
+  local capture_dir
+  capture_dir="$(mktemp -d)"
+  register_dir_cleanup "$capture_dir"
+  mkdir "$capture_dir/home" "$capture_dir/other"
+  ln -s "$capture_dir/other" "$capture_dir/home/.codex"
+  require_container() { :; }
+  container_exists() { [ "$1" = source ]; }
+  container_running() { return 1; }
+  remote_control_lock_acquire() { :; }
+  remote_control_lock_release() { :; }
+  CONTAINER_CMD=container
+  container() {
+    [ "$1" = inspect ] && [ "$2" = source ] || return 1
+    jq -nc --arg home "$capture_dir/home" '{configuration:{mounts:[{source:$home,destination:"/home/coder"}]}}'
+  }
+  python3() {
+    [ "$3" = backup ] && [ "$4" = --mounted-home ] && [ "$5" = "$capture_dir/home" ] || return 1
+    printf '%s\n' 'mounted source boundary forwarded'
+  }
+  run_capture state_cmd backup --name source --out "$capture_dir/bundle.tar"
+  assert_status 0
+  assert_contains "mounted source boundary forwarded"
+  unset -f python3 container
+}
+
+test_state_restore_attaches_stdin_and_leaves_target_stopped() {
+  begin_test "state restore verifies before lifecycle changes and streams the scoped archive"
+
+  load_agentctl_functions
+  local restore_dir
+  restore_dir="$(mktemp -d)"
+  register_dir_cleanup "$restore_dir"
+  python3() {
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --out) printf '%s\n' 'history tar' >"$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s\n' '{"verified":true,"verification":"structural"}'
+  }
+  require_container() { :; }
+  container_exists() { [ "$1" = target ]; }
+  mcp_lock_acquire() { :; }
+  mcp_lock_release() { :; }
+  mcp_require_no_active_leases() { :; }
+  remote_control_lock_acquire() { :; }
+  remote_control_lock_release() { :; }
+  remote_control_registry_available() { return 1; }
+  start_existing_container_safely() { printf '%s\n' "start $1" >>"$restore_dir/ops"; }
+  stop_existing_container_safely() { printf '%s\n' "stop $1" >>"$restore_dir/ops"; }
+  refresh_container_file() { :; }
+  CONTAINER_CMD=container
+  container() {
+    if [ "$1" = inspect ] && [ "$2" = target ]; then
+      if [ -e "$restore_dir/running" ]; then
+        printf '%s\n' '[{"status":"running"}]'
+      else
+        printf '%s\n' '[{"status":"stopped"}]'
+      fi
+      return 0
+    fi
+    [ "$1" = exec ] && [ "$2" = -i ] && [ "$3" = target ] || return 1
+    [ "${*: -3}" = "state import --codex-history" ] || return 1
+    [ "$(cat)" = "history tar" ] || return 1
+    printf '%s\n' 'import target' >>"$restore_dir/ops"
+  }
+  run_capture state_restore_cmd --name target --plan fixture.json --json
+  assert_status 0
+  printf '%s\n' "$RUN_OUTPUT" | jq -e '.restored and .verification == "structural" and .destination_preflight == "host_and_guest"' >/dev/null \
+    || fail "Expected a structural restore report with completed guest checks"
+  [ "$(cat "$restore_dir/ops")" = $'start target\nimport target\nstop target' ] \
+    || fail "Unexpected restore lifecycle"
+  rm "$restore_dir/ops"
+  mcp_lock_acquire() { : >"$restore_dir/running"; }
+  run_capture state_restore_cmd --name target --plan fixture.json
+  assert_status 1
+  assert_contains "Restore requires a stopped target container"
+  [ ! -e "$restore_dir/ops" ] || fail "Restore changed the lifecycle after the target was started"
+  unset -f python3 container
+}
+
+test_state_restore_dry_run_preflights_destination() {
+  begin_test "state restore dry-run preflights destination without starting it or changing lease state"
+
+  load_agentctl_functions
+  local restore_dir lease_prefix
+  restore_dir="$(mktemp -d)"
+  restore_dir="$(CDPATH= cd -- "$restore_dir" && pwd -P)"
+  register_dir_cleanup "$restore_dir"
+  lease_prefix="$restore_dir/mcp-$(mcp_identity_hash target).lease."
+  printf '%s\n' '{"owner_pid":"stale"}' >"${lease_prefix}stale.json"
+  require_container() { [ ! -e "$restore_dir/unavailable" ] || die "Container service unavailable"; }
+  container_exists() { [ "$1" = target ]; }
+  CONTAINER_CMD=container
+  container() {
+    [ "$1" = inspect ] && [ "$2" = target ] || return 1
+    [ ! -e "$restore_dir/inspect-failed" ] || return 72
+    if [ -e "$restore_dir/running" ]; then
+      printf '%s\n' '{"status":{"state":"running"}}'
+    elif [ -e "$restore_dir/state-unavailable" ]; then
+      printf '%s\n' '{}'
+    else
+      printf '%s\n' '{"status":{"state":"stopped"}}'
+    fi
+  }
+  mcp_runtime_dir() { printf '%s\n' "$restore_dir"; }
+  remote_control_registry_path() { printf '%s\n' "$restore_dir/registry"; }
+  container_published_sockets() { printf '%s\t%s\n' "$restore_dir/published.sock" /tmp/guest.sock; }
+  mcp_lock_acquire() { die "Unexpected managed MCP lock in preview"; }
+  remote_control_lock_acquire() { die "Unexpected Remote Control lock in preview"; }
+  start_existing_container_safely() { die "Unexpected container start in preview"; }
+  python3() {
+    printf '%s\n' '{"verified":true,"verification":"structural"}'
+    : >"$restore_dir/prepared"
+  }
+
+  : >"$restore_dir/unavailable"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Container service unavailable"
+  rm "$restore_dir/unavailable"
+  run_capture state_restore_cmd --name missing --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Container not found: missing"
+  : >"$restore_dir/inspect-failed"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Unable to determine restore target state: target"
+  rm "$restore_dir/inspect-failed"
+  : >"$restore_dir/state-unavailable"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Unable to determine restore target state: target"
+  rm "$restore_dir/state-unavailable"
+  : >"$restore_dir/running"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Restore requires a stopped target container"
+  rm "$restore_dir/running"
+  : >"$restore_dir/registry"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Restore requires a target without a Remote Control registration"
+  rm "$restore_dir/registry"
+  printf '{"owner_pid":%s}\n' "$$" >"${lease_prefix}active.json"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "while 1 managed MCP lease(s) are active"
+  rm "${lease_prefix}active.json"
+  : >"$restore_dir/published.sock"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Published socket host destination already exists"
+  rm "$restore_dir/published.sock"
+  [ ! -e "$restore_dir/prepared" ] || fail "Destination preflight should run before building the archive"
+
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run --json
+  assert_status 0
+  printf '%s\n' "$RUN_OUTPUT" | jq -e '
+    .dry_run and .container == "target" and .verification == "structural" and .destination_preflight == "host"
+    and .guest_checks_pending == ["codex_version", "codex_and_sqlite_home", "existing_history", "running_codex_processes"]
+  ' >/dev/null || fail "Expected a host preflight report with pending guest checks"
+  [ -e "${lease_prefix}stale.json" ] || fail "Dry-run removed a stale lease"
+  unset -f python3 container
+}
+
 test_verify_restored_codex_state_passes_when_counts_match() {
   begin_test "verify_restored_codex_state accepts restored Codex history and sessions"
 
@@ -12365,6 +12655,8 @@ test_upgrade_copy_keeps_running_source_container() {
   local rm_log=""
   local persisted_baseline_name=""
   local restored_name=""
+  local directory_source
+  directory_source="$(CDPATH= cd -- "$TEST_ROOT" && pwd -P)"
 
   require_container() { return 0; }
   require_container_init_support() { return 0; }
@@ -12403,7 +12695,9 @@ test_upgrade_copy_keeps_running_source_container() {
   container() {
     case "$1" in
       inspect)
-        printf '{}\n'
+        jq -cn --arg source "$directory_source" \
+          '{configuration:{mounts:[{source:$source,destination:"/mnt/sources",options:["ro"]},
+                                   {source:$source,destination:"/mnt/target",options:["rw"]}]}}'
         ;;
       create)
         shift
@@ -12442,6 +12736,10 @@ test_upgrade_copy_keeps_running_source_container() {
   printf '%s\n' "$create_args" | grep -F -- "--name copied-container" >/dev/null || fail "Expected create args to include copied container, got: $create_args"
   printf '%s\n' "$create_args" | grep -F -- "--network services,mtu=1400" >/dev/null \
     || fail "Expected copy to preserve network and MTU, got: $create_args"
+  printf '%s\n' "$create_args" | grep -F -- "--mount type=bind,src=$directory_source,dst=/mnt/sources,readonly" >/dev/null \
+    || fail "Expected copy to preserve read-only directory mount"
+  printf '%s\n' "$create_args" | grep -F -- "--mount type=bind,src=$directory_source,dst=/mnt/target " >/dev/null \
+    || fail "Expected copy to preserve writable directory mount"
   if printf '%s\n' "$create_args" | grep -F -- "mac=02:00:00:00:00:11" >/dev/null; then
     fail "Expected copy to allocate a fresh MAC, got: $create_args"
   fi
@@ -12653,7 +12951,7 @@ test_upgrade_copy_dry_run_reports_copy_plan() {
 test_upgrade_stopped_dry_run_does_not_start_source() {
   begin_test "stopped upgrade previews skip live and temporary-image inspection, including MCP and SSH"
   load_agentctl_functions
-  local dry_dir dry_workdir dry_ssh=false dry_published='' dry_mcp=0 dry_user_socket=0
+  local dry_dir dry_workdir dry_ssh=false dry_published='' dry_mcp=0 dry_user_socket=0 dry_missing_directory=0
   # Keep socket fixtures below the macOS Unix-socket path limit even when a
   # preceding test has supplied a long TMPDIR.
   dry_dir="$(mktemp -d /tmp/agentctl-dry.XXXXXX)"
@@ -12698,7 +12996,11 @@ test_upgrade_stopped_dry_run_does_not_start_source() {
         ;;
       inspect)
         jq -cn --arg root "$dry_dir" --argjson mcp "$dry_mcp" --argjson user "$dry_user_socket" \
-          '[{configuration:{mounts:([if $mcp == 1 then {source:($root+"/absent-mcp.sock"),destination:"/run/agentctl/mcp-host.sock"} else empty end] + [if $user == 1 then {source:($root+"/absent-user.sock"),destination:"/run/user.sock"} else empty end])}}]'
+          --argjson missing_directory "$dry_missing_directory" '[{configuration:{mounts:[
+            if $mcp == 1 then {source:($root+"/absent-mcp.sock"),destination:"/run/agentctl/mcp-host.sock"} else empty end,
+            if $user == 1 then {source:($root+"/absent-user.sock"),destination:"/run/user.sock"} else empty end,
+            if $missing_directory == 1 then {source:($root+"/old-project"),destination:"/mnt/project"} else empty end
+          ]}}]'
         ;;
       *) printf '%s\n' "$*" >>"$dry_dir/forbidden"; return 1 ;;
     esac
@@ -12769,6 +13071,13 @@ test_upgrade_stopped_dry_run_does_not_start_source() {
   assert_status 1
   assert_contains 'Cannot preserve extra mount'
   dry_user_socket=0
+  dry_missing_directory=1
+  run_capture preview_upgrade --mount "$dry_dir:/mnt/project:ro"
+  assert_status 0
+  assert_contains "Directory mounts (source, destination, mode):"
+  assert_contains "$(CDPATH= cd -- "$dry_dir" && pwd -P)"$'\t/mnt/project\tro'
+  assert_contains 'Config backup: export existing container filesystem'
+  dry_missing_directory=0
   dry_published="$dry_dir/published.sock"$'\t'"/run/published.sock"
   : >"$dry_dir/published.sock"
   run_capture preview_upgrade
@@ -14387,6 +14696,39 @@ test_doctor_excludes_managed_mcp_from_user_socket_failures() {
   assert_contains "no user-managed host Unix-socket mappings configured"
   assert_not_contains "host source unavailable"
   assert_not_contains "$MCP_GUEST_SOCKET"
+}
+
+test_doctor_checks_sockets_without_rejecting_directory_mounts() {
+  begin_test "doctor skips project directory mounts and still reports an unavailable host socket"
+
+  load_agentctl_functions
+  local fixture missing_socket=0
+  fixture="$(mktemp -d "${TMPDIR:-/tmp}/agentctl-doctor-mounts.XXXXXX")"
+  register_dir_cleanup "$fixture"
+  mkdir -p "$fixture/scratch" "$fixture/project one" "$fixture/project two"
+  CONTAINER_CMD=container
+  container() {
+    [ "$1" = inspect ] || fail "Unexpected container invocation: $*"
+    jq -nc --arg root "$fixture" --argjson missing "$missing_socket" '[{configuration:{mounts:[
+      {source:($root + "/scratch"),destination:"/workdir",type:{virtiofs:{}}},
+      {source:($root + "/project one"),destination:"/mnt/project-1",type:{virtiofs:{}}},
+      {source:($root + "/project two"),destination:"/mnt/project-2",type:{virtiofs:{}},options:["ro"]}
+    ] + (if $missing == 1 then [{source:($root + "/missing.sock"),destination:"/run/missing.sock",
+      type:{virtiofs:{}}}] else [] end)}}]'
+  }
+  container_running() { return 1; }
+
+  run_capture doctor_socket_mount_status unit-test-container
+  assert_status 0
+  assert_contains 'no user-managed host Unix-socket mappings configured'
+
+  missing_socket=1
+  run_capture doctor_socket_mount_status unit-test-container
+  assert_status 1
+  assert_contains "host mount source unavailable: $fixture/missing.sock"
+  assert_not_contains '/mnt/project-1'
+  assert_not_contains '/mnt/project-2'
+  unset -f container
 }
 
 test_mcp_runtime_paths_normalize_trailing_tmpdir_separator() {
@@ -17511,6 +17853,7 @@ main() {
   run_selected_test test_shared_container_checks_drain_long_output "test_shared_container_checks_drain_long_output"
   run_selected_test test_upgrade_completion_test_helpers "test_upgrade_completion_test_helpers"
   run_selected_test test_run_config_wires_runtime_config_json "test_run_config_wires_runtime_config_json"
+  run_selected_test test_run_project_cwd_maps_the_current_host_directory "test_run_project_cwd_maps_the_current_host_directory"
   run_selected_test test_run_cmd_wires_ollama_host_to_custom_command "test_run_cmd_wires_ollama_host_to_custom_command"
   run_selected_test test_run_help_reports_generic_runtime_config "test_run_help_reports_generic_runtime_config"
   run_selected_test test_run_help_reports_runtime_options "test_run_help_reports_runtime_options"
@@ -17664,6 +18007,7 @@ main() {
   run_selected_test test_bootstrap_cmd_rejects_unsupported_base "test_bootstrap_cmd_rejects_unsupported_base"
   run_selected_test test_agentctl_wrapper_usage_banner "test_agentctl_wrapper_usage_banner"
   run_selected_test test_host_test_filter_normalizes_case_hyphens_spaces_and_underscores "test_host_test_filter_normalizes_case_hyphens_spaces_and_underscores"
+  run_selected_test test_host_leak_snapshot_preserves_running_buildkit "test_host_leak_snapshot_preserves_running_buildkit"
   run_selected_test test_upgrade_help_reports_package_detail_option "test_upgrade_help_reports_package_detail_option"
   run_selected_test test_refresh_help_reports_new_command "test_refresh_help_reports_new_command"
   run_selected_test test_bootstrap_help_reports_new_command "test_bootstrap_help_reports_new_command"
@@ -17803,6 +18147,9 @@ main() {
   run_selected_test test_agent_sh_state_import_uses_installed_runtime_hooks "test_agent_sh_state_import_uses_installed_runtime_hooks"
   run_selected_test test_agent_sh_state_import_preserves_image_owned_codex_packages "test_agent_sh_state_import_preserves_image_owned_codex_packages"
   run_selected_test test_agent_sh_state_import_with_empty_stdin_preserves_existing_state "test_agent_sh_state_import_with_empty_stdin_preserves_existing_state"
+  run_selected_test test_state_backup_keeps_mounted_home_boundary "test_state_backup_keeps_mounted_home_boundary"
+  run_selected_test test_state_restore_attaches_stdin_and_leaves_target_stopped "test_state_restore_attaches_stdin_and_leaves_target_stopped"
+  run_selected_test test_state_restore_dry_run_preflights_destination "test_state_restore_dry_run_preflights_destination"
   run_selected_test test_verify_restored_codex_state_passes_when_counts_match "test_verify_restored_codex_state_passes_when_counts_match"
   run_selected_test test_verify_restored_codex_state_fails_when_counts_drop "test_verify_restored_codex_state_fails_when_counts_drop"
   run_selected_test test_verify_restored_claude_state_passes_when_counts_match "test_verify_restored_claude_state_passes_when_counts_match"
@@ -17909,6 +18256,7 @@ main() {
   run_selected_test test_refresh_reset_config_applies_refreshed_codex_defaults "test_refresh_reset_config_applies_refreshed_codex_defaults"
   run_selected_test test_doctor_reports_state_permission_problems "test_doctor_reports_state_permission_problems"
   run_selected_test test_doctor_excludes_managed_mcp_from_user_socket_failures "test_doctor_excludes_managed_mcp_from_user_socket_failures"
+  run_selected_test test_doctor_checks_sockets_without_rejecting_directory_mounts "test_doctor_checks_sockets_without_rejecting_directory_mounts"
   run_selected_test test_mcp_runtime_paths_normalize_trailing_tmpdir_separator "test_mcp_runtime_paths_normalize_trailing_tmpdir_separator"
   run_selected_test test_mcp_lock_recreates_missing_runtime_directory "test_mcp_lock_recreates_missing_runtime_directory"
   run_selected_test test_mcp_lock_secures_existing_runtime_directory "test_mcp_lock_secures_existing_runtime_directory"

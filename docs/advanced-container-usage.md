@@ -40,6 +40,39 @@ List even stopped containers:
 container ls -a
 ```
 
+## Mount project directories
+
+Use repeatable `--mount HOST_PATH:CONTAINER_PATH:ro|rw` options to share extra
+directories at stable guest paths. `--workdir` still sets the primary
+`/workdir` mount.
+
+```bash
+agentctl create --name agent-projects --workdir "$PWD" \
+  --mount "$HOME/Developer/projectA:/mnt/projectA:rw" \
+  --mount "$HOME/Developer/reference:/mnt/reference:ro"
+```
+
+Existing directory mounts keep their access modes during upgrade.
+Use `agentctl upgrade --name agent-projects --mount HOST_PATH:/mnt/projectA:rw`
+to replace a bind at that destination. If the old directory is missing, an
+upgrade of a stopped source captures its state from the stopped filesystem.
+
+## Start Codex in a mounted project
+
+From a Mac directory within a mounted project, use `--project-cwd` to start
+Codex at the corresponding guest path. The closest matching mount takes
+precedence and the launch keeps the subdirectory suffix.
+
+```bash
+cd "$HOME/Developer/projectA/docs"
+agentctl run --name agent-projects --online --project-cwd
+```
+
+This starts the new conversation in `/mnt/projectA/docs`. The resume picker
+uses each selected conversation's saved directory. Refresh a container
+created from an older image to install the updated Codex adapter before using
+this option.
+
 ## Exec into a running container
 
 ```bash

@@ -997,7 +997,13 @@ agent_runtime_run() {
   local daemon_mode=""
   local install_home=""
   local profile=""
+  local project_cwd=""
 
+  if [ "${1:-}" = --project-cwd ]; then
+    case "${2:-}" in /*) project_cwd="$2" ;; *) die "Codex project directory must be absolute" ;; esac
+    CDPATH= cd -- "$project_cwd" || die "Unable to enter Codex project directory: $project_cwd"
+    shift 2
+  fi
   codex_command="$(runtime_command_path "$runtime")" || die "runtime not installed: $runtime (run: agent.sh runtime install $runtime)"
   install_home="$(runtime_tool_home "$runtime")"
   codex_repair_bundled_rg "$install_home"
@@ -1025,7 +1031,9 @@ agent_runtime_run() {
     fi
   fi
 
-  if [ "${#codex_args[@]}" -eq 0 ]; then
+  if [ -n "$project_cwd" ]; then
+    codex_args=(-c 'tui.resume_cwd="session"' ${codex_args[@]+"${codex_args[@]}"})
+  elif [ "${#codex_args[@]}" -eq 0 ]; then
     codex_args=(--cd /workdir)
   elif ! codex_has_explicit_cd "${codex_args[@]}"; then
     codex_args=(--cd /workdir "${codex_args[@]}")

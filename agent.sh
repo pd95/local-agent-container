@@ -1029,6 +1029,116 @@ state_import() {
   rm -f "$import_file"
 }
 
+state_import_codex_history() (
+  local codex_dir="$HOME/.codex" scratch="" archive="" path="" codex_command=""
+  local installed=0 previous="" initial="" current=""
+
+  state_restore_home_digest() {
+    if [ -L "$1" ]; then
+      return 1
+    elif [ -d "$1" ]; then
+      tar -C "$1" -cf - . | sha256sum
+    elif [ ! -e "$1" ]; then
+      printf '%s\n' absent
+    else
+      return 1
+    fi
+  }
+
+  state_restore_check_writers() {
+    local status
+    if pgrep -u "$(id -u)" '^codex($|-)' >/dev/null; then
+      die "Stop Codex processes before restoring history"
+    else
+      status="$?"
+      [ "$status" -eq 1 ] || die "Unable to check for running Codex processes"
+    fi
+  }
+
+  state_restore_check_fresh() {
+    local path
+    for path in "$codex_dir"/{sessions,archived_sessions,attachments,session_index.jsonl,state_*.sqlite*,thread_history_*.sqlite*}; do
+      if [ -e "$path" ] || [ -L "$path" ]; then
+        die "Codex history restore requires a fresh target. Existing history was preserved"
+      fi
+    done
+  }
+
+  [ ! -L "$codex_dir" ] || die "Codex history restore requires a regular Codex home"
+  [ "${CODEX_HOME:-$codex_dir}" = "$codex_dir" ] && [ "${CODEX_SQLITE_HOME:-$codex_dir}" = "$codex_dir" ] \
+    || die "Codex history restore requires the default Codex and SQLite home"
+  if [ -f "$codex_dir/config.toml" ] && grep -Eq '^[[:space:]]*sqlite_home[[:space:]]*=' "$codex_dir/config.toml"; then
+    die "Codex history restore requires the default SQLite home"
+  fi
+  state_restore_check_writers
+  codex_command="$(runtime_command_path codex)" || die "Install Codex 0.175.0 in the target"
+  [ "$("$codex_command" --version)" = "codex-cli 0.175.0" ] || die "This bundle requires Codex 0.175.0"
+  state_restore_check_fresh
+  initial="$(state_restore_home_digest "$codex_dir")" || die "Unable to snapshot the target Codex home"
+  state_restore_check_fresh
+
+  umask 077
+  scratch="$(mktemp -d "$HOME/.agentctl-codex-state.XXXXXX")"
+  trap '
+    if [ -n "$previous" ]; then
+      if [ "$installed" -eq 0 ] && [ ! -e "$codex_dir" ] && [ ! -L "$codex_dir" ]; then
+        mv -nT -- "$previous/.codex" "$codex_dir" || true
+      fi
+      if [ -e "$previous/.codex" ] || [ -L "$previous/.codex" ]; then
+        printf "Previous Codex home retained at %s\n" "$previous/.codex" >&2
+      else
+        rmdir -- "$previous" || true
+      fi
+    fi
+    rm -rf -- "$scratch"
+  ' EXIT
+  trap 'exit 1' HUP INT TERM
+  archive="$scratch/history.tar"
+  cat >"$archive"
+  tar -tvf "$archive" | awk 'substr($0, 1, 1) != "-" {bad=1} END {exit bad}' \
+    || die "Invalid file type in Codex history archive"
+  tar -tf "$archive" >"$scratch/members" || die "Invalid Codex history archive"
+  while IFS= read -r path; do
+    case "$path/" in *'/../'*|*'/./'*|*'//'*|*\\*) die "Unsafe path in Codex history archive" ;; esac
+    case "$path" in
+      .codex/sessions/*|.codex/archived_sessions/*|.codex/attachments/*|.codex/session_index.jsonl|.codex/state_5.sqlite|.codex/thread_history_1.sqlite|agentctl-codex.sha256) ;;
+      *) die "Unexpected file in Codex history archive" ;;
+    esac
+  done <"$scratch/members"
+  mkdir -p "$scratch/new/.codex"
+  if [ -d "$codex_dir" ]; then
+    # BusyBox applies the umask when an unprivileged user extracts the copy.
+    tar -C "$codex_dir" -cf - . | (umask 000; tar -C "$scratch/new/.codex" -xopf -) \
+      || die "Unable to preserve the target Codex home"
+  fi
+  tar -C "$scratch/new" -xokf "$archive" || die "Unable to extract Codex history archive"
+  LC_ALL=C grep -vx 'agentctl-codex.sha256' "$scratch/members" | LC_ALL=C sort >"$scratch/expected"
+  awk '
+    length(substr($0,1,64)) != 64 || substr($0,1,64) !~ /^[0-9a-f]+$/ || substr($0,65,2) != "  " {exit 1}
+    {print substr($0,67)}
+  ' "$scratch/new/agentctl-codex.sha256" >"$scratch/checksums" || die "Invalid Codex history checksums"
+  LC_ALL=C sort "$scratch/checksums" >"$scratch/checked"
+  cmp -s "$scratch/expected" "$scratch/checked" || die "Codex history checksums do not match extracted files"
+  [ -f "$scratch/new/.codex/state_5.sqlite" ] && [ -f "$scratch/new/.codex/thread_history_1.sqlite" ] \
+    || die "The Codex history archive is missing its SQLite stores"
+  (CDPATH= cd -- "$scratch/new" && sha256sum -c agentctl-codex.sha256 >/dev/null) \
+    || die "Codex history checksum failed"
+
+  state_restore_check_writers
+  current="$(state_restore_home_digest "$codex_dir")" || die "Unable to recheck the target Codex home"
+  [ "$current" = "$initial" ] || die "Target Codex home changed during restore"
+  if [ "$initial" != absent ]; then
+    previous="$(mktemp -d "$HOME/.agentctl-codex-previous.XXXXXX")"
+    mv -T -- "$codex_dir" "$previous/.codex"
+    current="$(state_restore_home_digest "$previous/.codex")" || die "Unable to recheck the previous Codex home"
+    [ "$current" = "$initial" ] || die "Target Codex home changed during publication"
+  fi
+  state_restore_check_writers
+  mv -nT -- "$scratch/new/.codex" "$codex_dir" || die "Unable to publish restored Codex state"
+  [ ! -e "$scratch/new/.codex" ] || die "Target Codex home reappeared during publication"
+  installed=1
+)
+
 auth_read() {
   local runtime="$1" key="$2"
   ensure_runtime_known "$runtime"
@@ -1195,6 +1305,7 @@ Usage:
   agent.sh auth write codex json_refresh_token [VALUE]
   agent.sh state export
   agent.sh state import
+  agent.sh state import --codex-history
   agent.sh system manifest
   agent.sh recovery manifest
 EOF
@@ -1305,7 +1416,11 @@ main() {
           state_export
           ;;
         import)
-          state_import
+          if [ "${2:-}" = --codex-history ]; then
+            state_import_codex_history
+          else
+            state_import
+          fi
           ;;
         *)
           die "unknown state command: ${1:-}"
