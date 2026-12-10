@@ -463,6 +463,7 @@ def run_migration(args):
             raise StateError("Migration inputs differ from the approved plan")
         output = plan_file(plan_directory, plan["output"])
         if args.migration_command in ("verify", "prepare-restore") or output.exists():
+            verification = "structural"
             with verified_candidate(output, plan, stage) as candidate:
                 if args.migration_command == "prepare-restore":
                     if plan["guest_codex_home"] != "/home/coder/.codex":
@@ -474,7 +475,8 @@ def run_migration(args):
                         raise StateError("Native verification requires Codex 0.175.0")
                     sources = [plan_file(plan_directory, entry["path"]) for entry in plan["sources"]]
                     result.update(verify_native(str(Path(binary).resolve()), candidate, plan["guest_codex_home"], sources))
-            return {"bundle": str(output), "verified": True, **result}
+                    verification = "native"
+            return {"bundle": str(output), "verified": True, "verification": verification, **result}
         if args.dry_run:
             return {"bundle": str(output), "dry_run": True, **result}
         output.parent.mkdir(parents=True, exist_ok=True)

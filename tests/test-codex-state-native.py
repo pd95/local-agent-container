@@ -41,7 +41,7 @@ class NativeCodexStateTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0 if success else 1, completed.stderr + completed.stdout)
         return json.loads(completed.stdout)
 
-    def make_source(self, name, archived, thread=None, account_scoped=False, source_kind="cli"):
+    def make_source(self, name, archived, thread=None, account_scoped=False, source_kind="cli", indexed_preview=None):
         home = self.root / name
         scope = "archived_sessions" if archived else "sessions/2025/01/03"
         directory = home / scope
@@ -68,6 +68,9 @@ class NativeCodexStateTests(unittest.TestCase):
                                    for kind, record in entries))
         result = json.loads(self.codex(home, "migrate-rollouts", "--apply", "--json"))
         self.assertEqual([entry["status"] for entry in result["outcomes"]], ["migrated"])
+        if indexed_preview is not None:
+            with sqlite3.connect(home / "state_5.sqlite") as db:
+                db.execute("UPDATE threads SET preview=? WHERE id=?", (indexed_preview, thread))
         if archived:
             try:
                 zstd = ctypes.CDLL("libzstd.so.1")
@@ -137,8 +140,10 @@ class NativeCodexStateTests(unittest.TestCase):
         self.assertFalse((self.root / "target").exists())
         self.state("migrate", "apply", "--plan", plan)
         result = self.state("migrate", "verify", "--plan", plan, "--native", "--codex-bin", CODEX)
+        self.assertEqual(result["verification"], "native")
         self.assertEqual(result["native_threads_verified"], 2)
         self.assertEqual(result["native_listed_threads"], 2)
+        self.assertEqual(result["native_indexed_unlisted_threads"], 0)
         self.assertEqual(result["native_signed_out_list_threads"], 0)
         old_plan = self.root / "old-plan.json"
         old_data = json.loads(plan.read_text())
@@ -201,6 +206,33 @@ class NativeCodexStateTests(unittest.TestCase):
         manifest.write_text(json.dumps(config))
         failure = self.state("migrate", "plan", "--manifest", manifest, "--out", self.root / "bad-plan.json", success=False)
         self.assertEqual(failure["error"], "Source first: A thread cwd or project root has no source-specific path mapping")
+
+
+    def test_native_history_verification_reports_indexed_unlisted_threads(self):
+        _, source = self.make_source("without-preview", False, indexed_preview="")
+        manifest = self.root / "migration.json"
+        manifest.write_text(json.dumps({
+            "schema_version": 1, "runtime": "codex", "sources": [source],
+            "target": {"base": "empty", "output": "target", "codex_version": "0.175.0",
+                       "guest_codex_home": "/home/coder/.codex"},
+        }))
+        plan = self.root / "plan.json"
+        self.state("migrate", "plan", "--manifest", manifest, "--out", plan)
+        self.state("migrate", "apply", "--plan", plan)
+
+        structural = self.state("migrate", "verify", "--plan", plan)
+        self.assertTrue(structural["verified"])
+        self.assertEqual(structural["verification"], "structural")
+        prepared = self.state("migrate", "prepare-restore", "--plan", plan, "--out", self.root / "restore.tar")
+        self.assertEqual(prepared["verification"], "structural")
+        self.assertNotIn("native_threads_verified", prepared)
+
+        result = self.state("migrate", "verify", "--plan", plan, "--native", "--codex-bin", CODEX)
+        self.assertEqual(result["verification"], "native")
+        self.assertEqual(result["native_threads_verified"], 1)
+        self.assertEqual(result["native_listed_threads"], 0)
+        self.assertEqual(result["native_indexed_unlisted_threads"], 1)
+        self.assertEqual(result["native_signed_out_list_threads"], 1)
 
 
 if __name__ == "__main__":

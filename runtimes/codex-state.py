@@ -84,7 +84,7 @@ def parse_args(argv):
     operation_cli.add_argument("--plan", type=Path, required=True)
     operation_cli.add_argument("--out", type=Path, required=True)
     operation_cli.add_argument("--json", action="store_true")
-    restore = commands.add_parser("restore", help="install a verified plan into a fresh stopped container")
+    restore = commands.add_parser("restore", help="install structurally verified history into a fresh stopped container")
     restore.add_argument("--name", required=True)
     restore.add_argument("--plan", required=True, type=Path)
     restore.add_argument("--dry-run", action="store_true")

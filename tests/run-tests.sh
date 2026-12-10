@@ -983,9 +983,28 @@ EOF
   assert_status 0
   run_capture "$AGENTCTL" state migrate apply --plan "$workdir/plan.json"
   assert_status 0
+  run_capture "$AGENTCTL" state restore --name "$target" --plan "$workdir/plan.json" --dry-run
+  assert_status 1
+  assert_contains "Container not found: $target"
   run_capture "$AGENTCTL" create --name "$target" --image "$image" --workdir "$workdir" \
     --mount "$destination:/mnt/migration-output:rw"
   assert_status 0
+  run_capture "$AGENTCTL" start --name "$target"
+  assert_status 0
+  run_capture "$AGENTCTL" state restore --name "$target" --plan "$workdir/plan.json" --dry-run
+  assert_status 1
+  assert_contains "Restore requires a stopped target container"
+  container_running "$target" || fail "Dry-run stopped its running target"
+  run_capture "$AGENTCTL" stop --name "$target"
+  assert_status 0
+  run_capture "$AGENTCTL" state restore --name "$target" --plan "$workdir/plan.json" --dry-run --json
+  assert_status 0
+  printf '%s\n' "$RUN_OUTPUT" | jq -e '
+    .dry_run and .verification == "structural" and .destination_preflight == "host" and (.guest_checks_pending | length == 4)
+  ' >/dev/null || fail "Expected a host preflight with guest checks still pending"
+  if container_running "$target"; then
+    fail "Dry-run started its stopped target"
+  fi
   run_capture "$AGENTCTL" state restore --name "$target" --plan "$workdir/plan.json"
   assert_status 0
   assert_not_contains "preserve ownership"

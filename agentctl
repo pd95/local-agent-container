@@ -1518,24 +1518,28 @@ mcp_lock_release() {
 }
 
 mcp_lease_count() {
-  local name="$1" file="" lease_pid="" lease_token="" current_token="" count=0 pattern
+  local name="$1" keep_stale="${2:-0}" file="" lease_pid="" lease_token="" current_token="" count=0 pattern
   pattern="$(mcp_runtime_dir)/mcp-$(mcp_identity_hash "$name").lease."
   for file in "${pattern}"*.json; do
     [ -e "$file" ] || continue
     if [ -L "$file" ] || [ ! -f "$file" ]; then die "Unsafe managed MCP lease collision: $file"; fi
     lease_pid="$(jq -r '.owner_pid // empty' "$file" 2>/dev/null)"
-    case "$lease_pid" in ''|*[!0-9]*) rm -f "$file"; continue ;; esac
-    if ! kill -0 "$lease_pid" 2>/dev/null; then rm -f "$file"; continue; fi
-    lease_token="$(jq -r '.owner_token // empty' "$file" 2>/dev/null)"; current_token="$(mcp_process_token "$lease_pid")"
-    if [ -n "$lease_token" ] && [ -n "$current_token" ] && [ "$lease_token" != "$current_token" ]; then rm -f "$file"; continue; fi
-    count=$((count+1))
+    if [[ "$lease_pid" =~ ^[0-9]+$ ]] && kill -0 "$lease_pid" 2>/dev/null; then
+      lease_token="$(jq -r '.owner_token // empty' "$file" 2>/dev/null)"
+      current_token="$(mcp_process_token "$lease_pid")"
+      if [ -z "$lease_token" ] || [ -z "$current_token" ] || [ "$lease_token" = "$current_token" ]; then
+        count=$((count+1))
+        continue
+      fi
+    fi
+    if [ "$keep_stale" -eq 0 ]; then rm -f "$file"; fi
   done
   printf '%s\n' "$count"
 }
 
 mcp_require_no_active_leases() {
   local name="$1" action="$2" count
-  count="$(mcp_lease_count "$name")"
+  count="$(mcp_lease_count "$name" "${3:-0}")" || return 1
   [ "$count" -eq 0 ] || die "Cannot $action container $name while $count managed MCP lease(s) are active"
 }
 
@@ -12411,8 +12415,20 @@ upgrade_restore_cmd() (
   return 0
 )
 
+state_restore_check_stopped_target() {
+  local name="$1" status=""
+  container_exists "$name" || die "Container not found: $name"
+  status="$("$CONTAINER_CMD" inspect "$name" 2>/dev/null | jq -er '
+    (if type == "array" then .[0] else . end)
+    | (.status | if type == "object" then .state else . end)
+    | strings | select(length > 0)
+  ')" || die "Unable to determine restore target state: $name"
+  [ "$status" = stopped ] || die "Restore requires a stopped target container (state: $status)"
+}
+
 state_restore_cmd() (
   local helper="$SCRIPT_DIR/runtimes/codex-state.py" name="" plan="" scratch="" report=""
+  local registry_path="" published_sockets=""
   local started=0 dry_run=0 json=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -12422,19 +12438,34 @@ state_restore_cmd() (
       --json) json=1; shift ;;
       --help|-h)
         printf 'Usage: %s state restore --name NAME --plan PATH [--dry-run] [--json]\n' "$CLI_NAME"
+        printf '%s\n' 'Restore checks the bundle structurally. Use state migrate verify --native for App Server verification.'
+        printf '%s\n' 'Dry-run checks the stopped destination from the host. Guest checks run during restore.'
         return
         ;;
       *) die "Unknown state restore option: $1" ;;
     esac
   done
   [ -n "$name" ] && [ -n "$plan" ] || die "State restore requires --name and --plan"
+  require_container
+  state_restore_check_stopped_target "$name"
+  if [ "$dry_run" -eq 1 ]; then
+    registry_path="$(remote_control_registry_path "$name")" || return 1
+    if host_path_exists "$registry_path"; then
+      die "Restore requires a target without a Remote Control registration"
+    fi
+    mcp_require_no_active_leases "$name" "state restore" 1 || return 1
+    published_sockets="$(container_published_sockets "$name")" || return 1
+    validate_published_host_paths_for_start "$published_sockets"
+  fi
   scratch="$(mktemp -d)"
   trap '
     if [ "$started" -eq 1 ]; then
       stop_existing_container_safely "$name" >/dev/null || true
     fi
-    mcp_lock_release
-    remote_control_lock_release
+    if [ "$dry_run" -eq 0 ]; then
+      mcp_lock_release
+      remote_control_lock_release
+    fi
     rm -rf -- "$scratch"
   ' EXIT
   report="$(python3 -B "$helper" migrate prepare-restore --plan "$plan" --out "$scratch/history.tar" --json)" || {
@@ -12443,20 +12474,21 @@ state_restore_cmd() (
   }
   if [ "$dry_run" -eq 1 ]; then
     if [ "$json" -eq 1 ]; then
-      printf '%s\n' "$report" | jq --arg name "$name" '. + {container:$name,dry_run:true}'
+      printf '%s\n' "$report" | jq --arg name "$name" '. + {
+        container:$name, dry_run:true, destination_preflight:"host",
+        guest_checks_pending:["codex_version", "codex_and_sqlite_home", "existing_history", "running_codex_processes"]
+      }'
     else
-      printf 'Verified migration plan for restore into %s\n' "$name"
+      printf 'Structural verification and host preflight passed for %s.\n' "$name"
+      printf '%s\n' 'Starting the guest is required to check the Codex version, Codex and SQLite homes, existing history, and running Codex processes.'
+      printf '%s\n' 'Native App Server verification is separate (state migrate verify --native).'
     fi
     return
   fi
-  require_container
-  container_exists "$name" || die "Container not found: $name"
   remote_control_lock_acquire "$name"
   mcp_lock_acquire "$name"
-  mcp_require_no_active_leases "$name" "state restore"
-  if container_running "$name"; then
-    die "Restore requires a stopped target container"
-  fi
+  state_restore_check_stopped_target "$name"
+  mcp_require_no_active_leases "$name" "state restore" || return 1
   if remote_control_registry_available "$name"; then
     die "Restore requires a target without a Remote Control registration"
   fi
@@ -12467,9 +12499,10 @@ state_restore_cmd() (
   stop_existing_container_safely "$name" >/dev/null
   started=0
   if [ "$json" -eq 1 ]; then
-    printf '%s\n' "$report" | jq --arg name "$name" '. + {container:$name,restored:true}'
+    printf '%s\n' "$report" | jq --arg name "$name" '. + {container:$name,restored:true,destination_preflight:"host_and_guest"}'
   else
-    printf 'Restored Codex history into %s\n' "$name"
+    printf 'Restored Codex history into %s after structural verification.\n' "$name"
+    printf '%s\n' 'Native App Server verification is separate (state migrate verify --native).'
   fi
 )
 

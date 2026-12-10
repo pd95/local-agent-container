@@ -10568,11 +10568,10 @@ test_state_restore_attaches_stdin_and_leaves_target_stopped() {
         *) shift ;;
       esac
     done
-    printf '%s\n' '{"verified":true}'
+    printf '%s\n' '{"verified":true,"verification":"structural"}'
   }
   require_container() { :; }
   container_exists() { [ "$1" = target ]; }
-  container_running() { return 1; }
   mcp_lock_acquire() { :; }
   mcp_lock_release() { :; }
   mcp_require_no_active_leases() { :; }
@@ -10584,18 +10583,116 @@ test_state_restore_attaches_stdin_and_leaves_target_stopped() {
   refresh_container_file() { :; }
   CONTAINER_CMD=container
   container() {
+    if [ "$1" = inspect ] && [ "$2" = target ]; then
+      if [ -e "$restore_dir/running" ]; then
+        printf '%s\n' '[{"status":"running"}]'
+      else
+        printf '%s\n' '[{"status":"stopped"}]'
+      fi
+      return 0
+    fi
     [ "$1" = exec ] && [ "$2" = -i ] && [ "$3" = target ] || return 1
     [ "${*: -3}" = "state import --codex-history" ] || return 1
     [ "$(cat)" = "history tar" ] || return 1
     printf '%s\n' 'import target' >>"$restore_dir/ops"
   }
-  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  run_capture state_restore_cmd --name target --plan fixture.json --json
   assert_status 0
-  [ ! -e "$restore_dir/ops" ] || fail "Dry-run changed the container lifecycle"
-  run_capture state_restore_cmd --name target --plan fixture.json
-  assert_status 0
+  printf '%s\n' "$RUN_OUTPUT" | jq -e '.restored and .verification == "structural" and .destination_preflight == "host_and_guest"' >/dev/null \
+    || fail "Expected a structural restore report with completed guest checks"
   [ "$(cat "$restore_dir/ops")" = $'start target\nimport target\nstop target' ] \
     || fail "Unexpected restore lifecycle"
+  rm "$restore_dir/ops"
+  mcp_lock_acquire() { : >"$restore_dir/running"; }
+  run_capture state_restore_cmd --name target --plan fixture.json
+  assert_status 1
+  assert_contains "Restore requires a stopped target container"
+  [ ! -e "$restore_dir/ops" ] || fail "Restore changed the lifecycle after the target was started"
+  unset -f python3 container
+}
+
+test_state_restore_dry_run_preflights_destination() {
+  begin_test "state restore dry-run preflights destination without starting it or changing lease state"
+
+  load_agentctl_functions
+  local restore_dir lease_prefix
+  restore_dir="$(mktemp -d)"
+  restore_dir="$(CDPATH= cd -- "$restore_dir" && pwd -P)"
+  register_dir_cleanup "$restore_dir"
+  lease_prefix="$restore_dir/mcp-$(mcp_identity_hash target).lease."
+  printf '%s\n' '{"owner_pid":"stale"}' >"${lease_prefix}stale.json"
+  require_container() { [ ! -e "$restore_dir/unavailable" ] || die "Container service unavailable"; }
+  container_exists() { [ "$1" = target ]; }
+  CONTAINER_CMD=container
+  container() {
+    [ "$1" = inspect ] && [ "$2" = target ] || return 1
+    [ ! -e "$restore_dir/inspect-failed" ] || return 72
+    if [ -e "$restore_dir/running" ]; then
+      printf '%s\n' '{"status":{"state":"running"}}'
+    elif [ -e "$restore_dir/state-unavailable" ]; then
+      printf '%s\n' '{}'
+    else
+      printf '%s\n' '{"status":{"state":"stopped"}}'
+    fi
+  }
+  mcp_runtime_dir() { printf '%s\n' "$restore_dir"; }
+  remote_control_registry_path() { printf '%s\n' "$restore_dir/registry"; }
+  container_published_sockets() { printf '%s\t%s\n' "$restore_dir/published.sock" /tmp/guest.sock; }
+  mcp_lock_acquire() { die "Unexpected managed MCP lock in preview"; }
+  remote_control_lock_acquire() { die "Unexpected Remote Control lock in preview"; }
+  start_existing_container_safely() { die "Unexpected container start in preview"; }
+  python3() {
+    printf '%s\n' '{"verified":true,"verification":"structural"}'
+    : >"$restore_dir/prepared"
+  }
+
+  : >"$restore_dir/unavailable"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Container service unavailable"
+  rm "$restore_dir/unavailable"
+  run_capture state_restore_cmd --name missing --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Container not found: missing"
+  : >"$restore_dir/inspect-failed"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Unable to determine restore target state: target"
+  rm "$restore_dir/inspect-failed"
+  : >"$restore_dir/state-unavailable"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Unable to determine restore target state: target"
+  rm "$restore_dir/state-unavailable"
+  : >"$restore_dir/running"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Restore requires a stopped target container"
+  rm "$restore_dir/running"
+  : >"$restore_dir/registry"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Restore requires a target without a Remote Control registration"
+  rm "$restore_dir/registry"
+  printf '{"owner_pid":%s}\n' "$$" >"${lease_prefix}active.json"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "while 1 managed MCP lease(s) are active"
+  rm "${lease_prefix}active.json"
+  : >"$restore_dir/published.sock"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Published socket host destination already exists"
+  rm "$restore_dir/published.sock"
+  [ ! -e "$restore_dir/prepared" ] || fail "Destination preflight should run before building the archive"
+
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run --json
+  assert_status 0
+  printf '%s\n' "$RUN_OUTPUT" | jq -e '
+    .dry_run and .container == "target" and .verification == "structural" and .destination_preflight == "host"
+    and .guest_checks_pending == ["codex_version", "codex_and_sqlite_home", "existing_history", "running_codex_processes"]
+  ' >/dev/null || fail "Expected a host preflight report with pending guest checks"
+  [ -e "${lease_prefix}stale.json" ] || fail "Dry-run removed a stale lease"
   unset -f python3 container
 }
 
@@ -18052,6 +18149,7 @@ main() {
   run_selected_test test_agent_sh_state_import_with_empty_stdin_preserves_existing_state "test_agent_sh_state_import_with_empty_stdin_preserves_existing_state"
   run_selected_test test_state_backup_keeps_mounted_home_boundary "test_state_backup_keeps_mounted_home_boundary"
   run_selected_test test_state_restore_attaches_stdin_and_leaves_target_stopped "test_state_restore_attaches_stdin_and_leaves_target_stopped"
+  run_selected_test test_state_restore_dry_run_preflights_destination "test_state_restore_dry_run_preflights_destination"
   run_selected_test test_verify_restored_codex_state_passes_when_counts_match "test_verify_restored_codex_state_passes_when_counts_match"
   run_selected_test test_verify_restored_codex_state_fails_when_counts_drop "test_verify_restored_codex_state_fails_when_counts_drop"
   run_selected_test test_verify_restored_claude_state_passes_when_counts_match "test_verify_restored_claude_state_passes_when_counts_match"

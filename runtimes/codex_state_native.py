@@ -179,8 +179,11 @@ def verify_native(binary, stage, guest_home, sources):
         raise StateError("A thread in the candidate has no verified source")
     if listed != listed_at_source:
         raise StateError("App Server listing differs from the source histories")
+    indexed_ids = {thread for thread, _, _ in target}
+    listed_ids = {thread for thread, _ in listed}
     return {
         "native_threads_verified": len(target),
         "native_listed_threads": len(listed),
+        "native_indexed_unlisted_threads": len(indexed_ids - listed_ids),
         "native_signed_out_list_threads": len(visible),
     }
