@@ -1,8 +1,23 @@
 import AppKit
+import Dispatch
 import ServiceManagement
 import SwiftUI
 
 @main
+enum AgentVMGuestEntry {
+    @MainActor
+    static func main() {
+        #if DEBUG
+            let arguments = Array(CommandLine.arguments.dropFirst())
+            if arguments.first == "--ssh-bootstrap-proof" {
+                Task { await GuestSSHBootstrap.run(Array(arguments.dropFirst())) }
+                dispatchMain()
+            }
+        #endif
+        AgentVMGuestApp.main()
+    }
+}
+
 struct AgentVMGuestApp: App {
     @NSApplicationDelegateAdaptor(GuestAppDelegate.self) private var delegate
 

@@ -13,6 +13,8 @@ struct VMBoot: Codable, Equatable, Sendable {
     var privateSetupEndpoint: VMPrivateSetupEndpoint?
     var privateSetupEnded: Bool?
     var privateSetupError: String?
+    var privateSetupWaiting: String?
+    var privateSetupLeaseUntil: TimeInterval?
 
     func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard let lastGuestContact else { return false }
@@ -85,7 +87,7 @@ struct VMRuntime {
     @MainActor
     func spawn(
         bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil,
-        privateNetworkProof: Bool = false
+        privateNetworkProof: VMPrivateSetupProof? = nil
     ) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw AgentVMError("Could not locate the AgentVM executable.")
@@ -93,16 +95,13 @@ struct VMRuntime {
         let process = Process()
         process.executableURL = executable
         let startsOffline =
-            privateNetworkProof || record.temporaryTest == true
+            privateNetworkProof != nil || record.temporaryTest == true
             || (offline ?? (record.networkOnStart == false))
         process.arguments = [
             "--run-vm", library.root.path, record.id.uuidString, bootID.uuidString,
             showConsole ? "console" : "hidden", startsOffline ? "offline" : "online",
         ]
-        if privateNetworkProof {
-            guard provisioning == nil else { throw AgentVMError("This private network proof does not provision SSH.") }
-            process.arguments?.append("private-network-proof")
-        }
+        if let privateNetworkProof { process.arguments?.append(privateNetworkProof.rawValue) }
         try Data().write(to: logFile, options: .atomic)
         let log = try FileHandle(forWritingTo: logFile)
         defer { try? log.close() }
@@ -162,7 +161,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private let runtime: VMRuntime
     private var boot: VMBoot
     private let showOnStart: Bool
-    private let privateNetworkProof: Bool
+    private let privateNetworkProof: VMPrivateSetupProof?
     private var provisioning: VMGuestProvisioning?
     private var window: NSWindow?
     private var consoleToolbar: VMConsoleToolbar?
@@ -178,13 +177,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         private var privateSetupCandidate: VZVirtualMachine?
         private var privateSetupDeadline: ContinuousClock.Instant?
         private var privateSetupWatchdog: Task<Void, Never>?
-        private var privateSetupFailure: String?
     #endif
     private(set) var exitCode: Int32 = EXIT_FAILURE
 
     init(
         runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?,
-        privateNetworkProof: Bool
+        privateNetworkProof: VMPrivateSetupProof?
     ) {
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
@@ -232,10 +230,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
         #if DEBUG
-            if privateNetworkProof { try preparePrivateNetworkProof() }
+            if let proof = privateNetworkProof { try preparePrivateNetworkProof(proof) }
             defer {
                 privateSetupWatchdog?.cancel()
-                if privateNetworkProof { detachPrivateProofNetwork() }
+                if privateNetworkProof != nil { detachPrivateProofNetwork() }
             }
         #endif
         let vm = try await startVirtualMachine()
@@ -269,7 +267,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if let statusWarning { present(AgentVMError(statusWarning)) }
 
         #if DEBUG
-            let networkProbe = privateNetworkProof ? Task { await observePrivateNetworkProof() } : nil
+            let networkProbe = privateNetworkProof == nil ? nil : Task { await observePrivateNetworkProof() }
             defer { networkProbe?.cancel() }
         #endif
         while !Task.isCancelled {
@@ -284,8 +282,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     #if DEBUG
-        private func preparePrivateNetworkProof() throws {
-            let expiry = ContinuousClock.now + .seconds(40)
+        private func preparePrivateNetworkProof(_ proof: VMPrivateSetupProof) throws {
+            let seconds = proof == .network ? 40 : 120
+            let expiry = ContinuousClock.now + .seconds(seconds)
+            boot.privateSetupLeaseUntil = ProcessInfo.processInfo.systemUptime + TimeInterval(seconds)
             let stored = try String(contentsOf: runtime.directory.appending(path: "mac-address"), encoding: .utf8)
             guard let address = VZMACAddress(string: stored) else {
                 throw AgentVMError("The proof VM’s network identity is invalid.")
@@ -302,7 +302,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     FileHandle.standardError.write(Data("The private setup VM did not start before expiry.\n".utf8))
                     exit(EXIT_FAILURE)
                 }
-                boot.privateSetupError = privateSetupFailure
+                boot.privateSetupError = boot.privateSetupError ?? boot.privateSetupWaiting
                 detachPrivateProofNetwork()
                 try? publish()
             }
@@ -314,23 +314,30 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             privateSetupCandidate = nil
             boot.privateSetupEndpoint = nil
             boot.privateSetupEnded = true
+            boot.privateSetupWaiting = nil
+            boot.privateSetupLeaseUntil = nil
         }
 
         private func observePrivateNetworkProof() async {
             guard let network = privateSetupNetwork, let expiry = privateSetupDeadline,
                 machine?.networkDevices.first?.attachment != nil
             else {
-                privateSetupFailure = "Virtualization did not attach the proof VM’s host-only interface."
+                boot.privateSetupError = "Virtualization did not attach the proof VM’s host-only interface."
+                try? publish()
                 return
             }
             do {
                 while ContinuousClock.now < expiry, !Task.isCancelled {
-                    switch try await network.findEndpoint(until: expiry) {
+                    let discovery = try await network.findEndpoint(until: expiry)
+                    guard !Task.isCancelled, ContinuousClock.now < expiry else { return }
+                    switch discovery {
                     case .waiting(let message):
-                        privateSetupFailure = message
+                        if boot.privateSetupWaiting != message {
+                            boot.privateSetupWaiting = message
+                            try publish()
+                        }
                     case .reachable(let endpoint):
-                        guard !Task.isCancelled, ContinuousClock.now < expiry else { return }
-                        privateSetupFailure = nil
+                        boot.privateSetupWaiting = nil
                         boot.privateSetupEndpoint = endpoint
                         try publish()
                         return
@@ -340,7 +347,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             } catch is CancellationError {
                 return
             } catch {
-                privateSetupFailure = error.localizedDescription
+                guard !Task.isCancelled, ContinuousClock.now < expiry else { return }
+                boot.privateSetupError = error.localizedDescription
+                try? publish()
             }
         }
     #endif
@@ -376,12 +385,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         #if DEBUG
             privateNetwork = privateSetupNetwork?.attachment
         #endif
+        let result = privateNetworkProof == .install ? runtime.directory.appending(path: "ssh-bootstrap-result") : nil
+        if let result { try runtime.library.requireOwnedDirectory(result) }
         let candidate = try VMHardware.machine(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
-            privateNetwork: privateNetwork)
+            privateNetwork: privateNetwork, privateResult: result)
         #if DEBUG
-            if privateNetworkProof { privateSetupCandidate = candidate }
+            if privateNetworkProof != nil { privateSetupCandidate = candidate }
         #endif
         let options: VZMacOSVirtualMachineStartOptions
         if let provisioning, let account = runtime.record.guestAccount ?? provisioning.proofAccount {
@@ -424,6 +435,19 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if runtime.record.temporaryTest == true {
             try VMBaseTestStore(library: runtime.library).authorizeBoot(of: runtime.record, bootID: boot.id)
+        }
+        let quarantined = try runtime.hasBootstrapQuarantine()
+        let bootstrapProof = privateNetworkProof == .install || privateNetworkProof == .verify
+        guard quarantined == bootstrapProof else {
+            throw AgentVMError("This VM is isolated until temporary SSH cleanup is verified.")
+        }
+        if privateNetworkProof == .verify {
+            let file = runtime.library.root.appending(path: ".private-network-boot.json")
+            let ticket = try runtime.library.read(VMPrivateSetupTicket.self, from: file)
+            guard ticket.bootID == boot.id, ticket.proof == .verify, let receipt = ticket.priorRetirement,
+                receipt.request.vmID == runtime.record.id, receipt.request.bootID != boot.id,
+                receipt.remoteLoginOff, receipt.installed, runtime.hasCleanShutdown(bootID: receipt.request.bootID)
+            else { throw AgentVMError("The prior SSH retirement and clean shutdown could not be verified.") }
         }
         try runtime.checkGuestAccountInput(provisioning)
         lock = lease
@@ -484,7 +508,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if window == nil {
             let toolbar = VMConsoleToolbar(
                 networkConnected: boot.networkConnected,
-                networkAvailable: runtime.record.temporaryTest != true && !privateNetworkProof,
+                networkAvailable: runtime.record.temporaryTest != true && privateNetworkProof == nil,
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false })
             let newWindow = NSWindow(contentViewController: NSHostingController(rootView: VMConsole(machine: machine)))
@@ -504,7 +528,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func changeNetwork(_ connected: Bool) -> Bool {
-        guard runtime.record.temporaryTest != true, !privateNetworkProof else { return false }
+        guard runtime.record.temporaryTest != true, privateNetworkProof == nil else { return false }
         guard let device = machine?.networkDevices.first else { return boot.networkConnected }
         device.attachment = connected ? VZNATNetworkDeviceAttachment() : nil
         boot.networkConnected = device.attachment != nil

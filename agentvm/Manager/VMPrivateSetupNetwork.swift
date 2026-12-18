@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct VMPrivateSetupEndpoint: Codable, Equatable, Sendable {
@@ -5,10 +6,35 @@ struct VMPrivateSetupEndpoint: Codable, Equatable, Sendable {
     let guestAddress: String
     let macAddress: String
     let interfaceName: String
+    let interfaceIndex: UInt32
+}
+
+enum VMPrivateSetupProof: String, Codable, Sendable {
+    case network = "private-network-proof"
+    case install = "ssh-install-proof"
+    case verify = "ssh-retirement-proof"
+
+    var workspace: String { self == .network ? "ssh-network-work" : "ssh-bootstrap-work" }
+}
+
+struct VMPrivateSetupTicket: Codable, Equatable, Sendable {
+    let bootID: UUID
+    let proof: VMPrivateSetupProof
+    var priorRetirement: GuestSSHBootstrapReceipt?
+}
+
+extension VMRuntime {
+    var bootstrapQuarantine: URL { directory.appending(path: ".ssh-bootstrap-pending") }
+
+    func hasBootstrapQuarantine() throws -> Bool {
+        var info = stat()
+        if lstat(bootstrapQuarantine.path, &info) == 0 { return true }
+        if errno == ENOENT { return false }
+        throw AgentVMError("Could not verify the VM’s temporary SSH cleanup.")
+    }
 }
 
 #if DEBUG
-    import Darwin
     import Virtualization
     import vmnet
 
@@ -58,9 +84,11 @@ struct VMPrivateSetupEndpoint: Codable, Equatable, Sendable {
 
         func findEndpoint(until expiry: ContinuousClock.Instant) async throws -> Discovery {
             let links = try Self.ipv4Interfaces().filter { $0.address == subnet + 1 && $0.netmask == netmask }
-            guard links.count == 1, let link = links.first, if_nametoindex(link.name) != 0 else {
+            guard links.count == 1, let link = links.first else {
                 return .waiting("The Mac did not expose a unique interface for the host-only subnet.")
             }
+            let index = if_nametoindex(link.name)
+            guard index != 0 else { return .waiting("The private interface no longer exists.") }
             guard let leases = try Self.readLeases() else {
                 return .waiting("The Mac did not expose a readable DHCP lease file.")
             }
@@ -72,20 +100,23 @@ struct VMPrivateSetupEndpoint: Codable, Equatable, Sendable {
             }
             let endpoint = VMPrivateSetupEndpoint(
                 hostAddress: Self.ipv4(link.address), guestAddress: Self.ipv4(guestAddress),
-                macAddress: macAddress, interfaceName: link.name)
+                macAddress: macAddress, interfaceName: link.name, interfaceIndex: index)
             if await Self.respondsToPing(endpoint, until: expiry) { return .reachable(endpoint) }
             return .waiting("The proof VM’s DHCP address did not respond on the private interface.")
         }
 
         static func leasedAddresses(for mac: String, in leases: String, now: Date) -> Set<UInt32> {
             var matches: Set<UInt32> = []
-            for record in leases.split(separator: "}") {
+            for block in leases.split(separator: "{", omittingEmptySubsequences: false).dropFirst() {
+                guard let end = block.firstIndex(of: "}") else { continue }
+                let record = block[..<end]
                 var fields: [Substring: Substring] = [:]
+                var duplicate = false
                 for entry in record.split(whereSeparator: \.isNewline) {
                     let pair = entry.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
-                    if pair.count == 2 { fields[pair[0]] = pair[1] }
+                    if pair.count == 2, fields.updateValue(pair[1], forKey: pair[0]) != nil { duplicate = true }
                 }
-                guard let hardware = fields["hw_address"], hardware.hasPrefix("1,"),
+                guard !duplicate, let hardware = fields["hw_address"], hardware.hasPrefix("1,"),
                     normalizeMAC(hardware.dropFirst(2)) == mac.lowercased(),
                     let expiry = fields["lease"], expiry.hasPrefix("0x"),
                     let time = UInt64(expiry.dropFirst(2), radix: 16),

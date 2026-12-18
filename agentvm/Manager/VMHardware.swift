@@ -64,11 +64,13 @@ enum VMHardware {
         networkConnected: Bool = true,
         offersGuestSetup: Bool = false,
         baseDisk: URL? = nil,
-        privateNetwork: VZNetworkDeviceAttachment? = nil
+        privateNetwork: VZNetworkDeviceAttachment? = nil,
+        privateResult: URL? = nil
     ) throws -> VZVirtualMachine {
         let configuration = try configuration(
             directory: directory, cpuCount: cpuCount, memoryGiB: memoryGiB, networkConnected: networkConnected,
-            offersGuestSetup: offersGuestSetup, baseDisk: baseDisk, privateNetwork: privateNetwork)
+            offersGuestSetup: offersGuestSetup, baseDisk: baseDisk, privateNetwork: privateNetwork,
+            privateResult: privateResult)
         return VZVirtualMachine(configuration: configuration, queue: .main)
     }
 
@@ -79,7 +81,8 @@ enum VMHardware {
         networkConnected: Bool,
         offersGuestSetup: Bool,
         baseDisk: URL?,
-        privateNetwork: VZNetworkDeviceAttachment? = nil
+        privateNetwork: VZNetworkDeviceAttachment? = nil,
+        privateResult: URL? = nil
     ) throws -> VZVirtualMachineConfiguration {
         guard
             let hardware = VZMacHardwareModel(
@@ -121,7 +124,7 @@ enum VMHardware {
         configuration.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
         configuration.networkDevices = [network]
         if offersGuestSetup {
-            try GuestSetupShare.attach(to: configuration)
+            try GuestSetupShare.attach(to: configuration, privateResult: privateResult)
         }
         do {
             try configuration.validate()

@@ -8,6 +8,11 @@ enum AgentVMEntry {
     @MainActor
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        #if DEBUG
+            if let scope = ProcessInfo.processInfo.environment["AGENTVM_SSH_PROOF_ASKPASS"] {
+                runBootstrapAskpass(arguments, scope: scope)
+            }
+        #endif
         switch arguments.first {
         case "--command":
             let app = NSApplication.shared
@@ -26,12 +31,47 @@ enum AgentVMEntry {
         }
     }
 
+    #if DEBUG
+        private static func runBootstrapAskpass(_ arguments: [String], scope: String) -> Never {
+            var stdin = stat()
+            guard UUID(uuidString: scope) != nil, arguments.count == 1,
+                arguments[0].hasPrefix(GuestSSHBootstrapRequest.username + "@"),
+                arguments[0].trimmingCharacters(in: .whitespaces).hasSuffix("'s password:"),
+                fstat(STDIN_FILENO, &stdin) == 0, stdin.st_mode & S_IFMT == S_IFIFO
+            else { exit(EXIT_FAILURE) }
+            let output = FileHandle.standardOutput
+            do {
+                try FileHandle.standardError.write(contentsOf: Data("askpass-ready-\(scope)\n".utf8))
+                var password = Data()
+                while password.count <= VMGuestProvisioning.maximumPasswordBytes {
+                    var byte: UInt8 = 0
+                    guard Darwin.read(STDIN_FILENO, &byte, 1) == 1 else { exit(EXIT_FAILURE) }
+                    if byte == 0x0a {
+                        guard !password.isEmpty else { exit(EXIT_FAILURE) }
+                        password.append(byte)
+                        try output.write(contentsOf: password)
+                        exit(EXIT_SUCCESS)
+                    }
+                    guard byte != 0, byte != 0x0d else { exit(EXIT_FAILURE) }
+                    password.append(byte)
+                }
+            } catch {
+                exit(EXIT_FAILURE)
+            }
+            exit(EXIT_FAILURE)
+        }
+    #endif
+
     @MainActor
     private static func runVirtualMachine(_ arguments: [String]) {
         do {
-            let provisionsGuest = arguments.count == 7 && arguments.last == "provision"
-            let privateNetworkProof = arguments.count == 7 && arguments.last == "private-network-proof"
-            guard arguments.count == 6 || provisionsGuest || privateNetworkProof,
+            let options = Array(arguments.dropFirst(6))
+            let proofs = options.compactMap(VMPrivateSetupProof.init(rawValue:))
+            let privateNetworkProof = proofs.first
+            let provisionsGuest = options.contains("provision")
+            guard arguments.count >= 6, proofs.count <= 1, Set(options).count == options.count,
+                proofs.count + (provisionsGuest ? 1 : 0) == options.count,
+                privateNetworkProof == nil || provisionsGuest == (privateNetworkProof == .install),
                 let id = UUID(uuidString: arguments[2]), let boot = UUID(uuidString: arguments[3])
             else {
                 throw AgentVMError("Invalid VM startup arguments.")
@@ -41,10 +81,11 @@ enum AgentVMEntry {
             guard record.id == id else { throw AgentVMError("The saved VM identity changed.") }
             let offline = arguments[5] == "offline"
             try checkPrivateNetworkProof(
-                record, in: library, boot: boot, offline: offline, requested: privateNetworkProof)
+                record, in: library, boot: boot, offline: offline, proof: privateNetworkProof)
             let provisioning: VMGuestProvisioning?
             if provisionsGuest {
-                provisioning = try initialGuestAccount(for: record, in: library, offline: offline)
+                provisioning = try initialGuestAccount(
+                    for: record, in: library, offline: offline, proof: privateNetworkProof)
             } else {
                 provisioning = nil
             }
@@ -64,7 +105,7 @@ enum AgentVMEntry {
     }
 
     private static func initialGuestAccount(
-        for record: VMRecord, in library: VMLibrary, offline: Bool
+        for record: VMRecord, in library: VMLibrary, offline: Bool, proof: VMPrivateSetupProof?
     ) throws -> VMGuestProvisioning {
         let input = FileHandle.standardInput
         defer { try? input.close() }
@@ -77,31 +118,41 @@ enum AgentVMEntry {
             throw AgentVMError("Could not read the initial guest password from AgentVM.")
         }
         if let proofAccount = settings.proofAccount {
-            try requireProofAccount(proofAccount, record: record, library: library, offline: offline)
+            try requireProofAccount(proofAccount, record: record, library: library, offline: offline, proof: proof)
+        } else if proof == .install {
+            throw AgentVMError("The SSH proof requires a disposable guest account.")
         }
         return settings
     }
 
     private static func requireProofAccount(
-        _ account: VMGuestAccount, record: VMRecord, library: VMLibrary, offline: Bool
+        _ account: VMGuestAccount, record: VMRecord, library: VMLibrary, offline: Bool, proof: VMPrivateSetupProof?
     ) throws {
         #if DEBUG
-            guard !account.remoteLogin else {
-                throw AgentVMError("This proof must leave guest Remote Login off.")
+            if proof == .install {
+                guard account.remoteLogin, account.username == GuestSSHBootstrapRequest.username,
+                    try VMRuntime(library: library, record: record).hasBootstrapQuarantine()
+                else { throw AgentVMError("The temporary SSH account is only available in a quarantined proof VM.") }
+                try requireOwnedProofWorkspace(
+                    record, in: library, offline: offline, allowed: [VMPrivateSetupProof.install.workspace])
+            } else {
+                guard !account.remoteLogin else {
+                    throw AgentVMError("This proof must leave guest Remote Login off.")
+                }
+                try requireOwnedProofWorkspace(
+                    record, in: library, offline: offline, allowed: ["base-work", "test-run-work"])
             }
-            try requireOwnedProofWorkspace(
-                record, in: library, offline: offline, allowed: ["base-work", "test-run-work"])
         #else
             throw AgentVMError("Initial guest account settings are available in the Debug proof build.")
         #endif
     }
 
     private static func checkPrivateNetworkProof(
-        _ record: VMRecord, in library: VMLibrary, boot: UUID, offline: Bool, requested: Bool
+        _ record: VMRecord, in library: VMLibrary, boot: UUID, offline: Bool, proof: VMPrivateSetupProof?
     ) throws {
         #if DEBUG
-            let workspace = "ssh-network-work"
-            if !requested {
+            guard let proof else {
+                let workspace = VMPrivateSetupProof.network.workspace
                 guard let expected = try? proofRoot().directory.appending(path: workspace) else { return }
                 var root = stat()
                 var proof = stat()
@@ -112,14 +163,15 @@ enum AgentVMEntry {
                 }
                 return
             }
-            try requireOwnedProofWorkspace(record, in: library, offline: offline, allowed: [workspace])
+            try requireOwnedProofWorkspace(record, in: library, offline: offline, allowed: [proof.workspace])
             let ticket = library.root.appending(path: ".private-network-boot.json")
             _ = try VMFileIdentity(of: ticket)
-            guard try library.read(UUID.self, from: ticket) == boot else {
+            let reserved = try library.read(VMPrivateSetupTicket.self, from: ticket)
+            guard reserved.bootID == boot, reserved.proof == proof else {
                 throw AgentVMError("This boot is not reserved for the private network proof.")
             }
         #else
-            if requested { throw AgentVMError("The private network proof is available in the Debug build.") }
+            if proof != nil { throw AgentVMError("The private network proof is available in the Debug build.") }
         #endif
     }
 

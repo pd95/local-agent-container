@@ -99,6 +99,14 @@ the host-only interface, and checks automatic detach during the same VM boot.
 Remote Login stays off during this network check. macOS may ask for Local
 Network permission on the host. The guest requires no interaction.
 
+In the same scheme, run `SSHBootstrapTests/installsGuestAndProvesSSHRetiredAfterColdBoot()`
+to verify unattended AgentVM-Guest installation on macOS 27. The disposable
+copy gets a private network and Remote Login for setup, then the guest turns
+Remote Login off and shuts down. The test checks that SSH refuses connections
+after cleanup and again after a cold boot, when AgentVM-Guest must reconnect.
+A passing run removes the working copy and keeps the restored seed for later
+tests.
+
 Use **AgentVM Account Proof** to run
 `RestoreTests/provisionsGuestAccountWithAndWithoutRemoteLogin()`. The test uses
 two copies of the prepared VM and opens **AgentVM Proof Manager** for each.

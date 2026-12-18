@@ -76,6 +76,9 @@ struct VMBaseStore: Sendable {
         defer { runner.release() }
         let current = try library.read(VMRecord.self, from: runtime.directory.appending(path: "vm.json"))
         guard current == source else { throw AgentVMError("The source VM changed. Select it again.") }
+        guard try !runtime.hasBootstrapQuarantine() else {
+            throw AgentVMError("Finish temporary SSH cleanup before saving this VM as a base.")
+        }
         guard source.baseRevisionID == nil else {
             throw AgentVMError("Saving a base requires a VM restored directly from macOS installation media.")
         }
