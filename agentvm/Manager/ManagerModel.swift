@@ -11,6 +11,11 @@ final class ManagerModel {
     private(set) var awaitingGuestAccount: Set<UUID> = []
     private(set) var savingBases: Set<UUID> = []
     private(set) var cloningBases: Set<UUID> = []
+    private(set) var baseTests: [UUID: VMBaseTest] = [:]
+    private(set) var activeTests: Set<UUID> = []
+    private(set) var baseTestLeases: Set<UUID> = []
+    private(set) var busyTestVMs: Set<UUID> = []
+    private(set) var testBoots: [UUID: VMBoot] = [:]
     private(set) var boots: [UUID: VMBoot] = [:]
     private(set) var starting: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
@@ -28,7 +33,7 @@ final class ManagerModel {
 
     func reload() {
         do {
-            records = try library.records()
+            records = try library.records().filter { $0.temporaryTest != true }
             attempts = try library.attempts()
             boots = Dictionary(
                 uniqueKeysWithValues: records.compactMap { record in
@@ -51,6 +56,7 @@ final class ManagerModel {
             progress = restore?.progress
             do {
                 bases = try VMBaseStore(library: library).revisions()
+                reloadBaseTests()
             } catch {
                 notice = error.localizedDescription
             }
@@ -60,6 +66,31 @@ final class ManagerModel {
         } catch {
             notice = error.localizedDescription
         }
+    }
+
+    private func reloadBaseTests() {
+        let store = VMBaseTestStore(library: library)
+        var observed: [UUID: VMBaseTest] = [:]
+        var busyVMs: Set<UUID> = []
+        var leases: Set<UUID> = []
+        var boots: [UUID: VMBoot] = [:]
+        for base in bases {
+            if store.isBusy(base.id) { leases.insert(base.id) }
+            do {
+                guard let test = try store.journal(base.id) else { continue }
+                observed[base.id] = test
+                if let runtime = try store.runtime(for: test) {
+                    if VMFileLock.isHeld(at: runtime.lock) { busyVMs.insert(base.id) }
+                    boots[base.id] = runtime.status()
+                }
+            } catch {
+                notice = error.localizedDescription
+            }
+        }
+        baseTests = observed
+        baseTestLeases = leases
+        busyTestVMs = busyVMs
+        testBoots = boots
     }
 
     func observeLibrary() async {
@@ -162,6 +193,46 @@ final class ManagerModel {
         }
         let record = try await VMCloneStore(library: library).createVM(from: base, options: options)
         selection = record.id
+    }
+
+    func test(_ base: VMBaseRevision, checkAgain: Bool = false) async {
+        await performBaseTest(base.id) { store in
+            if checkAgain {
+                try await store.checkAgain(base.id) { _ in self.reloadBaseTests() }
+            } else {
+                try await store.run(base) { _ in self.reloadBaseTests() }
+            }
+        }
+    }
+
+    func discardTest(_ test: VMBaseTest) async {
+        await performBaseTest(test.baseID) { store in
+            try await store.discard(test.baseID, expectedRunID: test.vmID)
+        }
+    }
+
+    private func performBaseTest(
+        _ baseID: UUID, _ operation: (VMBaseTestStore) async throws -> Void
+    ) async {
+        guard activeTests.insert(baseID).inserted else { return }
+        defer {
+            activeTests.remove(baseID)
+            reloadBaseTests()
+        }
+        do {
+            try await operation(VMBaseTestStore(library: library))
+        } catch {
+            reloadBaseTests()
+            if baseTests[baseID]?.message != error.localizedDescription { notice = error.localizedDescription }
+        }
+    }
+
+    func request(_ request: VMRuntime.Request, forTestOf base: VMBaseRevision) {
+        do {
+            try VMBaseTestStore(library: library).request(request, for: base.id)
+        } catch {
+            notice = error.localizedDescription
+        }
     }
 
     func request(_ request: VMRuntime.Request, for record: VMRecord) {

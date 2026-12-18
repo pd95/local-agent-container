@@ -25,7 +25,7 @@ enum VMCommand {
         switch action {
         case "list":
             guard options.isEmpty else { throw AgentVMError("The list command takes no options.") }
-            for record in try library.records() { print(record.name) }
+            for record in try library.records() where record.temporaryTest != true { print(record.name) }
         case "base":
             try await base(options, library: library)
         case "create":
@@ -43,7 +43,8 @@ enum VMCommand {
                 throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
             }
             let name = options[1]
-            guard let record = try library.records().first(where: { $0.name == name }) else {
+            let match = try library.records().first { $0.name == name && $0.temporaryTest != true }
+            guard let record = match else {
                 throw AgentVMError("No VM named “\(name)”.")
             }
             let runtime = VMRuntime(library: library, record: record)
@@ -91,18 +92,55 @@ enum VMCommand {
             for revision in try store.revisions() { print(revision.name) }
             return
         }
+        if arguments.first == "test" {
+            try await baseTest(Array(arguments.dropFirst()), library: library)
+            return
+        }
         guard arguments.count == 5, arguments[0] == "save", arguments[1] == "--vm", arguments[3] == "--name" else {
             throw AgentVMError("Use vm base list or vm base save --vm NAME --name BASE.")
         }
         let sourceName = arguments[2]
         let baseName = arguments[4]
-        guard let source = try library.records().first(where: { $0.name == sourceName }) else {
+        let match = try library.records().first { $0.name == sourceName && $0.temporaryTest != true }
+        guard let source = match else {
             throw AgentVMError("No VM named “\(sourceName)”.")
         }
         let saved = try await Task.detached(priority: .userInitiated) {
             try store.save(source: source, name: baseName)
         }.value
         print("Saved base \(saved.name)")
+    }
+
+    private static func baseTest(_ arguments: [String], library: VMLibrary) async throws {
+        guard (2...3).contains(arguments.count), arguments[0] == "--name" else {
+            throw AgentVMError("Use vm base test --name BASE. See agentctl vm --help for test controls.")
+        }
+        let name = arguments[1]
+        let key = library.canonicalName(name)
+        let matching = try VMBaseStore(library: library).revisions().first { library.canonicalName($0.name) == key }
+        guard let base = matching else { throw AgentVMError("No base named “\(name)”.") }
+        let store = VMBaseTestStore(library: library)
+        switch arguments.dropFirst(2).first {
+        case nil:
+            try await store.run(base) { print($0.title) }
+        case "--check-again":
+            try await store.checkAgain(base.id) { print($0.title) }
+        case "--status":
+            guard let test = try store.journal(base.id) else {
+                print("No test run for \(base.name)")
+                return
+            }
+            print(test.phase.title)
+            if let message = test.message { print(message) }
+        case "--console":
+            try store.request(.console, for: base.id)
+        case "--stop":
+            try store.request(.stop, for: base.id)
+        case "--discard":
+            try await store.discard(base.id)
+        default:
+            throw AgentVMError("Unknown test control. See agentctl vm --help.")
+        }
     }
 
     private static func create(_ arguments: [String], library: VMLibrary) async throws {

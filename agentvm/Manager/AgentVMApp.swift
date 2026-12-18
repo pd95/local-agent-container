@@ -92,11 +92,13 @@ enum AgentVMEntry {
             let suffix = SHA256.hash(data: key).prefix(8).map { String(format: "%02x", $0) }.joined()
             let caches = try FileManager.default.url(
                 for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-            let workspace = caches.appending(path: "avm-proof-\(suffix)/base-work", directoryHint: .isDirectory)
+            let proofRoot = caches.appending(path: "avm-proof-\(suffix)", directoryHint: .isDirectory)
+            let workspace = library.root
+            let allowedWorkspaces = ["base-work", "test-run-work"].map { proofRoot.appending(path: $0).path }
             let marker = workspace.appending(path: ".proof-owner")
             let reservation = workspace.appending(path: ".prepared-vm.json")
             let owner = Data("AgentVM assisted restore proof v1\n".utf8) + key
-            guard offline, library.root.path == workspace.path, !account.remoteLogin,
+            guard offline, allowedWorkspaces.contains(workspace.path), !account.remoteLogin,
                 record.baseRevisionID == nil, record.guestAccount == nil, record.supportsGuestAccount
             else {
                 throw AgentVMError("Initial guest account settings require the offline macOS 27 proof workspace.")

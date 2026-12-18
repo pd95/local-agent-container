@@ -20,6 +20,8 @@ struct ManagerView: View {
     @State private var model: ManagerModel
     @State private var sheet: ManagerSheet?
     @State private var discardedAttempt: VMCreationAttempt?
+    @State private var baseToTest: VMBaseRevision?
+    @State private var testToDiscard: VMBaseTest?
 
     init(library: VMLibrary) {
         _model = State(initialValue: ManagerModel(library: library))
@@ -113,6 +115,24 @@ struct ManagerView: View {
             presenting: discardedAttempt
         ) { attempt in
             Button("Discard Attempt", role: .destructive) { model.discard(attempt) }
+        }
+        .confirmationDialog(
+            "Test this base?",
+            isPresented: Binding(get: { baseToTest != nil }, set: { if !$0 { baseToTest = nil } }),
+            presenting: baseToTest
+        ) { base in
+            Button("Run Test") { Task { await model.test(base) } }
+        } message: { _ in
+            Text("AgentVM checks the guest connection in a temporary VM with networking disconnected.")
+        }
+        .confirmationDialog(
+            "Discard this temporary test VM?",
+            isPresented: Binding(get: { testToDiscard != nil }, set: { if !$0 { testToDiscard = nil } }),
+            presenting: testToDiscard
+        ) { test in
+            Button("Discard Test VM", role: .destructive) { Task { await model.discardTest(test) } }
+        } message: { _ in
+            Text("Changes made during this test will be deleted.")
         }
         .safeAreaInset(edge: .bottom) {
             if let notice = model.notice {
@@ -233,9 +253,50 @@ struct ManagerView: View {
                 metadata("Resources", "\(base.cpuCount) vCPUs · \(base.memoryGiB) GiB RAM")
                 metadata("Disk Capacity", "\(base.diskGiB) GiB")
             }
-            Button("New VM from Base…") { sheet = .clone(base) }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.cloningBases.contains(base.id))
+            HStack {
+                Button("New VM from Base…") { sheet = .clone(base) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.cloningBases.contains(base.id))
+                if model.baseTests[base.id] == nil || model.baseTests[base.id]?.phase == .passed {
+                    Button(model.baseTests[base.id] == nil ? "Test Run…" : "Run Again…") { baseToTest = base }
+                        .disabled(model.activeTests.contains(base.id))
+                }
+            }
+            if let test = model.baseTests[base.id] { baseTestDetail(test, base: base) }
+        }
+    }
+
+    @ViewBuilder private func baseTestDetail(_ test: VMBaseTest, base: VMBaseRevision) -> some View {
+        if model.activeTests.contains(base.id) || model.baseTestLeases.contains(base.id) {
+            ProgressView(test.phase.title)
+            if test.phase == .stopping {
+                Text("macOS may ask you to confirm in the test console.")
+                    .foregroundStyle(.secondary)
+            }
+        } else if test.phase == .passed {
+            Label("Test passed", systemImage: "checkmark.circle")
+                .font(.headline)
+            Text("macOS started, AgentVM-Guest connected offline, and the test VM shut down cleanly and was removed.")
+                .foregroundStyle(.secondary)
+        } else {
+            let waiting = test.message == nil && test.phase != .needsGuest
+            Text(waiting ? "Test interrupted" : test.phase.title).font(.headline)
+            Text(test.message ?? "AgentVM kept the temporary VM from the previous test.")
+                .foregroundStyle(.secondary)
+            HStack {
+                if model.testBoots[base.id] != nil {
+                    Button("Open Console") { model.request(.console, forTestOf: base) }
+                    Button("Shut Down Test VM") { model.request(.stop, forTestOf: base) }
+                }
+                if [.starting, .connecting, .needsGuest, .stopping, .retiring].contains(test.phase) {
+                    Button(test.phase == .retiring ? "Retry Cleanup" : "Check Again") {
+                        Task { await model.test(base, checkAgain: true) }
+                    }
+                }
+                if !model.busyTestVMs.contains(base.id), test.phase != .retiring {
+                    Button("Discard Test VM…", role: .destructive) { testToDiscard = test }
+                }
+            }
         }
     }
 

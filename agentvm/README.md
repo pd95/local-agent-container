@@ -29,6 +29,14 @@ VM. Each start uses the saved setting. `agentctl vm start --name NAME --no-netwo
 forces a disconnected start for that boot.
 Clones inherit guest settings, including any enabled Remote Login service.
 
+On a saved base, choose **Test Run…** to check that macOS starts and
+AgentVM-Guest connects while networking is disconnected. AgentVM requests a
+clean shutdown and removes the temporary VM after a pass. If Guest does not
+connect, open the test console, sign in, and open AgentVM-Guest. Choose
+**Check Again** to continue checking that boot, or shut it down and discard it.
+If macOS asks you to confirm shutdown, AgentVM opens the test console.
+The CLI uses `agentctl vm base test --name BASE` with the same test controls.
+
 With a macOS 27 or later IPSW, the CLI accepts `--guest-user NAME` and
 `--password-stdin` on `agentctl vm create --ipsw FILE`. Supply the password
 as a single UTF-8 line on standard input. Add `--guest-full-name NAME` to set
@@ -109,3 +117,10 @@ In the clone, sign in to the same account, confirm the inherited folder,
 rename it to `Clone only`, and shut down again. The test checks offline
 reconnection and compares the source, base, and overlay files. The proof
 workspace is removed on success and retained for retry on failure.
+
+Use **AgentVM Test Run Proof** and
+`RestoreTests/verifiesTheSavedBaseAndRemovesItsTestVM()` to exercise **Test Run…**.
+Install AgentVM-Guest with **Open at login** in the provisioned source copy,
+then shut down from its Apple menu. The test uses that saved base, checks
+the temporary VM’s offline AgentVM-Guest connection and clean shutdown,
+and verifies removal while the source and base stay intact.

@@ -19,14 +19,18 @@ struct VMCloneStore: Sendable {
     let library: VMLibrary
 
     @MainActor
-    func createVM(from selected: VMBaseRevision, options: VMCloneOptions) async throws -> VMRecord {
+    func createVM(
+        from selected: VMBaseRevision, options: VMCloneOptions, testRunID: UUID? = nil,
+        didStage: ((URL) throws -> Void)? = nil
+    ) async throws -> VMRecord {
         let bases = VMBaseStore(library: library)
         let base = try bases.revision(selected.id)
-        let name = try VMCreation.validatedName(options.name)
+        let id = testRunID ?? UUID()
+        let name = try VMCreation.validatedName(testRunID == nil ? options.name : "Test VM \(id.uuidString)")
+        let networkOnStart = testRunID == nil && options.networkOnStart
         try library.checkNameAvailability(name)
         let minimum = try validateResources(options, for: base)
         try library.prepare()
-        let id = UUID()
         let stage = library.root.appending(path: ".cloning-\(id.uuidString)", directoryHint: .isDirectory)
         try registerStage(at: stage)
         defer {
@@ -38,6 +42,7 @@ struct VMCloneStore: Sendable {
                 }
             }
         }
+        try didStage?(stage)
 
         let source = bases.directory(base.id)
         let baseDisk = source.appending(path: "disk.asif")
@@ -49,13 +54,13 @@ struct VMCloneStore: Sendable {
         try autoreleasepool {
             _ = try VMHardware.configuration(
                 directory: stage, cpuCount: options.cpuCount, memoryGiB: options.memoryGiB,
-                networkConnected: options.networkOnStart, offersGuestSetup: true, baseDisk: baseDisk)
+                networkConnected: networkOnStart, offersGuestSetup: true, baseDisk: baseDisk)
         }
 
         let record = VMRecord(
             id: id, name: name, release: base.release, build: base.build, diskGiB: base.diskGiB,
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
-            baseRevisionID: base.id, networkOnStart: options.networkOnStart)
+            baseRevisionID: base.id, networkOnStart: networkOnStart, temporaryTest: testRunID == nil ? nil : true)
         return try library.publish(record, from: stage)
     }
 

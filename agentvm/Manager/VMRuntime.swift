@@ -57,7 +57,9 @@ struct VMRuntime {
 
     @MainActor
     @discardableResult
-    func start(showConsole: Bool, offline: Bool? = nil, password: String? = nil) async throws -> VMBoot {
+    func start(
+        showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID()
+    ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
         if let running = status() {
@@ -73,7 +75,6 @@ struct VMRuntime {
         }
         let provisioning = password.map { VMGuestProvisioning(password: $0) }
         try checkGuestAccountInput(provisioning)
-        let bootID = UUID()
         let process = try spawn(bootID: bootID, showConsole: showConsole, offline: offline, provisioning: provisioning)
         return try await waitForBoot(process, id: bootID)
     }
@@ -87,7 +88,7 @@ struct VMRuntime {
         }
         let process = Process()
         process.executableURL = executable
-        let startsOffline = offline ?? (record.networkOnStart == false)
+        let startsOffline = record.temporaryTest == true || (offline ?? (record.networkOnStart == false))
         process.arguments = [
             "--run-vm", library.root.path, record.id.uuidString, bootID.uuidString,
             showConsole ? "console" : "hidden", startsOffline ? "offline" : "online",
@@ -167,7 +168,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?
     ) {
         self.runtime = runtime
-        boot = VMBoot(id: bootID, networkConnected: connected)
+        boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
         self.showOnStart = showOnStart
         self.provisioning = provisioning
     }
@@ -320,6 +321,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard try runtime.library.read(VMRecord.self, from: recordFile) == runtime.record else {
             throw AgentVMError("The saved VM record changed before startup.")
         }
+        if runtime.record.temporaryTest == true {
+            try VMBaseTestStore(library: runtime.library).authorizeBoot(of: runtime.record, bootID: boot.id)
+        }
         try runtime.checkGuestAccountInput(provisioning)
         lock = lease
         try runtime.clearCleanShutdown()
@@ -378,7 +382,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard let machine else { return }
         if window == nil {
             let toolbar = VMConsoleToolbar(
-                networkConnected: boot.networkConnected,
+                networkConnected: boot.networkConnected, networkAvailable: runtime.record.temporaryTest != true,
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false })
             let newWindow = NSWindow(contentViewController: NSHostingController(rootView: VMConsole(machine: machine)))
@@ -398,6 +402,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func changeNetwork(_ connected: Bool) -> Bool {
+        guard runtime.record.temporaryTest != true else { return false }
         guard let device = machine?.networkDevices.first else { return boot.networkConnected }
         device.attachment = connected ? VZNATNetworkDeviceAttachment() : nil
         boot.networkConnected = device.attachment != nil

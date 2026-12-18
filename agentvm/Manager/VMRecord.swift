@@ -12,6 +12,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var baseRevisionID: UUID?
     var networkOnStart: Bool?
     var guestAccount: VMGuestAccount?
+    var temporaryTest: Bool?
 
     var supportsGuestAccount: Bool {
         guard let major = Int(release.split(separator: ".").first ?? "") else { return false }

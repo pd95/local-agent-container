@@ -46,8 +46,9 @@ extension VMRuntime {
         try library.write(receipt, to: shutdownReceipt)
     }
 
-    func hasCleanShutdown() -> Bool {
+    func hasCleanShutdown(bootID: UUID? = nil) -> Bool {
         guard let receipt = try? library.read(VMCleanShutdown.self, from: shutdownReceipt) else { return false }
+        guard bootID == nil || receipt.bootID == bootID else { return false }
         return (try? shutdownSnapshot(bootID: receipt.bootID)) == receipt
     }
 

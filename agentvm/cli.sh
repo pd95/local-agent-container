@@ -11,6 +11,7 @@ Usage: agentctl vm <command> [options]
   list
   base save --vm NAME --name BASE
   base list
+  base test --name BASE [--status|--check-again|--console|--stop|--discard]
   start --name NAME [--no-network] [--password-stdin]
   status --name NAME
   stop --name NAME

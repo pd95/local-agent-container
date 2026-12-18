@@ -34,8 +34,15 @@ struct VMLibrary: Sendable {
     }
 
     func records() throws -> [VMRecord] {
-        try entries(in: instances).map { directory in
-            let record = try read(VMRecord.self, from: directory.appending(path: "vm.json"))
+        try entries(in: instances).compactMap { directory in
+            let record: VMRecord
+            do {
+                record = try read(VMRecord.self, from: directory.appending(path: "vm.json"))
+            } catch CocoaError.fileReadNoSuchFile {
+                var info = stat()
+                if lstat(directory.path, &info) == -1, errno == ENOENT { return nil }
+                throw AgentVMError("The VM record is missing from its directory: \(directory.path)")
+            }
             guard UUID(uuidString: directory.lastPathComponent) == record.id else {
                 throw AgentVMError("The VM record does not match its directory: \(directory.path)")
             }
@@ -115,7 +122,8 @@ struct VMLibrary: Sendable {
             id: record.id, name: name, release: record.release, build: record.build,
             diskGiB: record.diskGiB, cpuCount: record.cpuCount, memoryGiB: record.memoryGiB,
             minimumResources: record.minimumResources, baseRevisionID: record.baseRevisionID,
-            networkOnStart: record.networkOnStart, guestAccount: record.guestAccount)
+            networkOnStart: record.networkOnStart, guestAccount: record.guestAccount,
+            temporaryTest: record.temporaryTest)
         try write(published, to: stage.appending(path: "vm.json"))
         guard renamex_np(stage.path, instance(record.id).path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not publish the VM: \(String(cString: strerror(errno)))")

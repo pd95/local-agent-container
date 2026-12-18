@@ -27,6 +27,7 @@ struct AssistedRestoreCheckpoint {
         case setup = "setup-work"
         case guest = "guest-work"
         case base = "base-work"
+        case testRun = "test-run-work"
         case account = "account-work"
         case remoteLogin = "remote-login-work"
     }
@@ -90,7 +91,12 @@ struct AssistedRestoreCheckpoint {
                     leases.append(try VMFileLock(at: launch))
                     leases.append(try VMFileLock(at: child.lock))
                 } else if VMFileLock.isHeld(at: launch) || VMFileLock.isHeld(at: child.lock) {
-                    throw AgentVMError("Shut down the existing proof VM at \(child.directory.path).")
+                    let tests = VMBaseTestStore(library: profileLibrary)
+                    guard profile == .testRun, record.temporaryTest == true, let baseID = record.baseRevisionID,
+                        let test = try tests.journal(baseID), try tests.runtime(for: test)?.record == record
+                    else {
+                        throw AgentVMError("Shut down the existing proof VM at \(child.directory.path).")
+                    }
                 }
             }
         }
@@ -203,14 +209,18 @@ struct AssistedRestoreCheckpoint {
         guard try preparedVM(matching: checkpoint, cloneID: clone?.id, alreadyLocked: true) == record else {
             throw AgentVMError("The verified proof VM could not be identified for cleanup.")
         }
-        if let base, let clone {
-            guard checkpoint.baseProof?.baseID == base.id, checkpoint.baseProof?.cloneID == clone.id,
-                base.sourceVMID == record.id, clone.baseRevisionID == base.id,
-                try library.records().contains(clone),
-                VMRuntime(library: library, record: record).hasCleanShutdown(),
-                VMRuntime(library: library, record: clone).hasCleanShutdown()
+        if let base {
+            guard checkpoint.baseProof?.baseID == base.id, base.sourceVMID == record.id,
+                VMRuntime(library: library, record: record).hasCleanShutdown()
             else {
-                throw AgentVMError("The verified base and clone could not be identified for cleanup.")
+                throw AgentVMError("The verified base could not be identified for cleanup.")
+            }
+            if let clone {
+                guard checkpoint.baseProof?.cloneID == clone.id, clone.baseRevisionID == base.id,
+                    try library.records().contains(clone), VMRuntime(library: library, record: clone).hasCleanShutdown()
+                else {
+                    throw AgentVMError("The verified clone could not be identified for cleanup.")
+                }
             }
         }
         guard try VMBaseStore(library: library).revisions() == [base].compactMap({ $0 }) else {

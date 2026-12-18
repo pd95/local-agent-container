@@ -265,6 +265,15 @@ struct RestoreTests {
 
     @Test(.enabled(if: RestoreTests.assistedAction == "base", "Run through the AgentVM Base Proof scheme."))
     func savesBaseAndBootsPersistentClone() async throws {
+        try await verifyBaseWorkflow(testRun: false)
+    }
+
+    @Test(.enabled(if: RestoreTests.assistedAction == "test-run", "Run through the AgentVM Test Run Proof scheme."))
+    func verifiesTheSavedBaseAndRemovesItsTestVM() async throws {
+        try await verifyBaseWorkflow(testRun: true)
+    }
+
+    private func verifyBaseWorkflow(testRun: Bool) async throws {
         let progress = RestoreProofProgress()
         progress.title = "Preparing the proof copy…"
         progress.detail = "The VM saved by AgentVM Prepare Proof will stay stopped."
@@ -272,7 +281,7 @@ struct RestoreTests {
         defer { progress.close() }
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
-        let (store, seedLeases) = try await seed.workingCopy(for: .base)
+        let (store, seedLeases) = try await seed.workingCopy(for: testRun ? .testRun : .base)
         defer { for lock in seedLeases.reversed() { lock.release() } }
         let reservation = try store.reservation()
         var checkpoint = try #require(reservation, "Run AgentVM Prepare Proof first.")
@@ -287,12 +296,15 @@ struct RestoreTests {
         if let savedBase {
             try #require(savedBase.name == proof.baseName && savedBase.sourceVMID == checkpoint.vmID)
         }
-        let existingClone = try library.records().first { $0.id != checkpoint.vmID }
+        let existingClone = try library.records().first { $0.id != checkpoint.vmID && $0.temporaryTest != true }
         if let existingClone {
             let existingBase = try #require(savedBase)
             try #require(existingClone.name == proof.cloneName && existingClone.baseRevisionID == existingBase.id)
         }
-        let prepared = try store.preparedVM(matching: checkpoint, cloneID: existingClone?.id)
+        let testStore = VMBaseTestStore(library: library)
+        let reservedTest = testRun ? try savedBase.flatMap { try testStore.journal($0.id) } : nil
+        let testVM = try reservedTest.flatMap { try testStore.runtime(for: $0) }
+        let prepared = try store.preparedVM(matching: checkpoint, cloneID: existingClone?.id ?? testVM?.record.id)
         let source = try #require(prepared)
         let identity = try #require(checkpoint.machineIdentifier)
         if let expected = proof.baseID { try #require(savedBase?.id == expected) }
@@ -308,10 +320,12 @@ struct RestoreTests {
             try #require(proofFileStamps(in: original.directory) == sourceFiles)
         } else {
             try #require(savedBase == nil)
-            try await runBaseProofBoot(
-                original, progress: progress, source: true,
-                guestTask: "In the source VM, create a folder named “Base proof marker” on the Desktop. "
-                    + "Then choose Apple menu → Shut Down in the guest.")
+            let task =
+                testRun
+                ? "Choose Apple menu → Shut Down once AgentVM-Guest has connected."
+                : "In the source VM, create a folder named “Base proof marker” on the Desktop. "
+                    + "Then choose Apple menu → Shut Down in the guest."
+            try await runBaseProofBoot(original, progress: progress, source: true, guestTask: task)
             proof.sourceFiles = try proofFileStamps(in: original.directory)
             checkpoint.baseProof = proof
             try store.save(checkpoint)
@@ -336,6 +350,40 @@ struct RestoreTests {
         proof.baseFiles = baseFiles
         checkpoint.baseProof = proof
         try store.save(checkpoint)
+        if testRun {
+            try #require(existingClone == nil)
+            let update: (VMBaseTest.Phase) -> Void = {
+                progress.title = $0.title
+                progress.detail = "Checking the saved base with a disposable VM."
+            }
+            switch reservedTest?.phase {
+            case .passed:
+                break
+            case .preparing, .failed:
+                try await testStore.discard(base.id, expectedRunID: reservedTest?.vmID)
+                try await testStore.run(base, onPhase: update)
+            case .starting, .connecting, .stopping, .needsGuest, .retiring:
+                do {
+                    try await testStore.checkAgain(base.id, onPhase: update)
+                } catch {
+                    let current = try? testStore.journal(base.id)
+                    if current?.vmID == reservedTest?.vmID, current?.phase != .retiring {
+                        try? await testStore.discard(base.id, expectedRunID: current?.vmID)
+                    }
+                    throw error
+                }
+            case nil:
+                try await testStore.run(base, onPhase: update)
+            }
+            let testLease = try testStore.lockOperation(base.id)
+            defer { testLease.release() }
+            try #require(testStore.journal(base.id)?.phase == .passed)
+            try #require(library.records() == [source])
+            try #require(proofFileStamps(in: original.directory) == proof.sourceFiles)
+            try #require(proofFileStamps(in: baseDirectory) == proof.baseFiles)
+            try store.removeVerifiedLibrary(matching: checkpoint, base: base)
+            return
+        }
         let clone: VMRecord
         if let existingClone {
             clone = existingClone

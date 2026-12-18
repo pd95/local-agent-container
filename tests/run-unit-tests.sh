@@ -17857,6 +17857,7 @@ test_agentvm_command_routes_help_without_a_mac_build() {
   run_capture "$BASH" "$AGENTCTL_IMPL" vm base --help
   assert_status 0
   assert_contains "base save --vm NAME --name BASE"
+  assert_contains "base test --name BASE"
 
   run_capture "$BASH" "$AGENTCTL_IMPL" vm unknown-command
   assert_status 1
