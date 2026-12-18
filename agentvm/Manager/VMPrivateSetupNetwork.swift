@@ -25,6 +25,7 @@ struct VMPrivateSetupTicket: Codable, Equatable, Sendable {
 
 extension VMRuntime {
     var bootstrapQuarantine: URL { directory.appending(path: ".ssh-bootstrap-pending") }
+    var bootstrapResult: URL { directory.appending(path: "ssh-bootstrap-result", directoryHint: .isDirectory) }
 
     func hasBootstrapQuarantine() throws -> Bool {
         var info = stat()

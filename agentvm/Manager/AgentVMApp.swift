@@ -9,8 +9,9 @@ enum AgentVMEntry {
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
         #if DEBUG
-            if let scope = ProcessInfo.processInfo.environment["AGENTVM_SSH_PROOF_ASKPASS"] {
-                runBootstrapAskpass(arguments, scope: scope)
+            let environment = ProcessInfo.processInfo.environment
+            if let scope = environment[VMSetupSSHAskpass.scopeKey] {
+                VMSetupSSHAskpass.run(arguments, scope: scope, username: environment[VMSetupSSHAskpass.usernameKey])
             }
         #endif
         switch arguments.first {
@@ -30,37 +31,6 @@ enum AgentVMEntry {
             AgentVMApp.main()
         }
     }
-
-    #if DEBUG
-        private static func runBootstrapAskpass(_ arguments: [String], scope: String) -> Never {
-            var stdin = stat()
-            guard UUID(uuidString: scope) != nil, arguments.count == 1,
-                arguments[0].hasPrefix(GuestSSHBootstrapRequest.username + "@"),
-                arguments[0].trimmingCharacters(in: .whitespaces).hasSuffix("'s password:"),
-                fstat(STDIN_FILENO, &stdin) == 0, stdin.st_mode & S_IFMT == S_IFIFO
-            else { exit(EXIT_FAILURE) }
-            let output = FileHandle.standardOutput
-            do {
-                try FileHandle.standardError.write(contentsOf: Data("askpass-ready-\(scope)\n".utf8))
-                var password = Data()
-                while password.count <= VMGuestProvisioning.maximumPasswordBytes {
-                    var byte: UInt8 = 0
-                    guard Darwin.read(STDIN_FILENO, &byte, 1) == 1 else { exit(EXIT_FAILURE) }
-                    if byte == 0x0a {
-                        guard !password.isEmpty else { exit(EXIT_FAILURE) }
-                        password.append(byte)
-                        try output.write(contentsOf: password)
-                        exit(EXIT_SUCCESS)
-                    }
-                    guard byte != 0, byte != 0x0d else { exit(EXIT_FAILURE) }
-                    password.append(byte)
-                }
-            } catch {
-                exit(EXIT_FAILURE)
-            }
-            exit(EXIT_FAILURE)
-        }
-    #endif
 
     @MainActor
     private static func runVirtualMachine(_ arguments: [String]) {
@@ -130,7 +100,7 @@ enum AgentVMEntry {
     ) throws {
         #if DEBUG
             if proof == .install {
-                guard account.remoteLogin, account.username == GuestSSHBootstrapRequest.username,
+                guard account.remoteLogin, GuestSSHBootstrapRequest.supportsUsername(account.username),
                     try VMRuntime(library: library, record: record).hasBootstrapQuarantine()
                 else { throw AgentVMError("The temporary SSH account is only available in a quarantined proof VM.") }
                 try requireOwnedProofWorkspace(

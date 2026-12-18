@@ -15,7 +15,9 @@
                     arguments.count == 2, let nonce = UUID(uuidString: arguments[1])
                 else { throw Failure("This command requires the signed setup mount and a proof nonce.") }
                 let request = try readRequest(GuestSSHBootstrapRequest.requestFilename)
-                guard request.nonce == nonce else { throw Failure("The SSH bootstrap request changed.") }
+                guard request.nonce == nonce, GuestSSHBootstrapRequest.supportsUsername(request.username) else {
+                    throw Failure("The SSH bootstrap request is invalid.")
+                }
                 switch arguments[0] {
                 case "arm":
                     try arm(request)
@@ -34,7 +36,7 @@
         }
 
         private static func install(_ request: GuestSSHBootstrapRequest) async throws {
-            guard geteuid() != 0, NSUserName() == GuestSSHBootstrapRequest.username, consoleUserMatches() else {
+            guard geteuid() != 0, NSUserName() == request.username, consoleUserMatches(request.username) else {
                 throw Failure("The temporary setup account needs a signed-in desktop to launch AgentVM-Guest.")
             }
             try await GuestInstall.installAndOpen(openAtLogin: true)
@@ -43,7 +45,8 @@
         }
 
         private static func arm(_ request: GuestSSHBootstrapRequest) throws {
-            guard geteuid() == 0, consoleUserMatches(), let executable = Bundle.main.executableURL else {
+            guard geteuid() == 0, consoleUserMatches(request.username), let executable = Bundle.main.executableURL
+            else {
                 throw Failure("The guest retirement job needs the approved guest administrator and desktop.")
             }
             let configuration: [String: Any] = [
@@ -99,10 +102,10 @@
             try requireSuccess("/sbin/shutdown", ["-h", "now"])
         }
 
-        private static func consoleUserMatches() -> Bool {
+        private static func consoleUserMatches(_ username: String) -> Bool {
             var info = stat()
             guard stat("/dev/console", &info) == 0, let entry = getpwuid(info.st_uid) else { return false }
-            return String(cString: entry.pointee.pw_name) == GuestSSHBootstrapRequest.username
+            return String(cString: entry.pointee.pw_name) == username
         }
 
         private static func plistURL(for request: GuestSSHBootstrapRequest) -> URL {

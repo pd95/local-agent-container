@@ -385,8 +385,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         #if DEBUG
             privateNetwork = privateSetupNetwork?.attachment
         #endif
-        let result = privateNetworkProof == .install ? runtime.directory.appending(path: "ssh-bootstrap-result") : nil
-        if let result { try runtime.library.requireOwnedDirectory(result) }
+        let result = privateNetworkProof == .install ? runtime.bootstrapResult : nil
         let candidate = try VMHardware.machine(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
@@ -440,6 +439,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let bootstrapProof = privateNetworkProof == .install || privateNetworkProof == .verify
         guard quarantined == bootstrapProof else {
             throw AgentVMError("This VM is isolated until temporary SSH cleanup is verified.")
+        }
+        if privateNetworkProof == .install {
+            try runtime.library.requireOwnedDirectory(runtime.bootstrapResult)
+            let file = runtime.bootstrapResult.appending(path: GuestSSHBootstrapRequest.requestFilename)
+            let identity = try VMFileIdentity(of: file)
+            guard (1...4096).contains(identity.size) else { throw AgentVMError("The SSH setup request is invalid.") }
+            let request = try runtime.library.read(GuestSSHBootstrapRequest.self, from: file)
+            guard request.vmID == runtime.record.id, request.bootID == boot.id,
+                request.username == provisioning?.proofAccount?.username
+            else { throw AgentVMError("The SSH setup request does not match the provisioned account and boot.") }
         }
         if privateNetworkProof == .verify {
             let file = runtime.library.root.appending(path: ".private-network-boot.json")
