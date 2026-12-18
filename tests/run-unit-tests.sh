@@ -17838,6 +17838,21 @@ test_container_compat_harness() {
   assert_contains "Compatibility harness checks passed"
 }
 
+test_agentvm_command_routes_help_without_a_mac_build() {
+  begin_test "AgentVM command routes help without a Mac build"
+  run_capture "$BASH" "$AGENTCTL_IMPL" --help
+  assert_status 0
+  assert_contains "Create and manage local macOS virtual machines"
+
+  run_capture "$BASH" "$AGENTCTL_IMPL" vm create --help
+  assert_status 0
+  assert_contains "create --ipsw FILE"
+
+  run_capture "$BASH" "$AGENTCTL_IMPL" vm unknown-command
+  assert_status 1
+  assert_contains "Unknown command unknown-command"
+}
+
 main() {
   log "Using agentctl at $AGENTCTL"
   log "Using agentctl implementation at $AGENTCTL_IMPL"
@@ -17849,6 +17864,7 @@ main() {
   fi
 
   run_selected_test test_container_compat_harness "test_container_compat_harness"
+  run_selected_test test_agentvm_command_routes_help_without_a_mac_build "test_agentvm_command_routes_help_without_a_mac_build"
   run_selected_test test_shared_assertions_handle_long_output "test_shared_assertions_handle_long_output"
   run_selected_test test_shared_container_checks_drain_long_output "test_shared_container_checks_drain_long_output"
   run_selected_test test_upgrade_completion_test_helpers "test_upgrade_completion_test_helpers"

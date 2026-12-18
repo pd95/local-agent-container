@@ -1,0 +1,52 @@
+import Foundation
+
+struct VMRecord: Codable, Equatable, Identifiable, Sendable {
+    let id: UUID
+    let name: String
+    let release: String
+    let build: String
+    let diskGiB: Int
+    let cpuCount: Int
+    let memoryGiB: Int
+}
+
+struct VMCreation: Codable, Equatable, Sendable {
+    var image: URL?
+    var name = ""
+    var diskGiB = 160
+    var cpuCount = 4
+    var memoryGiB = 8
+
+    func validatedImage() throws -> URL {
+        guard let image, image.isFileURL, image.pathExtension.lowercased() == "ipsw",
+            try image.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+            FileManager.default.isReadableFile(atPath: image.path)
+        else {
+            throw AgentVMError("Choose a readable macOS restore image (.ipsw).")
+        }
+        guard diskGiB > 0, diskGiB <= Int.max >> 30, cpuCount > 0,
+            memoryGiB > 0, UInt64(memoryGiB) <= UInt64.max >> 30
+        else {
+            throw AgentVMError("Enter positive whole values for disk size, CPU cores, and memory.")
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedName.utf8.count <= 80,
+            !trimmedName.unicodeScalars.contains(where: {
+                CharacterSet.controlCharacters.contains($0)
+            })
+        else {
+            throw AgentVMError("Use a VM name up to 80 bytes without control characters.")
+        }
+        return image
+    }
+}
+
+struct AgentVMError: LocalizedError {
+    let message: String
+
+    init(_ message: String) {
+        self.message = message
+    }
+
+    var errorDescription: String? { message }
+}

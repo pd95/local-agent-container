@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: agentctl vm <command> [options]
+
+  create --ipsw FILE [--name NAME] [--disk-gib GiB] [--cpu CORES] [--memory-gib GiB]
+  list
+  start --name NAME [--no-network]
+  status --name NAME
+  stop --name NAME
+  console --name NAME
+
+Set AGENTVM_STATE_DIR to select a library, or AGENTVM_RUNNER to select a built AgentVM executable.
+EOF
+}
+
+case "${1:-}" in
+  -h|--help|help|"") usage; exit ;;
+  create|list|start|status|stop|console)
+    case "${2:-}" in -h|--help) usage; exit ;; esac ;;
+  *) printf 'AgentVM: Unknown command %s. See agentctl vm --help.\n' "$1" >&2; exit 1 ;;
+esac
+
+if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+  printf 'AgentVM: VM commands require an Apple silicon Mac.\n' >&2
+  exit 1
+fi
+
+directory="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+runner="${AGENTVM_RUNNER:-$directory/.build/Build/Products/Debug/AgentVM.app/Contents/MacOS/AgentVM}"
+if [ ! -x "$runner" ]; then
+  printf 'AgentVM: Build the AgentVM scheme in Xcode or set AGENTVM_RUNNER.\n' >&2
+  exit 1
+fi
+
+exec "$runner" --command "$@"

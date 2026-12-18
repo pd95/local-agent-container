@@ -1,0 +1,125 @@
+import Foundation
+
+@MainActor
+@Observable
+final class ManagerModel {
+    let library: VMLibrary
+    private(set) var records: [VMRecord] = []
+    private(set) var attempts: [VMCreationAttempt] = []
+    private(set) var boots: [UUID: VMBoot] = [:]
+    private(set) var starting: Set<UUID> = []
+    private(set) var startupFailures: [UUID: String] = [:]
+    private(set) var progress: Double?
+    private(set) var cancelling = false
+    private(set) var activeAttempt: UUID?
+    var selection: UUID?
+    var notice: String?
+
+    @ObservationIgnored private var restore: VMRestore?
+
+    init(library: VMLibrary) {
+        self.library = library
+    }
+
+    func reload() {
+        do {
+            records = try library.records()
+            attempts = try library.attempts()
+            boots = Dictionary(
+                uniqueKeysWithValues: records.compactMap { record in
+                    VMRuntime(library: library, record: record).status().map { (record.id, $0) }
+                })
+            progress = restore?.progress
+            if selection == nil, records.count + attempts.count == 1 {
+                selection = records.first?.id ?? attempts.first?.id
+            }
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    func observeLibrary() async {
+        while !Task.isCancelled {
+            reload()
+            do {
+                try await Task.sleep(for: .milliseconds(700))
+            } catch {
+                return
+            }
+        }
+    }
+
+    func create(_ options: VMCreation, replacing previous: VMCreationAttempt?) async {
+        guard activeAttempt == nil else { return }
+        do {
+            _ = try options.validatedImage()
+            var attempt: VMCreationAttempt
+            if let previous {
+                attempt = previous
+                attempt.options = options
+            } else {
+                attempt = try library.begin(options)
+            }
+            selection = attempt.id
+            activeAttempt = attempt.id
+            let operation = VMRestore(library: library)
+            restore = operation
+            defer {
+                restore = nil
+                activeAttempt = nil
+                cancelling = false
+                reload()
+            }
+            let record = try await operation.run(attempt)
+            reload()
+            await start(record)
+        } catch {
+            reload()
+            if attempts.first(where: { $0.id == selection })?.message == nil {
+                notice = error.localizedDescription
+            }
+        }
+    }
+
+    func cancel() {
+        cancelling = true
+        restore?.cancel()
+    }
+
+    func discard(_ attempt: VMCreationAttempt) {
+        do {
+            try library.discard(attempt.id)
+            if selection == attempt.id { selection = nil }
+            reload()
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    func start(_ record: VMRecord) async {
+        guard starting.insert(record.id).inserted else { return }
+        startupFailures[record.id] = nil
+        defer {
+            starting.remove(record.id)
+            reload()
+        }
+        do {
+            try await VMRuntime(library: library, record: record).start(showConsole: true)
+        } catch {
+            startupFailures[record.id] = error.localizedDescription
+        }
+    }
+
+    func request(_ request: VMRuntime.Request, for record: VMRecord) {
+        let runtime = VMRuntime(library: library, record: record)
+        do {
+            guard let current = runtime.status() else { throw AgentVMError("The VM is no longer running.") }
+            try runtime.request(request, boot: current)
+            if request == .stop {
+                notice = "Shutdown requested. Open the console if macOS asks for confirmation."
+            }
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+}

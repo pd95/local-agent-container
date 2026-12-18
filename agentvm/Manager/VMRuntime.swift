@@ -1,0 +1,331 @@
+import AppKit
+import Darwin
+import Foundation
+import SwiftUI
+import Virtualization
+
+struct VMBoot: Codable, Equatable, Sendable {
+    let id: UUID
+    var networkConnected: Bool
+    var guestConnected = false
+}
+
+struct VMRuntime {
+    enum Request: String {
+        case console, stop
+    }
+
+    let library: VMLibrary
+    let record: VMRecord
+
+    var directory: URL { library.instance(record.id) }
+    var lock: URL { directory.appending(path: "runner.lock") }
+    var stateLock: URL { directory.appending(path: "runner-state.lock") }
+    var statusFile: URL { directory.appending(path: "boot.json") }
+    var logFile: URL { directory.appending(path: "startup.log") }
+
+    func session(_ id: UUID) -> URL {
+        directory.appending(path: "boot-\(id.uuidString)", directoryHint: .isDirectory)
+    }
+
+    func status() -> VMBoot? {
+        guard let snapshotLock = try? VMFileLock(at: stateLock, wait: true) else { return nil }
+        defer { snapshotLock.release() }
+        guard VMFileLock.isHeld(at: lock) else { return nil }
+        guard let boot = try? library.read(VMBoot.self, from: statusFile),
+            VMFileLock.isHeld(at: session(boot.id).appending(path: "session.lock"))
+        else { return nil }
+        return boot
+    }
+
+    func request(_ request: Request, boot: VMBoot) throws {
+        guard VMFileLock.isHeld(at: session(boot.id).appending(path: "session.lock")) else {
+            throw AgentVMError("This VM session has ended.")
+        }
+        try Data().write(to: session(boot.id).appending(path: request.rawValue), options: .atomic)
+    }
+
+    @MainActor
+    func start(showConsole: Bool, offline: Bool = false) async throws {
+        let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
+        defer { launchLock.release() }
+        if let running = status() {
+            guard !offline || !running.networkConnected else {
+                throw AgentVMError("Shut down the running VM before starting it without networking.")
+            }
+            if showConsole { try request(.console, boot: running) }
+            return
+        }
+        guard !VMFileLock.isHeld(at: lock) else {
+            throw AgentVMError("The VM is starting or stopping. Try again in a moment.")
+        }
+        let bootID = UUID()
+        let process = try spawn(bootID: bootID, showConsole: showConsole, offline: offline)
+        _ = try await waitForBoot(process, id: bootID)
+    }
+
+    @MainActor
+    func spawn(bootID: UUID, showConsole: Bool, offline: Bool) throws -> Process {
+        guard let executable = Bundle.main.executableURL else {
+            throw AgentVMError("Could not locate the AgentVM executable.")
+        }
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = [
+            "--run-vm", library.root.path, record.id.uuidString, bootID.uuidString,
+            showConsole ? "console" : "hidden", offline ? "offline" : "online",
+        ]
+        try Data().write(to: logFile, options: .atomic)
+        let log = try FileHandle(forWritingTo: logFile)
+        defer { try? log.close() }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = log
+        process.standardError = log
+        process.environment = runnerEnvironment()
+        try process.run()
+        return process
+    }
+
+    @MainActor
+    func waitForBoot(_ process: Process, id: UUID) async throws -> VMBoot {
+        let deadline = ContinuousClock.now + .seconds(55)
+        while process.isRunning, ContinuousClock.now < deadline {
+            if let boot = status(), boot.id == id { return boot }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        if process.isRunning {
+            throw AgentVMError("The VM has not finished starting. Check its console or startup log.")
+        }
+        let diagnostic = try? String(contentsOf: logFile, encoding: .utf8)
+        throw AgentVMError(
+            diagnostic?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "The VM could not start.")
+    }
+}
+
+func runnerEnvironment() -> [String: String] {
+    ProcessInfo.processInfo.environment.filter { key, _ in
+        !key.hasPrefix("XCTest") && key != "DYLD_INSERT_LIBRARIES"
+    }
+}
+
+extension String {
+    fileprivate var nonEmpty: String? { isEmpty ? nil : self }
+}
+
+@MainActor
+final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate {
+    private struct StartFailure: Error {
+        let underlying: NSError
+    }
+
+    private let runtime: VMRuntime
+    private var boot: VMBoot
+    private let showOnStart: Bool
+    private var window: NSWindow?
+    private var machine: VZVirtualMachine?
+    private var lock: VMFileLock?
+    private var sessionLock: VMFileLock?
+    private var work: Task<Void, Never>?
+    private var finishing = false
+    private(set) var exitCode: Int32 = EXIT_FAILURE
+
+    init(runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool) {
+        self.runtime = runtime
+        boot = VMBoot(id: bootID, networkConnected: connected)
+        self.showOnStart = showOnStart
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        work = Task {
+            do {
+                try await run()
+            } catch {
+                FileHandle.standardError.write(Data("\(error as NSError)\n".utf8))
+                finish(exitCode: EXIT_FAILURE)
+            }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard machine?.canRequestStop == true else { return lock == nil ? .terminateNow : .terminateCancel }
+        requestStop()
+        return .terminateCancel
+    }
+
+    nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        Task { @MainActor in finish(exitCode: EXIT_SUCCESS) }
+    }
+
+    nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: any Error) {
+        FileHandle.standardError.write(Data("\(error as NSError)\n".utf8))
+        Task { @MainActor in finish(exitCode: EXIT_FAILURE) }
+    }
+
+    private func run() async throws {
+        try acquireRuntime()
+        try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
+        sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
+        let vm = try await startVirtualMachine()
+        guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
+        machine = vm
+        vm.delegate = self
+        try publish()
+        if showOnStart { showConsole() }
+
+        while !Task.isCancelled {
+            if consume(.console) { showConsole() }
+            if consume(.stop) { requestStop() }
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+            } catch is CancellationError {
+                return
+            }
+        }
+    }
+
+    private func startVirtualMachine() async throws -> VZVirtualMachine {
+        let deadline = ContinuousClock.now + .seconds(30)
+        var reported = false
+        while true {
+            do {
+                return try await startOnce()
+            } catch let failure as StartFailure {
+                let error = failure.underlying
+                guard isTemporaryStartupContention(error), ContinuousClock.now < deadline else {
+                    throw AgentVMError("Virtualization failed to start the VM: \(error)")
+                }
+                if !reported {
+                    NSLog("Waiting for Virtualization to release the VM's startup lock: %@", error.description)
+                    reported = true
+                }
+                try await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func startOnce() async throws -> VZVirtualMachine {
+        let candidate = try VMHardware.machine(
+            directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
+            networkConnected: boot.networkConnected)
+        do {
+            try await candidate.start(options: VZMacOSVirtualMachineStartOptions())
+        } catch {
+            throw StartFailure(underlying: error as NSError)
+        }
+        return candidate
+    }
+
+    private func isTemporaryStartupContention(_ error: NSError) -> Bool {
+        guard error.domain == VZErrorDomain, error.code == VZError.Code.invalidVirtualMachineConfiguration.rawValue,
+            let cause = error.userInfo[NSUnderlyingErrorKey] as? NSError, cause.domain == NSPOSIXErrorDomain,
+            cause.code == Int(EAGAIN)
+        else {
+            return false
+        }
+        if let path = cause.userInfo[NSFilePathErrorKey] as? String {
+            let auxiliary = runtime.directory.appending(path: "auxiliary").resolvingSymlinksInPath()
+            return URL(filePath: path).resolvingSymlinksInPath().path == auxiliary.path
+        }
+        return true
+    }
+
+    private func acquireRuntime() throws {
+        let transition = try VMFileLock(at: runtime.stateLock, wait: true)
+        defer { transition.release() }
+        lock = try VMFileLock(at: runtime.lock)
+        if FileManager.default.fileExists(atPath: runtime.statusFile.path) {
+            try FileManager.default.removeItem(at: runtime.statusFile)
+        }
+    }
+
+    private func publish() throws {
+        try runtime.library.write(boot, to: runtime.statusFile)
+    }
+
+    private func consume(_ request: VMRuntime.Request) -> Bool {
+        let url = runtime.session(boot.id).appending(path: request.rawValue)
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func requestStop() {
+        guard let machine, machine.canRequestStop else {
+            showConsole()
+            present(AgentVMError("macOS did not accept the shutdown request. Use Shut Down inside the guest."))
+            return
+        }
+        do {
+            try machine.requestStop()
+        } catch {
+            showConsole()
+            present(error)
+        }
+    }
+
+    private func showConsole() {
+        guard let machine else { return }
+        if window == nil {
+            let console = VMConsole(
+                machine: machine, networkConnected: boot.networkConnected,
+                stop: { [weak self] in self?.requestStop() },
+                changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false })
+            let newWindow = NSWindow(contentViewController: NSHostingController(rootView: console))
+            newWindow.title = runtime.record.name
+            newWindow.setContentSize(NSSize(width: 1000, height: 650))
+            newWindow.isReleasedWhenClosed = false
+            newWindow.center()
+            window = newWindow
+        }
+        NSApp.setActivationPolicy(.regular)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    private func changeNetwork(_ connected: Bool) -> Bool {
+        guard let device = machine?.networkDevices.first else { return boot.networkConnected }
+        device.attachment = connected ? VZNATNetworkDeviceAttachment() : nil
+        boot.networkConnected = device.attachment != nil
+        do {
+            try publish()
+        } catch {
+            present(error)
+        }
+        return boot.networkConnected
+    }
+
+    private func present(_ error: any Error) {
+        guard let window else { return }
+        NSAlert(error: error).beginSheetModal(for: window)
+    }
+
+    private func finish(exitCode: Int32) {
+        guard !finishing else { return }
+        finishing = true
+        self.exitCode = exitCode
+        work?.cancel()
+        Task {
+            await work?.value
+            window?.close()
+            window?.contentViewController = nil
+            window = nil
+            machine?.delegate = nil
+            machine = nil
+            if lock != nil {
+                try? FileManager.default.removeItem(at: runtime.statusFile)
+                try? FileManager.default.removeItem(at: runtime.session(boot.id))
+            }
+            // Retain the runner and disk lease until the AppKit run loop returns.
+            NSApp.stop(nil)
+            if let wakeup = NSEvent.otherEvent(
+                with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                context: nil, subtype: 0, data1: 0, data2: 0)
+            {
+                NSApp.postEvent(wakeup, atStart: true)
+            }
+        }
+    }
+}

@@ -1,0 +1,245 @@
+import Darwin
+import Foundation
+
+struct VMCreationAttempt: Codable, Equatable, Identifiable, Sendable {
+    enum Status: String, Codable, Sendable {
+        case restoring, failed, cancelled
+    }
+
+    let id: UUID
+    var options: VMCreation
+    var status: Status
+    var message: String?
+}
+
+struct VMLibrary: Sendable {
+    let root: URL
+
+    static func configured(environment: [String: String] = ProcessInfo.processInfo.environment) -> Self {
+        if let path = environment["AGENTVM_STATE_DIR"], !path.isEmpty {
+            return Self(root: URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL)
+        }
+        return Self(
+            root: FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Library/Application Support/AgentVM", directoryHint: .isDirectory))
+    }
+
+    func prepare() throws {
+        for directory in [root, instances, attemptsDirectory] {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            try requireOwnedDirectory(directory)
+        }
+    }
+
+    func records() throws -> [VMRecord] {
+        try entries(in: instances).map { directory in
+            let record = try read(VMRecord.self, from: directory.appending(path: "vm.json"))
+            guard UUID(uuidString: directory.lastPathComponent) == record.id else {
+                throw AgentVMError("The VM record does not match its directory: \(directory.path)")
+            }
+            return record
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func attempts() throws -> [VMCreationAttempt] {
+        try entries(in: attemptsDirectory).compactMap { directory in
+            let location = directory.appending(path: "attempt.json")
+            guard var attempt = try readIfPresent(VMCreationAttempt.self, from: location) else { return nil }
+            guard UUID(uuidString: directory.lastPathComponent) == attempt.id else {
+                throw AgentVMError("The restore record does not match its directory: \(directory.path)")
+            }
+            if FileManager.default.fileExists(atPath: instance(attempt.id).path) { return nil }
+            if attempt.status == .restoring, !VMFileLock.isHeld(at: attemptLock(attempt.id)) {
+                attempt.status = .failed
+                attempt.message = "Restore was interrupted. Retry to start a fresh restore."
+            }
+            return attempt
+        }
+    }
+
+    func begin(_ options: VMCreation) throws -> VMCreationAttempt {
+        try checkNameAvailability(options.name)
+        try prepare()
+        let attempt = VMCreationAttempt(id: UUID(), options: options, status: .restoring)
+        try FileManager.default.createDirectory(
+            at: attemptDirectory(attempt.id), withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        try save(attempt)
+        return attempt
+    }
+
+    func save(_ attempt: VMCreationAttempt) throws {
+        try write(attempt, to: attemptDirectory(attempt.id).appending(path: "attempt.json"))
+    }
+
+    func checkNameAvailability(_ enteredName: String) throws {
+        let name = enteredName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let key = canonicalName(name)
+        guard try !records().contains(where: { canonicalName($0.name) == key }) else {
+            throw AgentVMError("A VM already uses the name “\(name)”.")
+        }
+    }
+
+    func discard(_ id: UUID) throws {
+        let directory = attemptDirectory(id)
+        let lock = try lockAttempt(id)
+        defer { lock.release() }
+        let retired = attemptsDirectory.appending(path: ".discarded-\(id.uuidString)")
+        guard renamex_np(directory.path, retired.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw AgentVMError("Could not discard this restore attempt: \(String(cString: strerror(errno)))")
+        }
+        try FileManager.default.removeItem(at: retired)
+    }
+
+    func publish(_ record: VMRecord, from stage: URL) throws -> VMRecord {
+        let lock = try VMFileLock(at: root.appending(path: "publish.lock"), wait: true)
+        defer { lock.release() }
+        let existing = try records()
+        let names = Set(existing.map { canonicalName($0.name) })
+        let name: String
+        if record.name.isEmpty {
+            name =
+                (1...).lazy.map { String(format: "agent-vm-%02lld", Int64($0)) }
+                .first { !names.contains($0) } ?? "agent-vm-\(record.id.uuidString)"
+        } else {
+            name = record.name
+        }
+        guard !names.contains(canonicalName(name)) else {
+            throw AgentVMError("A VM already uses the name “\(name)”.")
+        }
+        let published = VMRecord(
+            id: record.id, name: name, release: record.release, build: record.build,
+            diskGiB: record.diskGiB, cpuCount: record.cpuCount, memoryGiB: record.memoryGiB)
+        try write(published, to: stage.appending(path: "vm.json"))
+        guard renamex_np(stage.path, instance(record.id).path, UInt32(RENAME_EXCL)) == 0 else {
+            throw AgentVMError("Could not publish the restored VM: \(String(cString: strerror(errno)))")
+        }
+        return published
+    }
+
+    private func canonicalName(_ name: String) -> String {
+        name.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+    }
+
+    func instance(_ id: UUID) -> URL { instances.appending(path: id.uuidString, directoryHint: .isDirectory) }
+
+    func attemptDirectory(_ id: UUID) -> URL {
+        attemptsDirectory.appending(path: id.uuidString, directoryHint: .isDirectory)
+    }
+
+    func attemptLock(_ id: UUID) -> URL { attemptDirectory(id).appending(path: "restore.lock") }
+
+    func lockAttempt(_ id: UUID) throws -> VMFileLock {
+        try requireOwnedDirectory(attemptsDirectory)
+        try requireOwnedDirectory(attemptDirectory(id))
+        let lock = try VMFileLock(at: attemptLock(id))
+        let saved = try read(VMCreationAttempt.self, from: attemptDirectory(id).appending(path: "attempt.json"))
+        guard saved.id == id, !FileManager.default.fileExists(atPath: instance(id).path) else {
+            throw AgentVMError("This restore attempt is no longer available.")
+        }
+        return lock
+    }
+
+    private var instances: URL { root.appending(path: "vms", directoryHint: .isDirectory) }
+    private var attemptsDirectory: URL { root.appending(path: "restore-attempts", directoryHint: .isDirectory) }
+
+    private func entries(in directory: URL) throws -> [URL] {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        try requireOwnedDirectory(directory)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+            .filter { location in
+                guard UUID(uuidString: location.lastPathComponent) != nil else { return false }
+                do {
+                    let info = try location.resourceValues(forKeys: keys)
+                    return info.isDirectory == true && info.isSymbolicLink == false
+                } catch CocoaError.fileReadNoSuchFile {
+                    return false
+                }
+            }
+    }
+
+    private func requireOwnedDirectory(_ url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+            info.st_uid == geteuid(), info.st_mode & 0o022 == 0
+        else {
+            throw AgentVMError("Choose a library directory you own that other users cannot modify: \(url.path)")
+        }
+    }
+
+    func write(_ value: some Encodable, to location: URL) throws {
+        try JSONEncoder().encode(value).write(to: location, options: .atomic)
+    }
+
+    func read<Value: Decodable>(_ type: Value.Type, from location: URL) throws -> Value {
+        try JSONDecoder().decode(type, from: Data(contentsOf: location))
+    }
+
+    private func readIfPresent<Value: Decodable>(_ type: Value.Type, from location: URL) throws -> Value? {
+        do {
+            return try read(type, from: location)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+    }
+}
+
+final class VMFileLock {
+    private var descriptor: Int32
+
+    init(at file: URL, wait: Bool = false) throws {
+        let fd = open(file.path, O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0o600)
+        guard fd >= 0 else { throw AgentVMError("Could not open the VM lock: \(String(cString: strerror(errno)))") }
+        guard flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) == 0 else {
+            let reason = String(cString: strerror(errno))
+            close(fd)
+            throw AgentVMError("Another operation owns the VM lock: \(reason)")
+        }
+        var held = stat()
+        var current = stat()
+        guard fstat(fd, &held) == 0, lstat(file.path, &current) == 0,
+            held.st_mode & S_IFMT == S_IFREG, held.st_uid == geteuid(),
+            held.st_dev == current.st_dev, held.st_ino == current.st_ino
+        else {
+            close(fd)
+            throw AgentVMError("The VM lock changed while opening it.")
+        }
+        descriptor = fd
+    }
+
+    deinit { release() }
+
+    func release() {
+        guard descriptor >= 0 else { return }
+        close(descriptor)
+        descriptor = -1
+    }
+
+    func childLease() throws -> FileHandle {
+        let child = fcntl(descriptor, F_DUPFD_CLOEXEC, 3)
+        guard child >= 0 else { throw AgentVMError("Could not pass the restore lease to the installer.") }
+        return FileHandle(fileDescriptor: child, closeOnDealloc: true)
+    }
+
+    static func inheritedLease(matches file: URL) -> Bool {
+        var inherited = stat()
+        var expected = stat()
+        return fstat(STDIN_FILENO, &inherited) == 0 && lstat(file.path, &expected) == 0
+            && inherited.st_mode & S_IFMT == S_IFREG && inherited.st_uid == geteuid()
+            && inherited.st_dev == expected.st_dev && inherited.st_ino == expected.st_ino
+            && isHeld(at: file)
+            && flock(STDIN_FILENO, LOCK_EX | LOCK_NB) == 0
+    }
+
+    static func isHeld(at file: URL) -> Bool {
+        let fd = open(file.path, O_CLOEXEC | O_NOFOLLOW | O_RDONLY)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        return flock(fd, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK
+    }
+}

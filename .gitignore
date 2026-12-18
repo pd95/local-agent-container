@@ -6,3 +6,6 @@ defaults.local/**
 !defaults.local/**/.gitkeep
 tmp/
 /.host-artifacts/
+/agentvm/.build/
+/agentvm/AgentVM.xcodeproj/**/xcuserdata/
+/agentvm/AgentVM.xcodeproj/project.xcworkspace/contents.xcworkspacedata
