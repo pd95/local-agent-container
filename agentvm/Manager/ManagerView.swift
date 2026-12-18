@@ -1,13 +1,20 @@
 import SwiftUI
 
 struct ManagerView: View {
-    private struct CreationSheet: Identifiable {
-        let id = UUID()
-        var attempt: VMCreationAttempt?
+    private enum ManagerSheet: Identifiable {
+        case create(VMCreationAttempt?)
+        case saveBase(VMRecord)
+
+        var id: String {
+            switch self {
+            case .create(let attempt): "create-\(attempt?.id.uuidString ?? "new")"
+            case .saveBase(let record): "save-\(record.id.uuidString)"
+            }
+        }
     }
 
     @State private var model: ManagerModel
-    @State private var sheet: CreationSheet?
+    @State private var sheet: ManagerSheet?
     @State private var discardedAttempt: VMCreationAttempt?
 
     init(library: VMLibrary) {
@@ -18,6 +25,14 @@ struct ManagerView: View {
         @Bindable var model = model
         NavigationSplitView {
             List(selection: $model.selection) {
+                if !model.bases.isEmpty {
+                    Section("Bases") {
+                        ForEach(model.bases) { base in
+                            Label(base.name, systemImage: "externaldrive")
+                                .tag(base.id)
+                        }
+                    }
+                }
                 Section {
                     ForEach(model.records) { record in
                         Label(record.name, systemImage: "macwindow")
@@ -31,7 +46,7 @@ struct ManagerView: View {
                     HStack {
                         Text("Virtual Machines")
                         Spacer()
-                        Button("Create VM…", systemImage: "plus") { sheet = CreationSheet() }
+                        Button("Create VM…", systemImage: "plus") { sheet = .create(nil) }
                             .labelStyle(.iconOnly)
                             .buttonStyle(.borderless)
                             .disabled(model.activeAttempt != nil)
@@ -53,13 +68,15 @@ struct ManagerView: View {
                 detail { vmDetail(record) }
             } else if let attempt = model.attempts.first(where: { $0.id == model.selection }) {
                 detail { attemptDetail(attempt) }
-            } else if model.records.isEmpty, model.attempts.isEmpty {
+            } else if let base = model.bases.first(where: { $0.id == model.selection }) {
+                detail { baseDetail(base) }
+            } else if model.records.isEmpty, model.attempts.isEmpty, model.bases.isEmpty {
                 ContentUnavailableView {
                     Label("No Virtual Machines", systemImage: "macwindow")
                 } description: {
                     Text("Use a local macOS restore image to create your first VM.")
                 } actions: {
-                    Button("Create VM…") { sheet = CreationSheet() }
+                    Button("Create VM…") { sheet = .create(nil) }
                         .buttonStyle(.borderedProminent)
                 }
             } else {
@@ -67,9 +84,14 @@ struct ManagerView: View {
             }
         }
         .sheet(item: $sheet) { item in
-            CreateVMSheet(options: item.attempt?.options ?? VMCreation()) { options in
-                try model.library.checkNameAvailability(options.name)
-                Task { await model.create(options, replacing: item.attempt) }
+            switch item {
+            case .create(let attempt):
+                CreateVMSheet(options: attempt?.options ?? VMCreation()) { options in
+                    try model.library.checkNameAvailability(options.name)
+                    Task { await model.create(options, replacing: attempt) }
+                }
+            case .saveBase(let vm):
+                SaveVMBaseSheet(source: vm) { try await model.saveBase(from: vm, name: $0) }
             }
         }
         .confirmationDialog(
@@ -110,6 +132,7 @@ struct ManagerView: View {
     private func vmDetail(_ record: VMRecord) -> some View {
         let boot = model.boots[record.id]
         let starting = model.starting.contains(record.id)
+        let saving = model.savingBases.contains(record.id)
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
                 Text(record.name).font(.title2.bold())
@@ -136,16 +159,40 @@ struct ManagerView: View {
                     Button("Open Console") { model.request(.console, for: record) }
                         .buttonStyle(.borderedProminent)
                     Button("Shut Down") { model.request(.stop, for: record) }
+                    Button("Save as New Base…") { sheet = .saveBase(record) }
+                        .disabled(true)
+                        .help("Shut down this VM before saving it as a base.")
                 }
             } else {
                 if let failure = model.startupFailures[record.id] {
                     Text(failure).foregroundStyle(.secondary)
                 }
-                Button(model.startupFailures[record.id] == nil ? "Start" : "Retry Startup") {
-                    Task { await model.start(record) }
+                HStack {
+                    Button(model.startupFailures[record.id] == nil ? "Start" : "Retry Startup") {
+                        Task { await model.start(record) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(starting || saving)
+                    Button("Save as New Base…") { sheet = .saveBase(record) }
+                        .disabled(starting || !model.cleanVMs.contains(record.id) || saving)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(starting)
+                if saving {
+                    ProgressView("Saving base…")
+                } else if !model.cleanVMs.contains(record.id), !starting {
+                    Text("Start this VM and shut it down normally before saving it as a base.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func baseDetail(_ base: VMBaseRevision) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(base.name).font(.title2.bold())
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                metadata("macOS", "\(base.release) (\(base.build))")
+                metadata("Resources", "\(base.cpuCount) vCPUs · \(base.memoryGiB) GiB RAM")
+                metadata("Disk Capacity", "\(base.diskGiB) GiB")
             }
         }
     }
@@ -188,7 +235,7 @@ struct ManagerView: View {
             HStack {
                 Button("Retry Restore") { Task { await model.create(attempt.options, replacing: attempt) } }
                     .buttonStyle(.borderedProminent)
-                Button("Edit Choices…") { sheet = CreationSheet(attempt: attempt) }
+                Button("Edit Choices…") { sheet = .create(attempt) }
                 Button("Discard Attempt…", role: .destructive) { discardedAttempt = attempt }
             }
             .disabled(model.activeAttempt != nil)

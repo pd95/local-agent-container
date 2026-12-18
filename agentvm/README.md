@@ -11,6 +11,12 @@ keeps the VM running. Use **Shut Down** or shut down inside macOS when done.
 Each VM remembers its console’s windowed position and size between boots.
 If a display is disconnected, AgentVM opens the console on an available screen.
 
+To capture a restored VM as a base, shut down macOS normally in the guest
+and choose **Save as New Base…** from the VM’s details. The base captures the
+guest’s disk, including accounts and settings. The source VM stays available
+with its own disk. From the CLI, use `agentctl vm base save --vm NAME --name BASE`
+and `agentctl vm base list`.
+
 In Finder in the VM, open **My Shared Files → AgentVM Setup → AgentVM-Guest**.
 Choose **Install & Connect** to install the menu bar app for the guest user.
 Opening at login is optional. Manager shows AgentVM-Guest’s connection

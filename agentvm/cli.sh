@@ -7,6 +7,8 @@ Usage: agentctl vm <command> [options]
 
   create --ipsw FILE [--name NAME] [--disk-gib GiB] [--cpu CORES] [--memory-gib GiB]
   list
+  base save --vm NAME --name BASE
+  base list
   start --name NAME [--no-network]
   status --name NAME
   stop --name NAME
@@ -18,7 +20,7 @@ EOF
 
 case "${1:-}" in
   -h|--help|help|"") usage; exit ;;
-  create|list|start|status|stop|console)
+  create|list|base|start|status|stop|console)
     case "${2:-}" in -h|--help) usage; exit ;; esac ;;
   *) printf 'AgentVM: Unknown command %s. See agentctl vm --help.\n' "$1" >&2; exit 1 ;;
 esac

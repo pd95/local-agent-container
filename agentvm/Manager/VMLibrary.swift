@@ -25,7 +25,7 @@ struct VMLibrary: Sendable {
     }
 
     func prepare() throws {
-        for directory in [root, instances, attemptsDirectory] {
+        for directory in [root, instances, attemptsDirectory, basesDirectory] {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
@@ -121,7 +121,7 @@ struct VMLibrary: Sendable {
         return published
     }
 
-    private func canonicalName(_ name: String) -> String {
+    func canonicalName(_ name: String) -> String {
         name.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
     }
 
@@ -146,8 +146,9 @@ struct VMLibrary: Sendable {
 
     private var instances: URL { root.appending(path: "vms", directoryHint: .isDirectory) }
     private var attemptsDirectory: URL { root.appending(path: "restore-attempts", directoryHint: .isDirectory) }
+    var basesDirectory: URL { root.appending(path: "bases", directoryHint: .isDirectory) }
 
-    private func entries(in directory: URL) throws -> [URL] {
+    func entries(in directory: URL) throws -> [URL] {
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
         try requireOwnedDirectory(directory)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]

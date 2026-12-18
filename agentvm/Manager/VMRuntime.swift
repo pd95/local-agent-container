@@ -165,12 +165,20 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-        Task { @MainActor in finish(exitCode: EXIT_SUCCESS) }
+        let stopped = ObjectIdentifier(virtualMachine)
+        Task { @MainActor in
+            guard machine.map(ObjectIdentifier.init) == stopped else { return }
+            finish(exitCode: EXIT_SUCCESS, cleanShutdown: machine?.state == .stopped)
+        }
     }
 
     nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: any Error) {
+        let stopped = ObjectIdentifier(virtualMachine)
         FileHandle.standardError.write(Data("\(error as NSError)\n".utf8))
-        Task { @MainActor in finish(exitCode: EXIT_FAILURE) }
+        Task { @MainActor in
+            guard machine.map(ObjectIdentifier.init) == stopped else { return }
+            finish(exitCode: EXIT_FAILURE)
+        }
     }
 
     private func run() async throws {
@@ -249,6 +257,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let transition = try VMFileLock(at: runtime.stateLock, wait: true)
         defer { transition.release() }
         lock = try VMFileLock(at: runtime.lock)
+        try runtime.clearCleanShutdown()
         if FileManager.default.fileExists(atPath: runtime.statusFile.path) {
             try FileManager.default.removeItem(at: runtime.statusFile)
         }
@@ -340,7 +349,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         NSAlert(error: error).beginSheetModal(for: window)
     }
 
-    private func finish(exitCode: Int32) {
+    private func finish(exitCode: Int32, cleanShutdown: Bool = false) {
         guard !finishing else { return }
         finishing = true
         self.exitCode = exitCode
@@ -357,6 +366,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             machine?.delegate = nil
             machine = nil
             if lock != nil {
+                if cleanShutdown {
+                    do {
+                        try runtime.recordCleanShutdown(bootID: boot.id)
+                    } catch {
+                        NSLog("Could not record the clean VM shutdown: %@", error.localizedDescription)
+                    }
+                }
                 try? FileManager.default.removeItem(at: runtime.statusFile)
                 try? FileManager.default.removeItem(at: runtime.session(boot.id))
             }

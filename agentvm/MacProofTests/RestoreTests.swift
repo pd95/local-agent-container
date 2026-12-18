@@ -331,6 +331,7 @@ struct RestoreTests {
         guard !VMFileLock.isHeld(at: runtime.lock), runtime.status() == nil else {
             throw AgentVMError("The disposable VM runner still owns the disk at \(runtime.directory.path).")
         }
+        try #require(runtime.hasCleanShutdown(), "The VM runner did not record a clean guest shutdown.")
         progress.title = "Clean shutdown detected"
         progress.detail = number == 1 ? "Starting the same VM again." : "Both boots shut down cleanly."
         progress.shutdownDeadline = nil

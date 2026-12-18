@@ -17848,6 +17848,10 @@ test_agentvm_command_routes_help_without_a_mac_build() {
   assert_status 0
   assert_contains "create --ipsw FILE"
 
+  run_capture "$BASH" "$AGENTCTL_IMPL" vm base --help
+  assert_status 0
+  assert_contains "base save --vm NAME --name BASE"
+
   run_capture "$BASH" "$AGENTCTL_IMPL" vm unknown-command
   assert_status 1
   assert_contains "Unknown command unknown-command"

@@ -6,6 +6,9 @@ final class ManagerModel {
     let library: VMLibrary
     private(set) var records: [VMRecord] = []
     private(set) var attempts: [VMCreationAttempt] = []
+    private(set) var bases: [VMBaseRevision] = []
+    private(set) var cleanVMs: Set<UUID> = []
+    private(set) var savingBases: Set<UUID> = []
     private(set) var boots: [UUID: VMBoot] = [:]
     private(set) var starting: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
@@ -29,9 +32,21 @@ final class ManagerModel {
                 uniqueKeysWithValues: records.compactMap { record in
                     VMRuntime(library: library, record: record).status().map { (record.id, $0) }
                 })
+            cleanVMs = Set(
+                records.compactMap { record in
+                    let runtime = VMRuntime(library: library, record: record)
+                    guard boots[record.id] == nil, !VMFileLock.isHeld(at: runtime.lock), runtime.hasCleanShutdown()
+                    else { return nil }
+                    return record.id
+                })
             progress = restore?.progress
-            if selection == nil, records.count + attempts.count == 1 {
-                selection = records.first?.id ?? attempts.first?.id
+            do {
+                bases = try VMBaseStore(library: library).revisions()
+            } catch {
+                notice = error.localizedDescription
+            }
+            if selection == nil, records.count + attempts.count + bases.count == 1 {
+                selection = records.first?.id ?? attempts.first?.id ?? bases.first?.id
             }
         } catch {
             notice = error.localizedDescription
@@ -108,6 +123,21 @@ final class ManagerModel {
         } catch {
             startupFailures[record.id] = error.localizedDescription
         }
+    }
+
+    func saveBase(from source: VMRecord, name: String) async throws {
+        guard savingBases.insert(source.id).inserted else {
+            throw AgentVMError("AgentVM is already saving a base from this VM.")
+        }
+        defer {
+            savingBases.remove(source.id)
+            reload()
+        }
+        let store = VMBaseStore(library: library)
+        let revision = try await Task.detached(priority: .userInitiated) {
+            try store.save(source: source, name: name)
+        }.value
+        selection = revision.id
     }
 
     func request(_ request: VMRuntime.Request, for record: VMRecord) {

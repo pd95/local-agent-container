@@ -25,6 +25,8 @@ enum VMCommand {
         case "list":
             guard options.isEmpty else { throw AgentVMError("The list command takes no options.") }
             for record in try library.records() { print(record.name) }
+        case "base":
+            try await base(options, library: library)
         case "create":
             let settings = try parseCreation(options)
             _ = try settings.validatedImage()
@@ -70,6 +72,26 @@ enum VMCommand {
         default:
             throw AgentVMError("Unknown VM command “\(action)”. See agentctl vm --help.")
         }
+    }
+
+    private static func base(_ arguments: [String], library: VMLibrary) async throws {
+        let store = VMBaseStore(library: library)
+        if arguments == ["list"] {
+            for revision in try store.revisions() { print(revision.name) }
+            return
+        }
+        guard arguments.count == 5, arguments[0] == "save", arguments[1] == "--vm", arguments[3] == "--name" else {
+            throw AgentVMError("Use vm base list or vm base save --vm NAME --name BASE.")
+        }
+        let sourceName = arguments[2]
+        let baseName = arguments[4]
+        guard let source = try library.records().first(where: { $0.name == sourceName }) else {
+            throw AgentVMError("No VM named “\(sourceName)”.")
+        }
+        let saved = try await Task.detached(priority: .userInitiated) {
+            try store.save(source: source, name: baseName)
+        }.value
+        print("Saved base \(saved.name)")
     }
 
     private static func parseCreation(_ arguments: [String]) throws -> VMCreation {
