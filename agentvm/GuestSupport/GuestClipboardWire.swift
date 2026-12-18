@@ -3,9 +3,18 @@ import Foundation
 
 enum GuestClipboardWire {
     enum Delivery: Equatable, Sendable { case accepted, rejected, unconfirmed }
+    enum CopyResult: Equatable, Sendable {
+        case copied(String)
+        case rejected, unconfirmed
+    }
 
     struct Request: Sendable {
-        let text: String
+        enum Action: Sendable {
+            case write(String)
+            case read
+        }
+
+        let action: Action
         fileprivate let nonce: [UInt8]
     }
 
@@ -13,9 +22,11 @@ enum GuestClipboardWire {
     static let maximumBytes = 1_048_576
 
     private static let magic: [UInt8] = [0x41, 0x56, 0x43, 1]
-    private static let requestKind: UInt8 = 1
+    private static let writeKind: UInt8 = 1
     private static let accepted: UInt8 = 2
     private static let rejected: UInt8 = 3
+    private static let readKind: UInt8 = 4
+    private static let textKind: UInt8 = 5
     private static let replyLength = 21
     private static let requestLength = 25
 
@@ -28,10 +39,8 @@ enum GuestClipboardWire {
         guard !bytes.isEmpty, bytes.count <= maximumBytes, GuestSocketIO.prepare(descriptor) else {
             return .unconfirmed
         }
-        var nonce = UUID().uuid
-        let id = withUnsafeBytes(of: &nonce) { Array($0) }
-        var length = UInt32(bytes.count).bigEndian
-        let header = frame(requestKind, nonce: id) + withUnsafeBytes(of: &length) { Array($0) }
+        let id = makeNonce()
+        let header = frame(writeKind, nonce: id) + encodeLength(bytes.count)
         guard GuestSocketIO.write(header, on: descriptor, deadline: deadline),
             GuestSocketIO.write(Array(bytes), on: descriptor, deadline: deadline),
             let reply = GuestSocketIO.read(count: replyLength, on: descriptor, deadline: deadline)
@@ -40,17 +49,31 @@ enum GuestClipboardWire {
         return reply == frame(rejected, nonce: id) ? .rejected : .unconfirmed
     }
 
+    static func copy(on descriptor: Int32, until deadline: ContinuousClock.Instant) -> CopyResult {
+        let id = makeNonce()
+        let header = frame(readKind, nonce: id) + encodeLength(0)
+        guard GuestSocketIO.prepare(descriptor), GuestSocketIO.write(header, on: descriptor, deadline: deadline),
+            let reply = GuestSocketIO.read(count: replyLength, on: descriptor, deadline: deadline)
+        else { return .unconfirmed }
+        if reply == frame(rejected, nonce: id) { return .rejected }
+        guard reply == frame(textKind, nonce: id),
+            let length = GuestSocketIO.read(count: 4, on: descriptor, deadline: deadline),
+            let text = readText(ofLength: length, on: descriptor, until: deadline)
+        else { return .unconfirmed }
+        return .copied(text)
+    }
+
     static func receive(on descriptor: Int32, until deadline: ContinuousClock.Instant) -> Request? {
         guard GuestSocketIO.prepare(descriptor),
             let header = GuestSocketIO.read(count: requestLength, on: descriptor, deadline: deadline),
-            header.starts(with: magic), header[4] == requestKind
+            header.starts(with: magic)
         else { return nil }
-        let length = header.suffix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        guard length > 0, length <= maximumBytes,
-            let payload = GuestSocketIO.read(count: Int(length), on: descriptor, deadline: deadline),
-            let text = String(bytes: payload, encoding: .utf8)
+        let id = Array(header[5..<replyLength])
+        let length = Array(header.suffix(4))
+        if header[4] == readKind, length == encodeLength(0) { return Request(action: .read, nonce: id) }
+        guard header[4] == writeKind, let text = readText(ofLength: length, on: descriptor, until: deadline)
         else { return nil }
-        return Request(text: text, nonce: Array(header[5..<replyLength]))
+        return Request(action: .write(text), nonce: id)
     }
 
     static func acknowledge(
@@ -58,6 +81,37 @@ enum GuestClipboardWire {
     ) -> Bool {
         let reply = frame(delivered ? accepted : rejected, nonce: request.nonce)
         return GuestSocketIO.write(reply, on: descriptor, deadline: deadline)
+    }
+
+    static func returnText(
+        _ text: String?, for request: Request, on descriptor: Int32, until deadline: ContinuousClock.Instant
+    ) -> Bool {
+        guard let bytes = text?.utf8, !bytes.isEmpty, bytes.count <= maximumBytes else {
+            return acknowledge(request, accepted: false, on: descriptor, until: deadline)
+        }
+        let header = frame(textKind, nonce: request.nonce) + encodeLength(bytes.count)
+        return GuestSocketIO.write(header, on: descriptor, deadline: deadline)
+            && GuestSocketIO.write(Array(bytes), on: descriptor, deadline: deadline)
+    }
+
+    private static func readText(
+        ofLength length: [UInt8], on descriptor: Int32, until deadline: ContinuousClock.Instant
+    ) -> String? {
+        let count = length.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard count > 0, count <= maximumBytes,
+            let payload = GuestSocketIO.read(count: Int(count), on: descriptor, deadline: deadline)
+        else { return nil }
+        return String(bytes: payload, encoding: .utf8)
+    }
+
+    private static func makeNonce() -> [UInt8] {
+        var nonce = UUID().uuid
+        return withUnsafeBytes(of: &nonce) { Array($0) }
+    }
+
+    private static func encodeLength(_ count: Int) -> [UInt8] {
+        var length = UInt32(count).bigEndian
+        return withUnsafeBytes(of: &length) { Array($0) }
     }
 
     private static func frame(_ kind: UInt8, nonce: [UInt8]) -> [UInt8] { magic + [kind] + nonce }

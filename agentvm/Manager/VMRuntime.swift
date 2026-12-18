@@ -540,7 +540,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 networkAvailable: ordinaryNetworkingAvailable,
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false },
-                sendClipboard: { [weak self] in self?.sendClipboard() })
+                sendClipboard: { [weak self] in self?.sendClipboard() },
+                receiveClipboard: { [weak self] in self?.copyClipboard() })
             let newWindow = NSWindow(contentViewController: NSHostingController(rootView: VMConsole(machine: machine)))
             newWindow.title = "AgentVM — \(runtime.record.name)"
             toolbar.attach(to: newWindow)
@@ -558,11 +559,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func sendClipboard() {
-        guard clipboardWork == nil else { return }
-        guard let device = clipboardDevice else {
-            present(AgentVMError("Sign in to the VM and open AgentVM-Guest before sending clipboard text."))
-            return
-        }
+        guard let device = availableClipboardDevice() else { return }
         let text: String
         do {
             text = try GuestClipboardTransfer.clipboardText(from: .general)
@@ -570,6 +567,28 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             present(error)
             return
         }
+        performClipboardTransfer { try await GuestClipboardTransfer.send(text, to: device) }
+    }
+
+    private func copyClipboard() {
+        guard let device = availableClipboardDevice() else { return }
+        let pasteboard = NSPasteboard.general
+        let changeCount = pasteboard.changeCount
+        performClipboardTransfer {
+            try await GuestClipboardTransfer.copy(from: device, to: pasteboard, changeCount: changeCount)
+        }
+    }
+
+    private func availableClipboardDevice() -> VZVirtioSocketDevice? {
+        guard clipboardWork == nil else { return nil }
+        guard let device = clipboardDevice else {
+            present(AgentVMError("Sign in to the VM and open AgentVM-Guest to use clipboard transfer."))
+            return nil
+        }
+        return device
+    }
+
+    private func performClipboardTransfer(_ operation: @escaping @MainActor () async throws -> Void) {
         consoleToolbar?.setClipboardBusy(true)
         clipboardWork = Task {
             defer {
@@ -577,7 +596,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 consoleToolbar?.setClipboardBusy(false)
             }
             do {
-                try await GuestClipboardTransfer.send(text, to: device)
+                try await operation()
             } catch is CancellationError {
                 return
             } catch {
@@ -607,6 +626,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     }
                     let captured = try GuestClipboardTransfer.clipboardText(from: board)
                     try await GuestClipboardTransfer.send(captured, to: device)
+                    board.clearContents()
+                    guard board.setString("Private Mac clipboard placeholder", forType: .string) else {
+                        throw AgentVMError("Could not prepare the private clipboard for the return transfer.")
+                    }
+                    try await GuestClipboardTransfer.copy(from: device, to: board, changeCount: board.changeCount)
+                    guard try GuestClipboardTransfer.clipboardText(from: board) == text else {
+                        throw AgentVMError("The offline clipboard round trip changed the test text.")
+                    }
                     boot.clipboardProofPassed = true
                 } catch {
                     boot.clipboardProofPassed = false

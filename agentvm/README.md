@@ -24,7 +24,9 @@ Each VM remembers its console’s windowed position and size between boots.
 If a display is disconnected, AgentVM opens the console on an available screen.
 
 Use **Send Mac Clipboard to VM** in the console to copy plain text from the
-Mac, then paste normally inside the guest. The signed-in guest needs the
+Mac, then paste normally inside the guest. Use **Copy VM Clipboard to Mac**
+after copying plain text in the guest. If the Mac clipboard changes during
+the transfer, AgentVM keeps the newer contents. The signed-in guest needs the
 current AgentVM-Guest app running. This works with VM networking disconnected.
 For an older installation, quit AgentVM-Guest inside the VM, move its copy in
 `~/Applications` to the Trash, then run AgentVM-Guest from **My Shared Files →
@@ -156,7 +158,7 @@ verification without the password or the first boot's temporary shutdown
 record. The test removes its disposable copy after verifying that SSH is off
 and the private network is detached.
 The Debug proof also sends synthetic text from a private Mac pasteboard to
-the offline guest and waits for the guest to confirm the write.
+the offline guest, copies it back, and compares the result.
 
 In the same scheme, run `RestoreTests/createsAndStartsWithAutomaticGuestSetupFromRestoreImage()`
 to verify restore and automatic setup through the Manager startup path in a

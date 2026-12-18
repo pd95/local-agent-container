@@ -40,6 +40,7 @@ final class GuestClipboardService {
     }
 
     private func acceptConnection(from listener: Int32) {
+        guard !serving else { return }
         var peer = sockaddr_vm()
         let size = socklen_t(MemoryLayout<sockaddr_vm>.size)
         var length = size
@@ -47,34 +48,55 @@ final class GuestClipboardService {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(listener, $0, &length) }
         }
         guard descriptor >= 0 else { return }
-        guard !serving, GuestClipboardWire.isHost(peer, length: length) else {
+        guard GuestClipboardWire.isHost(peer, length: length) else {
             close(descriptor)
             return
         }
         serving = true
+        source.suspend()
         Task {
             defer {
                 close(descriptor)
                 serving = false
+                source.resume()
             }
             let deadline = ContinuousClock.now + .seconds(3)
             let received = await GuestSocketIO.perform {
                 GuestClipboardWire.receive(on: descriptor, until: deadline)
             }
             guard let request = received, ContinuousClock.now < deadline else { return }
-            let delivered = writeClipboard(request.text)
-            _ = await GuestSocketIO.perform {
-                GuestClipboardWire.acknowledge(request, accepted: delivered, on: descriptor, until: deadline)
+            switch request.action {
+            case .write(let text):
+                let delivered = writeClipboard(text)
+                _ = await GuestSocketIO.perform {
+                    GuestClipboardWire.acknowledge(request, accepted: delivered, on: descriptor, until: deadline)
+                }
+            case .read:
+                let text = readClipboard(until: deadline)
+                _ = await GuestSocketIO.perform {
+                    GuestClipboardWire.returnText(text, for: request, on: descriptor, until: deadline)
+                }
             }
         }
     }
 
     private func writeClipboard(_ text: String) -> Bool {
-        var console = stat()
-        let user = geteuid()
-        guard user != 0, stat("/dev/console", &console) == 0, console.st_uid == user else { return false }
+        guard isConsoleUser else { return false }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         return pasteboard.setString(text, forType: .string)
+    }
+
+    private func readClipboard(until deadline: ContinuousClock.Instant) -> String? {
+        guard isConsoleUser else { return nil }
+        let text = NSPasteboard.general.string(forType: .string)
+        guard ContinuousClock.now < deadline, isConsoleUser else { return nil }
+        return text
+    }
+
+    private var isConsoleUser: Bool {
+        var console = stat()
+        let user = geteuid()
+        return user != 0 && stat("/dev/console", &console) == 0 && console.st_uid == user
     }
 }

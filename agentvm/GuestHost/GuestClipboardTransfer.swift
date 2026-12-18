@@ -15,11 +15,7 @@ enum GuestClipboardTransfer {
     }
 
     static func send(_ text: String, to device: VZVirtioSocketDevice) async throws {
-        let connection = try await ConnectionAttempt.connect(device, until: .now + .seconds(3))
-        defer { connection.socket.close() }
-        try Task.checkCancellation()
-        let descriptor = connection.socket.fileDescriptor
-        let delivery = await GuestSocketIO.perform {
+        let delivery = try await transfer(on: device) { descriptor in
             GuestClipboardWire.send(text, on: descriptor, until: .now + .seconds(2))
         }
         switch delivery {
@@ -30,6 +26,42 @@ enum GuestClipboardTransfer {
         case .unconfirmed:
             throw AgentVMError("Could not confirm delivery. Check the VM clipboard before retrying.")
         }
+    }
+
+    static func copy(from device: VZVirtioSocketDevice, to pasteboard: NSPasteboard, changeCount: Int) async throws {
+        let reply = try await transfer(on: device) { descriptor in
+            GuestClipboardWire.copy(on: descriptor, until: .now + .seconds(2))
+        }
+        switch reply {
+        case .copied(let text):
+            try replacePasteboard(pasteboard, with: text, changeCount: changeCount)
+        case .rejected:
+            throw AgentVMError("Copy plain text in the VM and allow clipboard access if macOS asks.")
+        case .unconfirmed:
+            throw AgentVMError("Could not read the VM clipboard. Open the current AgentVM-Guest and try again.")
+        }
+    }
+
+    static func replacePasteboard(_ pasteboard: NSPasteboard, with text: String, changeCount: Int) throws {
+        guard pasteboard.changeCount == changeCount else {
+            throw AgentVMError("The Mac clipboard changed during the copy. The newer contents were kept.")
+        }
+        pasteboard.clearContents()
+        guard pasteboard.setString(text, forType: .string) else {
+            throw AgentVMError("Could not write the VM text to the Mac clipboard.")
+        }
+    }
+
+    private static func transfer<Value: Sendable>(
+        on device: VZVirtioSocketDevice, operation: @escaping @Sendable (Int32) -> Value
+    ) async throws -> Value {
+        let connection = try await ConnectionAttempt.connect(device, until: .now + .seconds(3))
+        defer { connection.socket.close() }
+        try Task.checkCancellation()
+        let descriptor = connection.socket.fileDescriptor
+        let result = await GuestSocketIO.perform { operation(descriptor) }
+        try Task.checkCancellation()
+        return result
     }
 
     @MainActor

@@ -21,23 +21,28 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private static let network = NSToolbarItem.Identifier("VMNetwork")
     private static let shutdown = NSToolbarItem.Identifier("ShutDownGuest")
     private static let clipboard = NSToolbarItem.Identifier("SendMacClipboard")
+    private static let copyClipboard = NSToolbarItem.Identifier("CopyVMClipboard")
     private let stop: () -> Void
     private let changeNetwork: (Bool) -> Bool
     private let sendClipboard: () -> Void
+    private let receiveClipboard: () -> Void
     private var networkAvailable: Bool
     private var networkConnected: Bool
     private weak var networkItem: NSToolbarItem?
     private weak var clipboardItem: NSToolbarItem?
+    private weak var copyClipboardItem: NSToolbarItem?
 
     init(
         networkConnected: Bool, networkAvailable: Bool, stop: @escaping () -> Void,
-        changeNetwork: @escaping (Bool) -> Bool, sendClipboard: @escaping () -> Void
+        changeNetwork: @escaping (Bool) -> Bool, sendClipboard: @escaping () -> Void,
+        receiveClipboard: @escaping () -> Void
     ) {
         self.networkConnected = networkConnected
         self.networkAvailable = networkAvailable
         self.stop = stop
         self.changeNetwork = changeNetwork
         self.sendClipboard = sendClipboard
+        self.receiveClipboard = receiveClipboard
     }
 
     func attach(to window: NSWindow) {
@@ -56,14 +61,18 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         networkAvailable
-            ? [.flexibleSpace, Self.clipboard, Self.network, Self.shutdown] : [.flexibleSpace, Self.shutdown]
+            ? [.flexibleSpace, Self.clipboard, Self.copyClipboard, Self.network, Self.shutdown]
+            : [.flexibleSpace, Self.shutdown]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         toolbarAllowedItemIdentifiers(toolbar)
     }
 
-    func setClipboardBusy(_ busy: Bool) { clipboardItem?.isEnabled = !busy }
+    func setClipboardBusy(_ busy: Bool) {
+        clipboardItem?.isEnabled = !busy
+        copyClipboardItem?.isEnabled = !busy
+    }
 
     func toolbar(
         _ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
@@ -98,6 +107,14 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
                 ?? NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: item.label)
             item.action = #selector(sendMacClipboard)
             if flag { clipboardItem = item }
+        case Self.copyClipboard:
+            item.label = "Copy VM Clipboard to Mac"
+            item.toolTip = "Copy plain text from the VM clipboard to the Mac."
+            item.image =
+                NSImage(systemSymbolName: "document.badge.arrow.down", accessibilityDescription: item.label)
+                ?? NSImage(systemSymbolName: "clipboard", accessibilityDescription: item.label)
+            item.action = #selector(copyGuestClipboard)
+            if flag { copyClipboardItem = item }
         default:
             return nil
         }
@@ -112,6 +129,8 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     @objc private func shutDown() { stop() }
 
     @objc private func sendMacClipboard() { sendClipboard() }
+
+    @objc private func copyGuestClipboard() { receiveClipboard() }
 
     private func updateNetwork(_ item: NSToolbarItem) {
         let state = networkConnected ? "Network connected" : "Network disconnected"
