@@ -10,6 +10,9 @@ struct VMBoot: Codable, Equatable, Sendable {
     var lastGuestContact: TimeInterval?
     var guestSetupCompleted: Bool?
     var startupWarning: String?
+    var privateSetupEndpoint: VMPrivateSetupEndpoint?
+    var privateSetupEnded: Bool?
+    var privateSetupError: String?
 
     func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard let lastGuestContact else { return false }
@@ -81,18 +84,25 @@ struct VMRuntime {
 
     @MainActor
     func spawn(
-        bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil
+        bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil,
+        privateNetworkProof: Bool = false
     ) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw AgentVMError("Could not locate the AgentVM executable.")
         }
         let process = Process()
         process.executableURL = executable
-        let startsOffline = record.temporaryTest == true || (offline ?? (record.networkOnStart == false))
+        let startsOffline =
+            privateNetworkProof || record.temporaryTest == true
+            || (offline ?? (record.networkOnStart == false))
         process.arguments = [
             "--run-vm", library.root.path, record.id.uuidString, bootID.uuidString,
             showConsole ? "console" : "hidden", startsOffline ? "offline" : "online",
         ]
+        if privateNetworkProof {
+            guard provisioning == nil else { throw AgentVMError("This private network proof does not provision SSH.") }
+            process.arguments?.append("private-network-proof")
+        }
         try Data().write(to: logFile, options: .atomic)
         let log = try FileHandle(forWritingTo: logFile)
         defer { try? log.close() }
@@ -152,6 +162,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private let runtime: VMRuntime
     private var boot: VMBoot
     private let showOnStart: Bool
+    private let privateNetworkProof: Bool
     private var provisioning: VMGuestProvisioning?
     private var window: NSWindow?
     private var consoleToolbar: VMConsoleToolbar?
@@ -162,15 +173,24 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var guestStatus: GuestStatusListener?
     private var work: Task<Void, Never>?
     private var finishing = false
+    #if DEBUG
+        private var privateSetupNetwork: VMPrivateSetupNetwork?
+        private var privateSetupCandidate: VZVirtualMachine?
+        private var privateSetupDeadline: ContinuousClock.Instant?
+        private var privateSetupWatchdog: Task<Void, Never>?
+        private var privateSetupFailure: String?
+    #endif
     private(set) var exitCode: Int32 = EXIT_FAILURE
 
     init(
-        runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?
+        runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?,
+        privateNetworkProof: Bool
     ) {
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
         self.showOnStart = showOnStart
         self.provisioning = provisioning
+        self.privateNetworkProof = privateNetworkProof
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -211,6 +231,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         try acquireRuntime()
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
+        #if DEBUG
+            if privateNetworkProof { try preparePrivateNetworkProof() }
+            defer {
+                privateSetupWatchdog?.cancel()
+                if privateNetworkProof { detachPrivateProofNetwork() }
+            }
+        #endif
         let vm = try await startVirtualMachine()
         guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
         machine = vm
@@ -241,6 +268,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if showOnStart || statusWarning != nil { showConsole() }
         if let statusWarning { present(AgentVMError(statusWarning)) }
 
+        #if DEBUG
+            let networkProbe = privateNetworkProof ? Task { await observePrivateNetworkProof() } : nil
+            defer { networkProbe?.cancel() }
+        #endif
         while !Task.isCancelled {
             if consume(.console) { showConsole() }
             if consume(.stop) { requestStop() }
@@ -251,6 +282,68 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             }
         }
     }
+
+    #if DEBUG
+        private func preparePrivateNetworkProof() throws {
+            let expiry = ContinuousClock.now + .seconds(40)
+            let stored = try String(contentsOf: runtime.directory.appending(path: "mac-address"), encoding: .utf8)
+            guard let address = VZMACAddress(string: stored) else {
+                throw AgentVMError("The proof VM’s network identity is invalid.")
+            }
+            privateSetupNetwork = try VMPrivateSetupNetwork(mac: address)
+            privateSetupDeadline = expiry
+            privateSetupWatchdog = Task {
+                do {
+                    try await Task.sleep(until: expiry, clock: .continuous)
+                } catch {
+                    return
+                }
+                guard machine != nil else {
+                    FileHandle.standardError.write(Data("The private setup VM did not start before expiry.\n".utf8))
+                    exit(EXIT_FAILURE)
+                }
+                boot.privateSetupError = privateSetupFailure
+                detachPrivateProofNetwork()
+                try? publish()
+            }
+        }
+
+        private func detachPrivateProofNetwork() {
+            privateSetupCandidate?.networkDevices.first?.attachment = nil
+            privateSetupNetwork = nil
+            privateSetupCandidate = nil
+            boot.privateSetupEndpoint = nil
+            boot.privateSetupEnded = true
+        }
+
+        private func observePrivateNetworkProof() async {
+            guard let network = privateSetupNetwork, let expiry = privateSetupDeadline,
+                machine?.networkDevices.first?.attachment != nil
+            else {
+                privateSetupFailure = "Virtualization did not attach the proof VM’s host-only interface."
+                return
+            }
+            do {
+                while ContinuousClock.now < expiry, !Task.isCancelled {
+                    switch try await network.findEndpoint(until: expiry) {
+                    case .waiting(let message):
+                        privateSetupFailure = message
+                    case .reachable(let endpoint):
+                        guard !Task.isCancelled, ContinuousClock.now < expiry else { return }
+                        privateSetupFailure = nil
+                        boot.privateSetupEndpoint = endpoint
+                        try publish()
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                privateSetupFailure = error.localizedDescription
+            }
+        }
+    #endif
 
     private func startVirtualMachine() async throws -> VZVirtualMachine {
         let deadline = ContinuousClock.now + .seconds(30)
@@ -279,9 +372,17 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             _ = try store.revision(id)
             return store.directory(id).appending(path: "disk.asif")
         }
+        var privateNetwork: VZNetworkDeviceAttachment?
+        #if DEBUG
+            privateNetwork = privateSetupNetwork?.attachment
+        #endif
         let candidate = try VMHardware.machine(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
-            networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk)
+            networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
+            privateNetwork: privateNetwork)
+        #if DEBUG
+            if privateNetworkProof { privateSetupCandidate = candidate }
+        #endif
         let options: VZMacOSVirtualMachineStartOptions
         if let provisioning, let account = runtime.record.guestAccount ?? provisioning.proofAccount {
             options = try account.startOptions(
@@ -382,7 +483,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard let machine else { return }
         if window == nil {
             let toolbar = VMConsoleToolbar(
-                networkConnected: boot.networkConnected, networkAvailable: runtime.record.temporaryTest != true,
+                networkConnected: boot.networkConnected,
+                networkAvailable: runtime.record.temporaryTest != true && !privateNetworkProof,
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false })
             let newWindow = NSWindow(contentViewController: NSHostingController(rootView: VMConsole(machine: machine)))
@@ -402,7 +504,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func changeNetwork(_ connected: Bool) -> Bool {
-        guard runtime.record.temporaryTest != true else { return false }
+        guard runtime.record.temporaryTest != true, !privateNetworkProof else { return false }
         guard let device = machine?.networkDevices.first else { return boot.networkConnected }
         device.attachment = connected ? VZNATNetworkDeviceAttachment() : nil
         boot.networkConnected = device.attachment != nil

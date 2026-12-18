@@ -63,11 +63,12 @@ enum VMHardware {
         memoryGiB: Int,
         networkConnected: Bool = true,
         offersGuestSetup: Bool = false,
-        baseDisk: URL? = nil
+        baseDisk: URL? = nil,
+        privateNetwork: VZNetworkDeviceAttachment? = nil
     ) throws -> VZVirtualMachine {
         let configuration = try configuration(
             directory: directory, cpuCount: cpuCount, memoryGiB: memoryGiB, networkConnected: networkConnected,
-            offersGuestSetup: offersGuestSetup, baseDisk: baseDisk)
+            offersGuestSetup: offersGuestSetup, baseDisk: baseDisk, privateNetwork: privateNetwork)
         return VZVirtualMachine(configuration: configuration, queue: .main)
     }
 
@@ -77,7 +78,8 @@ enum VMHardware {
         memoryGiB: Int,
         networkConnected: Bool,
         offersGuestSetup: Bool,
-        baseDisk: URL?
+        baseDisk: URL?,
+        privateNetwork: VZNetworkDeviceAttachment? = nil
     ) throws -> VZVirtualMachineConfiguration {
         guard
             let hardware = VZMacHardwareModel(
@@ -101,7 +103,9 @@ enum VMHardware {
         ]
         let network = VZVirtioNetworkDeviceConfiguration()
         network.macAddress = address
-        if networkConnected {
+        if let privateNetwork {
+            network.attachment = privateNetwork
+        } else if networkConnected {
             network.attachment = VZNATNetworkDeviceAttachment()
         }
         let disk = try bootDisk(at: directory.appending(path: "disk.asif"), baseDisk: baseDisk)

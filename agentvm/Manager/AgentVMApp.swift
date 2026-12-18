@@ -30,8 +30,9 @@ enum AgentVMEntry {
     private static func runVirtualMachine(_ arguments: [String]) {
         do {
             let provisionsGuest = arguments.count == 7 && arguments.last == "provision"
-            guard arguments.count == 6 || provisionsGuest, let id = UUID(uuidString: arguments[2]),
-                let boot = UUID(uuidString: arguments[3])
+            let privateNetworkProof = arguments.count == 7 && arguments.last == "private-network-proof"
+            guard arguments.count == 6 || provisionsGuest || privateNetworkProof,
+                let id = UUID(uuidString: arguments[2]), let boot = UUID(uuidString: arguments[3])
             else {
                 throw AgentVMError("Invalid VM startup arguments.")
             }
@@ -39,6 +40,8 @@ enum AgentVMEntry {
             let record = try library.read(VMRecord.self, from: library.instance(id).appending(path: "vm.json"))
             guard record.id == id else { throw AgentVMError("The saved VM identity changed.") }
             let offline = arguments[5] == "offline"
+            try checkPrivateNetworkProof(
+                record, in: library, boot: boot, offline: offline, requested: privateNetworkProof)
             let provisioning: VMGuestProvisioning?
             if provisionsGuest {
                 provisioning = try initialGuestAccount(for: record, in: library, offline: offline)
@@ -48,7 +51,7 @@ enum AgentVMEntry {
             let runner = VMRunner(
                 runtime: VMRuntime(library: library, record: record), bootID: boot,
                 showOnStart: arguments[4] == "console", connected: arguments[5] == "online",
-                provisioning: provisioning)
+                provisioning: provisioning, privateNetworkProof: privateNetworkProof)
             let application = NSApplication.shared
             application.setActivationPolicy(.accessory)
             application.delegate = runner
@@ -83,40 +86,86 @@ enum AgentVMEntry {
         _ account: VMGuestAccount, record: VMRecord, library: VMLibrary, offline: Bool
     ) throws {
         #if DEBUG
-            struct Reservation: Decodable {
-                let vmID: UUID
-                let machineIdentifier: Data
+            guard !account.remoteLogin else {
+                throw AgentVMError("This proof must leave guest Remote Login off.")
             }
+            try requireOwnedProofWorkspace(
+                record, in: library, offline: offline, allowed: ["base-work", "test-run-work"])
+        #else
+            throw AgentVMError("Initial guest account settings are available in the Debug proof build.")
+        #endif
+    }
+
+    private static func checkPrivateNetworkProof(
+        _ record: VMRecord, in library: VMLibrary, boot: UUID, offline: Bool, requested: Bool
+    ) throws {
+        #if DEBUG
+            let workspace = "ssh-network-work"
+            if !requested {
+                guard let expected = try? proofRoot().directory.appending(path: workspace) else { return }
+                var root = stat()
+                var proof = stat()
+                if stat(library.root.path, &root) == 0, lstat(expected.path, &proof) == 0,
+                    root.st_dev == proof.st_dev, root.st_ino == proof.st_ino
+                {
+                    throw AgentVMError("Only the private network proof can boot its working copy.")
+                }
+                return
+            }
+            try requireOwnedProofWorkspace(record, in: library, offline: offline, allowed: [workspace])
+            let ticket = library.root.appending(path: ".private-network-boot.json")
+            _ = try VMFileIdentity(of: ticket)
+            guard try library.read(UUID.self, from: ticket) == boot else {
+                throw AgentVMError("This boot is not reserved for the private network proof.")
+            }
+        #else
+            if requested { throw AgentVMError("The private network proof is available in the Debug build.") }
+        #endif
+    }
+
+    #if DEBUG
+        private static func proofRoot() throws -> (directory: URL, owner: Data) {
             let checkout = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             let key = Data(checkout.resolvingSymlinksInPath().path.utf8)
             let suffix = SHA256.hash(data: key).prefix(8).map { String(format: "%02x", $0) }.joined()
             let caches = try FileManager.default.url(
                 for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-            let proofRoot = caches.appending(path: "avm-proof-\(suffix)", directoryHint: .isDirectory)
+            return (
+                caches.appending(path: "avm-proof-\(suffix)", directoryHint: .isDirectory),
+                Data("AgentVM assisted restore proof v1\n".utf8) + key
+            )
+        }
+
+        private static func requireOwnedProofWorkspace(
+            _ record: VMRecord, in library: VMLibrary, offline: Bool, allowed: [String]
+        ) throws {
+            struct Reservation: Decodable {
+                let vmID: UUID
+                let machineIdentifier: Data
+            }
+            let proof = try proofRoot()
             let workspace = library.root
-            let allowedWorkspaces = ["base-work", "test-run-work"].map { proofRoot.appending(path: $0).path }
+            let allowedWorkspaces = allowed.map { proof.directory.appending(path: $0).path }
             let marker = workspace.appending(path: ".proof-owner")
             let reservation = workspace.appending(path: ".prepared-vm.json")
-            let owner = Data("AgentVM assisted restore proof v1\n".utf8) + key
-            guard offline, allowedWorkspaces.contains(workspace.path), !account.remoteLogin,
+            guard offline, allowedWorkspaces.contains(workspace.standardizedFileURL.path),
                 record.baseRevisionID == nil, record.guestAccount == nil, record.supportsGuestAccount
             else {
-                throw AgentVMError("Initial guest account settings require the offline macOS 27 proof workspace.")
+                throw AgentVMError("This operation requires its offline macOS 27 proof workspace.")
             }
+            try library.requireOwnedDirectory(proof.directory)
             try library.requireOwnedDirectory(workspace)
             _ = try VMFileIdentity(of: marker)
             _ = try VMFileIdentity(of: reservation)
             let identity = library.instance(record.id).appending(path: "identity")
-            guard try Data(contentsOf: marker) == owner,
+            guard try Data(contentsOf: marker) == proof.owner,
                 let reserved = try? library.read(Reservation.self, from: reservation), reserved.vmID == record.id,
                 try Data(contentsOf: identity) == reserved.machineIdentifier
             else {
-                throw AgentVMError("Initial guest account settings could not be verified for this proof VM.")
+                throw AgentVMError("The prepared VM could not be verified for this proof.")
             }
-        #else
-            throw AgentVMError("Initial guest account settings are available in the Debug proof build.")
-        #endif
-    }
+        }
+    #endif
 }
 
 struct AgentVMApp: App {

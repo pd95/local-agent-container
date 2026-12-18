@@ -92,6 +92,13 @@ reference checkout. Verification checks clean runner exit on both boots and
 removes the working copy on success. An unsuccessful verification keeps the
 working copy available for retry.
 
+**AgentVM SSH Bootstrap Proof** runs
+`SSHBootstrapTests/identifiesAndDetachesAHostOnlyConnection()` with the stopped
+seed. It uses a disposable copy, verifies a fresh DHCP lease and a reply on
+the host-only interface, and checks automatic detach during the same VM boot.
+Remote Login stays off during this network check. macOS may ask for Local
+Network permission on the host. The guest requires no interaction.
+
 Use **AgentVM Account Proof** to run
 `RestoreTests/provisionsGuestAccountWithAndWithoutRemoteLogin()`. The test uses
 two copies of the prepared VM and opens **AgentVM Proof Manager** for each.

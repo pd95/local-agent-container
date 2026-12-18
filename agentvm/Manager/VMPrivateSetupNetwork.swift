@@ -1,0 +1,173 @@
+import Foundation
+
+struct VMPrivateSetupEndpoint: Codable, Equatable, Sendable {
+    let hostAddress: String
+    let guestAddress: String
+    let macAddress: String
+    let interfaceName: String
+}
+
+#if DEBUG
+    import Darwin
+    import Virtualization
+    import vmnet
+
+    @MainActor
+    struct VMPrivateSetupNetwork {
+        enum Discovery {
+            case waiting(String)
+            case reachable(VMPrivateSetupEndpoint)
+        }
+
+        let attachment: VZNetworkDeviceAttachment
+        private let subnet: UInt32
+        private let netmask: UInt32
+        private let macAddress: String
+
+        init(mac: VZMACAddress) throws {
+            let interfaces = try Self.ipv4Interfaces()
+            var status = vmnet_return_t.VMNET_FAILURE
+            guard let configuration = vmnet_network_configuration_create(.VMNET_HOST_MODE, &status) else {
+                throw AgentVMError("Could not configure host-only vmnet (status \(status.rawValue)).")
+            }
+            vmnet_network_configuration_disable_dns_proxy(configuration)
+            vmnet_network_configuration_disable_router_advertisement(configuration)
+            guard let network = vmnet_network_create(configuration, &status) else {
+                throw AgentVMError("Could not create host-only vmnet (status \(status.rawValue)).")
+            }
+            var actualAddress = in_addr()
+            var actualMask = in_addr()
+            vmnet_network_get_ipv4_subnet(network, &actualAddress, &actualMask)
+            let assignedMask = UInt32(bigEndian: actualMask.s_addr)
+            let assignedSubnet = UInt32(bigEndian: actualAddress.s_addr) & assignedMask
+            let device: VZNetworkDeviceAttachment? = VZVmnetNetworkDeviceAttachment(network: network)
+            guard assignedSubnet != 0, assignedMask > 0, assignedMask <= 0xffff_fffc, let device
+            else {
+                throw AgentVMError("Virtualization did not supply a host-only IPv4 subnet.")
+            }
+            let overlaps = interfaces.contains { interface in
+                let mask = interface.netmask & assignedMask
+                return interface.address & mask == assignedSubnet & mask
+            }
+            guard !overlaps else { throw AgentVMError("The private setup network overlaps an existing interface.") }
+            attachment = device
+            netmask = assignedMask
+            subnet = assignedSubnet
+            macAddress = mac.string
+        }
+
+        func findEndpoint(until expiry: ContinuousClock.Instant) async throws -> Discovery {
+            let links = try Self.ipv4Interfaces().filter { $0.address == subnet + 1 && $0.netmask == netmask }
+            guard links.count == 1, let link = links.first, if_nametoindex(link.name) != 0 else {
+                return .waiting("The Mac did not expose a unique interface for the host-only subnet.")
+            }
+            guard let leases = try Self.readLeases() else {
+                return .waiting("The Mac did not expose a readable DHCP lease file.")
+            }
+            let candidates = Self.leasedAddresses(for: macAddress, in: leases, now: Date()).filter {
+                $0 & netmask == subnet && $0 > subnet + 1 && $0 < (subnet | ~netmask)
+            }
+            guard candidates.count == 1, let guestAddress = candidates.first else {
+                return .waiting("No unique, unexpired DHCP lease matched the proof VM’s MAC on the host-only subnet.")
+            }
+            let endpoint = VMPrivateSetupEndpoint(
+                hostAddress: Self.ipv4(link.address), guestAddress: Self.ipv4(guestAddress),
+                macAddress: macAddress, interfaceName: link.name)
+            if await Self.respondsToPing(endpoint, until: expiry) { return .reachable(endpoint) }
+            return .waiting("The proof VM’s DHCP address did not respond on the private interface.")
+        }
+
+        static func leasedAddresses(for mac: String, in leases: String, now: Date) -> Set<UInt32> {
+            var matches: Set<UInt32> = []
+            for record in leases.split(separator: "}") {
+                var fields: [Substring: Substring] = [:]
+                for entry in record.split(whereSeparator: \.isNewline) {
+                    let pair = entry.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+                    if pair.count == 2 { fields[pair[0]] = pair[1] }
+                }
+                guard let hardware = fields["hw_address"], hardware.hasPrefix("1,"),
+                    normalizeMAC(hardware.dropFirst(2)) == mac.lowercased(),
+                    let expiry = fields["lease"], expiry.hasPrefix("0x"),
+                    let time = UInt64(expiry.dropFirst(2), radix: 16),
+                    TimeInterval(time) > now.timeIntervalSince1970, let ip = fields["ip_address"]
+                else { continue }
+                var address = in_addr()
+                if inet_pton(AF_INET, String(ip), &address) == 1 {
+                    matches.insert(UInt32(bigEndian: address.s_addr))
+                }
+            }
+            return matches
+        }
+
+        private static func normalizeMAC(_ hardware: Substring) -> String? {
+            let fields = hardware.split(separator: ":", omittingEmptySubsequences: false)
+            guard fields.count == 6 else { return nil }
+            let octets = fields.compactMap { $0.count <= 2 ? UInt8($0, radix: 16) : nil }
+            guard octets.count == 6 else { return nil }
+            return octets.map { String(format: "%02x", $0) }.joined(separator: ":")
+        }
+
+        private static func readLeases() throws -> String? {
+            let capacity = 1_048_576
+            let descriptor = open("/private/var/db/dhcpd_leases", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            if descriptor == -1, errno == ENOENT { return nil }
+            guard descriptor >= 0 else {
+                throw AgentVMError("Could not read the host DHCP lease file (errno \(errno)).")
+            }
+            let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0,
+                info.st_mode & 0o022 == 0, info.st_size <= off_t(capacity)
+            else {
+                throw AgentVMError("The host DHCP lease file could not be verified.")
+            }
+            guard let data = try input.read(upToCount: capacity + 1), data.count <= capacity else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+
+        private static func respondsToPing(_ endpoint: VMPrivateSetupEndpoint, until expiry: ContinuousClock.Instant)
+            async -> Bool
+        {
+            let probe = Process()
+            probe.executableURL = URL(filePath: "/sbin/ping")
+            probe.arguments = [
+                "-n", "-b", endpoint.interfaceName, "-S", endpoint.hostAddress, "-c", "1", "-t", "2",
+                endpoint.guestAddress,
+            ]
+            probe.standardInput = FileHandle.nullDevice
+            probe.standardOutput = FileHandle.nullDevice
+            probe.standardError = FileHandle.nullDevice
+            do {
+                try probe.run()
+                defer { if probe.isRunning { probe.terminate() } }
+                let end = min(ContinuousClock.now + .seconds(2), expiry)
+                while probe.isRunning, ContinuousClock.now < end {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                return !probe.isRunning && probe.terminationReason == .exit && probe.terminationStatus == 0
+            } catch {
+                return false
+            }
+        }
+
+        private static func ipv4Interfaces() throws -> [(name: String, address: UInt32, netmask: UInt32)] {
+            var list: UnsafeMutablePointer<ifaddrs>?
+            guard getifaddrs(&list) == 0 else { throw AgentVMError("Could not inspect the Mac’s network interfaces.") }
+            guard let list else { return [] }
+            defer { freeifaddrs(list) }
+            return sequence(first: list, next: { $0.pointee.ifa_next }).compactMap { entry in
+                let interface = entry.pointee
+                guard let address = interface.ifa_addr, address.pointee.sa_family == AF_INET,
+                    let mask = interface.ifa_netmask, let name = interface.ifa_name
+                else { return nil }
+                let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                let netmask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                return (String(cString: name), UInt32(bigEndian: ip), UInt32(bigEndian: netmask))
+            }
+        }
+
+        private static func ipv4(_ address: UInt32) -> String {
+            [24, 16, 8, 0].map { String((address >> $0) & 255) }.joined(separator: ".")
+        }
+    }
+#endif
