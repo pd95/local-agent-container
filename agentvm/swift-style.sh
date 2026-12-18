@@ -18,4 +18,5 @@ else
 fi
 
 exec "${formatter[@]}" "${options[@]}" --configuration "$project/.swift-format" --recursive \
-  "$project/Manager" "$project/MacProofTests"
+  "$project/Manager" "$project/MacProofTests" "$project/Guest" "$project/GuestHost" \
+  "$project/GuestSupport" "$project/GuestProofTests"

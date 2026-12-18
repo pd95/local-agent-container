@@ -49,6 +49,7 @@ enum VMCommand {
             case "status":
                 if let boot = runtime.status() {
                     print("VM: running\nNetwork: \(boot.networkConnected ? "connected" : "disconnected")")
+                    print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
                 } else {
                     print(VMFileLock.isHeld(at: runtime.lock) ? "VM: starting or stopping" : "VM: stopped")
                 }

@@ -7,7 +7,13 @@ import Virtualization
 struct VMBoot: Codable, Equatable, Sendable {
     let id: UUID
     var networkConnected: Bool
-    var guestConnected = false
+    var lastGuestContact: TimeInterval?
+    var guestSetupCompleted: Bool?
+
+    func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let lastGuestContact else { return false }
+        return (0...GuestStatusWire.leaseDuration).contains(uptime - lastGuestContact)
+    }
 }
 
 struct VMRuntime {
@@ -23,18 +29,21 @@ struct VMRuntime {
     var stateLock: URL { directory.appending(path: "runner-state.lock") }
     var statusFile: URL { directory.appending(path: "boot.json") }
     var logFile: URL { directory.appending(path: "startup.log") }
+    var guestSetupReceipt: URL { directory.appending(path: "guest-setup-complete") }
 
     func session(_ id: UUID) -> URL {
         directory.appending(path: "boot-\(id.uuidString)", directoryHint: .isDirectory)
     }
 
-    func status() -> VMBoot? {
+    func status(atUptime uptime: TimeInterval? = nil) -> VMBoot? {
         guard let snapshotLock = try? VMFileLock(at: stateLock, wait: true) else { return nil }
         defer { snapshotLock.release() }
         guard VMFileLock.isHeld(at: lock) else { return nil }
-        guard let boot = try? library.read(VMBoot.self, from: statusFile),
+        guard var boot = try? library.read(VMBoot.self, from: statusFile),
             VMFileLock.isHeld(at: session(boot.id).appending(path: "session.lock"))
         else { return nil }
+        let observedUptime = uptime ?? ProcessInfo.processInfo.systemUptime
+        if !boot.guestIsConnected(at: observedUptime) { boot.lastGuestContact = nil }
         return boot
     }
 
@@ -122,9 +131,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var boot: VMBoot
     private let showOnStart: Bool
     private var window: NSWindow?
+    private var consoleToolbar: VMConsoleToolbar?
     private var machine: VZVirtualMachine?
     private var lock: VMFileLock?
     private var sessionLock: VMFileLock?
+    private var guestStatus: GuestStatusListener?
     private var work: Task<Void, Never>?
     private var finishing = false
     private(set) var exitCode: Int32 = EXIT_FAILURE
@@ -169,6 +180,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
         machine = vm
         vm.delegate = self
+        boot.guestSetupCompleted = FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path)
+        if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
+            guestStatus = GuestStatusListener(device: device) { [weak self] in self?.recordGuestContact() }
+        }
         try publish()
         if showOnStart { showConsole() }
 
@@ -206,7 +221,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func startOnce() async throws -> VZVirtualMachine {
         let candidate = try VMHardware.machine(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
-            networkConnected: boot.networkConnected)
+            networkConnected: boot.networkConnected, offersGuestSetup: true)
         do {
             try await candidate.start(options: VZMacOSVirtualMachineStartOptions())
         } catch {
@@ -242,6 +257,24 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         try runtime.library.write(boot, to: runtime.statusFile)
     }
 
+    private func recordGuestContact() {
+        guard !finishing, machine?.state == .running else { return }
+        boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        if boot.guestSetupCompleted != true {
+            do {
+                try Data().write(to: runtime.guestSetupReceipt, options: .atomic)
+                boot.guestSetupCompleted = true
+            } catch {
+                NSLog("Could not save guest setup progress: %@", error.localizedDescription)
+            }
+        }
+        do {
+            try publish()
+        } catch {
+            NSLog("Could not publish AgentVM-Guest status: %@", error.localizedDescription)
+        }
+    }
+
     private func consume(_ request: VMRuntime.Request) -> Bool {
         let url = runtime.session(boot.id).appending(path: request.rawValue)
         do {
@@ -269,16 +302,18 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func showConsole() {
         guard let machine else { return }
         if window == nil {
-            let console = VMConsole(
-                machine: machine, networkConnected: boot.networkConnected,
+            let toolbar = VMConsoleToolbar(
+                networkConnected: boot.networkConnected,
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false })
-            let newWindow = NSWindow(contentViewController: NSHostingController(rootView: console))
-            newWindow.title = runtime.record.name
+            let newWindow = NSWindow(contentViewController: NSHostingController(rootView: VMConsole(machine: machine)))
+            newWindow.title = "AgentVM — \(runtime.record.name)"
+            toolbar.attach(to: newWindow)
             newWindow.setContentSize(NSSize(width: 1000, height: 650))
             newWindow.isReleasedWhenClosed = false
             newWindow.center()
             window = newWindow
+            consoleToolbar = toolbar
         }
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
@@ -312,6 +347,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             window?.close()
             window?.contentViewController = nil
             window = nil
+            consoleToolbar = nil
+            guestStatus = nil
             machine?.delegate = nil
             machine = nil
             if lock != nil {

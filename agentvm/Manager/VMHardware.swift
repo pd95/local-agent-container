@@ -44,7 +44,8 @@ enum VMHardware {
         directory: URL,
         cpuCount: Int,
         memoryGiB: Int,
-        networkConnected: Bool = true
+        networkConnected: Bool = true,
+        offersGuestSetup: Bool = false
     ) throws -> VZVirtualMachine {
         guard
             let hardware = VZMacHardwareModel(
@@ -83,11 +84,14 @@ enum VMHardware {
         configuration.keyboards = [VZUSBKeyboardConfiguration()]
         configuration.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
         configuration.networkDevices = [network]
+        if offersGuestSetup {
+            try GuestSetupShare.attach(to: configuration)
+        }
         do {
             try configuration.validate()
         } catch {
             throw AgentVMError("VM configuration validation failed: \(error as NSError)")
         }
-        return VZVirtualMachine(configuration: configuration)
+        return VZVirtualMachine(configuration: configuration, queue: .main)
     }
 }

@@ -1,5 +1,7 @@
+import AppKit
 import Darwin
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import AgentVM
@@ -59,6 +61,28 @@ struct RestoreTests {
             try library.write(old, to: runtime.statusFile)
             #expect(runtime.status() == nil)
             #expect(throws: AgentVMError.self) { try runtime.request(.stop, boot: old) }
+        }
+    }
+
+    @Test func expiresGuestContactWithoutAnotherRunnerWrite() throws {
+        try withLibrary { library in
+            let attempt = try library.begin(VMCreation())
+            let record = try library.publish(
+                record(attempt, name: "Guest Status Proof"), from: stage(attempt, in: library))
+            let runtime = VMRuntime(library: library, record: record)
+            let boot = VMBoot(id: UUID(), networkConnected: false, lastGuestContact: 100, guestSetupCompleted: true)
+            try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
+            let runner = try VMFileLock(at: runtime.lock)
+            let session = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
+            defer {
+                session.release()
+                runner.release()
+            }
+            try library.write(boot, to: runtime.statusFile)
+            #expect(runtime.status(atUptime: 101)?.lastGuestContact == 100)
+            let expired = try #require(runtime.status(atUptime: 106))
+            #expect(expired.lastGuestContact == nil)
+            #expect(expired.id == boot.id && expired.guestSetupCompleted == true)
         }
     }
 
@@ -163,6 +187,15 @@ struct RestoreTests {
 
     @Test(.enabled(if: RestoreTests.assistedAction == "verify", "Run through the AgentVM Assisted Proof scheme."))
     func verifiesPreparedVMAtSetupAssistant() async throws {
+        try await verifyPreparedVM(guestApp: false)
+    }
+
+    @Test(.enabled(if: RestoreTests.assistedAction == "guest", "Run through the AgentVM Guest Proof scheme."))
+    func installsGuestAppAndReconnectsOffline() async throws {
+        try await verifyPreparedVM(guestApp: true)
+    }
+
+    private func verifyPreparedVM(guestApp: Bool) async throws {
         let progress = RestoreProofProgress()
         progress.title = "Opening prepared VM…"
         progress.detail = "The proof uses the stopped VM saved by AgentVM Prepare Proof."
@@ -176,8 +209,16 @@ struct RestoreTests {
             throw AgentVMError("Run preparesVMForAssistedRestart in the AgentVM Prepare Proof scheme first.")
         }
         let library = store.library
+        let manager = guestApp ? proofManagerWindow(library: library) : nil
+        defer {
+            manager?.close()
+            manager?.contentViewController = nil
+        }
         var runner: Process?
         let runtime = VMRuntime(library: library, record: restored)
+        if guestApp, FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path) {
+            print("Resuming a guest app proof. This run verifies reconnection with the previously installed app.")
+        }
         defer {
             if runner?.isRunning == true || VMFileLock.isHeld(at: runtime.lock) {
                 Issue.record("The proof runner still owns data at \(library.root.path).")
@@ -192,7 +233,8 @@ struct RestoreTests {
             let child = try runtime.spawn(bootID: id, showConsole: true, offline: true)
             runner = child
             do {
-                try await runProofVM(runtime, process: child, id: id, number: bootNumber, progress: progress)
+                try await runProofVM(
+                    runtime, process: child, id: id, number: bootNumber, progress: progress, guestApp: guestApp)
             } catch {
                 progress.title = "Boot \(bootNumber) proof failed"
                 progress.detail = error.localizedDescription
@@ -205,6 +247,20 @@ struct RestoreTests {
         }
         try #require(store.machineIdentifier(of: restored.id) == identity)
         try store.removeVerifiedLibrary(matching: prepared)
+    }
+
+    private func proofManagerWindow(library: VMLibrary) -> NSWindow {
+        let content = ManagerView(library: library).frame(minWidth: 580, minHeight: 380)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+        window.title = "AgentVM Proof Manager"
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 700, height: 450))
+        if let screen = window.screen ?? NSScreen.main {
+            let frame = screen.visibleFrame
+            window.setFrameTopLeftPoint(NSPoint(x: frame.minX + 24, y: frame.maxY - 220))
+        }
+        window.orderBack(nil)
+        return window
     }
 
     private func restore(
@@ -239,17 +295,29 @@ struct RestoreTests {
     }
 
     private func runProofVM(
-        _ runtime: VMRuntime, process: Process, id: UUID, number: Int, progress: RestoreProofProgress
+        _ runtime: VMRuntime, process: Process, id: UUID, number: Int, progress: RestoreProofProgress,
+        guestApp: Bool
     ) async throws {
         do {
             let boot = try await runtime.waitForBoot(process, id: id)
             try #require(!boot.networkConnected)
-            let deadline = ContinuousClock.now + .seconds(300)
             progress.title = "Boot \(number) of 2"
-            progress.detail =
-                "When macOS Setup Assistant appears, click inside the guest, press Command-Q, and choose Shut Down."
+            if guestApp {
+                try await waitForGuest(runtime, id: id, process: process, number: number, progress: progress)
+                progress.detail =
+                    "Check AgentVM-Guest and Network in AgentVM Proof Manager. "
+                    + "Then choose Apple menu → Shut Down in the guest."
+            } else {
+                progress.detail =
+                    "When macOS Setup Assistant appears, click inside the guest, press Command-Q, and choose Shut Down."
+            }
+            let deadline = ContinuousClock.now + .seconds(300)
             progress.shutdownDeadline = deadline
-            try await waitForExit(process, until: deadline)
+            try await waitForExit(process, until: deadline) {
+                if let status = runtime.status(), status.id == id {
+                    try #require(!status.networkConnected, "Keep guest networking disconnected throughout the proof.")
+                }
+            }
             guard process.terminationReason == .exit, process.terminationStatus == 0 else {
                 let log = try String(contentsOf: runtime.logFile, encoding: .utf8)
                 throw AgentVMError("The proof runner exited unsuccessfully. \(log)")
@@ -268,12 +336,38 @@ struct RestoreTests {
         progress.shutdownDeadline = nil
     }
 
+    private func waitForGuest(
+        _ runtime: VMRuntime, id: UUID, process: Process, number: Int, progress: RestoreProofProgress
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(300)
+        progress.shutdownDeadline = deadline
+        progress.detail =
+            number == 1
+            ? "Finish macOS Setup Assistant. In Finder, open My Shared Files → AgentVM Setup → AgentVM-Guest. "
+                + "Select Open at login, then choose Install & Connect."
+            : "Sign in to the same guest account. Wait for AgentVM-Guest to connect with the VM network disconnected."
+        while process.isRunning, ContinuousClock.now < deadline {
+            if let status = runtime.status(), status.id == id {
+                try #require(!status.networkConnected, "This proof requires the guest IP network to stay disconnected.")
+                if status.guestIsConnected() {
+                    try #require(status.guestSetupCompleted == true)
+                    return
+                }
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("AgentVM-Guest did not connect on boot \(number).")
+    }
+
     private func waitForExit(_ process: Process, seconds: Int) async throws {
         try await waitForExit(process, until: .now + .seconds(seconds))
     }
 
-    private func waitForExit(_ process: Process, until deadline: ContinuousClock.Instant) async throws {
+    private func waitForExit(
+        _ process: Process, until deadline: ContinuousClock.Instant, check: () throws -> Void = {}
+    ) async throws {
         while process.isRunning, ContinuousClock.now < deadline {
+            try check()
             try await Task.sleep(for: .milliseconds(150))
         }
         guard !process.isRunning else { throw AgentVMError("The disposable process did not exit.") }

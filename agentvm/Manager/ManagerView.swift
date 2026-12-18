@@ -122,11 +122,16 @@ struct ManagerView: View {
                 metadata("Disk Capacity", "\(record.diskGiB) GiB")
                 if let boot {
                     metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
+                    metadata("AgentVM-Guest", guestStatusLabel(for: boot))
                 }
             }
-            if boot != nil {
-                Text("Complete any macOS setup prompts in the guest console.")
+            if let boot {
+                if boot.guestSetupCompleted != true {
+                    Text(
+                        "After macOS Setup Assistant, open AgentVM-Guest from My Shared Files → AgentVM Setup in Finder."
+                    )
                     .foregroundStyle(.secondary)
+                }
                 HStack {
                     Button("Open Console") { model.request(.console, for: record) }
                         .buttonStyle(.borderedProminent)
@@ -143,6 +148,11 @@ struct ManagerView: View {
                 .disabled(starting)
             }
         }
+    }
+
+    private func guestStatusLabel(for boot: VMBoot) -> String {
+        if boot.guestIsConnected() { return "Connected" }
+        return boot.guestSetupCompleted == true ? "Disconnected" : "Setup in progress"
     }
 
     private func metadata(_ label: String, _ value: String) -> some View {

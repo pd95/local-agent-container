@@ -9,6 +9,11 @@ name and resources. Manager opens the console when the restored VM starts.
 Continue through macOS Setup Assistant in the console. Closing a console
 keeps the VM running. Use **Shut Down** or shut down inside macOS when done.
 
+In Finder in the VM, open **My Shared Files → AgentVM Setup → AgentVM-Guest**.
+Choose **Install & Connect** to install the menu bar app for the guest user.
+Opening at login is optional. Manager shows AgentVM-Guest’s connection
+independently of the VM’s network setting.
+
 Manager and `agentctl vm` use `~/Library/Application Support/AgentVM` by
 default. Set `AGENTVM_STATE_DIR` to the same absolute path for both entry
 points to use a different library. To select a path for Manager, set the
@@ -46,3 +51,12 @@ environment if the proof does not find the cached macOS 27.3 installer in the
 reference checkout. The verification uses the saved disk, checks clean
 runner exit on both boots, and removes the disposable library on success.
 An unsuccessful verification keeps the prepared disk available for retry.
+
+To verify AgentVM-Guest on a prepared VM, select **AgentVM Guest Proof** and
+run `RestoreTests/installsGuestAppAndReconnectsOffline()`. Complete Setup
+Assistant, install AgentVM-Guest with **Open at login** selected, and shut
+down from the guest after **AgentVM Proof Manager** reports **Connected** for
+AgentVM-Guest and **Disconnected** for Network. On boot two, sign in to the same
+guest account, wait for it to reconnect, and shut down again. Both boots keep
+VM networking disconnected. A resumed fixture with AgentVM-Guest already
+installed verifies reconnection.

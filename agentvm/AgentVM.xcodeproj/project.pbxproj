@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		A10000000000000000000041 /* AgentVM-Guest.app in Embed Guest App */ = {isa = PBXBuildFile; fileRef = A10000000000000000000040 /* AgentVM-Guest.app */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		A10000000000000000000013 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -14,12 +18,34 @@
 			remoteGlobalIDString = A10000000000000000000002;
 			remoteInfo = AgentVM;
 		};
+		A10000000000000000000042 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A10000000000000000000043;
+			remoteInfo = "AgentVM-Guest";
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A10000000000000000000044 /* Embed Guest App */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "AgentVM Setup";
+			dstSubfolderSpec = 7;
+			files = (
+				A10000000000000000000041 /* AgentVM-Guest.app in Embed Guest App */,
+			);
+			name = "Embed Guest App";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		1757BA8C30D5B55500E2514C /* AgentVM.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AgentVM.entitlements; sourceTree = "<group>"; };
 		A10000000000000000000008 /* AgentVM.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = AgentVM.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000009 /* AgentVMMacProofTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = AgentVMMacProofTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000040 /* AgentVM-Guest.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = "AgentVM-Guest.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -33,6 +59,26 @@
 			path = MacProofTests;
 			sourceTree = "<group>";
 		};
+		A10000000000000000000050 /* Guest */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Guest;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000051 /* GuestHost */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = GuestHost;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000052 /* GuestSupport */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = GuestSupport;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000053 /* GuestProofTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = GuestProofTests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXGroup section */
@@ -42,6 +88,10 @@
 				1757BA8C30D5B55500E2514C /* AgentVM.entitlements */,
 				A10000000000000000000006 /* Manager */,
 				A10000000000000000000007 /* MacProofTests */,
+				A10000000000000000000050 /* Guest */,
+				A10000000000000000000051 /* GuestHost */,
+				A10000000000000000000052 /* GuestSupport */,
+				A10000000000000000000053 /* GuestProofTests */,
 				A10000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -51,6 +101,7 @@
 			children = (
 				A10000000000000000000008 /* AgentVM.app */,
 				A10000000000000000000009 /* AgentVMMacProofTests.xctest */,
+				A10000000000000000000040 /* AgentVM-Guest.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -65,13 +116,17 @@
 				A10000000000000000000015 /* Lint Swift Sources */,
 				A10000000000000000000010 /* Sources */,
 				A10000000000000000000012 /* Resources */,
+				A10000000000000000000044 /* Embed Guest App */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A10000000000000000000045 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				A10000000000000000000006 /* Manager */,
+				A10000000000000000000051 /* GuestHost */,
+				A10000000000000000000052 /* GuestSupport */,
 			);
 			name = AgentVM;
 			productName = AgentVM;
@@ -91,11 +146,31 @@
 			);
 			fileSystemSynchronizedGroups = (
 				A10000000000000000000007 /* MacProofTests */,
+				A10000000000000000000053 /* GuestProofTests */,
 			);
 			name = AgentVMMacProofTests;
 			productName = AgentVMMacProofTests;
 			productReference = A10000000000000000000009 /* AgentVMMacProofTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		A10000000000000000000043 /* AgentVM-Guest */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000046 /* Build configuration list for PBXNativeTarget "AgentVM-Guest" */;
+			buildPhases = (
+				A10000000000000000000047 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				A10000000000000000000050 /* Guest */,
+				A10000000000000000000052 /* GuestSupport */,
+			);
+			name = "AgentVM-Guest";
+			productName = "AgentVM-Guest";
+			productReference = A10000000000000000000040 /* AgentVM-Guest.app */;
+			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
 
@@ -129,6 +204,7 @@
 			targets = (
 				A10000000000000000000002 /* AgentVM */,
 				A10000000000000000000003 /* AgentVMMacProofTests */,
+				A10000000000000000000043 /* AgentVM-Guest */,
 			);
 		};
 /* End PBXProject section */
@@ -155,6 +231,10 @@
 				"$(PROJECT_DIR)/swift-style.sh",
 				"$(PROJECT_DIR)/Manager",
 				"$(PROJECT_DIR)/MacProofTests",
+				"$(PROJECT_DIR)/Guest",
+				"$(PROJECT_DIR)/GuestHost",
+				"$(PROJECT_DIR)/GuestSupport",
+				"$(PROJECT_DIR)/GuestProofTests",
 			);
 			name = "Lint Swift Sources";
 			outputPaths = (
@@ -180,6 +260,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000000000000000000047 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -187,6 +274,11 @@
 			isa = PBXTargetDependency;
 			target = A10000000000000000000002 /* AgentVM */;
 			targetProxy = A10000000000000000000013 /* PBXContainerItemProxy */;
+		};
+		A10000000000000000000045 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A10000000000000000000043 /* AgentVM-Guest */;
+			targetProxy = A10000000000000000000042 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -267,6 +359,32 @@
 			};
 			name = Release;
 		};
+		A10000000000000000000048 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSUIElement = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = local.agentctl.AgentVM.Guest;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		A10000000000000000000049 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSUIElement = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = local.agentctl.AgentVM.Guest;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -293,6 +411,15 @@
 			buildConfigurations = (
 				A10000000000000000000034 /* Debug */,
 				A10000000000000000000035 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000046 /* Build configuration list for PBXNativeTarget "AgentVM-Guest" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000048 /* Debug */,
+				A10000000000000000000049 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
