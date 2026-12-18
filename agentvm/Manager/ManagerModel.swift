@@ -9,6 +9,7 @@ final class ManagerModel {
     private(set) var bases: [VMBaseRevision] = []
     private(set) var cleanVMs: Set<UUID> = []
     private(set) var savingBases: Set<UUID> = []
+    private(set) var cloningBases: Set<UUID> = []
     private(set) var boots: [UUID: VMBoot] = [:]
     private(set) var starting: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
@@ -138,6 +139,18 @@ final class ManagerModel {
             try store.save(source: source, name: name)
         }.value
         selection = revision.id
+    }
+
+    func createClone(from base: VMBaseRevision, options: VMCloneOptions) async throws {
+        guard cloningBases.insert(base.id).inserted else {
+            throw AgentVMError("AgentVM is already creating a VM from this base.")
+        }
+        defer {
+            cloningBases.remove(base.id)
+            reload()
+        }
+        let record = try await VMCloneStore(library: library).createVM(from: base, options: options)
+        selection = record.id
     }
 
     func request(_ request: VMRuntime.Request, for record: VMRecord) {

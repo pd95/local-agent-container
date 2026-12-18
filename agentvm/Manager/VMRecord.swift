@@ -8,6 +8,14 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     let diskGiB: Int
     let cpuCount: Int
     let memoryGiB: Int
+    var minimumResources: VMResourceMinimum?
+    var baseRevisionID: UUID?
+    var networkOnStart: Bool?
+}
+
+struct VMResourceMinimum: Codable, Equatable, Sendable {
+    let cpuCount: Int
+    let memoryBytes: UInt64
 }
 
 struct VMCreation: Codable, Equatable, Sendable {
@@ -29,6 +37,11 @@ struct VMCreation: Codable, Equatable, Sendable {
         else {
             throw AgentVMError("Enter positive whole values for disk size, CPU cores, and memory.")
         }
+        _ = try Self.validatedName(name)
+        return image
+    }
+
+    static func validatedName(_ name: String) throws -> String {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmedName.utf8.count <= 80,
             !trimmedName.unicodeScalars.contains(where: {
@@ -37,7 +50,7 @@ struct VMCreation: Codable, Equatable, Sendable {
         else {
             throw AgentVMError("Use a VM name up to 80 bytes without control characters.")
         }
-        return image
+        return trimmedName
     }
 }
 

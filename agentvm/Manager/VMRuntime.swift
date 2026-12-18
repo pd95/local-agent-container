@@ -4,6 +4,15 @@ import Foundation
 import SwiftUI
 import Virtualization
 
+struct VMGuestProvisioning: Codable, Sendable {
+    let fullName: String
+    let username: String
+    let password: String
+    let automaticLogin: Bool
+
+    static let maximumInputBytes = 1024
+}
+
 struct VMBoot: Codable, Equatable, Sendable {
     let id: UUID
     var networkConnected: Bool
@@ -55,11 +64,11 @@ struct VMRuntime {
     }
 
     @MainActor
-    func start(showConsole: Bool, offline: Bool = false) async throws {
+    func start(showConsole: Bool, offline: Bool? = nil) async throws {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
         if let running = status() {
-            guard !offline || !running.networkConnected else {
+            guard offline != true || !running.networkConnected else {
                 throw AgentVMError("Shut down the running VM before starting it without networking.")
             }
             if showConsole { try request(.console, boot: running) }
@@ -74,23 +83,39 @@ struct VMRuntime {
     }
 
     @MainActor
-    func spawn(bootID: UUID, showConsole: Bool, offline: Bool) throws -> Process {
+    func spawn(
+        bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil
+    ) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw AgentVMError("Could not locate the AgentVM executable.")
         }
         let process = Process()
         process.executableURL = executable
+        let startsOffline = offline ?? (record.networkOnStart == false)
         process.arguments = [
             "--run-vm", library.root.path, record.id.uuidString, bootID.uuidString,
-            showConsole ? "console" : "hidden", offline ? "offline" : "online",
+            showConsole ? "console" : "hidden", startsOffline ? "offline" : "online",
         ]
         try Data().write(to: logFile, options: .atomic)
         let log = try FileHandle(forWritingTo: logFile)
         defer { try? log.close() }
-        process.standardInput = FileHandle.nullDevice
+        let input = provisioning.map { _ in Pipe() }
+        let payload = try provisioning.map { try JSONEncoder().encode($0) }
+        if let input, let payload {
+            guard payload.count <= VMGuestProvisioning.maximumInputBytes else {
+                throw AgentVMError("The initial guest account settings are too large.")
+            }
+            process.arguments?.append("provision")
+            process.standardInput = input.fileHandleForReading
+            try input.fileHandleForWriting.write(contentsOf: payload)
+            try input.fileHandleForWriting.close()
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
         process.standardOutput = log
         process.standardError = log
         process.environment = runnerEnvironment()
+        defer { try? input?.fileHandleForReading.close() }
         try process.run()
         return process
     }
@@ -130,6 +155,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private let runtime: VMRuntime
     private var boot: VMBoot
     private let showOnStart: Bool
+    private var provisioning: VMGuestProvisioning?
     private var window: NSWindow?
     private var consoleToolbar: VMConsoleToolbar?
     private var consolePlacement: VMConsolePlacement?
@@ -141,10 +167,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var finishing = false
     private(set) var exitCode: Int32 = EXIT_FAILURE
 
-    init(runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool) {
+    init(
+        runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?
+    ) {
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected)
         self.showOnStart = showOnStart
+        self.provisioning = provisioning
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -186,6 +215,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
         let vm = try await startVirtualMachine()
+        provisioning = nil
         guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
         machine = vm
         vm.delegate = self
@@ -215,11 +245,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 return try await startOnce()
             } catch let failure as StartFailure {
                 let error = failure.underlying
+                let detail = provisioning == nil ? "\(error)" : "\(error.domain) (\(error.code))"
                 guard isTemporaryStartupContention(error), ContinuousClock.now < deadline else {
-                    throw AgentVMError("Virtualization failed to start the VM: \(error)")
+                    throw AgentVMError("Virtualization failed to start the VM: \(detail)")
                 }
                 if !reported {
-                    NSLog("Waiting for Virtualization to release the VM's startup lock: %@", error.description)
+                    NSLog("Waiting for Virtualization to release the VM's startup lock: %@", detail)
                     reported = true
                 }
                 try await Task.sleep(for: .seconds(1))
@@ -228,11 +259,30 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func startOnce() async throws -> VZVirtualMachine {
+        let baseDisk = try runtime.record.baseRevisionID.map { id in
+            let store = VMBaseStore(library: runtime.library)
+            _ = try store.revision(id)
+            return store.directory(id).appending(path: "disk.asif")
+        }
         let candidate = try VMHardware.machine(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
-            networkConnected: boot.networkConnected, offersGuestSetup: true)
+            networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk)
+        let options = VZMacOSVirtualMachineStartOptions()
+        if let provisioning {
+            let guest = VZMacGuestProvisioningOptions()
+            guest.fullName = provisioning.fullName
+            guest.username = provisioning.username
+            guest.password = provisioning.password
+            guest.logsInAutomatically = provisioning.automaticLogin
+            guest.enablesRemoteLogin = false
+            do {
+                try options.setGuestProvisioning(guest)
+            } catch {
+                throw AgentVMError("Virtualization rejected the initial guest account settings.")
+            }
+        }
         do {
-            try await candidate.start(options: VZMacOSVirtualMachineStartOptions())
+            try await candidate.start(options: options)
         } catch {
             throw StartFailure(underlying: error as NSError)
         }

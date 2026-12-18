@@ -6,6 +6,7 @@ usage() {
 Usage: agentctl vm <command> [options]
 
   create --ipsw FILE [--name NAME] [--disk-gib GiB] [--cpu CORES] [--memory-gib GiB]
+  create --base BASE [--name NAME] [--cpu CORES] [--memory-gib GiB] [--network connected|disconnected]
   list
   base save --vm NAME --name BASE
   base list

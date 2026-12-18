@@ -17847,6 +17847,7 @@ test_agentvm_command_routes_help_without_a_mac_build() {
   run_capture "$BASH" "$AGENTCTL_IMPL" vm create --help
   assert_status 0
   assert_contains "create --ipsw FILE"
+  assert_contains "create --base BASE"
 
   run_capture "$BASH" "$AGENTCTL_IMPL" vm base --help
   assert_status 0

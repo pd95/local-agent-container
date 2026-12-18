@@ -11,6 +11,7 @@ struct VMBaseRevision: Codable, Equatable, Identifiable, Sendable {
     let diskGiB: Int
     let cpuCount: Int
     let memoryGiB: Int
+    var minimumResources: VMResourceMinimum?
 }
 
 struct VMBaseStore: Sendable {
@@ -27,7 +28,13 @@ struct VMBaseStore: Sendable {
     }
 
     func revision(_ id: UUID) throws -> VMBaseRevision {
-        let url = directory(id).appending(path: "base.json")
+        let revisionDirectory = directory(id)
+        guard FileManager.default.fileExists(atPath: revisionDirectory.path) else {
+            throw AgentVMError("Base revision \(id.uuidString) is missing from this library.")
+        }
+        try library.requireOwnedDirectory(library.basesDirectory)
+        try library.requireOwnedDirectory(revisionDirectory)
+        let url = revisionDirectory.appending(path: "base.json")
         let revision: VMBaseRevision
         do {
             revision = try library.read(VMBaseRevision.self, from: url)
@@ -69,6 +76,9 @@ struct VMBaseStore: Sendable {
         defer { runner.release() }
         let current = try library.read(VMRecord.self, from: runtime.directory.appending(path: "vm.json"))
         guard current == source else { throw AgentVMError("The source VM changed. Select it again.") }
+        guard source.baseRevisionID == nil else {
+            throw AgentVMError("Saving a base requires a VM restored directly from macOS installation media.")
+        }
         guard runtime.hasCleanShutdown() else {
             throw AgentVMError("Start this VM and shut it down normally before saving it as a base.")
         }
@@ -90,7 +100,8 @@ struct VMBaseStore: Sendable {
         guard runtime.hasCleanShutdown() else { throw AgentVMError("The source VM changed during the save.") }
         let saved = VMBaseRevision(
             id: id, name: name, sourceVMID: source.id, release: source.release, build: source.build,
-            diskGiB: source.diskGiB, cpuCount: source.cpuCount, memoryGiB: source.memoryGiB)
+            diskGiB: source.diskGiB, cpuCount: source.cpuCount, memoryGiB: source.memoryGiB,
+            minimumResources: source.minimumResources)
         try library.write(saved, to: stage.appending(path: "base.json"))
 
         let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)

@@ -17,6 +17,14 @@ guest’s disk, including accounts and settings. The source VM stays available
 with its own disk. From the CLI, use `agentctl vm base save --vm NAME --name BASE`
 and `agentctl vm base list`.
 
+Select a saved base under **Bases** and choose **New VM from Base…**. The new
+VM inherits the base’s guest files, accounts, and settings and appears in the
+library stopped. Its disk writes are private to that VM. Use
+`agentctl vm create --base BASE --name NAME` for the same operation from the CLI.
+Networking is disconnected by default and can be enabled when creating the
+VM. Each start uses the saved setting. `agentctl vm start --name NAME --no-network`
+forces a disconnected start for that boot.
+
 In Finder in the VM, open **My Shared Files → AgentVM Setup → AgentVM-Guest**.
 Choose **Install & Connect** to install the menu bar app for the guest user.
 Opening at login is optional. Manager shows AgentVM-Guest’s connection
@@ -48,7 +56,9 @@ For a real restore and restart, use these focused tests in Xcode.
 
 1. Select **AgentVM Prepare Proof** and run `RestoreTests/preparesVMForAssistedRestart()`.
    Its progress window opens at the start of the restore. You can leave this
-   test running while away from the Mac. The prepared VM stays stopped.
+   test running while away from the Mac. The restored VM stays stopped as a
+   reusable seed. Subsequent runs reuse it and copy just the disk and platform
+   files into a disposable proof workspace.
 2. When ready, select **AgentVM Assisted Proof** and run
    `RestoreTests/verifiesPreparedVMAtSetupAssistant()`. On each boot, wait for
    macOS Setup Assistant, click inside the guest, press Command-Q, and choose
@@ -56,9 +66,9 @@ For a real restore and restart, use these focused tests in Xcode.
 
 Point `AGENTVM_PROOF_IPSW` at a local restore image in the scheme’s Test
 environment if the proof does not find the cached macOS 27.3 installer in the
-reference checkout. The verification uses the saved disk, checks clean
-runner exit on both boots, and removes the disposable library on success.
-An unsuccessful verification keeps the prepared disk available for retry.
+reference checkout. Verification checks clean runner exit on both boots and
+removes the working copy on success. An unsuccessful verification keeps the
+working copy available for retry.
 
 To verify AgentVM-Guest on a prepared VM, select **AgentVM Guest Proof** and
 run `RestoreTests/installsGuestAppAndReconnectsOffline()`. Complete Setup
@@ -68,3 +78,14 @@ AgentVM-Guest and **Disconnected** for Network. On boot two, sign in to the same
 guest account, wait for it to reconnect, and shut down again. Both boots keep
 VM networking disconnected. A resumed fixture with AgentVM-Guest already
 installed verifies reconnection.
+
+For the base workflow, prepare a stopped VM as above and run
+`RestoreTests/savesBaseAndBootsPersistentClone()` under **AgentVM Base Proof**.
+On the source copy, macOS 27 first-boot provisioning creates a proof account
+and enables automatic login. Install AgentVM-Guest with **Open at login**,
+create a Desktop folder named
+`Base proof marker` in the source, then shut down from the guest’s Apple menu.
+In the clone, sign in to the same account, confirm the inherited folder,
+rename it to `Clone only`, and shut down again. The test checks offline
+reconnection and compares the source, base, and overlay files. The proof
+workspace is removed on success and retained for retry on failure.

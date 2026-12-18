@@ -4,11 +4,13 @@ struct ManagerView: View {
     private enum ManagerSheet: Identifiable {
         case create(VMCreationAttempt?)
         case saveBase(VMRecord)
+        case clone(VMBaseRevision)
 
         var id: String {
             switch self {
             case .create(let attempt): "create-\(attempt?.id.uuidString ?? "new")"
             case .saveBase(let record): "save-\(record.id.uuidString)"
+            case .clone(let base): "clone-\(base.id.uuidString)"
             }
         }
     }
@@ -92,6 +94,8 @@ struct ManagerView: View {
                 }
             case .saveBase(let vm):
                 SaveVMBaseSheet(source: vm) { try await model.saveBase(from: vm, name: $0) }
+            case .clone(let base):
+                CloneVMFromBaseSheet(base: base) { try await model.createClone(from: base, options: $0) }
             }
         }
         .confirmationDialog(
@@ -140,12 +144,25 @@ struct ManagerView: View {
                     .foregroundStyle(.secondary)
             }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                if let id = record.baseRevisionID {
+                    GridRow {
+                        Text("Base").foregroundStyle(.secondary)
+                        if let base = model.bases.first(where: { $0.id == id }) {
+                            Button(base.name) { model.selection = base.id }
+                                .buttonStyle(.link)
+                        } else {
+                            Text("Base revision unavailable")
+                        }
+                    }
+                }
                 metadata("macOS", "\(record.release) (\(record.build))")
                 metadata("Resources", "\(record.cpuCount) vCPUs · \(record.memoryGiB) GiB RAM")
                 metadata("Disk Capacity", "\(record.diskGiB) GiB")
                 if let boot {
                     metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
                     metadata("AgentVM-Guest", guestStatusLabel(for: boot))
+                } else if let setting = record.networkOnStart {
+                    metadata("Network on Startup", setting ? "Connected" : "Disconnected")
                 }
             }
             if let boot {
@@ -159,9 +176,11 @@ struct ManagerView: View {
                     Button("Open Console") { model.request(.console, for: record) }
                         .buttonStyle(.borderedProminent)
                     Button("Shut Down") { model.request(.stop, for: record) }
-                    Button("Save as New Base…") { sheet = .saveBase(record) }
-                        .disabled(true)
-                        .help("Shut down this VM before saving it as a base.")
+                    if record.baseRevisionID == nil {
+                        Button("Save as New Base…") { sheet = .saveBase(record) }
+                            .disabled(true)
+                            .help("Shut down this VM before saving it as a base.")
+                    }
                 }
             } else {
                 if let failure = model.startupFailures[record.id] {
@@ -173,12 +192,14 @@ struct ManagerView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(starting || saving)
-                    Button("Save as New Base…") { sheet = .saveBase(record) }
-                        .disabled(starting || !model.cleanVMs.contains(record.id) || saving)
+                    if record.baseRevisionID == nil {
+                        Button("Save as New Base…") { sheet = .saveBase(record) }
+                            .disabled(starting || !model.cleanVMs.contains(record.id) || saving)
+                    }
                 }
                 if saving {
                     ProgressView("Saving base…")
-                } else if !model.cleanVMs.contains(record.id), !starting {
+                } else if record.baseRevisionID == nil, !model.cleanVMs.contains(record.id), !starting {
                     Text("Start this VM and shut it down normally before saving it as a base.")
                         .foregroundStyle(.secondary)
                 }
@@ -194,6 +215,9 @@ struct ManagerView: View {
                 metadata("Resources", "\(base.cpuCount) vCPUs · \(base.memoryGiB) GiB RAM")
                 metadata("Disk Capacity", "\(base.diskGiB) GiB")
             }
+            Button("New VM from Base…") { sheet = .clone(base) }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.cloningBases.contains(base.id))
         }
     }
 

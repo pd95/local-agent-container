@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import Darwin
 import SwiftUI
 
 @main
@@ -27,7 +29,8 @@ enum AgentVMEntry {
     @MainActor
     private static func runVirtualMachine(_ arguments: [String]) {
         do {
-            guard arguments.count == 6, let id = UUID(uuidString: arguments[2]),
+            let provisionsGuest = arguments.count == 7 && arguments.last == "provision"
+            guard arguments.count == 6 || provisionsGuest, let id = UUID(uuidString: arguments[2]),
                 let boot = UUID(uuidString: arguments[3])
             else {
                 throw AgentVMError("Invalid VM startup arguments.")
@@ -35,9 +38,17 @@ enum AgentVMEntry {
             let library = VMLibrary(root: URL(filePath: arguments[1], directoryHint: .isDirectory))
             let record = try library.read(VMRecord.self, from: library.instance(id).appending(path: "vm.json"))
             guard record.id == id else { throw AgentVMError("The saved VM identity changed.") }
+            let offline = arguments[5] == "offline"
+            let provisioning: VMGuestProvisioning?
+            if provisionsGuest {
+                provisioning = try initialGuestAccount(for: record, in: library, offline: offline)
+            } else {
+                provisioning = nil
+            }
             let runner = VMRunner(
                 runtime: VMRuntime(library: library, record: record), bootID: boot,
-                showOnStart: arguments[4] == "console", connected: arguments[5] == "online")
+                showOnStart: arguments[4] == "console", connected: arguments[5] == "online",
+                provisioning: provisioning)
             let application = NSApplication.shared
             application.setActivationPolicy(.accessory)
             application.delegate = runner
@@ -47,6 +58,51 @@ enum AgentVMEntry {
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
             exit(EXIT_FAILURE)
         }
+    }
+
+    private static func initialGuestAccount(
+        for record: VMRecord, in library: VMLibrary, offline: Bool
+    ) throws -> VMGuestProvisioning {
+        #if DEBUG
+            struct Reservation: Decodable {
+                let vmID: UUID
+                let machineIdentifier: Data
+            }
+            let input = FileHandle.standardInput
+            defer { try? input.close() }
+            let checkout = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            let key = Data(checkout.resolvingSymlinksInPath().path.utf8)
+            let suffix = SHA256.hash(data: key).prefix(8).map { String(format: "%02x", $0) }.joined()
+            let caches = try FileManager.default.url(
+                for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+            let workspace = caches.appending(path: "avm-proof-\(suffix)/base-work", directoryHint: .isDirectory)
+            let marker = workspace.appending(path: ".proof-owner")
+            let reservation = workspace.appending(path: ".prepared-vm.json")
+            let owner = Data("AgentVM assisted restore proof v1\n".utf8) + key
+            var stdin = stat()
+            guard offline, library.root.path == workspace.path, fstat(input.fileDescriptor, &stdin) == 0,
+                stdin.st_mode & S_IFMT == S_IFIFO, record.baseRevisionID == nil,
+                let major = Int(record.release.split(separator: ".").first ?? ""), major >= 27
+            else {
+                throw AgentVMError("Initial guest account settings require the offline macOS 27 proof workspace.")
+            }
+            try library.requireOwnedDirectory(workspace)
+            _ = try VMFileIdentity(of: marker)
+            _ = try VMFileIdentity(of: reservation)
+            let identity = library.instance(record.id).appending(path: "identity")
+            guard try Data(contentsOf: marker) == owner,
+                let reserved = try? library.read(Reservation.self, from: reservation), reserved.vmID == record.id,
+                try Data(contentsOf: identity) == reserved.machineIdentifier,
+                let data = try input.read(upToCount: VMGuestProvisioning.maximumInputBytes + 1),
+                data.count <= VMGuestProvisioning.maximumInputBytes,
+                let settings = try? JSONDecoder().decode(VMGuestProvisioning.self, from: data)
+            else {
+                throw AgentVMError("Initial guest account settings could not be verified for this proof VM.")
+            }
+            return settings
+        #else
+            throw AgentVMError("Initial guest account settings are available in the Debug proof build.")
+        #endif
     }
 }
 

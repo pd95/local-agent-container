@@ -35,7 +35,7 @@ enum VMRestoreWorker {
         guard !FileManager.default.fileExists(atPath: cancellation.path) else { throw CancellationError() }
         try FileManager.default.createDirectory(
             at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let vm = try VMHardware.create(options: attempt.options, image: image, directory: stage)
+        let (vm, minimum) = try VMHardware.create(options: attempt.options, image: image, directory: stage)
         let installer = VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: imageURL)
         let progressFile = exchange.appending(path: "progress.json")
         let watch = Task {
@@ -60,7 +60,7 @@ enum VMRestoreWorker {
         let record = VMRecord(
             id: id, name: attempt.options.name.trimmingCharacters(in: .whitespacesAndNewlines),
             release: release, build: image.buildVersion, diskGiB: attempt.options.diskGiB,
-            cpuCount: attempt.options.cpuCount, memoryGiB: attempt.options.memoryGiB)
+            cpuCount: attempt.options.cpuCount, memoryGiB: attempt.options.memoryGiB, minimumResources: minimum)
         try library.write(record, to: exchange.appending(path: "restored.json"))
     }
 }

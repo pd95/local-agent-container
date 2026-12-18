@@ -195,14 +195,161 @@ struct RestoreTests {
         try await verifyPreparedVM(guestApp: true)
     }
 
-    private func verifyPreparedVM(guestApp: Bool) async throws {
+    @Test(.enabled(if: RestoreTests.assistedAction == "base", "Run through the AgentVM Base Proof scheme."))
+    func savesBaseAndBootsPersistentClone() async throws {
         let progress = RestoreProofProgress()
-        progress.title = "Opening prepared VM…"
-        progress.detail = "The proof uses the stopped VM saved by AgentVM Prepare Proof."
+        progress.title = "Preparing the proof copy…"
+        progress.detail = "The VM saved by AgentVM Prepare Proof will stay stopped."
         progress.show()
         defer { progress.close() }
-        let store = try AssistedRestoreCheckpoint()
-        defer { store.operationLock.release() }
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let (store, seedLeases) = try await seed.workingCopy(for: .base)
+        defer { for lock in seedLeases.reversed() { lock.release() } }
+        let reservation = try store.reservation()
+        var checkpoint = try #require(reservation, "Run AgentVM Prepare Proof first.")
+        let library = store.library
+        let bases = VMBaseStore(library: library)
+        var proof = checkpoint.baseProof ?? .init(runID: UUID())
+        checkpoint.baseProof = proof
+        try store.save(checkpoint)
+        let revisions = try bases.revisions()
+        let savedBase = revisions.first
+        try #require(revisions.count <= 1)
+        if let savedBase {
+            try #require(savedBase.name == proof.baseName && savedBase.sourceVMID == checkpoint.vmID)
+        }
+        let existingClone = try library.records().first { $0.id != checkpoint.vmID }
+        if let existingClone {
+            let existingBase = try #require(savedBase)
+            try #require(existingClone.name == proof.cloneName && existingClone.baseRevisionID == existingBase.id)
+        }
+        let prepared = try store.preparedVM(matching: checkpoint, cloneID: existingClone?.id)
+        let source = try #require(prepared)
+        let identity = try #require(checkpoint.machineIdentifier)
+        if let expected = proof.baseID { try #require(savedBase?.id == expected) }
+        if let expected = proof.cloneID { try #require(existingClone?.id == expected) }
+        let manager = proofManagerWindow(library: library)
+        defer {
+            manager.close()
+            manager.contentViewController = nil
+        }
+        let original = VMRuntime(library: library, record: source)
+        if let sourceFiles = proof.sourceFiles {
+            try #require(original.hasCleanShutdown())
+            try #require(proofFileStamps(in: original.directory) == sourceFiles)
+        } else {
+            try #require(savedBase == nil)
+            try await runBaseProofBoot(
+                original, progress: progress, source: true,
+                guestTask: "In the source VM, create a folder named “Base proof marker” on the Desktop. "
+                    + "Then choose Apple menu → Shut Down in the guest.")
+            proof.sourceFiles = try proofFileStamps(in: original.directory)
+            checkpoint.baseProof = proof
+            try store.save(checkpoint)
+        }
+        let base: VMBaseRevision
+        if let savedBase {
+            base = savedBase
+        } else {
+            progress.title = "Saving the base…"
+            progress.detail = "AgentVM is copying the stopped source."
+            let baseName = proof.baseName
+            base = try await Task.detached {
+                try bases.save(source: source, name: baseName)
+            }.value
+        }
+        try #require(original.hasCleanShutdown())
+        try #require(proofFileStamps(in: original.directory) == proof.sourceFiles)
+        let baseDirectory = bases.directory(base.id)
+        let baseFiles = try proofFileStamps(in: baseDirectory)
+        if let storedBaseFiles = proof.baseFiles { try #require(baseFiles == storedBaseFiles) }
+        proof.baseID = base.id
+        proof.baseFiles = baseFiles
+        checkpoint.baseProof = proof
+        try store.save(checkpoint)
+        let clone: VMRecord
+        if let existingClone {
+            clone = existingClone
+        } else {
+            progress.title = "Creating the clone…"
+            progress.detail = "AgentVM is preparing a private disk for the saved base."
+            var options = VMCloneOptions(base: base)
+            options.name = proof.cloneName
+            clone = try await VMCloneStore(library: library).createVM(from: base, options: options)
+        }
+        let runtime = VMRuntime(library: library, record: clone)
+        if proof.originalOverlay == nil {
+            try #require(!FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path))
+        }
+        try #require(!VMFileLock.isHeld(at: runtime.lock) && runtime.status() == nil)
+        try #require(clone.baseRevisionID == base.id && clone.networkOnStart == false)
+        try #require(clone.cpuCount == base.cpuCount && clone.memoryGiB == base.memoryGiB)
+        try #require(clone.diskGiB == base.diskGiB)
+        try #require(store.machineIdentifier(of: clone.id) != identity)
+        let sourceMAC = try Data(contentsOf: original.directory.appending(path: "mac-address"))
+        let cloneMAC = try Data(contentsOf: runtime.directory.appending(path: "mac-address"))
+        try #require(sourceMAC != cloneMAC)
+        let overlayURL = runtime.directory.appending(path: "disk.asif")
+        try verifyProofOverlay(at: overlayURL, base: baseDirectory.appending(path: "disk.asif"))
+        let resumed = proof.originalOverlay != nil
+        let initialOverlay = try proof.originalOverlay ?? VMFileIdentity(of: overlayURL)
+        proof.cloneID = clone.id
+        proof.originalOverlay = initialOverlay
+        checkpoint.baseProof = proof
+        try store.save(checkpoint)
+        let instruction =
+            resumed
+            ? "In the clone, confirm the Desktop has “Base proof marker” or “Clone only” from the earlier run. "
+                + "If needed rename it to “Clone only”, then shut down from the Apple menu."
+            : "In the clone, confirm the Desktop has “Base proof marker”, rename it to “Clone only”, "
+                + "and shut down from the Apple menu."
+        try await runBaseProofBoot(runtime, progress: progress, source: false, guestTask: instruction)
+        try #require(original.hasCleanShutdown())
+        try #require(store.machineIdentifier(of: source.id) == identity)
+        try #require(proofFileStamps(in: original.directory) == proof.sourceFiles)
+        try #require(proofFileStamps(in: baseDirectory) == proof.baseFiles)
+        try #require(VMFileIdentity(of: overlayURL) != initialOverlay)
+        try store.removeVerifiedLibrary(matching: checkpoint, base: base, clone: clone)
+    }
+
+    private func runBaseProofBoot(
+        _ runtime: VMRuntime, progress: RestoreProofProgress, source: Bool, guestTask: String
+    ) async throws {
+        progress.title = source ? "Starting the source VM…" : "Starting the persistent clone…"
+        progress.detail = "Wait for the guest console to open."
+        let id = UUID()
+        let provisioning =
+            source
+            ? VMGuestProvisioning(
+                fullName: "AgentVM Proof", username: "agentvmproof", password: UUID().uuidString + "aA7!",
+                automaticLogin: true)
+            : nil
+        let child = try runtime.spawn(
+            bootID: id, showConsole: true, offline: source ? true : nil, provisioning: provisioning)
+        try await runProofVM(
+            runtime, process: child, id: id, number: source ? 1 : 2, progress: progress,
+            guestApp: true, guestTask: guestTask)
+    }
+
+    private func proofFileStamps(in directory: URL) throws -> [VMFileIdentity] {
+        try ["disk.asif", "auxiliary", "hardware"].map { try VMFileIdentity(of: directory.appending(path: $0)) }
+    }
+
+    private func verifyProofOverlay(at overlayURL: URL, base baseURL: URL) throws {
+        _ = try VMCloneStore.openStack(at: overlayURL, baseDisk: baseURL)
+    }
+
+    private func verifyPreparedVM(guestApp: Bool) async throws {
+        let progress = RestoreProofProgress()
+        progress.title = "Preparing the proof copy…"
+        progress.detail = "The VM saved by AgentVM Prepare Proof will stay stopped."
+        progress.show()
+        defer { progress.close() }
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let (store, seedLeases) = try await seed.workingCopy(for: guestApp ? .guest : .setup)
+        defer { for lock in seedLeases.reversed() { lock.release() } }
         guard let prepared = try store.reservation(), let identity = prepared.machineIdentifier,
             let restored = try store.preparedVM(matching: prepared)
         else {
@@ -296,7 +443,7 @@ struct RestoreTests {
 
     private func runProofVM(
         _ runtime: VMRuntime, process: Process, id: UUID, number: Int, progress: RestoreProofProgress,
-        guestApp: Bool
+        guestApp: Bool, guestTask: String? = nil
     ) async throws {
         do {
             let boot = try await runtime.waitForBoot(process, id: id)
@@ -304,9 +451,10 @@ struct RestoreTests {
             progress.title = "Boot \(number) of 2"
             if guestApp {
                 try await waitForGuest(runtime, id: id, process: process, number: number, progress: progress)
-                progress.detail =
+                let standardTask =
                     "Check AgentVM-Guest and Network in AgentVM Proof Manager. "
                     + "Then choose Apple menu → Shut Down in the guest."
+                progress.detail = guestTask ?? standardTask
             } else {
                 progress.detail =
                     "When macOS Setup Assistant appears, click inside the guest, press Command-Q, and choose Shut Down."
@@ -344,7 +492,7 @@ struct RestoreTests {
         progress.shutdownDeadline = deadline
         progress.detail =
             number == 1
-            ? "Finish macOS Setup Assistant. In Finder, open My Shared Files → AgentVM Setup → AgentVM-Guest. "
+            ? "Once Finder opens, go to My Shared Files → AgentVM Setup → AgentVM-Guest. "
                 + "Select Open at login, then choose Install & Connect."
             : "Sign in to the same guest account. Wait for AgentVM-Guest to connect with the VM network disconnected."
         while process.isRunning, ContinuousClock.now < deadline {

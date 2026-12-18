@@ -113,10 +113,12 @@ struct VMLibrary: Sendable {
         }
         let published = VMRecord(
             id: record.id, name: name, release: record.release, build: record.build,
-            diskGiB: record.diskGiB, cpuCount: record.cpuCount, memoryGiB: record.memoryGiB)
+            diskGiB: record.diskGiB, cpuCount: record.cpuCount, memoryGiB: record.memoryGiB,
+            minimumResources: record.minimumResources, baseRevisionID: record.baseRevisionID,
+            networkOnStart: record.networkOnStart)
         try write(published, to: stage.appending(path: "vm.json"))
         guard renamex_np(stage.path, instance(record.id).path, UInt32(RENAME_EXCL)) == 0 else {
-            throw AgentVMError("Could not publish the restored VM: \(String(cString: strerror(errno)))")
+            throw AgentVMError("Could not publish the VM: \(String(cString: strerror(errno)))")
         }
         return published
     }
@@ -164,7 +166,7 @@ struct VMLibrary: Sendable {
             }
     }
 
-    private func requireOwnedDirectory(_ url: URL) throws {
+    func requireOwnedDirectory(_ url: URL) throws {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
             info.st_uid == geteuid(), info.st_mode & 0o022 == 0

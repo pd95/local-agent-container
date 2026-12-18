@@ -61,11 +61,61 @@ struct BaseStoreTests {
         }
     }
 
+    @MainActor @Test func rejectsAnUnknownRevisionAndUnderprovisionedLegacyBase() async throws {
+        let runtime = try makeSource()
+        let library = runtime.library
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        let bases = VMBaseStore(library: library)
+        try runtime.recordCleanShutdown(bootID: UUID())
+        let base = try bases.save(source: runtime.record, name: "Legacy")
+        #expect(base.minimumResources == nil)
+        let clones = VMCloneStore(library: library)
+        let missing = VMBaseRevision(
+            id: UUID(), name: base.name, sourceVMID: base.sourceVMID, release: base.release, build: base.build,
+            diskGiB: base.diskGiB, cpuCount: base.cpuCount, memoryGiB: base.memoryGiB)
+        await #expect(throws: AgentVMError.self) {
+            try await clones.createVM(from: missing, options: .init(base: missing))
+        }
+        var options = VMCloneOptions(base: base)
+        options.memoryGiB -= 1
+        await #expect(throws: AgentVMError.self) {
+            try await clones.createVM(from: base, options: options)
+        }
+        #expect(try library.records() == [runtime.record])
+        let entries = try FileManager.default.contentsOfDirectory(atPath: library.root.path)
+        #expect(!entries.contains { $0.hasPrefix(".cloning-") })
+    }
+
+    @Test func stacksAWritableOverlayOverAnUnchangedBase() throws {
+        try withSource { runtime in
+            let library = runtime.library
+            let bases = VMBaseStore(library: library)
+            try runtime.recordCleanShutdown(bootID: UUID())
+            let revision = try bases.save(source: runtime.record, name: "Reusable")
+            let baseURL = bases.directory(revision.id).appending(path: "disk.asif")
+            let baseIdentity = try VMFileIdentity(of: baseURL)
+            let overlayURL = library.root.appending(path: "clone-overlay.asif")
+            try VMCloneStore.createOverlay(at: overlayURL, baseDisk: baseURL, capacity: revision.diskGiB)
+            let stack = try VMCloneStore.openStack(at: overlayURL, baseDisk: baseURL)
+            let layers = stack.layers
+            #expect(layers.count == 2)
+            #expect(layers.last?.layerType == .overlay)
+            #expect(layers.last?.parentUUID == layers.first?.layerUUID)
+            #expect(stack.size == (1 << 30))
+            #expect(try VMFileIdentity(of: baseURL) == baseIdentity)
+        }
+    }
+
     private func withSource(_ body: (VMRuntime) throws -> Void) throws {
+        let runtime = try makeSource()
+        defer { try? FileManager.default.removeItem(at: runtime.library.root) }
+        try body(runtime)
+    }
+
+    private func makeSource() throws -> VMRuntime {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "avm-base-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: root) }
         let library = VMLibrary(root: root)
         try library.prepare()
         let vm = VMRecord(
@@ -78,6 +128,6 @@ struct BaseStoreTests {
         }
         let disk = directory.appending(path: "disk.asif")
         _ = try DiskImage(creating: .asif(url: disk, blockCount: 2 << 20, blockSize: .bytes512))
-        try body(VMRuntime(library: library, record: vm))
+        return VMRuntime(library: library, record: vm)
     }
 }

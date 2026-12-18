@@ -8,6 +8,25 @@ struct AssistedRestoreCheckpoint {
     struct Record: Codable {
         let vmID: UUID
         var machineIdentifier: Data?
+        var baseProof: BaseProof?
+    }
+
+    struct BaseProof: Codable {
+        let runID: UUID
+        var baseID: UUID?
+        var cloneID: UUID?
+        var sourceFiles: [VMFileIdentity]?
+        var baseFiles: [VMFileIdentity]?
+        var originalOverlay: VMFileIdentity?
+
+        var baseName: String { "AgentVM Proof Base \(runID.uuidString)" }
+        var cloneName: String { "AgentVM Proof Clone \(runID.uuidString)" }
+    }
+
+    enum Workspace: String, CaseIterable {
+        case setup = "setup-work"
+        case guest = "guest-work"
+        case base = "base-work"
     }
 
     let library: VMLibrary
@@ -24,13 +43,87 @@ struct AssistedRestoreCheckpoint {
         let parent = caches.appending(path: "avm-proof-\(suffix)", directoryHint: .isDirectory)
         let owner = Data("AgentVM assisted restore proof v1\n".utf8) + key
         try Self.requirePrivateDirectory(parent, owner: owner)
-        operationLock = try VMFileLock(at: parent.appending(path: "proof.lock"))
+        let operationLock = try VMFileLock(at: parent.appending(path: "proof.lock"))
         let root = parent.appending(path: "library", directoryHint: .isDirectory)
+        try self.init(root: root, owner: owner, operationLock: operationLock)
+    }
+
+    private init(root: URL, owner: Data, operationLock: VMFileLock) throws {
         try Self.requirePrivateDirectory(root, owner: owner)
         let identity = try Self.ownedDirectoryIdentity(root, owner: owner)
         rootIdentity = (identity.st_dev, identity.st_ino)
         self.owner = owner
+        self.operationLock = operationLock
         library = VMLibrary(root: root)
+    }
+
+    @MainActor
+    func workingCopy(for workspace: Workspace) async throws -> (store: Self, seedLeases: [VMFileLock]) {
+        guard let reserved = try reservation(), let identity = reserved.machineIdentifier,
+            let seed = try preparedVM(matching: reserved)
+        else {
+            throw AgentVMError("Run AgentVM Prepare Proof first.")
+        }
+        let parent = library.root.deletingLastPathComponent()
+        let runtime = VMRuntime(library: library, record: seed)
+        var leases = [
+            try VMFileLock(at: runtime.directory.appending(path: "launch.lock")),
+            try VMFileLock(at: runtime.lock),
+        ]
+        guard try preparedVM(matching: reserved, alreadyLocked: true) == seed, seed.baseRevisionID == nil else {
+            throw AgentVMError("The prepared VM changed before it could be copied.")
+        }
+        for profile in Workspace.allCases {
+            let profileRoot = parent.appending(path: profile.rawValue)
+            var info = stat()
+            if lstat(profileRoot.path, &info) == -1, errno == ENOENT { continue }
+            _ = try Self.ownedDirectoryIdentity(profileRoot, owner: owner)
+            let profileLibrary = VMLibrary(root: profileRoot)
+            for record in try profileLibrary.records() {
+                let child = VMRuntime(library: profileLibrary, record: record)
+                let launch = child.directory.appending(path: "launch.lock")
+                if profile != workspace {
+                    leases.append(try VMFileLock(at: launch))
+                    leases.append(try VMFileLock(at: child.lock))
+                } else if VMFileLock.isHeld(at: launch) || VMFileLock.isHeld(at: child.lock) {
+                    throw AgentVMError("Shut down the existing proof VM at \(child.directory.path).")
+                }
+            }
+        }
+        let root = parent.appending(path: workspace.rawValue)
+        let work = try Self(root: root, owner: owner, operationLock: operationLock)
+        let records = try work.library.records()
+        if let saved = try work.reservation() {
+            guard saved.vmID == seed.id, saved.machineIdentifier == identity else {
+                throw AgentVMError("This workspace contains a copy of a different prepared VM at \(root.path).")
+            }
+            if records.contains(seed), try work.machineIdentifier(of: seed.id) == identity { return (work, leases) }
+        }
+        guard records.isEmpty, try work.library.attempts().isEmpty,
+            try VMBaseStore(library: work.library).revisions().isEmpty
+        else {
+            throw AgentVMError("The proof workspace contains unexpected data at \(root.path).")
+        }
+        try work.library.prepare()
+        try work.save(.init(vmID: seed.id, machineIdentifier: identity))
+        let stage = root.appending(path: ".seed-copy", directoryHint: .isDirectory)
+        if FileManager.default.fileExists(atPath: stage.path) {
+            try work.library.requireOwnedDirectory(stage)
+            try FileManager.default.removeItem(at: stage)
+        }
+        try FileManager.default.createDirectory(
+            at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: stage) }
+        let source = runtime.directory
+        try await Task.detached {
+            for name in ["disk.asif", "hardware", "auxiliary", "identity", "mac-address"] {
+                try VMBaseStore.copyFile(
+                    at: source.appending(path: name), to: stage.appending(path: name), mode: 0o600)
+            }
+        }.value
+        try Task.checkCancellation()
+        _ = try work.library.publish(seed, from: stage)
+        return (work, leases)
     }
 
     func reservation() throws -> Record? {
@@ -51,7 +144,9 @@ struct AssistedRestoreCheckpoint {
         return identity
     }
 
-    func preparedVM(matching checkpoint: Record, alreadyLocked: Bool = false) throws -> VMRecord? {
+    func preparedVM(
+        matching checkpoint: Record, cloneID: UUID? = nil, alreadyLocked: Bool = false
+    ) throws -> VMRecord? {
         let records = try library.records()
         guard !records.isEmpty else {
             guard checkpoint.machineIdentifier == nil else {
@@ -59,7 +154,9 @@ struct AssistedRestoreCheckpoint {
             }
             return nil
         }
-        guard records.count == 1, let record = records.first, record.id == checkpoint.vmID else {
+        let expectedIDs = Set([checkpoint.vmID, cloneID].compactMap { $0 })
+        let source = records.first { $0.id == checkpoint.vmID }
+        guard Set(records.map(\.id)) == expectedIDs, let record = source else {
             throw AgentVMError("The assisted proof library contains an unexpected VM at \(library.root.path).")
         }
         let runtime = VMRuntime(library: library, record: record)
@@ -72,24 +169,53 @@ struct AssistedRestoreCheckpoint {
         return record
     }
 
-    func removeVerifiedLibrary(matching checkpoint: Record) throws {
-        guard checkpoint.machineIdentifier != nil, let record = try preparedVM(matching: checkpoint) else {
+    func removeVerifiedLibrary(
+        matching checkpoint: Record, base: VMBaseRevision? = nil, clone: VMRecord? = nil
+    ) throws {
+        guard library.root.lastPathComponent != "library" else {
+            throw AgentVMError("The prepared seed is kept for future proof runs.")
+        }
+        guard checkpoint.machineIdentifier != nil,
+            let record = try preparedVM(matching: checkpoint, cloneID: clone?.id)
+        else {
             throw AgentVMError("The verified proof VM could not be identified for cleanup.")
         }
-        let runtime = VMRuntime(library: library, record: record)
-        let launchLock = try VMFileLock(at: runtime.directory.appending(path: "launch.lock"))
-        defer { launchLock.release() }
-        let runnerLock = try VMFileLock(at: runtime.lock)
-        defer { runnerLock.release() }
+        var locks: [VMFileLock] = []
+        defer {
+            for lock in locks.reversed() { lock.release() }
+        }
+        for vm in [record, clone].compactMap({ $0 }).sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
+            let runtime = VMRuntime(library: library, record: vm)
+            locks.append(try VMFileLock(at: runtime.directory.appending(path: "launch.lock")))
+            locks.append(try VMFileLock(at: runtime.lock))
+        }
+        locks.append(try VMFileLock(at: library.root.appending(path: "publish.lock")))
         let directory = try Self.ownedDirectoryIdentity(library.root, owner: owner)
         guard directory.st_dev == rootIdentity.device, directory.st_ino == rootIdentity.inode else {
             throw AgentVMError("The disposable proof library was replaced before cleanup.")
         }
-        guard try preparedVM(matching: checkpoint, alreadyLocked: true) == record else {
+        guard try preparedVM(matching: checkpoint, cloneID: clone?.id, alreadyLocked: true) == record else {
             throw AgentVMError("The verified proof VM could not be identified for cleanup.")
+        }
+        if let base, let clone {
+            guard checkpoint.baseProof?.baseID == base.id, checkpoint.baseProof?.cloneID == clone.id,
+                base.sourceVMID == record.id, clone.baseRevisionID == base.id,
+                try library.records().contains(clone),
+                VMRuntime(library: library, record: record).hasCleanShutdown(),
+                VMRuntime(library: library, record: clone).hasCleanShutdown()
+            else {
+                throw AgentVMError("The verified base and clone could not be identified for cleanup.")
+            }
+        }
+        guard try VMBaseStore(library: library).revisions() == [base].compactMap({ $0 }) else {
+            throw AgentVMError("The proof library contains an unexpected base at \(library.root.path).")
         }
         guard try library.attempts().isEmpty else {
             throw AgentVMError("The proof library contains another restore attempt at \(library.root.path).")
+        }
+        let entries = try FileManager.default.contentsOfDirectory(atPath: library.root.path)
+        guard !entries.contains(where: { $0.hasPrefix(".cloning-") }) else {
+            throw AgentVMError("The proof library contains a clone workspace at \(library.root.path).")
         }
         let retired = library.root.deletingLastPathComponent().appending(path: ".completed-\(UUID().uuidString)")
         guard renamex_np(library.root.path, retired.path, UInt32(RENAME_EXCL)) == 0 else {
