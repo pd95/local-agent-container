@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct CreateVMSheet: View {
+    let library: VMLibrary
     let submit: (VMCreation, String?) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var options: VMCreation
@@ -21,7 +22,8 @@ struct CreateVMSheet: View {
     @State private var password = ""
     @State private var confirmation = ""
 
-    init(options: VMCreation, submit: @escaping (VMCreation, String?) throws -> Void) {
+    init(library: VMLibrary, options: VMCreation, submit: @escaping (VMCreation, String?) throws -> Void) {
+        self.library = library
         _options = State(initialValue: options)
         _diskSize = State(initialValue: String(options.diskGiB))
         _cpuCount = State(initialValue: String(options.cpuCount))
@@ -63,6 +65,9 @@ struct CreateVMSheet: View {
                         ProgressView("Checking the restore image…")
                             .controlSize(.small)
                     }
+                    VMLatestRestoreImageControls(
+                        cache: VMRestoreImageCache(library: library), selectedImage: imageSelection,
+                        clearsGuestSetup: configuresGuest && options.image != nil)
                     if let installerPage = Self.installerPage {
                         Link("Download macOS restore images from Apple", destination: installerPage)
                     }
@@ -105,21 +110,29 @@ struct CreateVMSheet: View {
         ) { result in
             switch result {
             case .success(let url):
-                if url != options.image {
-                    clearPassword()
-                    configuresGuest = false
-                    remoteLogin = false
-                    installGuestAutomatically = false
-                    inspectedImage = nil
-                    imageInfo = nil
-                    inspectionError = nil
-                }
-                options.image = url
-                pickerError = nil
+                selectImage(url)
             case .failure(let error):
                 pickerError = error.localizedDescription
             }
         }
+    }
+
+    private var imageSelection: Binding<URL?> {
+        Binding(get: { options.image }, set: { if let image = $0 { selectImage(image) } })
+    }
+
+    private func selectImage(_ url: URL) {
+        if url != options.image {
+            clearPassword()
+            configuresGuest = false
+            remoteLogin = false
+            installGuestAutomatically = false
+            inspectedImage = nil
+            imageInfo = nil
+            inspectionError = nil
+        }
+        options.image = url
+        pickerError = nil
     }
 
     private var offersGuestAccount: Bool { inspectedImage == options.image && imageInfo?.offersGuestAccount == true }

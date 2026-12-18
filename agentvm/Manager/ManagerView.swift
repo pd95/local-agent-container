@@ -96,7 +96,7 @@ struct ManagerView: View {
         .sheet(item: $sheet) { item in
             switch item {
             case .create(let attempt):
-                CreateVMSheet(options: attempt?.options ?? VMCreation()) { options, password in
+                CreateVMSheet(library: model.library, options: attempt?.options ?? VMCreation()) { options, password in
                     try model.library.checkNameAvailability(options.name)
                     Task { await model.create(options, replacing: attempt, password: password) }
                 }

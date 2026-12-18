@@ -1,7 +1,7 @@
 import Foundation
 import Virtualization
 
-struct VMRestoreImageInfo {
+struct VMRestoreImageInfo: Sendable {
     let version: OperatingSystemVersion
     let build: String
 
@@ -11,9 +11,33 @@ struct VMRestoreImageInfo {
     @MainActor
     static func load(_ location: URL) async throws -> Self {
         let image = try await VZMacOSRestoreImage.image(from: location)
+        return try supportedInfo(for: image)
+    }
+
+    @MainActor
+    fileprivate static func supportedInfo(for image: VZMacOSRestoreImage) throws -> Self {
         guard image.mostFeaturefulSupportedConfiguration != nil else {
             throw AgentVMError("This Mac does not support the selected restore image.")
         }
         return Self(version: image.operatingSystemVersion, build: image.buildVersion)
+    }
+}
+
+struct VMLatestRestoreImage: Sendable {
+    let info: VMRestoreImageInfo
+    let url: URL
+
+    @MainActor
+    static func lookup() async throws -> Self {
+        let image = try await VZMacOSRestoreImage.latestSupported
+        guard permitsDownload(from: image.url) else {
+            throw AgentVMError("Apple did not provide a secure restore image URL.")
+        }
+        return Self(info: try VMRestoreImageInfo.supportedInfo(for: image), url: image.url)
+    }
+
+    static func permitsDownload(from url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty else { return false }
+        return url.user == nil && url.password == nil
     }
 }

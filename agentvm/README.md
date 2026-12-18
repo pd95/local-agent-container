@@ -6,6 +6,11 @@ scheme in Xcode. The Manager opens on its local library.
 
 Choose **Create VM…**, pick an existing macOS restore image, and review the
 name and resources. Manager opens the console when the restored VM starts.
+Use **Get Latest Restore Image…** to see Apple's latest compatible image for
+this Mac. Choose **Download and Use** to save it in the AgentVM library's
+`installers` folder, or **Use Cached Image** to select a matching download.
+The download shows progress and can be cancelled from the Create VM sheet.
+**Choose Restore Image…** also accepts local IPSWs, including older releases.
 For macOS 27 or later, **Guest Setup** can create the initial administrator on
 the first startup. Choose **Install AgentVM-Guest automatically** to turn on
 automatic sign-in and have AgentVM-Guest open at login. AgentVM uses temporary
@@ -66,15 +71,13 @@ points to use a different library. To select a path for Manager, set the
 variable under Run → Arguments → Environment Variables in a local Xcode
 scheme. `agentctl vm --help` lists the available operations.
 
-## Installer discovery follow-up
+## Installer discovery
 
-Use `VZMacOSRestoreImage.latestSupported`, the async form of
-`fetchLatestSupported`, to find Apple's latest restore image supported by the
-host Mac. Compare its `buildVersion` with the local installer cache. When the
-image is missing, download the `.ipsw` from the returned `url` to the cache
-and load the local file with `VZMacOSRestoreImage.image(from:)`, the async
-form of `load(from:completionHandler:)`. Keep the local image picker for
-older or manually selected builds. [Apple's restore image documentation](https://developer.apple.com/documentation/virtualization/vzmacosrestoreimage/latestsupported)
+Manager uses `VZMacOSRestoreImage.latestSupported` to discover a compatible
+macOS version and its build. It starts the IPSW download after confirmation
+and publishes the file to the local cache after Virtualization confirms the
+downloaded image's build and host compatibility. Cancelling preserves the
+previously selected image. [Apple's restore image documentation](https://developer.apple.com/documentation/virtualization/vzmacosrestoreimage/latestsupported)
 
 For Xcode, use the [stable-release JSON feed](https://xcodereleases.com/api/gm.json)
 to find releases whose minimum macOS version fits the guest. Cross-check
@@ -102,6 +105,11 @@ warnings-as-errors apply to the project.
 
 Use **AgentVM Mac Proofs** on **My Mac** for the unattended fixture tests.
 For a real restore and restart, use these focused tests in Xcode.
+
+To check installer discovery against Apple, run
+`VMRestoreImageCacheTests/findsLatestCompatibleImageAndDownloadsSmallAppleFile()`
+in **AgentVM Prepare Proof**. It fetches restore image metadata and checks the
+HTTPS transfer with a small Apple file.
 
 1. Select **AgentVM Prepare Proof** and run `RestoreTests/preparesVMForAssistedRestart()`.
    Its progress window opens at the start of the restore. You can leave this
