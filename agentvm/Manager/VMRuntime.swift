@@ -67,6 +67,7 @@ struct VMRuntime {
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
+        try checkPrivateSetupBoot(nil, bootID: bootID, provisioning: nil)
         if let running = status() {
             guard password == nil else { throw AgentVMError("This VM is already running.") }
             guard offline != true || !running.networkConnected else {
@@ -435,30 +436,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if runtime.record.temporaryTest == true {
             try VMBaseTestStore(library: runtime.library).authorizeBoot(of: runtime.record, bootID: boot.id)
         }
-        let quarantined = try runtime.hasBootstrapQuarantine()
-        let bootstrapProof = privateNetworkProof == .install || privateNetworkProof == .verify
-        guard quarantined == bootstrapProof else {
-            throw AgentVMError("This VM is isolated until temporary SSH cleanup is verified.")
-        }
-        if privateNetworkProof == .install {
-            try runtime.library.requireOwnedDirectory(runtime.bootstrapResult)
-            let file = runtime.bootstrapResult.appending(path: GuestSSHBootstrapRequest.requestFilename)
-            let identity = try VMFileIdentity(of: file)
-            guard (1...4096).contains(identity.size) else { throw AgentVMError("The SSH setup request is invalid.") }
-            let request = try runtime.library.read(GuestSSHBootstrapRequest.self, from: file)
-            guard request.vmID == runtime.record.id, request.bootID == boot.id,
-                request.username == provisioning?.proofAccount?.username
-            else { throw AgentVMError("The SSH setup request does not match the provisioned account and boot.") }
-        }
-        if privateNetworkProof == .verify {
-            let file = runtime.library.root.appending(path: ".private-network-boot.json")
-            let ticket = try runtime.library.read(VMPrivateSetupTicket.self, from: file)
-            guard ticket.bootID == boot.id, ticket.proof == .verify, let receipt = ticket.priorRetirement,
-                receipt.request.vmID == runtime.record.id, receipt.request.bootID != boot.id,
-                receipt.remoteLoginOff, receipt.installed, runtime.hasCleanShutdown(bootID: receipt.request.bootID)
-            else { throw AgentVMError("The prior SSH retirement and clean shutdown could not be verified.") }
-        }
+        try runtime.checkPrivateSetupBoot(privateNetworkProof, bootID: boot.id, provisioning: provisioning)
         try runtime.checkGuestAccountInput(provisioning)
+        if privateNetworkProof != nil { try FileManager.default.removeItem(at: runtime.privateSetupTicket) }
         lock = lease
         try runtime.clearCleanShutdown()
         if FileManager.default.fileExists(atPath: runtime.statusFile.path) {

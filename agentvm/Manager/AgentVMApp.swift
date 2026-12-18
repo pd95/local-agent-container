@@ -50,8 +50,7 @@ enum AgentVMEntry {
             let record = try library.read(VMRecord.self, from: library.instance(id).appending(path: "vm.json"))
             guard record.id == id else { throw AgentVMError("The saved VM identity changed.") }
             let offline = arguments[5] == "offline"
-            try checkPrivateNetworkProof(
-                record, in: library, boot: boot, offline: offline, proof: privateNetworkProof)
+            try checkPrivateNetworkProof(record, in: library, offline: offline, proof: privateNetworkProof)
             let provisioning: VMGuestProvisioning?
             if provisionsGuest {
                 provisioning = try initialGuestAccount(
@@ -118,7 +117,7 @@ enum AgentVMEntry {
     }
 
     private static func checkPrivateNetworkProof(
-        _ record: VMRecord, in library: VMLibrary, boot: UUID, offline: Bool, proof: VMPrivateSetupProof?
+        _ record: VMRecord, in library: VMLibrary, offline: Bool, proof: VMPrivateSetupProof?
     ) throws {
         #if DEBUG
             guard let proof else {
@@ -134,12 +133,6 @@ enum AgentVMEntry {
                 return
             }
             try requireOwnedProofWorkspace(record, in: library, offline: offline, allowed: [proof.workspace])
-            let ticket = library.root.appending(path: ".private-network-boot.json")
-            _ = try VMFileIdentity(of: ticket)
-            let reserved = try library.read(VMPrivateSetupTicket.self, from: ticket)
-            guard reserved.bootID == boot, reserved.proof == proof else {
-                throw AgentVMError("This boot is not reserved for the private network proof.")
-            }
         #else
             if proof != nil { throw AgentVMError("The private network proof is available in the Debug build.") }
         #endif

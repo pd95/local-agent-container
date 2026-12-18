@@ -67,8 +67,7 @@ struct SSHBootstrapTests {
         let mac = VZMACAddress.randomLocallyAdministered().string
         try Data(mac.utf8).write(to: runtime.directory.appending(path: "mac-address"), options: .atomic)
         let bootID = UUID()
-        let ticket = store.library.root.appending(path: ".private-network-boot.json")
-        try store.library.write(VMPrivateSetupTicket(bootID: bootID, proof: .network), to: ticket)
+        try store.library.write(VMPrivateSetupTicket(bootID: bootID, proof: .network), to: runtime.privateSetupTicket)
         let process = try runtime.spawn(bootID: bootID, showConsole: false, privateNetworkProof: .network)
         do {
             _ = try await runtime.waitForBoot(process, id: bootID)
@@ -83,11 +82,39 @@ struct SSHBootstrapTests {
     }
 
     #if DEBUG
+        @Test func rejectsOrdinaryAndUnreservedBootsBeforeOpeningAQuarantinedDisk() throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "avm-ssh-gate-\(UUID().uuidString)")
+            let library = VMLibrary(root: root)
+            try library.prepare()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let record = VMRecord(
+                id: UUID(), name: "Private Setup Gate", release: "27.3", build: "proof", diskGiB: 1,
+                cpuCount: 4, memoryGiB: 8)
+            let runtime = VMRuntime(library: library, record: record)
+            try FileManager.default.createDirectory(at: runtime.directory, withIntermediateDirectories: false)
+            try Data().write(to: runtime.bootstrapQuarantine, options: .withoutOverwriting)
+            let bootID = UUID()
+            #expect(throws: AgentVMError.self) {
+                try runtime.checkPrivateSetupBoot(nil, bootID: bootID, provisioning: nil)
+            }
+            #expect(throws: AgentVMError.self) {
+                try runtime.checkPrivateSetupBoot(.install, bootID: bootID, provisioning: nil)
+            }
+            try library.write(VMPrivateSetupTicket(bootID: UUID(), proof: .install), to: runtime.privateSetupTicket)
+            #expect(throws: AgentVMError.self) {
+                try runtime.checkPrivateSetupBoot(.install, bootID: bootID, provisioning: nil)
+            }
+            try library.write(VMPrivateSetupTicket(bootID: bootID, proof: .install), to: runtime.privateSetupTicket)
+            #expect(throws: AgentVMError.self) {
+                try runtime.checkPrivateSetupBoot(.install, bootID: bootID, provisioning: nil)
+            }
+        }
+
         @Test(.enabled(if: SSHBootstrapTests.networkProofEnabled, "Run through AgentVM SSH Bootstrap Proof."))
         func installsGuestAndProvesSSHRetiredAfterColdBoot() async throws {
             let progress = RestoreProofProgress()
             progress.title = "Preparing temporary SSH proof…"
-            progress.detail = "AgentVM restores access only to the disposable copy."
+            progress.detail = "This check uses a disposable copy of the saved restore."
             progress.show()
             defer { progress.close() }
             let seed = try AssistedRestoreCheckpoint()
@@ -97,62 +124,11 @@ struct SSHBootstrapTests {
             let runtime = VMRuntime(library: store.library, record: record)
             let mac = VZMACAddress.randomLocallyAdministered().string
             try Data(mac.utf8).write(to: runtime.directory.appending(path: "mac-address"), options: .atomic)
-            try Data().write(to: runtime.bootstrapQuarantine, options: .withoutOverwriting)
-            let installBoot = UUID()
-            let request = GuestSSHBootstrapRequest(
-                vmID: record.id, bootID: installBoot, nonce: UUID(), username: "setupuser2")
-            let result = runtime.bootstrapResult
-            let pins = runtime.directory.appending(path: "SSH Setup Pins", directoryHint: .isDirectory)
-            for directory in [result, pins] {
-                try FileManager.default.createDirectory(
-                    at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let account = VMGuestAccount(fullName: "AgentVM Bootstrap Proof", username: "setupuser2")
+            let coordinator = VMGuestSetupCoordinator(runtime: runtime)
+            try await coordinator.run(account: account, password: UUID().uuidString + "aA7!") { phase in
+                progress.title = phase.rawValue
             }
-            try store.library.write(request, to: result.appending(path: GuestSSHBootstrapRequest.requestFilename))
-            let password = UUID().uuidString + "aA7!"
-            let account = VMGuestAccount(
-                fullName: "AgentVM Bootstrap Proof", username: request.username, remoteLogin: true)
-            try authorize(.install, bootID: installBoot, in: store.library)
-            let provisioning = VMGuestProvisioning(password: password, proofAccount: account)
-            let first = try runtime.spawn(
-                bootID: installBoot, showConsole: false,
-                provisioning: provisioning, privateNetworkProof: .install)
-            let retirement: GuestSSHBootstrapReceipt
-            do {
-                progress.title = "Waiting for the private guest…"
-                let endpoint = try await waitForEndpoint(runtime, process: first, bootID: installBoot, mac: mac)
-                let client = VMSetupSSHClient(
-                    runtime: runtime, bootID: installBoot, endpoint: endpoint, username: request.username,
-                    pinDirectory: pins)
-                progress.title = "Installing AgentVM-Guest…"
-                try await client.enrollHostKey()
-                try await client.installAndArm(request, password: password)
-                progress.title = "Verifying Remote Login is off…"
-                retirement = try await waitForRetirement(result: result, request: request, process: first)
-                try #require(retirement.installed && retirement.remoteLoginOff)
-                let refused = try await client.refusedConnection()
-                try #require(refused, "The first boot did not refuse SSH connections after retirement.")
-                try await waitForCleanExit(first, runtime: runtime, bootID: installBoot)
-            } catch {
-                try await stopOwnedRunner(first)
-                throw error
-            }
-            progress.title = "Checking the next guest boot…"
-            let verifyBoot = UUID()
-            try authorize(.verify, bootID: verifyBoot, in: store.library, priorRetirement: retirement)
-            let second = try runtime.spawn(bootID: verifyBoot, showConsole: false, privateNetworkProof: .verify)
-            do {
-                let endpoint = try await waitForEndpoint(runtime, process: second, bootID: verifyBoot, mac: mac)
-                let client = VMSetupSSHClient(
-                    runtime: runtime, bootID: verifyBoot, endpoint: endpoint, username: request.username,
-                    pinDirectory: pins)
-                let refused = try await client.refusedConnection()
-                try #require(refused, "Remote Login accepted a connection after reboot.")
-                try await waitForGuestContact(runtime, bootID: verifyBoot, process: second)
-            } catch {
-                try await stopOwnedRunner(second)
-                throw error
-            }
-            try await stopOwnedRunner(second)
             try store.removeVerifiedLibrary(matching: checkpoint)
         }
 
@@ -174,88 +150,6 @@ struct SSHBootstrapTests {
                 record = try #require(prepared)
             }
             return (store, checkpoint, record, leases)
-        }
-
-        private func authorize(
-            _ proof: VMPrivateSetupProof, bootID: UUID, in library: VMLibrary,
-            priorRetirement: GuestSSHBootstrapReceipt? = nil
-        ) throws {
-            let file = library.root.appending(path: ".private-network-boot.json")
-            let ticket = VMPrivateSetupTicket(bootID: bootID, proof: proof, priorRetirement: priorRetirement)
-            try library.write(ticket, to: file)
-        }
-
-        private func waitForEndpoint(
-            _ runtime: VMRuntime, process: Process, bootID: UUID, mac: String
-        ) async throws -> VMPrivateSetupEndpoint {
-            let deadline = ContinuousClock.now + .seconds(70)
-            var waiting: String?
-            while ContinuousClock.now < deadline {
-                if let boot = runtime.status() {
-                    try #require(boot.id == bootID && !boot.networkConnected)
-                    if let error = boot.privateSetupError { throw AgentVMError(error) }
-                    waiting = boot.privateSetupWaiting ?? waiting
-                    if let endpoint = boot.privateSetupEndpoint {
-                        try #require(endpoint.macAddress == mac)
-                        return endpoint
-                    }
-                } else if !process.isRunning {
-                    let log = try String(contentsOf: runtime.logFile, encoding: .utf8)
-                    throw AgentVMError(log.isEmpty ? "The private setup runner did not start." : log)
-                }
-                try await Task.sleep(for: .milliseconds(200))
-            }
-            throw AgentVMError(waiting ?? "The SSH proof did not find its own host-only endpoint.")
-        }
-
-        private func waitForRetirement(
-            result: URL, request: GuestSSHBootstrapRequest, process: Process
-        ) async throws -> GuestSSHBootstrapReceipt {
-            let url = result.appending(path: GuestSSHBootstrapRequest.receiptFilename)
-            let deadline = ContinuousClock.now + .seconds(20)
-            while process.isRunning, ContinuousClock.now < deadline {
-                if let data = try readRetirement(at: url) {
-                    let receipt = try JSONDecoder().decode(GuestSSHBootstrapReceipt.self, from: data)
-                    try #require(receipt.request == request)
-                    return receipt
-                }
-                try await Task.sleep(for: .milliseconds(100))
-            }
-            throw AgentVMError("The guest did not confirm temporary SSH retirement.")
-        }
-
-        private func readRetirement(at url: URL) throws -> Data? {
-            let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            if descriptor == -1, errno == ENOENT { return nil }
-            guard descriptor >= 0 else { throw AgentVMError("Could not read the guest SSH retirement receipt.") }
-            let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            var info = stat()
-            guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-                0 < info.st_size, info.st_size <= 4096, let data = try file.read(upToCount: 4097), data.count <= 4096
-            else { throw AgentVMError("The guest SSH retirement receipt is invalid.") }
-            return data
-        }
-
-        private func waitForCleanExit(_ process: Process, runtime: VMRuntime, bootID: UUID) async throws {
-            let deadline = ContinuousClock.now + .seconds(45)
-            while process.isRunning, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(200))
-            }
-            try #require(!process.isRunning, "The guest did not shut down after retiring temporary SSH.")
-            try #require(process.terminationReason == .exit && process.terminationStatus == 0)
-            try #require(runtime.hasCleanShutdown(bootID: bootID))
-        }
-
-        private func waitForGuestContact(_ runtime: VMRuntime, bootID: UUID, process: Process) async throws {
-            let deadline = ContinuousClock.now + .seconds(60)
-            while process.isRunning, ContinuousClock.now < deadline {
-                if let boot = runtime.status(), boot.id == bootID, boot.guestIsConnected() {
-                    try #require(!boot.networkConnected)
-                    return
-                }
-                try await Task.sleep(for: .milliseconds(250))
-            }
-            throw AgentVMError("The installed AgentVM-Guest did not connect on the cold boot.")
         }
     #endif
 

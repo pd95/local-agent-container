@@ -26,12 +26,53 @@ struct VMPrivateSetupTicket: Codable, Equatable, Sendable {
 extension VMRuntime {
     var bootstrapQuarantine: URL { directory.appending(path: ".ssh-bootstrap-pending") }
     var bootstrapResult: URL { directory.appending(path: "ssh-bootstrap-result", directoryHint: .isDirectory) }
+    var privateSetupLock: URL { directory.appending(path: "private-setup.lock") }
+    var privateSetupTicket: URL { directory.appending(path: ".private-network-boot.json") }
 
     func hasBootstrapQuarantine() throws -> Bool {
         var info = stat()
         if lstat(bootstrapQuarantine.path, &info) == 0 { return true }
         if errno == ENOENT { return false }
         throw AgentVMError("Could not verify the VM’s temporary SSH cleanup.")
+    }
+
+    func checkPrivateSetupBoot(
+        _ proof: VMPrivateSetupProof?, bootID: UUID, provisioning: VMGuestProvisioning?
+    ) throws {
+        let installsGuest = proof == .install || proof == .verify
+        guard try hasBootstrapQuarantine() == installsGuest else {
+            throw AgentVMError("This VM is isolated until temporary SSH cleanup is verified.")
+        }
+        guard let proof else { return }
+        let reserved = try readPrivateSetupFile(VMPrivateSetupTicket.self, at: privateSetupTicket)
+        guard reserved.bootID == bootID, reserved.proof == proof else {
+            throw AgentVMError("This boot is not reserved for the private network proof.")
+        }
+        if installsGuest, !VMFileLock.isHeld(at: privateSetupLock) {
+            throw AgentVMError("The private setup operation no longer owns this VM.")
+        }
+        switch proof {
+        case .network:
+            break
+        case .install:
+            try library.requireOwnedDirectory(bootstrapResult)
+            let file = bootstrapResult.appending(path: GuestSSHBootstrapRequest.requestFilename)
+            let request = try readPrivateSetupFile(GuestSSHBootstrapRequest.self, at: file)
+            guard request.vmID == record.id, request.bootID == bootID,
+                request.username == provisioning?.proofAccount?.username
+            else { throw AgentVMError("The SSH setup request does not match the provisioned account and boot.") }
+        case .verify:
+            guard let receipt = reserved.priorRetirement,
+                receipt.request.vmID == record.id, receipt.request.bootID != bootID,
+                receipt.remoteLoginOff, receipt.installed, hasCleanShutdown(bootID: receipt.request.bootID)
+            else { throw AgentVMError("The prior SSH retirement and clean shutdown could not be verified.") }
+        }
+    }
+
+    private func readPrivateSetupFile<T: Decodable>(_ type: T.Type, at file: URL) throws -> T {
+        let identity = try VMFileIdentity(of: file)
+        guard (1...4096).contains(identity.size) else { throw AgentVMError("The SSH setup request is invalid.") }
+        return try library.read(type, from: file)
     }
 }
 
