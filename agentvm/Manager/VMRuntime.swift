@@ -4,20 +4,12 @@ import Foundation
 import SwiftUI
 import Virtualization
 
-struct VMGuestProvisioning: Codable, Sendable {
-    let fullName: String
-    let username: String
-    let password: String
-    let automaticLogin: Bool
-
-    static let maximumInputBytes = 1024
-}
-
 struct VMBoot: Codable, Equatable, Sendable {
     let id: UUID
     var networkConnected: Bool
     var lastGuestContact: TimeInterval?
     var guestSetupCompleted: Bool?
+    var startupWarning: String?
 
     func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard let lastGuestContact else { return false }
@@ -64,22 +56,26 @@ struct VMRuntime {
     }
 
     @MainActor
-    func start(showConsole: Bool, offline: Bool? = nil) async throws {
+    @discardableResult
+    func start(showConsole: Bool, offline: Bool? = nil, password: String? = nil) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
         if let running = status() {
+            guard password == nil else { throw AgentVMError("This VM is already running.") }
             guard offline != true || !running.networkConnected else {
                 throw AgentVMError("Shut down the running VM before starting it without networking.")
             }
             if showConsole { try request(.console, boot: running) }
-            return
+            return running
         }
         guard !VMFileLock.isHeld(at: lock) else {
             throw AgentVMError("The VM is starting or stopping. Try again in a moment.")
         }
+        let provisioning = password.map { VMGuestProvisioning(password: $0) }
+        try checkGuestAccountInput(provisioning)
         let bootID = UUID()
-        let process = try spawn(bootID: bootID, showConsole: showConsole, offline: offline)
-        _ = try await waitForBoot(process, id: bootID)
+        let process = try spawn(bootID: bootID, showConsole: showConsole, offline: offline, provisioning: provisioning)
+        return try await waitForBoot(process, id: bootID)
     }
 
     @MainActor
@@ -215,16 +211,34 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
         let vm = try await startVirtualMachine()
-        provisioning = nil
         guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
         machine = vm
         vm.delegate = self
+        let firstStartup = provisioning != nil && runtime.record.guestAccount != nil
+        if firstStartup {
+            do {
+                try runtime.recordFirstStartup(bootID: boot.id)
+            } catch {
+                boot.startupWarning = "The first startup record could not be saved. Keep the original guest password."
+                NSLog("%@", boot.startupWarning ?? "")
+            }
+        }
+        provisioning = nil
         boot.guestSetupCompleted = FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path)
         if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
             guestStatus = GuestStatusListener(device: device) { [weak self] in self?.recordGuestContact() }
         }
-        try publish()
-        if showOnStart { showConsole() }
+        var statusWarning: String?
+        do {
+            try publish()
+        } catch {
+            guard firstStartup else { throw error }
+            let warning = "The VM is running, but AgentVM could not save its startup status. Use the guest console."
+            statusWarning = warning
+            NSLog("%@", warning)
+        }
+        if showOnStart || statusWarning != nil { showConsole() }
+        if let statusWarning { present(AgentVMError(statusWarning)) }
 
         while !Task.isCancelled {
             if consume(.console) { showConsole() }
@@ -267,19 +281,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let candidate = try VMHardware.machine(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk)
-        let options = VZMacOSVirtualMachineStartOptions()
-        if let provisioning {
-            let guest = VZMacGuestProvisioningOptions()
-            guest.fullName = provisioning.fullName
-            guest.username = provisioning.username
-            guest.password = provisioning.password
-            guest.logsInAutomatically = provisioning.automaticLogin
-            guest.enablesRemoteLogin = false
-            do {
-                try options.setGuestProvisioning(guest)
-            } catch {
-                throw AgentVMError("Virtualization rejected the initial guest account settings.")
-            }
+        let options: VZMacOSVirtualMachineStartOptions
+        if let provisioning, let account = runtime.record.guestAccount ?? provisioning.proofAccount {
+            options = try account.startOptions(
+                password: provisioning.password, automaticLogin: provisioning.proofAccount != nil)
+        } else {
+            options = VZMacOSVirtualMachineStartOptions()
         }
         do {
             try await candidate.start(options: options)
@@ -304,9 +311,17 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func acquireRuntime() throws {
+        try runtime.library.requireOwnedDirectory(runtime.directory)
         let transition = try VMFileLock(at: runtime.stateLock, wait: true)
         defer { transition.release() }
-        lock = try VMFileLock(at: runtime.lock)
+        let lease = try VMFileLock(at: runtime.lock)
+        let recordFile = runtime.directory.appending(path: "vm.json")
+        _ = try VMFileIdentity(of: recordFile)
+        guard try runtime.library.read(VMRecord.self, from: recordFile) == runtime.record else {
+            throw AgentVMError("The saved VM record changed before startup.")
+        }
+        try runtime.checkGuestAccountInput(provisioning)
+        lock = lease
         try runtime.clearCleanShutdown()
         if FileManager.default.fileExists(atPath: runtime.statusFile.path) {
             try FileManager.default.removeItem(at: runtime.statusFile)

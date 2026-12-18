@@ -5,12 +5,14 @@ struct ManagerView: View {
         case create(VMCreationAttempt?)
         case saveBase(VMRecord)
         case clone(VMBaseRevision)
+        case firstStartup(VMRecord)
 
         var id: String {
             switch self {
             case .create(let attempt): "create-\(attempt?.id.uuidString ?? "new")"
             case .saveBase(let record): "save-\(record.id.uuidString)"
             case .clone(let base): "clone-\(base.id.uuidString)"
+            case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
             }
         }
     }
@@ -88,14 +90,18 @@ struct ManagerView: View {
         .sheet(item: $sheet) { item in
             switch item {
             case .create(let attempt):
-                CreateVMSheet(options: attempt?.options ?? VMCreation()) { options in
+                CreateVMSheet(options: attempt?.options ?? VMCreation()) { options, password in
                     try model.library.checkNameAvailability(options.name)
-                    Task { await model.create(options, replacing: attempt) }
+                    Task { await model.create(options, replacing: attempt, password: password) }
                 }
             case .saveBase(let vm):
                 SaveVMBaseSheet(source: vm) { try await model.saveBase(from: vm, name: $0) }
             case .clone(let base):
                 CloneVMFromBaseSheet(base: base) { try await model.createClone(from: base, options: $0) }
+            case .firstStartup(let record):
+                GuestPasswordSheet(name: record.name, account: record.guestAccount?.username ?? "") { password in
+                    Task { await model.start(record, password: password) }
+                }
             }
         }
         .confirmationDialog(
@@ -166,9 +172,10 @@ struct ManagerView: View {
                 }
             }
             if let boot {
+                if let warning = boot.startupWarning { Text(warning).foregroundStyle(.secondary) }
                 if boot.guestSetupCompleted != true {
                     Text(
-                        "After macOS Setup Assistant, open AgentVM-Guest from My Shared Files → AgentVM Setup in Finder."
+                        "After signing in to macOS, open AgentVM-Guest from My Shared Files → AgentVM Setup in Finder."
                     )
                     .foregroundStyle(.secondary)
                 }
@@ -187,8 +194,12 @@ struct ManagerView: View {
                     Text(failure).foregroundStyle(.secondary)
                 }
                 HStack {
-                    Button(model.startupFailures[record.id] == nil ? "Start" : "Retry Startup") {
-                        Task { await model.start(record) }
+                    Button(startButtonTitle(for: record)) {
+                        if model.awaitingGuestAccount.contains(record.id) {
+                            sheet = .firstStartup(record)
+                        } else {
+                            Task { await model.start(record) }
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(starting || saving)
@@ -205,6 +216,13 @@ struct ManagerView: View {
                 }
             }
         }
+    }
+
+    private func startButtonTitle(for record: VMRecord) -> String {
+        if model.awaitingGuestAccount.contains(record.id) {
+            return model.startupFailures[record.id] == nil ? "Finish Guest Setup…" : "Retry Startup…"
+        }
+        return model.startupFailures[record.id] == nil ? "Start" : "Retry Startup"
     }
 
     private func baseDetail(_ base: VMBaseRevision) -> some View {
@@ -257,8 +275,14 @@ struct ManagerView: View {
         } else {
             Text(attempt.message ?? "Restore failed.")
             HStack {
-                Button("Retry Restore") { Task { await model.create(attempt.options, replacing: attempt) } }
-                    .buttonStyle(.borderedProminent)
+                Button(attempt.options.guestAccount == nil ? "Retry Restore" : "Retry Restore…") {
+                    if attempt.options.guestAccount == nil {
+                        Task { await model.create(attempt.options, replacing: attempt) }
+                    } else {
+                        sheet = .create(attempt)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
                 Button("Edit Choices…") { sheet = .create(attempt) }
                 Button("Discard Attempt…", role: .destructive) { discardedAttempt = attempt }
             }

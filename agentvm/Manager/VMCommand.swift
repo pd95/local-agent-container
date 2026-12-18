@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Virtualization
 
@@ -30,10 +31,16 @@ enum VMCommand {
         case "create":
             try await create(options, library: library)
         case "start", "status", "stop", "console":
-            guard options.count >= 2, options[0] == "--name",
-                options.count == 2 || (action == "start" && options.count == 3 && options[2] == "--no-network")
-            else {
+            guard options.count >= 2, options[0] == "--name" else {
                 throw AgentVMError("Use \(action) --name NAME.")
+            }
+            let extra = options.dropFirst(2)
+            let startFlags = Set(extra)
+            let validStartFlags =
+                action == "start" && startFlags.count == extra.count
+                && startFlags.isSubset(of: ["--no-network", "--password-stdin"])
+            guard extra.isEmpty || validStartFlags else {
+                throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
             }
             let name = options[1]
             guard let record = try library.records().first(where: { $0.name == name }) else {
@@ -42,7 +49,16 @@ enum VMCommand {
             let runtime = VMRuntime(library: library, record: record)
             switch action {
             case "start":
-                try await runtime.start(showConsole: true, offline: options.count == 3 ? true : nil)
+                var password: String?
+                if startFlags.contains("--password-stdin") {
+                    guard try runtime.needsGuestAccount(), runtime.status() == nil else {
+                        throw AgentVMError("This VM is not waiting for guest account setup.")
+                    }
+                    password = try readGuestPassword()
+                }
+                let boot = try await runtime.start(
+                    showConsole: true, offline: startFlags.contains("--no-network") ? true : nil, password: password)
+                if let warning = boot.startupWarning { print(warning) }
             case "status":
                 if let boot = runtime.status() {
                     print("VM: running\nNetwork: \(boot.networkConnected ? "connected" : "disconnected")")
@@ -92,8 +108,8 @@ enum VMCommand {
     private static func create(_ arguments: [String], library: VMLibrary) async throws {
         let options = try parseCreation(arguments)
         if let baseName = options.base {
-            guard options.image == nil, options.diskGiB == nil else {
-                throw AgentVMError("Create from a base using --base. The base supplies the image and disk size.")
+            guard options.image == nil, options.diskGiB == nil, !options.hasGuestOptions else {
+                throw AgentVMError("The base supplies the disk and guest settings. Use --ipsw to set up a new account.")
             }
             let key = library.canonicalName(baseName)
             guard
@@ -122,11 +138,28 @@ enum VMCommand {
         settings.diskGiB = options.diskGiB ?? settings.diskGiB
         settings.cpuCount = options.cpuCount ?? settings.cpuCount
         settings.memoryGiB = options.memoryGiB ?? settings.memoryGiB
-        _ = try settings.validatedImage()
+        let image = try settings.validatedImage()
+        var password: String?
+        if options.hasGuestOptions {
+            guard let username = options.guestUser, options.passwordFromInput else {
+                throw AgentVMError("Use --guest-user NAME together with --password-stdin.")
+            }
+            let info = try await VMRestoreImageInfo.load(image)
+            guard info.offersGuestAccount else {
+                throw AgentVMError("Guest account setup requires a macOS 27 or later restore image.")
+            }
+            let account = VMGuestAccount(
+                fullName: options.guestFullName ?? username, username: username, remoteLogin: options.enableSSH)
+            let supplied = try readGuestPassword()
+            _ = try account.startOptions(password: supplied)
+            settings.guestAccount = account
+            password = supplied
+        }
         let attempt = try library.begin(settings)
         let record = try await VMRestore(library: library).run(attempt)
         print("Created VM \(record.name)")
-        try await VMRuntime(library: library, record: record).start(showConsole: true)
+        let boot = try await VMRuntime(library: library, record: record).start(showConsole: true, password: password)
+        if let warning = boot.startupWarning { print(warning) }
     }
 
     private struct CreationOptions {
@@ -137,12 +170,26 @@ enum VMCommand {
         var cpuCount: Int?
         var memoryGiB: Int?
         var networkOnStart: Bool?
+        var guestUser: String?
+        var guestFullName: String?
+        var passwordFromInput = false
+        var enableSSH = false
+
+        var hasGuestOptions: Bool { guestUser != nil || guestFullName != nil || passwordFromInput || enableSSH }
     }
 
     private static func parseCreation(_ arguments: [String]) throws -> CreationOptions {
         var settings = CreationOptions()
         var remaining = arguments[...]
         while let flag = remaining.popFirst() {
+            if flag == "--password-stdin" {
+                settings.passwordFromInput = true
+                continue
+            }
+            if flag == "--enable-ssh" {
+                settings.enableSSH = true
+                continue
+            }
             guard let value = remaining.popFirst() else { throw AgentVMError("Missing value for \(flag).") }
             switch flag {
             case "--ipsw": settings.image = URL(filePath: value)
@@ -151,6 +198,8 @@ enum VMCommand {
             case "--disk-gib": settings.diskGiB = try wholeNumber(value, flag: flag)
             case "--cpu": settings.cpuCount = try wholeNumber(value, flag: flag)
             case "--memory-gib": settings.memoryGiB = try wholeNumber(value, flag: flag)
+            case "--guest-user": settings.guestUser = value
+            case "--guest-full-name": settings.guestFullName = value
             case "--network":
                 guard value == "connected" || value == "disconnected" else {
                     throw AgentVMError("Use --network connected or --network disconnected.")
@@ -160,6 +209,28 @@ enum VMCommand {
             }
         }
         return settings
+    }
+
+    static func readGuestPassword(from input: FileHandle = .standardInput) throws -> String {
+        guard isatty(input.fileDescriptor) == 0 else {
+            throw AgentVMError("Supply the guest password through standard input.")
+        }
+        var data = Data()
+        let limit = VMGuestProvisioning.maximumPasswordBytes + 2
+        while data.count <= limit {
+            let next = try input.read(upToCount: limit + 1 - data.count)
+            guard let next, !next.isEmpty else { break }
+            data.append(next)
+            if data.firstIndex(of: 0x0a) != nil { break }
+        }
+        if data.last == 0x0a { data.removeLast() }
+        if data.last == 0x0d { data.removeLast() }
+        guard !data.isEmpty, data.count <= VMGuestProvisioning.maximumPasswordBytes,
+            let password = String(data: data, encoding: .utf8), !password.contains("\n"), !password.contains("\r")
+        else {
+            throw AgentVMError("Supply one UTF-8 guest password of up to 256 bytes.")
+        }
+        return password
     }
 
     private static func wholeNumber(_ value: String, flag: String) throws -> Int {

@@ -195,6 +195,74 @@ struct RestoreTests {
         try await verifyPreparedVM(guestApp: true)
     }
 
+    @Test(.enabled(if: RestoreTests.assistedAction == "account", "Run through the AgentVM Account Proof scheme."))
+    func provisionsGuestAccountWithAndWithoutRemoteLogin() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        try await verifyGuestAccount(from: seed, remoteLogin: false)
+        try await verifyGuestAccount(from: seed, remoteLogin: true)
+    }
+
+    @Test(.enabled(if: RestoreTests.hasProvisioningImages, "Requires cached macOS 27.3 and 26.6.2 restore images."))
+    func determinesProvisioningEligibilityFromRestoreImages() async throws {
+        let images = Self.provisioningImages
+        let supported = try await VMRestoreImageInfo.load(images[0])
+        let manual = try await VMRestoreImageInfo.load(images[1])
+        #expect(supported.offersGuestAccount)
+        #expect(manual.offersGuestAccount == false)
+    }
+
+    private func verifyGuestAccount(from seed: AssistedRestoreCheckpoint, remoteLogin: Bool) async throws {
+        let progress = RestoreProofProgress()
+        let setting = remoteLogin ? "On" : "Off"
+        progress.title = "Preparing guest account proof…"
+        progress.detail = "This copy requests Remote Login \(setting)."
+        progress.show()
+        defer { progress.close() }
+        let account = VMGuestAccount(fullName: "AgentVM Proof", username: "agentvmproof", remoteLogin: remoteLogin)
+        let (store, leases) = try await seed.workingCopy(
+            for: remoteLogin ? .remoteLogin : .account, guestAccount: account)
+        defer { for lock in leases.reversed() { lock.release() } }
+        let reservation = try store.reservation()
+        let checkpoint = try #require(reservation)
+        let prepared = try store.preparedVM(matching: checkpoint)
+        let record = try #require(prepared)
+        try #require(record.guestAccount == account)
+        let runtime = VMRuntime(library: store.library, record: record)
+        let manager = proofManagerWindow(library: store.library)
+        defer {
+            manager.close()
+            manager.contentViewController = nil
+        }
+        progress.title = "Guest account proof · Remote Login \(setting)"
+        if try runtime.needsGuestAccount() {
+            progress.detail =
+                "In AgentVM Proof Manager, choose Finish Guest Setup and enter a password you’ll use in the guest."
+        } else {
+            progress.detail =
+                "In AgentVM Proof Manager, start the saved copy and sign in with the password from the earlier run."
+        }
+        let startupDeadline = ContinuousClock.now + .seconds(300)
+        progress.shutdownDeadline = startupDeadline
+        while runtime.status() == nil, ContinuousClock.now < startupDeadline {
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        let boot = try #require(runtime.status(), "The proof VM did not start. Its working copy was kept.")
+        try #require(boot.startupWarning == nil)
+        try #require(runtime.needsGuestAccount() == false)
+        progress.detail =
+            "Sign in as agentvmproof and check System Settings → General → Sharing. "
+            + "Confirm Remote Login is \(setting), then choose Apple menu → Shut Down in the guest."
+        let shutdownDeadline = ContinuousClock.now + .seconds(300)
+        progress.shutdownDeadline = shutdownDeadline
+        while VMFileLock.isHeld(at: runtime.lock), ContinuousClock.now < shutdownDeadline {
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        try #require(!VMFileLock.isHeld(at: runtime.lock), "The proof VM is still running. Its working copy was kept.")
+        try #require(runtime.hasCleanShutdown())
+        try store.removeVerifiedLibrary(matching: checkpoint)
+    }
+
     @Test(.enabled(if: RestoreTests.assistedAction == "base", "Run through the AgentVM Base Proof scheme."))
     func savesBaseAndBootsPersistentClone() async throws {
         let progress = RestoreProofProgress()
@@ -322,8 +390,8 @@ struct RestoreTests {
         let provisioning =
             source
             ? VMGuestProvisioning(
-                fullName: "AgentVM Proof", username: "agentvmproof", password: UUID().uuidString + "aA7!",
-                automaticLogin: true)
+                password: UUID().uuidString + "aA7!",
+                proofAccount: VMGuestAccount(fullName: "AgentVM Proof", username: "agentvmproof"))
             : nil
         let child = try runtime.spawn(
             bootID: id, showConsole: true, offline: source ? true : nil, provisioning: provisioning)
@@ -527,11 +595,22 @@ struct RestoreTests {
     }
 
     nonisolated private static var proofImage: URL? {
-        let file = URL(filePath: #filePath)
-        let reference = (0..<5).reduce(file) { parent, _ in parent.deletingLastPathComponent() }
-        let cached = reference.appending(path: "agentvm/.agentvm/installers/UniversalMac_27.3_26C62_Restore.ipsw")
+        let cached = provisioningImages[0]
         let image = ProcessInfo.processInfo.environment["AGENTVM_PROOF_IPSW"].map { URL(filePath: $0) } ?? cached
         return FileManager.default.isReadableFile(atPath: image.path) ? image : nil
+    }
+
+    nonisolated private static var provisioningImages: [URL] {
+        let file = URL(filePath: #filePath)
+        let reference = (0..<5).reduce(file) { parent, _ in parent.deletingLastPathComponent() }
+        let installers = reference.appending(path: "agentvm/.agentvm/installers")
+        return ["UniversalMac_27.3_26C62_Restore.ipsw", "UniversalMac_26.6.2_25G83_Restore.ipsw"].map {
+            installers.appending(path: $0)
+        }
+    }
+
+    nonisolated private static var hasProvisioningImages: Bool {
+        provisioningImages.allSatisfy { FileManager.default.isReadableFile(atPath: $0.path) }
     }
 
     private func stage(_ attempt: VMCreationAttempt, in library: VMLibrary) throws -> URL {

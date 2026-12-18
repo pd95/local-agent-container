@@ -27,6 +27,8 @@ struct AssistedRestoreCheckpoint {
         case setup = "setup-work"
         case guest = "guest-work"
         case base = "base-work"
+        case account = "account-work"
+        case remoteLogin = "remote-login-work"
     }
 
     let library: VMLibrary
@@ -58,7 +60,9 @@ struct AssistedRestoreCheckpoint {
     }
 
     @MainActor
-    func workingCopy(for workspace: Workspace) async throws -> (store: Self, seedLeases: [VMFileLock]) {
+    func workingCopy(
+        for workspace: Workspace, guestAccount: VMGuestAccount? = nil
+    ) async throws -> (store: Self, seedLeases: [VMFileLock]) {
         guard let reserved = try reservation(), let identity = reserved.machineIdentifier,
             let seed = try preparedVM(matching: reserved)
         else {
@@ -92,12 +96,14 @@ struct AssistedRestoreCheckpoint {
         }
         let root = parent.appending(path: workspace.rawValue)
         let work = try Self(root: root, owner: owner, operationLock: operationLock)
+        var expected = seed
+        expected.guestAccount = guestAccount
         let records = try work.library.records()
         if let saved = try work.reservation() {
             guard saved.vmID == seed.id, saved.machineIdentifier == identity else {
                 throw AgentVMError("This workspace contains a copy of a different prepared VM at \(root.path).")
             }
-            if records.contains(seed), try work.machineIdentifier(of: seed.id) == identity { return (work, leases) }
+            if records.contains(expected), try work.machineIdentifier(of: seed.id) == identity { return (work, leases) }
         }
         guard records.isEmpty, try work.library.attempts().isEmpty,
             try VMBaseStore(library: work.library).revisions().isEmpty
@@ -122,7 +128,7 @@ struct AssistedRestoreCheckpoint {
             }
         }.value
         try Task.checkCancellation()
-        _ = try work.library.publish(seed, from: stage)
+        _ = try work.library.publish(expected, from: stage)
         return (work, leases)
     }
 

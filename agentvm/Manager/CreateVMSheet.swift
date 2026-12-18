@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct CreateVMSheet: View {
-    let submit: (VMCreation) throws -> Void
+    let submit: (VMCreation, String?) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var options: VMCreation
     @State private var diskSize: String
@@ -10,12 +10,25 @@ struct CreateVMSheet: View {
     @State private var memory: String
     @State private var pickerPresented = false
     @State private var pickerError: String?
+    @State private var imageInfo: VMRestoreImageInfo?
+    @State private var inspectedImage: URL?
+    @State private var inspectionError: String?
+    @State private var configuresGuest: Bool
+    @State private var fullName: String
+    @State private var accountName: String
+    @State private var remoteLogin: Bool
+    @State private var password = ""
+    @State private var confirmation = ""
 
-    init(options: VMCreation, submit: @escaping (VMCreation) throws -> Void) {
+    init(options: VMCreation, submit: @escaping (VMCreation, String?) throws -> Void) {
         _options = State(initialValue: options)
         _diskSize = State(initialValue: String(options.diskGiB))
         _cpuCount = State(initialValue: String(options.cpuCount))
         _memory = State(initialValue: String(options.memoryGiB))
+        _configuresGuest = State(initialValue: options.guestAccount != nil)
+        _fullName = State(initialValue: options.guestAccount?.fullName ?? "")
+        _accountName = State(initialValue: options.guestAccount?.username ?? "")
+        _remoteLogin = State(initialValue: options.guestAccount?.remoteLogin ?? false)
         self.submit = submit
     }
 
@@ -40,6 +53,14 @@ struct CreateVMSheet: View {
                             .help("Select a local .ipsw file.")
                         }
                     }
+                    if let imageInfo, inspectedImage == options.image {
+                        LabeledContent("Version", value: imageInfo.title)
+                    } else if let inspectionError {
+                        Text(inspectionError).foregroundStyle(.secondary)
+                    } else if options.image != nil {
+                        ProgressView("Checking the restore image…")
+                            .controlSize(.small)
+                    }
                     if let installerPage = Self.installerPage {
                         Link("Download macOS restore images from Apple", destination: installerPage)
                     }
@@ -50,6 +71,7 @@ struct CreateVMSheet: View {
                     TextField("CPU Cores", text: $cpuCount)
                     TextField("Memory (GiB)", text: $memory)
                 }
+                guestSetup
             }
             .formStyle(.grouped)
             if let pickerError {
@@ -61,27 +83,79 @@ struct CreateVMSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Create VM") {
                     do {
-                        try submit(validatedOptions())
+                        let settings = try validatedOptions()
+                        try submit(settings, settings.guestAccount == nil ? nil : password)
+                        clearPassword()
                         dismiss()
                     } catch {
                         pickerError = error.localizedDescription
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(options.image == nil)
+                .disabled(options.image == nil || inspectionError != nil || (configuresGuest && !offersGuestAccount))
             }
         }
         .padding(24)
-        .frame(width: 510)
+        .frame(width: 530)
+        .task(id: options.image) { await inspectImage(options.image) }
         .fileImporter(
             isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]
         ) { result in
             switch result {
             case .success(let url):
+                if url != options.image {
+                    clearPassword()
+                    configuresGuest = false
+                    remoteLogin = false
+                    inspectedImage = nil
+                    imageInfo = nil
+                    inspectionError = nil
+                }
                 options.image = url
                 pickerError = nil
             case .failure(let error):
                 pickerError = error.localizedDescription
+            }
+        }
+    }
+
+    private var offersGuestAccount: Bool { inspectedImage == options.image && imageInfo?.offersGuestAccount == true }
+
+    @ViewBuilder private var guestSetup: some View {
+        if offersGuestAccount {
+            Section("Guest Setup") {
+                Toggle("Create a guest administrator on first startup", isOn: $configuresGuest)
+                    .onChange(of: configuresGuest) { _, enabled in
+                        if !enabled {
+                            clearPassword()
+                            remoteLogin = false
+                        }
+                    }
+                if configuresGuest {
+                    TextField("Full Name", text: $fullName)
+                    TextField("Account Name", text: $accountName)
+                        .autocorrectionDisabled()
+                    SecureField("Password", text: $password)
+                    SecureField("Verify Password", text: $confirmation)
+                    Text("AgentVM uses this password on first startup and does not save it.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Toggle("Enable Remote Login (SSH)", isOn: $remoteLogin)
+                    Text("An SSH client needs network access to the VM.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else if imageInfo != nil || inspectionError != nil {
+            Section("Guest Setup") {
+                if configuresGuest {
+                    Text("Choose a supported image to use your saved account settings.")
+                        .foregroundStyle(.secondary)
+                    Button("Use Setup Assistant") { configuresGuest = false }
+                } else {
+                    Text("Create the administrator in macOS Setup Assistant.")
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -92,6 +166,35 @@ struct CreateVMSheet: View {
         settings.cpuCount = Int(cpuCount) ?? 0
         settings.memoryGiB = Int(memory) ?? 0
         _ = try settings.validatedImage()
+        settings.guestAccount = nil
+        if configuresGuest {
+            guard offersGuestAccount else { throw AgentVMError("Choose a supported macOS 27 or later restore image.") }
+            guard password == confirmation else { throw AgentVMError("The passwords do not match.") }
+            let account = VMGuestAccount(
+                fullName: fullName.trimmingCharacters(in: .whitespacesAndNewlines),
+                username: accountName.trimmingCharacters(in: .whitespacesAndNewlines),
+                remoteLogin: remoteLogin)
+            _ = try account.startOptions(password: password)
+            settings.guestAccount = account
+        }
         return settings
+    }
+
+    private func clearPassword() {
+        password = ""
+        confirmation = ""
+    }
+
+    private func inspectImage(_ selection: URL?) async {
+        guard let selection else { return }
+        do {
+            let info = try await VMRestoreImageInfo.load(selection)
+            guard !Task.isCancelled, selection == options.image else { return }
+            inspectedImage = selection
+            imageInfo = info
+        } catch {
+            guard !Task.isCancelled, selection == options.image else { return }
+            inspectionError = error.localizedDescription
+        }
     }
 }

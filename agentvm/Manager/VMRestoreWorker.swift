@@ -32,6 +32,9 @@ enum VMRestoreWorker {
         }
         let imageURL = try attempt.options.validatedImage()
         let image = try await VZMacOSRestoreImage.image(from: imageURL)
+        if attempt.options.guestAccount != nil, image.operatingSystemVersion.majorVersion < 27 {
+            throw AgentVMError("Guest account setup requires a macOS 27 or later restore image.")
+        }
         guard !FileManager.default.fileExists(atPath: cancellation.path) else { throw CancellationError() }
         try FileManager.default.createDirectory(
             at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -60,7 +63,8 @@ enum VMRestoreWorker {
         let record = VMRecord(
             id: id, name: attempt.options.name.trimmingCharacters(in: .whitespacesAndNewlines),
             release: release, build: image.buildVersion, diskGiB: attempt.options.diskGiB,
-            cpuCount: attempt.options.cpuCount, memoryGiB: attempt.options.memoryGiB, minimumResources: minimum)
+            cpuCount: attempt.options.cpuCount, memoryGiB: attempt.options.memoryGiB, minimumResources: minimum,
+            guestAccount: attempt.options.guestAccount)
         try library.write(record, to: exchange.appending(path: "restored.json"))
     }
 }

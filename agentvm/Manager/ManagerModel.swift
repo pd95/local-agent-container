@@ -8,6 +8,7 @@ final class ManagerModel {
     private(set) var attempts: [VMCreationAttempt] = []
     private(set) var bases: [VMBaseRevision] = []
     private(set) var cleanVMs: Set<UUID> = []
+    private(set) var awaitingGuestAccount: Set<UUID> = []
     private(set) var savingBases: Set<UUID> = []
     private(set) var cloningBases: Set<UUID> = []
     private(set) var boots: [UUID: VMBoot] = [:]
@@ -40,6 +41,13 @@ final class ManagerModel {
                     else { return nil }
                     return record.id
                 })
+            awaitingGuestAccount = Set(
+                records.compactMap { record in
+                    guard record.guestAccount != nil,
+                        (try? VMRuntime(library: library, record: record).needsGuestAccount()) == true
+                    else { return nil }
+                    return record.id
+                })
             progress = restore?.progress
             do {
                 bases = try VMBaseStore(library: library).revisions()
@@ -65,10 +73,13 @@ final class ManagerModel {
         }
     }
 
-    func create(_ options: VMCreation, replacing previous: VMCreationAttempt?) async {
+    func create(_ options: VMCreation, replacing previous: VMCreationAttempt?, password: String? = nil) async {
         guard activeAttempt == nil else { return }
         do {
             _ = try options.validatedImage()
+            if options.guestAccount != nil, password == nil {
+                throw AgentVMError("Re-enter the guest password before retrying the restore.")
+            }
             var attempt: VMCreationAttempt
             if let previous {
                 attempt = previous
@@ -88,7 +99,7 @@ final class ManagerModel {
             }
             let record = try await operation.run(attempt)
             reload()
-            await start(record)
+            await start(record, password: password)
         } catch {
             reload()
             if attempts.first(where: { $0.id == selection })?.message == nil {
@@ -112,7 +123,7 @@ final class ManagerModel {
         }
     }
 
-    func start(_ record: VMRecord) async {
+    func start(_ record: VMRecord, password: String? = nil) async {
         guard starting.insert(record.id).inserted else { return }
         startupFailures[record.id] = nil
         defer {
@@ -120,7 +131,7 @@ final class ManagerModel {
             reload()
         }
         do {
-            try await VMRuntime(library: library, record: record).start(showConsole: true)
+            try await VMRuntime(library: library, record: record).start(showConsole: true, password: password)
         } catch {
             startupFailures[record.id] = error.localizedDescription
         }

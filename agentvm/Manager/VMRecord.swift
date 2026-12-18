@@ -11,6 +11,12 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var minimumResources: VMResourceMinimum?
     var baseRevisionID: UUID?
     var networkOnStart: Bool?
+    var guestAccount: VMGuestAccount?
+
+    var supportsGuestAccount: Bool {
+        guard let major = Int(release.split(separator: ".").first ?? "") else { return false }
+        return major >= 27
+    }
 }
 
 struct VMResourceMinimum: Codable, Equatable, Sendable {
@@ -24,6 +30,7 @@ struct VMCreation: Codable, Equatable, Sendable {
     var diskGiB = 160
     var cpuCount = 4
     var memoryGiB = 8
+    var guestAccount: VMGuestAccount?
 
     func validatedImage() throws -> URL {
         guard let image, image.isFileURL, image.pathExtension.lowercased() == "ipsw",

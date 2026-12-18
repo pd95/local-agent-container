@@ -17848,6 +17848,11 @@ test_agentvm_command_routes_help_without_a_mac_build() {
   assert_status 0
   assert_contains "create --ipsw FILE"
   assert_contains "create --base BASE"
+  assert_contains "--guest-user NAME --password-stdin"
+
+  run_capture "$BASH" "$AGENTCTL_IMPL" vm start --help
+  assert_status 0
+  assert_contains "start --name NAME [--no-network] [--password-stdin]"
 
   run_capture "$BASH" "$AGENTCTL_IMPL" vm base --help
   assert_status 0

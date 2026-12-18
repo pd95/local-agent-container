@@ -63,13 +63,30 @@ enum AgentVMEntry {
     private static func initialGuestAccount(
         for record: VMRecord, in library: VMLibrary, offline: Bool
     ) throws -> VMGuestProvisioning {
+        let input = FileHandle.standardInput
+        defer { try? input.close() }
+        var stdin = stat()
+        guard fstat(input.fileDescriptor, &stdin) == 0, stdin.st_mode & S_IFMT == S_IFIFO,
+            let data = try input.read(upToCount: VMGuestProvisioning.maximumInputBytes + 1),
+            data.count <= VMGuestProvisioning.maximumInputBytes,
+            let settings = try? JSONDecoder().decode(VMGuestProvisioning.self, from: data)
+        else {
+            throw AgentVMError("Could not read the initial guest password from AgentVM.")
+        }
+        if let proofAccount = settings.proofAccount {
+            try requireProofAccount(proofAccount, record: record, library: library, offline: offline)
+        }
+        return settings
+    }
+
+    private static func requireProofAccount(
+        _ account: VMGuestAccount, record: VMRecord, library: VMLibrary, offline: Bool
+    ) throws {
         #if DEBUG
             struct Reservation: Decodable {
                 let vmID: UUID
                 let machineIdentifier: Data
             }
-            let input = FileHandle.standardInput
-            defer { try? input.close() }
             let checkout = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             let key = Data(checkout.resolvingSymlinksInPath().path.utf8)
             let suffix = SHA256.hash(data: key).prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -79,10 +96,8 @@ enum AgentVMEntry {
             let marker = workspace.appending(path: ".proof-owner")
             let reservation = workspace.appending(path: ".prepared-vm.json")
             let owner = Data("AgentVM assisted restore proof v1\n".utf8) + key
-            var stdin = stat()
-            guard offline, library.root.path == workspace.path, fstat(input.fileDescriptor, &stdin) == 0,
-                stdin.st_mode & S_IFMT == S_IFIFO, record.baseRevisionID == nil,
-                let major = Int(record.release.split(separator: ".").first ?? ""), major >= 27
+            guard offline, library.root.path == workspace.path, !account.remoteLogin,
+                record.baseRevisionID == nil, record.guestAccount == nil, record.supportsGuestAccount
             else {
                 throw AgentVMError("Initial guest account settings require the offline macOS 27 proof workspace.")
             }
@@ -92,14 +107,10 @@ enum AgentVMEntry {
             let identity = library.instance(record.id).appending(path: "identity")
             guard try Data(contentsOf: marker) == owner,
                 let reserved = try? library.read(Reservation.self, from: reservation), reserved.vmID == record.id,
-                try Data(contentsOf: identity) == reserved.machineIdentifier,
-                let data = try input.read(upToCount: VMGuestProvisioning.maximumInputBytes + 1),
-                data.count <= VMGuestProvisioning.maximumInputBytes,
-                let settings = try? JSONDecoder().decode(VMGuestProvisioning.self, from: data)
+                try Data(contentsOf: identity) == reserved.machineIdentifier
             else {
                 throw AgentVMError("Initial guest account settings could not be verified for this proof VM.")
             }
-            return settings
         #else
             throw AgentVMError("Initial guest account settings are available in the Debug proof build.")
         #endif

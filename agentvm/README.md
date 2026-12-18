@@ -6,7 +6,10 @@ scheme in Xcode. The Manager opens on its local library.
 
 Choose **Create VM…**, pick an existing macOS restore image, and review the
 name and resources. Manager opens the console when the restored VM starts.
-Continue through macOS Setup Assistant in the console. Closing a console
+For macOS 27 or later, **Guest Setup** can create the initial administrator on
+the first startup and optionally enable macOS **Remote Login (SSH)**. An SSH
+client needs a network path to the guest. Sign in with the new account, or
+use macOS Setup Assistant when creating the administrator manually. Closing a console
 keeps the VM running. Use **Shut Down** or shut down inside macOS when done.
 Each VM remembers its console’s windowed position and size between boots.
 If a display is disconnected, AgentVM opens the console on an available screen.
@@ -24,6 +27,15 @@ library stopped. Its disk writes are private to that VM. Use
 Networking is disconnected by default and can be enabled when creating the
 VM. Each start uses the saved setting. `agentctl vm start --name NAME --no-network`
 forces a disconnected start for that boot.
+Clones inherit guest settings, including any enabled Remote Login service.
+
+With a macOS 27 or later IPSW, the CLI accepts `--guest-user NAME` and
+`--password-stdin` on `agentctl vm create --ipsw FILE`. Supply the password
+as a single UTF-8 line on standard input. Add `--guest-full-name NAME` to set
+the display name, or `--enable-ssh` to enable Remote Login. AgentVM keeps the
+account settings in its library and uses the password only for the startup
+request. If startup needs a retry, use **Finish Guest Setup…** in Manager or
+`agentctl vm start --name NAME --password-stdin` with the original password.
 
 In Finder in the VM, open **My Shared Files → AgentVM Setup → AgentVM-Guest**.
 Choose **Install & Connect** to install the menu bar app for the guest user.
@@ -69,6 +81,14 @@ environment if the proof does not find the cached macOS 27.3 installer in the
 reference checkout. Verification checks clean runner exit on both boots and
 removes the working copy on success. An unsuccessful verification keeps the
 working copy available for retry.
+
+Use **AgentVM Account Proof** to run
+`RestoreTests/provisionsGuestAccountWithAndWithoutRemoteLogin()`. The test uses
+two copies of the prepared VM and opens **AgentVM Proof Manager** for each.
+Choose **Finish Guest Setup…**, enter a guest password locally, and sign in
+as `agentvmproof`. Verify Remote Login under **System Settings → General →
+Sharing**, first off and then on as directed by the progress window. Shut down
+from the guest after each check. Successful runs keep the seed and remove the copies.
 
 To verify AgentVM-Guest on a prepared VM, select **AgentVM Guest Proof** and
 run `RestoreTests/installsGuestAppAndReconnectsOffline()`. Complete Setup
