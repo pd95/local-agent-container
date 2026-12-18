@@ -43,7 +43,7 @@ struct GuestSetupView: View {
 
 struct GuestMenu: View {
     let state: GuestAppState
-    @Environment(\.openWindow) private var openWindow
+    let showSetup: () -> Void
 
     var body: some View {
         if state.isInstalled {
@@ -58,19 +58,12 @@ struct GuestMenu: View {
             default:
                 Button("Open at Login", action: state.enableOpenAtLogin)
             }
-            if state.problem != nil {
-                Button("Show Details…", action: showSetup)
-            }
+            Button("Open AgentVM-Guest…", action: showSetup)
         } else {
             Button("Set Up AgentVM-Guest…", action: showSetup)
         }
         Divider()
         Button("Quit AgentVM-Guest") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
-    }
-
-    private func showSetup() {
-        openWindow(id: "setup")
-        NSApp.activate()
     }
 }

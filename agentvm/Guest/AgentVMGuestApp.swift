@@ -7,22 +7,16 @@ struct AgentVMGuestApp: App {
     @NSApplicationDelegateAdaptor(GuestAppDelegate.self) private var delegate
 
     var body: some Scene {
-        Window("Set Up AgentVM-Guest", id: "setup") {
-            GuestSetupView(state: delegate.state)
-        }
-        .windowResizability(.contentSize)
-        .defaultLaunchBehavior(delegate.state.isInstalled ? .suppressed : .presented)
-        .restorationBehavior(.disabled)
-
         MenuBarExtra("AgentVM-Guest", systemImage: "macwindow") {
-            GuestMenu(state: delegate.state)
+            GuestMenu(state: delegate.state, showSetup: delegate.showSetup)
         }
     }
 }
 
 @MainActor
-final class GuestAppDelegate: NSObject, NSApplicationDelegate {
+final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let state = GuestAppState()
+    private var setupWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if state.isInstalled {
@@ -30,9 +24,44 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate {
             if CommandLine.arguments.contains("--open-at-login") {
                 state.enableOpenAtLogin()
             }
-        } else {
-            NSApp.activate()
         }
+        if state.opensSetupOnLaunch { showSetup() }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSetup()
+        return false
+    }
+
+    func showSetup() {
+        if setupWindow == nil {
+            let controller = NSHostingController(rootView: GuestSetupView(state: state))
+            let window = NSWindow(contentViewController: controller)
+            window.title = state.isInstalled ? "AgentVM-Guest" : "Set Up AgentVM-Guest"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.isRestorable = false
+            window.delegate = self
+            window.center()
+            setupWindow = window
+        }
+        NSApp.activate()
+        setupWindow?.makeKeyAndOrderFront(nil)
+        setupWindow?.orderFrontRegardless()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === setupWindow else { return }
+        state.setupWindowDidAppear()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === setupWindow,
+            window.isVisible, window.occlusionState.contains(.visible)
+        else { return }
+        state.setupWindowDidAppear()
     }
 }
 
@@ -44,8 +73,14 @@ final class GuestAppState {
     private(set) var loginStatus = SMAppService.mainApp.status
     private(set) var problem: String?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
+    @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
 
     var isInstalled: Bool { GuestInstall.isInstalled }
+    var opensSetupOnLaunch: Bool { setupPresentation.opensOnLaunch }
+
+    func setupWindowDidAppear() {
+        setupPresentation.windowDidAppear()
+    }
 
     func startStatusUpdates() {
         guard statusTask == nil else { return }
@@ -54,6 +89,7 @@ final class GuestAppState {
                 let reachedHost = await GuestStatusWire.withSocketIO { GuestStatusWire.probeHost() }
                 guard let self else { return }
                 connected = reachedHost
+                setupPresentation.updateConnection(reachedHost)
                 loginStatus = SMAppService.mainApp.status
                 do {
                     try await Task.sleep(for: .seconds(2))

@@ -47,8 +47,10 @@ request. If startup needs a retry, use **Finish Guest Setup…** in Manager or
 
 In Finder in the VM, open **My Shared Files → AgentVM Setup → AgentVM-Guest**.
 Choose **Install & Connect** to install the menu bar app for the guest user.
-Opening at login is optional. Manager shows AgentVM-Guest’s connection
-independently of the VM’s network setting.
+The installed app opens its window until initial setup reaches AgentVM.
+Closing the window keeps the app running. Use **Open AgentVM-Guest…** in its
+menu to see connection details again. Opening at login is optional.
+Manager shows AgentVM-Guest’s connection independently of the VM’s network setting.
 
 Manager and `agentctl vm` use `~/Library/Application Support/AgentVM` by
 default. Set `AGENTVM_STATE_DIR` to the same absolute path for both entry
