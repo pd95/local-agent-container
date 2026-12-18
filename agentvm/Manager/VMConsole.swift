@@ -20,20 +20,24 @@ struct VMConsole: NSViewRepresentable {
 final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private static let network = NSToolbarItem.Identifier("VMNetwork")
     private static let shutdown = NSToolbarItem.Identifier("ShutDownGuest")
+    private static let clipboard = NSToolbarItem.Identifier("SendMacClipboard")
     private let stop: () -> Void
     private let changeNetwork: (Bool) -> Bool
+    private let sendClipboard: () -> Void
     private var networkAvailable: Bool
     private var networkConnected: Bool
     private weak var networkItem: NSToolbarItem?
+    private weak var clipboardItem: NSToolbarItem?
 
     init(
         networkConnected: Bool, networkAvailable: Bool, stop: @escaping () -> Void,
-        changeNetwork: @escaping (Bool) -> Bool
+        changeNetwork: @escaping (Bool) -> Bool, sendClipboard: @escaping () -> Void
     ) {
         self.networkConnected = networkConnected
         self.networkAvailable = networkAvailable
         self.stop = stop
         self.changeNetwork = changeNetwork
+        self.sendClipboard = sendClipboard
     }
 
     func attach(to window: NSWindow) {
@@ -51,12 +55,15 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        networkAvailable ? [.flexibleSpace, Self.network, Self.shutdown] : [.flexibleSpace, Self.shutdown]
+        networkAvailable
+            ? [.flexibleSpace, Self.clipboard, Self.network, Self.shutdown] : [.flexibleSpace, Self.shutdown]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         toolbarAllowedItemIdentifiers(toolbar)
     }
+
+    func setClipboardBusy(_ busy: Bool) { clipboardItem?.isEnabled = !busy }
 
     func toolbar(
         _ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
@@ -83,6 +90,14 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
             item.toolTip = item.label
             item.image = NSImage(systemSymbolName: "power", accessibilityDescription: item.label)
             item.action = #selector(shutDown)
+        case Self.clipboard:
+            item.label = "Send Mac Clipboard to VM"
+            item.toolTip = "Send plain text to the VM clipboard, then paste in the guest."
+            item.image =
+                NSImage(systemSymbolName: "document.badge.arrow.up", accessibilityDescription: item.label)
+                ?? NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: item.label)
+            item.action = #selector(sendMacClipboard)
+            if flag { clipboardItem = item }
         default:
             return nil
         }
@@ -95,6 +110,8 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     }
 
     @objc private func shutDown() { stop() }
+
+    @objc private func sendMacClipboard() { sendClipboard() }
 
     private func updateNetwork(_ item: NSToolbarItem) {
         let state = networkConnected ? "Network connected" : "Network disconnected"

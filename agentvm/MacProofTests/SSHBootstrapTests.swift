@@ -102,6 +102,17 @@ struct SSHBootstrapTests {
             #expect(boot.id == verified.coldBootID)
             #expect(boot.privateSetupEnded == true && boot.privateSetupEndpoint == nil)
             #expect(boot.networkConnected == false && boot.guestIsConnected())
+            #if DEBUG
+                try runtime.request(.clipboardProof, boot: boot)
+                let deadline = ContinuousClock.now + .seconds(8)
+                while process.isRunning, ContinuousClock.now < deadline,
+                    runtime.status()?.clipboardProofPassed == nil
+                {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                try #require(
+                    runtime.status()?.clipboardProofPassed == true, "The guest did not confirm clipboard delivery.")
+            #endif
             try await Task.sleep(for: .seconds(30))
         } catch {
             try await stopOwnedRunner(process)

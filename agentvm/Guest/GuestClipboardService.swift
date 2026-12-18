@@ -1,0 +1,80 @@
+import AppKit
+import Darwin
+import Dispatch
+
+@MainActor
+final class GuestClipboardService {
+    private let source: any DispatchSourceRead
+    private var serving = false
+
+    init?() {
+        guard GuestInstall.isInstalled, geteuid() != 0, let listener = Self.makeListener() else { return nil }
+        source = DispatchSource.makeReadSource(fileDescriptor: listener, queue: .main)
+        source.setCancelHandler { close(listener) }
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.acceptConnection(from: listener) }
+        }
+        source.resume()
+    }
+
+    deinit { source.cancel() }
+
+    private static func makeListener() -> Int32? {
+        let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return nil }
+        var address = sockaddr_vm()
+        address.svm_len = UInt8(MemoryLayout<sockaddr_vm>.size)
+        address.svm_family = sa_family_t(AF_VSOCK)
+        address.svm_cid = UInt32.max
+        address.svm_port = GuestClipboardWire.port
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_vm>.size))
+            }
+        }
+        guard bound == 0, listen(descriptor, 1) == 0, GuestSocketIO.prepare(descriptor) else {
+            close(descriptor)
+            return nil
+        }
+        return descriptor
+    }
+
+    private func acceptConnection(from listener: Int32) {
+        var peer = sockaddr_vm()
+        let size = socklen_t(MemoryLayout<sockaddr_vm>.size)
+        var length = size
+        let descriptor = withUnsafeMutablePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(listener, $0, &length) }
+        }
+        guard descriptor >= 0 else { return }
+        guard !serving, GuestClipboardWire.isHost(peer, length: length) else {
+            close(descriptor)
+            return
+        }
+        serving = true
+        Task {
+            defer {
+                close(descriptor)
+                serving = false
+            }
+            let deadline = ContinuousClock.now + .seconds(3)
+            let received = await GuestSocketIO.perform {
+                GuestClipboardWire.receive(on: descriptor, until: deadline)
+            }
+            guard let request = received, ContinuousClock.now < deadline else { return }
+            let delivered = writeClipboard(request.text)
+            _ = await GuestSocketIO.perform {
+                GuestClipboardWire.acknowledge(request, accepted: delivered, on: descriptor, until: deadline)
+            }
+        }
+    }
+
+    private func writeClipboard(_ text: String) -> Bool {
+        var console = stat()
+        let user = geteuid()
+        guard user != 0, stat("/dev/console", &console) == 0, console.st_uid == user else { return false }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string)
+    }
+}

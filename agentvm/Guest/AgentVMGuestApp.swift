@@ -30,10 +30,12 @@ struct AgentVMGuestApp: App {
 final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let state = GuestAppState()
     private var setupWindow: NSWindow?
+    private var clipboardService: GuestClipboardService?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if state.isInstalled {
             state.startStatusUpdates()
+            clipboardService = GuestClipboardService()
             if CommandLine.arguments.contains("--open-at-login") {
                 state.enableOpenAtLogin()
             }

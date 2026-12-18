@@ -144,6 +144,14 @@ enum AgentVMEntry {
     }
 
     #if DEBUG
+        static func permitsClipboardProof(in library: VMLibrary) -> Bool {
+            guard ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest",
+                let proof = try? proofRoot(),
+                library.root.standardizedFileURL.path == proof.directory.appending(path: "automatic-guest-work").path
+            else { return false }
+            return (try? Data(contentsOf: library.root.appending(path: ".proof-owner"))) == proof.owner
+        }
+
         private static func proofRoot() throws -> (directory: URL, owner: Data) {
             let checkout = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             let key = Data(checkout.resolvingSymlinksInPath().path.utf8)

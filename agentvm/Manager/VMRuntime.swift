@@ -15,6 +15,9 @@ struct VMBoot: Codable, Equatable, Sendable {
     var privateSetupError: String?
     var privateSetupWaiting: String?
     var privateSetupLeaseUntil: TimeInterval?
+    #if DEBUG
+        var clipboardProofPassed: Bool?
+    #endif
 
     func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard let lastGuestContact else { return false }
@@ -25,6 +28,9 @@ struct VMBoot: Codable, Equatable, Sendable {
 struct VMRuntime {
     enum Request: String {
         case console, stop, detachPrivateSetup
+        #if DEBUG
+            case clipboardProof
+        #endif
     }
 
     let library: VMLibrary
@@ -172,6 +178,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
     private var work: Task<Void, Never>?
+    private var clipboardWork: Task<Void, Never>?
     private var finishing = false
     private var privateSetupNetwork: VMPrivateSetupNetwork?
     private var privateSetupCandidate: VZVirtualMachine?
@@ -270,6 +277,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             allowVerifiedNetworking()
             if consume(.console) { showConsole() }
             if consume(.stop) { requestStop() }
+            #if DEBUG
+                if consume(.clipboardProof), AgentVMEntry.permitsClipboardProof(in: runtime.library) {
+                    runClipboardProof()
+                }
+            #endif
             if privateNetworkProof == .verify, runtime.automaticSetupAccount != nil,
                 consume(.detachPrivateSetup), boot.privateSetupEnded != true
             {
@@ -527,7 +539,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 networkConnected: boot.networkConnected,
                 networkAvailable: ordinaryNetworkingAvailable,
                 stop: { [weak self] in self?.requestStop() },
-                changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false })
+                changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false },
+                sendClipboard: { [weak self] in self?.sendClipboard() })
             let newWindow = NSWindow(contentViewController: NSHostingController(rootView: VMConsole(machine: machine)))
             newWindow.title = "AgentVM — \(runtime.record.name)"
             toolbar.attach(to: newWindow)
@@ -543,6 +556,66 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
+
+    private func sendClipboard() {
+        guard clipboardWork == nil else { return }
+        guard let device = clipboardDevice else {
+            present(AgentVMError("Sign in to the VM and open AgentVM-Guest before sending clipboard text."))
+            return
+        }
+        let text: String
+        do {
+            text = try GuestClipboardTransfer.clipboardText(from: .general)
+        } catch {
+            present(error)
+            return
+        }
+        consoleToolbar?.setClipboardBusy(true)
+        clipboardWork = Task {
+            defer {
+                clipboardWork = nil
+                consoleToolbar?.setClipboardBusy(false)
+            }
+            do {
+                try await GuestClipboardTransfer.send(text, to: device)
+            } catch is CancellationError {
+                return
+            } catch {
+                present(error)
+            }
+        }
+    }
+
+    private var clipboardDevice: VZVirtioSocketDevice? {
+        guard !finishing, ordinaryNetworkingAvailable, boot.guestIsConnected(), machine?.state == .running else {
+            return nil
+        }
+        return machine?.socketDevices.first as? VZVirtioSocketDevice
+    }
+
+    #if DEBUG
+        private func runClipboardProof() {
+            guard clipboardWork == nil, let device = clipboardDevice, !boot.networkConnected else { return }
+            clipboardWork = Task {
+                defer { clipboardWork = nil }
+                let board = NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally() }
+                do {
+                    let text = "AgentVM clipboard proof \(UUID().uuidString)\nΩ 🌱"
+                    guard board.setString(text, forType: .string) else {
+                        throw AgentVMError("Could not write the private proof clipboard.")
+                    }
+                    let captured = try GuestClipboardTransfer.clipboardText(from: board)
+                    try await GuestClipboardTransfer.send(captured, to: device)
+                    boot.clipboardProofPassed = true
+                } catch {
+                    boot.clipboardProofPassed = false
+                    NSLog("Offline clipboard proof failed: %@", error.localizedDescription)
+                }
+                try? publish()
+            }
+        }
+    #endif
 
     private func changeNetwork(_ connected: Bool) -> Bool {
         guard ordinaryNetworkingAvailable else { return false }
@@ -568,6 +641,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         finishing = true
         self.exitCode = exitCode
         work?.cancel()
+        clipboardWork?.cancel()
         Task {
             await work?.value
             consolePlacement?.flush()
