@@ -52,20 +52,27 @@ enum VMCommand {
             case "start":
                 var password: String?
                 if startFlags.contains("--password-stdin") {
-                    guard try runtime.needsGuestAccount(), runtime.status() == nil else {
+                    guard try runtime.startRequirement().needsPassword, runtime.status() == nil else {
                         throw AgentVMError("This VM is not waiting for guest account setup.")
                     }
                     password = try readGuestPassword()
                 }
-                let boot = try await runtime.start(
-                    showConsole: true, offline: startFlags.contains("--no-network") ? true : nil, password: password)
-                if let warning = boot.startupWarning { print(warning) }
+                let started = try await runtime.startWithGuestSetup(
+                    showConsole: true, offline: startFlags.contains("--no-network") ? true : nil, password: password
+                ) { print($0.rawValue) }
+                if let warning = started.boot.startupWarning { print(warning) }
             case "status":
                 if let boot = runtime.status() {
-                    print("VM: running\nNetwork: \(boot.networkConnected ? "connected" : "disconnected")")
+                    let network =
+                        boot.privateSetupLeaseUntil != nil
+                        ? "private during setup" : (boot.networkConnected ? "connected" : "disconnected")
+                    print("VM: running\nNetwork: \(network)")
                     print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
                 } else {
                     print(VMFileLock.isHeld(at: runtime.lock) ? "VM: starting or stopping" : "VM: stopped")
+                }
+                if runtime.automaticSetupAccount != nil {
+                    print("Guest setup: \(automaticSetupStatus(runtime))")
                 }
             case "stop":
                 guard let boot = runtime.status() else {
@@ -170,6 +177,12 @@ enum VMCommand {
         guard options.networkOnStart == nil else {
             throw AgentVMError("Use --network when creating a VM from a base.")
         }
+        if options.installGuest, options.enableSSH {
+            throw AgentVMError("Choose automatic guest installation or permanent Remote Login.")
+        }
+        if options.installGuest, options.guestUser == nil || !options.passwordFromInput {
+            throw AgentVMError("Use --guest-user NAME together with --password-stdin.")
+        }
         var settings = VMCreation()
         settings.image = options.image
         settings.name = options.name
@@ -187,7 +200,9 @@ enum VMCommand {
                 throw AgentVMError("Guest account setup requires a macOS 27 or later restore image.")
             }
             let account = VMGuestAccount(
-                fullName: options.guestFullName ?? username, username: username, remoteLogin: options.enableSSH)
+                fullName: options.guestFullName ?? username, username: username, remoteLogin: options.enableSSH,
+                installGuestAutomatically: options.installGuest ? true : nil)
+            try account.validateAutomaticSetup()
             let supplied = try readGuestPassword()
             _ = try account.startOptions(password: supplied)
             settings.guestAccount = account
@@ -196,8 +211,20 @@ enum VMCommand {
         let attempt = try library.begin(settings)
         let record = try await VMRestore(library: library).run(attempt)
         print("Created VM \(record.name)")
-        let boot = try await VMRuntime(library: library, record: record).start(showConsole: true, password: password)
-        if let warning = boot.startupWarning { print(warning) }
+        let started = try await VMRuntime(library: library, record: record).startWithGuestSetup(
+            showConsole: true, password: password
+        ) { print($0.rawValue) }
+        if let warning = started.boot.startupWarning { print(warning) }
+    }
+
+    private static func automaticSetupStatus(_ runtime: VMRuntime) -> String {
+        if VMFileLock.isHeld(at: runtime.privateSetupLock) { return "in progress" }
+        switch (try? runtime.startRequirement()) ?? .isolated {
+        case .normal: return "complete"
+        case .guestPassword, .automaticPassword: return "waiting for the guest password"
+        case .verifyGuestSetup: return "ready to finish verification"
+        case .isolated: return "isolated pending SSH cleanup verification"
+        }
     }
 
     private struct CreationOptions {
@@ -212,8 +239,11 @@ enum VMCommand {
         var guestFullName: String?
         var passwordFromInput = false
         var enableSSH = false
+        var installGuest = false
 
-        var hasGuestOptions: Bool { guestUser != nil || guestFullName != nil || passwordFromInput || enableSSH }
+        var hasGuestOptions: Bool {
+            guestUser != nil || guestFullName != nil || passwordFromInput || enableSSH || installGuest
+        }
     }
 
     private static func parseCreation(_ arguments: [String]) throws -> CreationOptions {
@@ -226,6 +256,10 @@ enum VMCommand {
             }
             if flag == "--enable-ssh" {
                 settings.enableSSH = true
+                continue
+            }
+            if flag == "--install-guest" {
+                settings.installGuest = true
                 continue
             }
             guard let value = remaining.popFirst() else { throw AgentVMError("Missing value for \(flag).") }

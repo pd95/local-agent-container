@@ -7,8 +7,12 @@ scheme in Xcode. The Manager opens on its local library.
 Choose **Create VM…**, pick an existing macOS restore image, and review the
 name and resources. Manager opens the console when the restored VM starts.
 For macOS 27 or later, **Guest Setup** can create the initial administrator on
-the first startup and optionally enable macOS **Remote Login (SSH)**. An SSH
-client needs a network path to the guest. Sign in with the new account, or
+the first startup. Choose **Install AgentVM-Guest automatically** to turn on
+automatic sign-in and have AgentVM-Guest open at login. AgentVM uses temporary
+SSH on a private network, verifies that SSH is off after a restart, and opens
+the console with networking disconnected. You can then connect networking
+from the console. **Enable Remote Login (SSH)** is available as a separate
+choice for ongoing SSH access. Sign in with the new account, or
 use macOS Setup Assistant when creating the administrator manually. Closing a console
 keeps the VM running. Use **Shut Down** or shut down inside macOS when done.
 Each VM remembers its console’s windowed position and size between boots.
@@ -40,10 +44,14 @@ The CLI uses `agentctl vm base test --name BASE` with the same test controls.
 With a macOS 27 or later IPSW, the CLI accepts `--guest-user NAME` and
 `--password-stdin` on `agentctl vm create --ipsw FILE`. Supply the password
 as a single UTF-8 line on standard input. Add `--guest-full-name NAME` to set
-the display name, or `--enable-ssh` to enable Remote Login. AgentVM keeps the
+the display name. Choose `--install-guest` for automatic installation or
+`--enable-ssh` for ongoing Remote Login. AgentVM keeps the
 account settings in its library and uses the password only for the startup
 request. If startup needs a retry, use **Finish Guest Setup…** in Manager or
 `agentctl vm start --name NAME --password-stdin` with the original password.
+Once automatic setup has turned off SSH, **Finish Verification** or
+`agentctl vm start --name NAME` resumes without the password. If AgentVM cannot
+verify SSH retirement, the guest stays isolated.
 
 In Finder in the VM, open **My Shared Files → AgentVM Setup → AgentVM-Guest**.
 Choose **Install & Connect** to install the menu bar app for the guest user.
@@ -67,6 +75,15 @@ image is missing, download the `.ipsw` from the returned `url` to the cache
 and load the local file with `VZMacOSRestoreImage.image(from:)`, the async
 form of `load(from:completionHandler:)`. Keep the local image picker for
 older or manually selected builds. [Apple's restore image documentation](https://developer.apple.com/documentation/virtualization/vzmacosrestoreimage/latestsupported)
+
+For Xcode, use the [stable-release JSON feed](https://xcodereleases.com/api/gm.json)
+to find releases whose minimum macOS version fits the guest. Cross-check
+compatibility against Apple's supported macOS versions, then link to Apple's
+archive download. Let the user supply the downloaded archive for installation.
+Plan support for both `.xip` and `.aea`. Xcode 27.3 is Apple's last release
+with `.xip` support. [Xcode Releases API](https://xcodereleases.com/api/),
+[Apple's Xcode system requirements](https://developer.apple.com/xcode/system-requirements),
+[Apple's Xcode 27.3 release notes](https://developer.apple.com/documentation/xcode-release-notes/xcode-27_3-release-notes)
 
 ## Swift style
 
@@ -123,6 +140,11 @@ It checks automatic setup on an opted-in VM record, then resumes cold-boot
 verification without the password or the first boot's temporary shutdown
 record. The test removes its disposable copy after verifying that SSH is off
 and the private network is detached.
+
+In the same scheme, run `RestoreTests/createsAndStartsWithAutomaticGuestSetupFromRestoreImage()`
+to verify restore and automatic setup through the Manager startup path in a
+fresh disposable library. It uses the configured or cached installer and
+requires no guest interaction.
 
 Use **AgentVM Account Proof** to run
 `RestoreTests/provisionsGuestAccountWithAndWithoutRemoteLogin()`. The test uses

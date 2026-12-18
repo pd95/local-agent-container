@@ -22,7 +22,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private static let shutdown = NSToolbarItem.Identifier("ShutDownGuest")
     private let stop: () -> Void
     private let changeNetwork: (Bool) -> Bool
-    private let networkAvailable: Bool
+    private var networkAvailable: Bool
     private var networkConnected: Bool
     private weak var networkItem: NSToolbarItem?
 
@@ -42,6 +42,12 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         toolbar.delegate = self
         window.toolbar = toolbar
         window.toolbarStyle = .unified
+    }
+
+    func allowNetworkChanges(on window: NSWindow) {
+        guard !networkAvailable else { return }
+        networkAvailable = true
+        attach(to: window)
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {

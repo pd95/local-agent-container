@@ -60,6 +60,22 @@ extension VMRuntime {
         return data
     }
 
+    func readGuestSSHRetirement(for journal: VMGuestSetupJournal?) throws -> GuestSSHBootstrapReceipt? {
+        let url = privateSetupResult(for: journal).appending(path: GuestSSHBootstrapRequest.receiptFilename)
+        guard let data = try readGuestSetupFile(url) else { return nil }
+        return try JSONDecoder().decode(GuestSSHBootstrapReceipt.self, from: data)
+    }
+
+    func recoverableGuestRetirement(_ journal: VMGuestSetupJournal) throws -> GuestSSHBootstrapReceipt? {
+        guard journal.phase == .installing, journal.firstBootClaimed,
+            try recordedFirstStartup()?.bootID == journal.request.bootID,
+            hasCleanShutdown(bootID: journal.request.bootID),
+            let receipt = try readGuestSSHRetirement(for: journal), receipt.request == journal.request,
+            receipt.installed, receipt.remoteLoginOff
+        else { return nil }
+        return receipt
+    }
+
     private func readGuestSetupFile(_ url: URL) throws -> Data? {
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if descriptor == -1, errno == ENOENT { return nil }

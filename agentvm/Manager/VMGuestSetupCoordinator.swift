@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 @MainActor
@@ -7,7 +6,7 @@ struct VMGuestSetupCoordinator {
         case starting = "Starting private guest setup…"
         case installing = "Installing AgentVM-Guest…"
         case retiring = "Turning off temporary SSH…"
-        case verifying = "Checking the next guest boot…"
+        case verifying = "Restarting and checking Remote Login…"
     }
 
     enum Milestone { case retired, verified }
@@ -59,6 +58,8 @@ struct VMGuestSetupCoordinator {
         let journal: VMGuestSetupJournal
         if let saved, saved.phase == .retired, saved.provesRetirement {
             journal = saved
+        } else if let saved, saved.phase == .installing, saved.firstBootClaimed {
+            journal = try recoverRetirement(saved)
         } else {
             guard saved == nil || (saved?.phase == .installing && saved?.firstBootClaimed == false) else {
                 throw AgentVMError("This VM may have started with temporary SSH and needs isolated recovery.")
@@ -72,7 +73,8 @@ struct VMGuestSetupCoordinator {
                 request: request, provisioning: VMGuestProvisioning(password: password), journal: pending)
             let retirement = try await install(installation, progress: progress)
             guard var claimed = try runtime.readGuestSetupJournal(), claimed.phase == .installing,
-                claimed.firstBootClaimed, claimed.request == request, try !runtime.needsGuestAccount()
+                claimed.firstBootClaimed, claimed.request == request,
+                try runtime.recordedFirstStartup()?.bootID == request.bootID
             else { throw AgentVMError("Could not verify the provisioned guest account.") }
             claimed.retirement = retirement
             claimed.phase = .retired
@@ -81,6 +83,21 @@ struct VMGuestSetupCoordinator {
         }
         guard milestone == .verified, let retirement = journal.retirement else { return nil }
         return try await verify(retirement, journal: journal, progress: progress)
+    }
+
+    private func recoverRetirement(_ saved: VMGuestSetupJournal) throws -> VMGuestSetupJournal {
+        let launch = try VMFileLock(at: runtime.directory.appending(path: "launch.lock"))
+        defer { launch.release() }
+        let disk = try VMFileLock(at: runtime.lock)
+        defer { disk.release() }
+        guard try runtime.readGuestSetupJournal() == saved,
+            let receipt = try runtime.recoverableGuestRetirement(saved)
+        else { throw AgentVMError("This VM may have started with temporary SSH and needs isolated recovery.") }
+        var retired = saved
+        retired.phase = .retired
+        retired.retirement = receipt
+        try runtime.library.write(retired, to: runtime.guestSetupJournal)
+        return retired
     }
 
     private func makeRequest(username: String) -> GuestSSHBootstrapRequest {
@@ -133,7 +150,7 @@ struct VMGuestSetupCoordinator {
             }
             try await waitForGuestContact(bootID: verify.bootID, process: process)
             guard var journal else {
-                try await stopOwnedRunner(process)
+                try await Self.stopOwnedRunner(process)
                 return nil
             }
             try await detachSetupNetwork(endpoint, bootID: verify.bootID, process: process)
@@ -166,7 +183,7 @@ struct VMGuestSetupCoordinator {
             launch.release()
             return try await body(process, endpoint)
         } catch {
-            try await stopOwnedRunner(process)
+            try await Self.stopOwnedRunner(process)
             throw error
         }
     }
@@ -219,12 +236,9 @@ struct VMGuestSetupCoordinator {
     private func waitForRetirement(_ installation: Installation, process: Process) async throws
         -> GuestSSHBootstrapReceipt
     {
-        let url = runtime.privateSetupResult(for: installation.journal)
-            .appending(path: GuestSSHBootstrapRequest.receiptFilename)
         let deadline = ContinuousClock.now + .seconds(40)
         while process.isRunning, ContinuousClock.now < deadline {
-            if let data = try readRetirement(at: url) {
-                let receipt = try JSONDecoder().decode(GuestSSHBootstrapReceipt.self, from: data)
+            if let receipt = try runtime.readGuestSSHRetirement(for: installation.journal) {
                 guard receipt.request == installation.request else {
                     throw AgentVMError("The SSH retirement receipt changed.")
                 }
@@ -233,18 +247,6 @@ struct VMGuestSetupCoordinator {
             try await Task.sleep(for: .milliseconds(100))
         }
         throw AgentVMError("The guest did not confirm temporary SSH retirement.")
-    }
-
-    private func readRetirement(at url: URL) throws -> Data? {
-        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        if descriptor == -1, errno == ENOENT { return nil }
-        guard descriptor >= 0 else { throw AgentVMError("Could not read the guest SSH retirement receipt.") }
-        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-            0 < info.st_size, info.st_size <= 4096, let data = try file.read(upToCount: 4097), data.count <= 4096
-        else { throw AgentVMError("The guest SSH retirement receipt is invalid.") }
-        return data
     }
 
     private func waitForCleanExit(_ process: Process, bootID: UUID) async throws {
@@ -286,7 +288,7 @@ struct VMGuestSetupCoordinator {
         throw AgentVMError("The VM’s private setup network did not detach.")
     }
 
-    private func stopOwnedRunner(_ process: Process) async throws {
+    static func stopOwnedRunner(_ process: Process) async throws {
         if process.isRunning { process.terminate() }
         await Task { @MainActor in
             let deadline = ContinuousClock.now + .seconds(5)

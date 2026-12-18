@@ -177,6 +177,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var privateSetupCandidate: VZVirtualMachine?
     private var privateSetupDeadline: ContinuousClock.Instant?
     private var privateSetupWatchdog: Task<Void, Never>?
+    private var verifiedNetworkAvailable = false
     private(set) var exitCode: Int32 = EXIT_FAILURE
 
     init(
@@ -231,7 +232,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if let proof = privateNetworkProof { try preparePrivateNetworkProof(proof) }
         defer {
             privateSetupWatchdog?.cancel()
-            if privateNetworkProof != nil { detachPrivateProofNetwork() }
+            if privateNetworkProof != nil, boot.privateSetupEnded != true { detachPrivateProofNetwork() }
         }
         let vm = try await startVirtualMachine()
         guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
@@ -266,9 +267,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let networkProbe = privateNetworkProof == nil ? nil : Task { await observePrivateNetworkProof() }
         defer { networkProbe?.cancel() }
         while !Task.isCancelled {
+            allowVerifiedNetworking()
             if consume(.console) { showConsole() }
             if consume(.stop) { requestStop() }
-            if privateNetworkProof == .verify, runtime.automaticSetupAccount != nil, consume(.detachPrivateSetup) {
+            if privateNetworkProof == .verify, runtime.automaticSetupAccount != nil,
+                consume(.detachPrivateSetup), boot.privateSetupEnded != true
+            {
                 detachPrivateProofNetwork()
                 if boot.privateSetupEnded == true { privateSetupWatchdog?.cancel() }
                 try publish()
@@ -279,6 +283,23 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 return
             }
         }
+    }
+
+    private var ordinaryNetworkingAvailable: Bool {
+        runtime.record.temporaryTest != true && (privateNetworkProof == nil || verifiedNetworkAvailable)
+    }
+
+    private func allowVerifiedNetworking() {
+        guard privateNetworkProof == .verify, !verifiedNetworkAvailable, boot.privateSetupEnded == true,
+            let device = machine?.networkDevices.first, device.attachment == nil, hasVerifiedSetupForCurrentBoot
+        else { return }
+        verifiedNetworkAvailable = true
+        if let window { consoleToolbar?.allowNetworkChanges(on: window) }
+    }
+
+    private var hasVerifiedSetupForCurrentBoot: Bool {
+        guard let journal = try? runtime.readGuestSetupJournal() else { return false }
+        return journal.provesCompletion && journal.coldBootID == boot.id
     }
 
     private func preparePrivateNetworkProof(_ proof: VMPrivateSetupProof) throws {
@@ -504,7 +525,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if window == nil {
             let toolbar = VMConsoleToolbar(
                 networkConnected: boot.networkConnected,
-                networkAvailable: runtime.record.temporaryTest != true && privateNetworkProof == nil,
+                networkAvailable: ordinaryNetworkingAvailable,
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false })
             let newWindow = NSWindow(contentViewController: NSHostingController(rootView: VMConsole(machine: machine)))
@@ -524,7 +545,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func changeNetwork(_ connected: Bool) -> Bool {
-        guard runtime.record.temporaryTest != true, privateNetworkProof == nil else { return false }
+        guard ordinaryNetworkingAvailable else { return false }
+        if connected, privateNetworkProof != nil, !hasVerifiedSetupForCurrentBoot { return boot.networkConnected }
         guard let device = machine?.networkDevices.first else { return boot.networkConnected }
         device.attachment = connected ? VZNATNetworkDeviceAttachment() : nil
         boot.networkConnected = device.attachment != nil

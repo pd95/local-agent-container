@@ -8,6 +8,108 @@ import Testing
 
 @MainActor
 struct RestoreTests {
+    @Test(arguments: [
+        (["--install-guest"], "Use --guest-user NAME together with --password-stdin."),
+        (["--install-guest", "--enable-ssh"], "Choose automatic guest installation or permanent Remote Login."),
+    ])
+    func rejectsConflictingOrIncompleteAutomaticSetupArguments(_ flags: [String], error: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "avm-invalid-\(UUID().uuidString)")
+        let command = Process()
+        guard let executable = Bundle.main.executableURL else {
+            throw AgentVMError("Could not locate the AgentVM executable under test.")
+        }
+        command.executableURL = executable
+        command.arguments = ["--command", "create"] + flags
+        command.environment = ["AGENTVM_STATE_DIR": root.path]
+        let log = Pipe()
+        command.standardError = log
+        try command.run()
+        try await waitForExit(command, seconds: 5)
+        let message = String(decoding: log.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(command.terminationStatus != 0)
+        #expect(message.contains(error))
+        #expect(FileManager.default.fileExists(atPath: root.path) == false)
+    }
+
+    @Test(.enabled(if: RestoreTests.assistedAction == "automatic-guest", "Run AgentVM Automatic Setup Proof."))
+    func createsAndStartsWithAutomaticGuestSetupFromRestoreImage() async throws {
+        let image = try #require(Self.proofImage, "A local macOS 27 restore image is required.")
+        let library = try disposableLibrary()
+        let identity = try automaticProofDirectoryIdentity(library.root)
+        var removed = false
+        defer {
+            if !removed { print("Retained the automatic setup proof at \(library.root.path)") }
+        }
+        let model = ManagerModel(library: library)
+        let window = proofManagerWindow(library: library, model: model)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        var options = VMCreation()
+        options.image = image
+        options.name = "Automatic Guest Setup Proof"
+        options.diskGiB = 80
+        options.guestAccount = VMGuestAccount(
+            fullName: "Guest Setup Proof", username: "createguest", installGuestAutomatically: true)
+
+        let started = await model.create(options, replacing: nil, password: UUID().uuidString + "aA7!")
+        let detail = model.notice ?? model.startupFailures.values.first ?? "Setup did not finish."
+        let runner = try #require(started, "\(detail)")
+        let record: VMRecord
+        do {
+            record = try #require(model.records.first)
+            let runtime = VMRuntime(library: library, record: record)
+            let boot = try #require(runtime.status())
+            let journal = try #require(try runtime.readGuestSetupJournal())
+            #expect(model.selection == record.id)
+            #expect(model.attempts.isEmpty)
+            #expect(journal.provesCompletion && journal.coldBootID == boot.id)
+            #expect(boot.guestIsConnected())
+            #expect(boot.networkConnected == false && boot.privateSetupEnded == true)
+            try await Task.sleep(for: .seconds(15))
+        } catch {
+            window.close()
+            try await VMGuestSetupCoordinator.stopOwnedRunner(runner)
+            throw error
+        }
+        window.close()
+        try await VMGuestSetupCoordinator.stopOwnedRunner(runner)
+        try removeAutomaticProof(library, record: record, identity: identity)
+        removed = true
+    }
+
+    private func removeAutomaticProof(_ library: VMLibrary, record: VMRecord, identity: (dev_t, ino_t)) throws {
+        let root = library.root
+        let runtime = VMRuntime(library: library, record: record)
+        let launch = try VMFileLock(at: runtime.directory.appending(path: "launch.lock"))
+        defer { launch.release() }
+        let disk = try VMFileLock(at: runtime.lock)
+        defer { disk.release() }
+        let publish = try VMFileLock(at: root.appending(path: "publish.lock"))
+        defer { publish.release() }
+        let marker = try String(contentsOf: root.appending(path: ".proof-owner"), encoding: .utf8)
+        guard marker == root.lastPathComponent, try automaticProofDirectoryIdentity(root) == identity,
+            try library.records() == [record], try library.attempts().isEmpty,
+            try VMBaseStore(library: library).revisions().isEmpty
+        else { throw AgentVMError("The automatic setup proof library changed at \(root.path).") }
+        let retired = root.deletingLastPathComponent().appending(path: "avm-retired-\(UUID().uuidString)")
+        guard renamex_np(root.path, retired.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw AgentVMError("Could not retire the proof library at \(root.path).")
+        }
+        guard try automaticProofDirectoryIdentity(retired) == identity else {
+            throw AgentVMError("The retired proof library changed at \(retired.path).")
+        }
+        try FileManager.default.removeItem(at: retired)
+    }
+
+    private func automaticProofDirectoryIdentity(_ root: URL) throws -> (dev_t, ino_t) {
+        try VMLibrary(root: root).requireOwnedDirectory(root)
+        var info = stat()
+        guard lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid() else {
+            throw AgentVMError("Could not verify the proof directory at \(root.path).")
+        }
+        return (info.st_dev, info.st_ino)
+    }
+
     @Test func rejectsInvalidSettingsBeforeCreatingTheLibrary() async throws {
         let library = VMLibrary(root: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
         guard let executable = Bundle.main.executableURL else {
@@ -512,8 +614,8 @@ struct RestoreTests {
         try store.removeVerifiedLibrary(matching: prepared)
     }
 
-    private func proofManagerWindow(library: VMLibrary) -> NSWindow {
-        let content = ManagerView(library: library).frame(minWidth: 580, minHeight: 380)
+    private func proofManagerWindow(library: VMLibrary, model: ManagerModel? = nil) -> NSWindow {
+        let content = ManagerView(model: model ?? ManagerModel(library: library)).frame(minWidth: 580, minHeight: 380)
         let window = NSWindow(contentViewController: NSHostingController(rootView: content))
         window.title = "AgentVM Proof Manager"
         window.isReleasedWhenClosed = false

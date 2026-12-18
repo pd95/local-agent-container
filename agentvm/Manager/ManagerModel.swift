@@ -8,7 +8,9 @@ final class ManagerModel {
     private(set) var attempts: [VMCreationAttempt] = []
     private(set) var bases: [VMBaseRevision] = []
     private(set) var cleanVMs: Set<UUID> = []
-    private(set) var awaitingGuestAccount: Set<UUID> = []
+    private(set) var startRequirements: [UUID: VMStartRequirement] = [:]
+    private(set) var activeGuestSetups: Set<UUID> = []
+    private(set) var guestSetupProgress: [UUID: VMGuestSetupCoordinator.Phase] = [:]
     private(set) var savingBases: Set<UUID> = []
     private(set) var cloningBases: Set<UUID> = []
     private(set) var baseTests: [UUID: VMBaseTest] = [:]
@@ -46,12 +48,17 @@ final class ManagerModel {
                     else { return nil }
                     return record.id
                 })
-            awaitingGuestAccount = Set(
+            startRequirements = Dictionary(
+                uniqueKeysWithValues: records.map { record in
+                    let runtime = VMRuntime(library: library, record: record)
+                    let unavailable: VMStartRequirement = runtime.automaticSetupAccount == nil ? .normal : .isolated
+                    return (record.id, (try? runtime.startRequirement()) ?? unavailable)
+                })
+            activeGuestSetups = Set(
                 records.compactMap { record in
-                    guard record.guestAccount != nil,
-                        (try? VMRuntime(library: library, record: record).needsGuestAccount()) == true
-                    else { return nil }
-                    return record.id
+                    let runtime = VMRuntime(library: library, record: record)
+                    return runtime.automaticSetupAccount != nil && VMFileLock.isHeld(at: runtime.privateSetupLock)
+                        ? record.id : nil
                 })
             progress = restore?.progress
             do {
@@ -104,8 +111,11 @@ final class ManagerModel {
         }
     }
 
-    func create(_ options: VMCreation, replacing previous: VMCreationAttempt?, password: String? = nil) async {
-        guard activeAttempt == nil else { return }
+    @discardableResult
+    func create(_ options: VMCreation, replacing previous: VMCreationAttempt?, password: String? = nil) async
+        -> Process?
+    {
+        guard activeAttempt == nil else { return nil }
         do {
             _ = try options.validatedImage()
             if options.guestAccount != nil, password == nil {
@@ -129,13 +139,15 @@ final class ManagerModel {
                 reload()
             }
             let record = try await operation.run(attempt)
+            restore = nil
             reload()
-            await start(record, password: password)
+            return await start(record, password: password)
         } catch {
             reload()
             if attempts.first(where: { $0.id == selection })?.message == nil {
                 notice = error.localizedDescription
             }
+            return nil
         }
     }
 
@@ -154,17 +166,26 @@ final class ManagerModel {
         }
     }
 
-    func start(_ record: VMRecord, password: String? = nil) async {
-        guard starting.insert(record.id).inserted else { return }
+    @discardableResult
+    func start(_ record: VMRecord, password: String? = nil) async -> Process? {
+        guard starting.insert(record.id).inserted else { return nil }
         startupFailures[record.id] = nil
         defer {
             starting.remove(record.id)
+            guestSetupProgress[record.id] = nil
             reload()
         }
         do {
-            try await VMRuntime(library: library, record: record).start(showConsole: true, password: password)
+            let started = try await VMRuntime(library: library, record: record).startWithGuestSetup(
+                showConsole: true, password: password
+            ) { phase in
+                self.guestSetupProgress[record.id] = phase
+            }
+            if started.setupRunner != nil, let warning = started.boot.startupWarning { notice = warning }
+            return started.setupRunner
         } catch {
             startupFailures[record.id] = error.localizedDescription
+            return nil
         }
     }
 

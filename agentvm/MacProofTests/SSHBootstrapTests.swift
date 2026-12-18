@@ -81,6 +81,16 @@ struct SSHBootstrapTests {
         #expect(install == nil)
         let retired = try #require(try runtime.readGuestSetupJournal())
         try #require(retired.phase == .retired && retired.provesRetirement)
+        // Simulate an interruption after the helper's clean shutdown but before the host saves retirement.
+        var interrupted = retired
+        interrupted.phase = .installing
+        interrupted.retirement = nil
+        try runtime.library.write(interrupted, to: runtime.guestSetupJournal)
+        #expect(try runtime.startRequirement() == .verifyGuestSetup)
+        let recovered = try await coordinator.runAutomaticSetup(password: nil, until: .retired) {
+            progress.title = $0.rawValue
+        }
+        #expect(recovered == nil)
         // A verification attempt consumes the old clean-shutdown record before startup.
         try runtime.clearCleanShutdown()
         let resumed = try await coordinator.runAutomaticSetup(password: nil) { progress.title = $0.rawValue }
@@ -88,10 +98,11 @@ struct SSHBootstrapTests {
         do {
             let verified = try #require(try runtime.readGuestSetupJournal())
             try #require(verified.provesCompletion)
-            let boot = try await runtime.start(showConsole: false)
+            let boot = try await runtime.start(showConsole: true)
             #expect(boot.id == verified.coldBootID)
             #expect(boot.privateSetupEnded == true && boot.privateSetupEndpoint == nil)
             #expect(boot.networkConnected == false && boot.guestIsConnected())
+            try await Task.sleep(for: .seconds(30))
         } catch {
             try await stopOwnedRunner(process)
             throw error

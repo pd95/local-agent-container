@@ -24,7 +24,11 @@ struct ManagerView: View {
     @State private var testToDiscard: VMBaseTest?
 
     init(library: VMLibrary) {
-        _model = State(initialValue: ManagerModel(library: library))
+        self.init(model: ManagerModel(library: library))
+    }
+
+    init(model: ManagerModel) {
+        _model = State(initialValue: model)
     }
 
     var body: some View {
@@ -101,7 +105,10 @@ struct ManagerView: View {
             case .clone(let base):
                 CloneVMFromBaseSheet(base: base) { try await model.createClone(from: base, options: $0) }
             case .firstStartup(let record):
-                GuestPasswordSheet(name: record.name, account: record.guestAccount?.username ?? "") { password in
+                GuestPasswordSheet(
+                    name: record.name, account: record.guestAccount?.username ?? "",
+                    automaticSetup: record.guestAccount?.installGuestAutomatically == true
+                ) { password in
                     Task { await model.start(record, password: password) }
                 }
             }
@@ -163,11 +170,18 @@ struct ManagerView: View {
         let boot = model.boots[record.id]
         let starting = model.starting.contains(record.id)
         let saving = model.savingBases.contains(record.id)
+        let automatic = record.guestAccount?.installGuestAutomatically == true
+        let requirement = model.startRequirements[record.id] ?? .normal
+        let setupActive =
+            model.activeGuestSetups.contains(record.id) || model.guestSetupProgress[record.id] != nil
+            || (automatic && starting && requirement != .normal)
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
                 Text(record.name).font(.title2.bold())
-                Text(starting ? "Starting…" : (boot == nil ? "Stopped" : "Running"))
-                    .foregroundStyle(.secondary)
+                if !setupActive {
+                    Text(starting ? "Starting…" : (boot == nil ? "Stopped" : "Running"))
+                        .foregroundStyle(.secondary)
+                }
             }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                 if let id = record.baseRevisionID {
@@ -185,15 +199,26 @@ struct ManagerView: View {
                 metadata("Resources", "\(record.cpuCount) vCPUs · \(record.memoryGiB) GiB RAM")
                 metadata("Disk Capacity", "\(record.diskGiB) GiB")
                 if let boot {
-                    metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
+                    if setupActive, boot.privateSetupLeaseUntil != nil {
+                        metadata("Network", "Private during setup")
+                    } else {
+                        metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
+                    }
                     metadata("AgentVM-Guest", guestStatusLabel(for: boot))
                 } else if let setting = record.networkOnStart {
                     metadata("Network on Startup", setting ? "Connected" : "Disconnected")
                 }
             }
-            if let boot {
+            if setupActive {
+                ProgressView(model.guestSetupProgress[record.id]?.rawValue ?? "Starting private guest setup…")
+            } else if automatic, requirement != .normal {
+                guestSetupActions(for: record, requirement: requirement)
+            } else if let boot {
                 if let warning = boot.startupWarning { Text(warning).foregroundStyle(.secondary) }
-                if boot.guestSetupCompleted != true {
+                if automatic {
+                    Text("Guest setup complete. Temporary SSH is off.")
+                        .foregroundStyle(.secondary)
+                } else if boot.guestSetupCompleted != true {
                     Text(
                         "After signing in to macOS, open AgentVM-Guest from My Shared Files → AgentVM Setup in Finder."
                     )
@@ -215,7 +240,7 @@ struct ManagerView: View {
                 }
                 HStack {
                     Button(startButtonTitle(for: record)) {
-                        if model.awaitingGuestAccount.contains(record.id) {
+                        if requirement.needsPassword {
                             sheet = .firstStartup(record)
                         } else {
                             Task { await model.start(record) }
@@ -238,8 +263,30 @@ struct ManagerView: View {
         }
     }
 
+    @ViewBuilder
+    private func guestSetupActions(for record: VMRecord, requirement: VMStartRequirement) -> some View {
+        if requirement == .isolated {
+            Text("Guest setup needs attention").font(.headline)
+            Text("AgentVM could not verify that temporary SSH was turned off. This VM stays isolated.")
+                .foregroundStyle(.secondary)
+            if let failure = model.startupFailures[record.id] { Text(failure).foregroundStyle(.secondary) }
+            Text("You can create another VM from the same restore image.")
+                .foregroundStyle(.secondary)
+            Button("Check Again", action: model.reload)
+        } else {
+            if let failure = model.startupFailures[record.id] { Text(failure).foregroundStyle(.secondary) }
+            if requirement == .automaticPassword {
+                Button("Resume Guest Setup…") { sheet = .firstStartup(record) }
+                    .buttonStyle(.borderedProminent)
+            } else if requirement == .verifyGuestSetup {
+                Button("Finish Verification") { Task { await model.start(record) } }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
     private func startButtonTitle(for record: VMRecord) -> String {
-        if model.awaitingGuestAccount.contains(record.id) {
+        if model.startRequirements[record.id] == .guestPassword {
             return model.startupFailures[record.id] == nil ? "Finish Guest Setup…" : "Retry Startup…"
         }
         return model.startupFailures[record.id] == nil ? "Start" : "Retry Startup"
@@ -323,8 +370,12 @@ struct ManagerView: View {
                 ProgressView(stage)
             }
             if !model.cancelling {
-                Text("AgentVM opens the guest console when macOS is ready.")
-                    .foregroundStyle(.secondary)
+                Text(
+                    attempt.options.guestAccount?.installGuestAutomatically == true
+                        ? "Automatic guest setup follows the macOS restore."
+                        : "AgentVM opens the guest console when macOS is ready."
+                )
+                .foregroundStyle(.secondary)
             }
             if model.activeAttempt == attempt.id {
                 Button("Cancel Restore", action: model.cancel)

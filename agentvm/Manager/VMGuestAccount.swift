@@ -69,9 +69,13 @@ extension VMRuntime {
 
     func needsGuestAccount() throws -> Bool {
         guard record.guestAccount != nil else { return false }
+        return try recordedFirstStartup() == nil
+    }
+
+    func recordedFirstStartup() throws -> VMFirstStartup? {
         let descriptor = open(firstStartupFile.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if descriptor == -1 {
-            if errno == ENOENT { return true }
+            if errno == ENOENT { return nil }
             throw AgentVMError("Could not inspect the first startup record.")
         }
         let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
@@ -89,7 +93,7 @@ extension VMRuntime {
         else {
             throw AgentVMError("The first startup record does not match this VM.")
         }
-        return false
+        return receipt
     }
 
     func checkGuestAccountInput(_ provisioning: VMGuestProvisioning?) throws {

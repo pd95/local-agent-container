@@ -17,6 +17,7 @@ struct CreateVMSheet: View {
     @State private var fullName: String
     @State private var accountName: String
     @State private var remoteLogin: Bool
+    @State private var installGuestAutomatically: Bool
     @State private var password = ""
     @State private var confirmation = ""
 
@@ -29,6 +30,7 @@ struct CreateVMSheet: View {
         _fullName = State(initialValue: options.guestAccount?.fullName ?? "")
         _accountName = State(initialValue: options.guestAccount?.username ?? "")
         _remoteLogin = State(initialValue: options.guestAccount?.remoteLogin ?? false)
+        _installGuestAutomatically = State(initialValue: options.guestAccount?.installGuestAutomatically == true)
         self.submit = submit
     }
 
@@ -107,6 +109,7 @@ struct CreateVMSheet: View {
                     clearPassword()
                     configuresGuest = false
                     remoteLogin = false
+                    installGuestAutomatically = false
                     inspectedImage = nil
                     imageInfo = nil
                     inspectionError = nil
@@ -129,6 +132,7 @@ struct CreateVMSheet: View {
                         if !enabled {
                             clearPassword()
                             remoteLogin = false
+                            installGuestAutomatically = false
                         }
                     }
                 if configuresGuest {
@@ -137,13 +141,25 @@ struct CreateVMSheet: View {
                         .autocorrectionDisabled()
                     SecureField("Password", text: $password)
                     SecureField("Verify Password", text: $confirmation)
-                    Text("AgentVM uses this password on first startup and does not save it.")
+                    Text("AgentVM uses this password for guest setup and does not save it.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Toggle("Enable Remote Login (SSH)", isOn: $remoteLogin)
-                    Text("An SSH client needs network access to the VM.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .disabled(installGuestAutomatically)
+                        .help("An SSH client needs network access to the VM.")
+                    Toggle("Install AgentVM-Guest automatically", isOn: $installGuestAutomatically)
+                        .disabled(remoteLogin)
+                    Text(
+                        "Turns on automatic sign-in and opens AgentVM-Guest at login. AgentVM uses temporary SSH "
+                            + "on a private network and turns it off before normal networking."
+                    )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    if installGuestAutomatically || remoteLogin {
+                        Text("You can enable one of these options at a time.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         } else if imageInfo != nil || inspectionError != nil {
@@ -173,7 +189,7 @@ struct CreateVMSheet: View {
             let account = VMGuestAccount(
                 fullName: fullName.trimmingCharacters(in: .whitespacesAndNewlines),
                 username: accountName.trimmingCharacters(in: .whitespacesAndNewlines),
-                remoteLogin: remoteLogin)
+                remoteLogin: remoteLogin, installGuestAutomatically: installGuestAutomatically ? true : nil)
             _ = try account.startOptions(password: password)
             settings.guestAccount = account
         }

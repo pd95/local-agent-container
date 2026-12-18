@@ -6,7 +6,7 @@ usage() {
 Usage: agentctl vm <command> [options]
 
   create --ipsw FILE [--name NAME] [--disk-gib GiB] [--cpu CORES] [--memory-gib GiB]
-                     [--guest-user NAME --password-stdin [--guest-full-name NAME] [--enable-ssh]]
+                     [--guest-user NAME --password-stdin [--guest-full-name NAME] [--enable-ssh|--install-guest]]
   create --base BASE [--name NAME] [--cpu CORES] [--memory-gib GiB] [--network connected|disconnected]
   list
   base save --vm NAME --name BASE
@@ -18,6 +18,7 @@ Usage: agentctl vm <command> [options]
   console --name NAME
 
 Set AGENTVM_STATE_DIR to select a library, or AGENTVM_RUNNER to select a built AgentVM executable.
+--install-guest enables automatic sign-in and opens AgentVM-Guest at login. SSH is temporary.
 EOF
 }
 
