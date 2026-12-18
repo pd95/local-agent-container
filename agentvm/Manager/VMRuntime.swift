@@ -132,6 +132,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private let showOnStart: Bool
     private var window: NSWindow?
     private var consoleToolbar: VMConsoleToolbar?
+    private var consolePlacement: VMConsolePlacement?
     private var machine: VZVirtualMachine?
     private var lock: VMFileLock?
     private var sessionLock: VMFileLock?
@@ -311,9 +312,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             toolbar.attach(to: newWindow)
             newWindow.setContentSize(NSSize(width: 1000, height: 650))
             newWindow.isReleasedWhenClosed = false
-            newWindow.center()
+            let placement = VMConsolePlacement(runtime: runtime)
+            placement.restore(on: newWindow)
             window = newWindow
             consoleToolbar = toolbar
+            consolePlacement = placement
         }
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
@@ -344,10 +347,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         work?.cancel()
         Task {
             await work?.value
+            consolePlacement?.flush()
             window?.close()
             window?.contentViewController = nil
             window = nil
             consoleToolbar = nil
+            consolePlacement = nil
             guestStatus = nil
             machine?.delegate = nil
             machine = nil

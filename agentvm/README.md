@@ -8,6 +8,8 @@ Choose **Create VM…**, pick an existing macOS restore image, and review the
 name and resources. Manager opens the console when the restored VM starts.
 Continue through macOS Setup Assistant in the console. Closing a console
 keeps the VM running. Use **Shut Down** or shut down inside macOS when done.
+Each VM remembers its console’s windowed position and size between boots.
+If a display is disconnected, AgentVM opens the console on an available screen.
 
 In Finder in the VM, open **My Shared Files → AgentVM Setup → AgentVM-Guest**.
 Choose **Install & Connect** to install the menu bar app for the guest user.
