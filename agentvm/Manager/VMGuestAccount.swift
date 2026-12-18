@@ -6,9 +6,21 @@ struct VMGuestAccount: Codable, Equatable, Sendable {
     let fullName: String
     let username: String
     var remoteLogin = false
+    var installGuestAutomatically: Bool?
+
+    func validateAutomaticSetup() throws {
+        guard installGuestAutomatically == true else { return }
+        guard !remoteLogin else {
+            throw AgentVMError("Choose automatic guest installation or permanent Remote Login.")
+        }
+        guard GuestSSHBootstrapRequest.supportsUsername(username) else {
+            throw AgentVMError("Use up to 32 lowercase letters, digits, hyphens, or underscores. Start with a letter.")
+        }
+    }
 
     @MainActor
     func startOptions(password: String, automaticLogin: Bool = false) throws -> VZMacOSVirtualMachineStartOptions {
+        try validateAutomaticSetup()
         guard !fullName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             !username.isEmpty, !password.isEmpty
         else {

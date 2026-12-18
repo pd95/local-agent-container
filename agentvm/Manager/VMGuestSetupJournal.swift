@@ -1,0 +1,51 @@
+import Darwin
+import Foundation
+
+struct VMGuestSetupJournal: Codable, Equatable, Sendable {
+    enum Phase: String, Codable, Sendable {
+        case installing, retired, verified
+    }
+
+    let phase: Phase
+    let machineIdentifier: Data
+    let request: GuestSSHBootstrapRequest
+    var retirement: GuestSSHBootstrapReceipt?
+    var coldBootID: UUID?
+
+    var provesCompletion: Bool {
+        guard phase == .verified, let coldBootID, coldBootID != request.bootID, let retirement else { return false }
+        return retirement.request == request && retirement.installed && retirement.remoteLoginOff
+    }
+}
+
+extension VMRuntime {
+    var guestSetupJournal: URL { directory.appending(path: "automatic-guest-setup.json") }
+
+    func requireGuestSetupComplete() throws {
+        guard try !hasBootstrapQuarantine() else {
+            throw AgentVMError("This VM is isolated until temporary SSH cleanup is verified.")
+        }
+        guard let account = record.guestAccount, account.installGuestAutomatically == true else { return }
+        try account.validateAutomaticSetup()
+        guard let data = try readGuestSetupFile(guestSetupJournal),
+            let journal = try? JSONDecoder().decode(VMGuestSetupJournal.self, from: data),
+            journal.provesCompletion, journal.request.vmID == record.id, journal.request.username == account.username,
+            record.baseRevisionID == nil, record.supportsGuestAccount,
+            try readGuestSetupFile(directory.appending(path: "identity")) == journal.machineIdentifier
+        else { throw AgentVMError("Finish automatic guest setup before starting or saving this VM.") }
+    }
+
+    private func readGuestSetupFile(_ url: URL) throws -> Data? {
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if descriptor == -1, errno == ENOENT { return nil }
+        let error = AgentVMError("Could not verify the saved automatic guest setup.")
+        guard descriptor >= 0 else { throw error }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+            info.st_mode & 0o022 == 0, (1...4096).contains(info.st_size),
+            let data = try file.read(upToCount: 4097), (1...4096).contains(data.count)
+        else { throw error }
+        return data
+    }
+}

@@ -39,11 +39,14 @@ extension VMRuntime {
     func checkPrivateSetupBoot(
         _ proof: VMPrivateSetupProof?, bootID: UUID, provisioning: VMGuestProvisioning?
     ) throws {
+        guard let proof else {
+            try requireGuestSetupComplete()
+            return
+        }
         let installsGuest = proof == .install || proof == .verify
         guard try hasBootstrapQuarantine() == installsGuest else {
             throw AgentVMError("This VM is isolated until temporary SSH cleanup is verified.")
         }
-        guard let proof else { return }
         let reserved = try readPrivateSetupFile(VMPrivateSetupTicket.self, at: privateSetupTicket)
         guard reserved.bootID == bootID, reserved.proof == proof else {
             throw AgentVMError("This boot is not reserved for the private network proof.")

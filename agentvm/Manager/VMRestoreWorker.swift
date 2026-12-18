@@ -30,6 +30,7 @@ enum VMRestoreWorker {
         guard attempt.id == id, attempt.status == .restoring else {
             throw AgentVMError("The restore attempt changed before installation.")
         }
+        try attempt.options.guestAccount?.validateAutomaticSetup()
         let imageURL = try attempt.options.validatedImage()
         let image = try await VZMacOSRestoreImage.image(from: imageURL)
         if attempt.options.guestAccount != nil, image.operatingSystemVersion.majorVersion < 27 {
