@@ -19,7 +19,9 @@ struct VMGuestAccount: Codable, Equatable, Sendable {
     }
 
     @MainActor
-    func startOptions(password: String, automaticLogin: Bool = false) throws -> VZMacOSVirtualMachineStartOptions {
+    func startOptions(
+        password: String, automaticLogin: Bool = false, temporaryRemoteLogin: Bool = false
+    ) throws -> VZMacOSVirtualMachineStartOptions {
         try validateAutomaticSetup()
         guard !fullName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             !username.isEmpty, !password.isEmpty
@@ -36,7 +38,7 @@ struct VMGuestAccount: Codable, Equatable, Sendable {
         guest.username = username
         guest.password = password
         guest.logsInAutomatically = automaticLogin
-        guest.enablesRemoteLogin = remoteLogin
+        guest.enablesRemoteLogin = remoteLogin || (installGuestAutomatically == true && temporaryRemoteLogin)
         let options = VZMacOSVirtualMachineStartOptions()
         do {
             try options.setGuestProvisioning(guest)

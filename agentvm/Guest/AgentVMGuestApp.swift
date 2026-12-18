@@ -7,13 +7,11 @@ import SwiftUI
 enum AgentVMGuestEntry {
     @MainActor
     static func main() {
-        #if DEBUG
-            let arguments = Array(CommandLine.arguments.dropFirst())
-            if arguments.first == "--ssh-bootstrap-proof" {
-                Task { await GuestSSHBootstrap.run(Array(arguments.dropFirst())) }
-                dispatchMain()
-            }
-        #endif
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.first == "--private-guest-setup" {
+            Task { await GuestSSHBootstrap.run(Array(arguments.dropFirst())) }
+            dispatchMain()
+        }
         AgentVMGuestApp.main()
     }
 }

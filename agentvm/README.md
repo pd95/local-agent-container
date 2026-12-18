@@ -58,6 +58,16 @@ points to use a different library. To select a path for Manager, set the
 variable under Run → Arguments → Environment Variables in a local Xcode
 scheme. `agentctl vm --help` lists the available operations.
 
+## Installer discovery follow-up
+
+Use `VZMacOSRestoreImage.latestSupported`, the async form of
+`fetchLatestSupported`, to find Apple's latest restore image supported by the
+host Mac. Compare its `buildVersion` with the local installer cache. When the
+image is missing, download the `.ipsw` from the returned `url` to the cache
+and load the local file with `VZMacOSRestoreImage.image(from:)`, the async
+form of `load(from:completionHandler:)`. Keep the local image picker for
+older or manually selected builds. [Apple's restore image documentation](https://developer.apple.com/documentation/virtualization/vzmacosrestoreimage/latestsupported)
+
 ## Swift style
 
 Use the formatter included with Xcode. Both commands use the same project
@@ -106,6 +116,13 @@ Remote Login off and shuts down. The test checks that SSH refuses connections
 after cleanup and again after a cold boot, when AgentVM-Guest must reconnect.
 A passing run removes the working copy and keeps the restored seed for later
 tests.
+
+**AgentVM Automatic Setup Proof** runs
+`SSHBootstrapTests/resumesAutomaticSetupWithoutPasswordAfterRetirement()`.
+It checks automatic setup on an opted-in VM record, then resumes cold-boot
+verification without the password or the first boot's temporary shutdown
+record. The test removes its disposable copy after verifying that SSH is off
+and the private network is detached.
 
 Use **AgentVM Account Proof** to run
 `RestoreTests/provisionsGuestAccountWithAndWithoutRemoteLogin()`. The test uses

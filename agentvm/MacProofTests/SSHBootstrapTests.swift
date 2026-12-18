@@ -48,6 +48,58 @@ struct SSHBootstrapTests {
         }
     #endif
 
+    @Test(.enabled(if: SSHBootstrapTests.automaticSetupEnabled, "Run through AgentVM Automatic Setup Proof."))
+    func resumesAutomaticSetupWithoutPasswordAfterRetirement() async throws {
+        let progress = RestoreProofProgress()
+        progress.title = "Preparing automatic guest setup…"
+        progress.detail = "This check uses a disposable copy of the saved restore."
+        progress.show()
+        defer { progress.close() }
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let account = VMGuestAccount(
+            fullName: "Automatic Guest Proof", username: "proofoperator", installGuestAutomatically: true)
+        var (store, leases) = try await seed.workingCopy(for: .automaticGuest, guestAccount: account)
+        var checkpoint = try #require(try store.reservation())
+        var record = try #require(try store.preparedVM(matching: checkpoint))
+        var runtime = VMRuntime(library: store.library, record: record)
+        defer { for lock in leases.reversed() { lock.release() } }
+        if FileManager.default.fileExists(atPath: runtime.guestSetupJournal.path) {
+            try store.removeVerifiedLibrary(matching: checkpoint)
+            for lock in leases.reversed() { lock.release() }
+            (store, leases) = try await seed.workingCopy(for: .automaticGuest, guestAccount: account)
+            checkpoint = try #require(try store.reservation())
+            record = try #require(try store.preparedVM(matching: checkpoint))
+            runtime = VMRuntime(library: store.library, record: record)
+        }
+        let mac = VZMACAddress.randomLocallyAdministered().string
+        try Data(mac.utf8).write(to: runtime.directory.appending(path: "mac-address"), options: .atomic)
+        let coordinator = VMGuestSetupCoordinator(runtime: runtime)
+        let install = try await coordinator.runAutomaticSetup(password: UUID().uuidString + "aA7!", until: .retired) {
+            progress.title = $0.rawValue
+        }
+        #expect(install == nil)
+        let retired = try #require(try runtime.readGuestSetupJournal())
+        try #require(retired.phase == .retired && retired.provesRetirement)
+        // A verification attempt consumes the old clean-shutdown record before startup.
+        try runtime.clearCleanShutdown()
+        let resumed = try await coordinator.runAutomaticSetup(password: nil) { progress.title = $0.rawValue }
+        let process = try #require(resumed)
+        do {
+            let verified = try #require(try runtime.readGuestSetupJournal())
+            try #require(verified.provesCompletion)
+            let boot = try await runtime.start(showConsole: false)
+            #expect(boot.id == verified.coldBootID)
+            #expect(boot.privateSetupEnded == true && boot.privateSetupEndpoint == nil)
+            #expect(boot.networkConnected == false && boot.guestIsConnected())
+        } catch {
+            try await stopOwnedRunner(process)
+            throw error
+        }
+        try await stopOwnedRunner(process)
+        try store.removeVerifiedLibrary(matching: checkpoint)
+    }
+
     @Test(.enabled(if: SSHBootstrapTests.networkProofEnabled, "Run through AgentVM SSH Bootstrap Proof."))
     func identifiesAndDetachesAHostOnlyConnection() async throws {
         let progress = RestoreProofProgress()
@@ -166,7 +218,7 @@ struct SSHBootstrapTests {
                 if let error = boot.privateSetupError { throw AgentVMError(error) }
                 if let endpoint = boot.privateSetupEndpoint {
                     try #require(endpoint.macAddress == mac && endpoint.hostAddress != endpoint.guestAddress)
-                    let assigned = try isAssigned(endpoint.hostAddress)
+                    let assigned = try VMPrivateSetupNetwork.hasHostAddress(endpoint)
                     try #require(assigned)
                     observed = endpoint
                     progress.detail = "The guest responded. Waiting for the runner to detach its network."
@@ -174,27 +226,12 @@ struct SSHBootstrapTests {
                 if boot.privateSetupEnded == true {
                     try #require(boot.privateSetupEndpoint == nil)
                     let endpoint = try #require(observed, "The runner detached before the guest address responded.")
-                    if try !isAssigned(endpoint.hostAddress) { return endpoint }
+                    if try !VMPrivateSetupNetwork.hasHostAddress(endpoint) { return endpoint }
                 }
             }
             try await Task.sleep(for: .milliseconds(250))
         }
         throw AgentVMError("The runner did not publish that its private network was detached.")
-    }
-
-    private func isAssigned(_ address: String) throws -> Bool {
-        var expected = in_addr()
-        guard inet_pton(AF_INET, address, &expected) == 1 else { return false }
-        var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0 else { throw AgentVMError("Could not inspect the Mac’s network interfaces.") }
-        guard let list else { return false }
-        defer { freeifaddrs(list) }
-        return sequence(first: list, next: { $0.pointee.ifa_next }).contains { interface in
-            guard let ip = interface.pointee.ifa_addr, ip.pointee.sa_family == AF_INET else { return false }
-            return ip.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-                $0.pointee.sin_addr.s_addr == expected.s_addr
-            }
-        }
     }
 
     private func stopOwnedRunner(_ process: Process) async throws {
@@ -208,5 +245,9 @@ struct SSHBootstrapTests {
 
     nonisolated private static var networkProofEnabled: Bool {
         ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "ssh-network"
+    }
+
+    nonisolated private static var automaticSetupEnabled: Bool {
+        ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"
     }
 }

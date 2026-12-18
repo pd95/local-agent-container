@@ -8,12 +8,10 @@ enum AgentVMEntry {
     @MainActor
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
-        #if DEBUG
-            let environment = ProcessInfo.processInfo.environment
-            if let scope = environment[VMSetupSSHAskpass.scopeKey] {
-                VMSetupSSHAskpass.run(arguments, scope: scope, username: environment[VMSetupSSHAskpass.usernameKey])
-            }
-        #endif
+        let environment = ProcessInfo.processInfo.environment
+        if let scope = environment[VMSetupSSHAskpass.scopeKey] {
+            VMSetupSSHAskpass.run(arguments, scope: scope, username: environment[VMSetupSSHAskpass.usernameKey])
+        }
         switch arguments.first {
         case "--command":
             let app = NSApplication.shared
@@ -88,7 +86,7 @@ enum AgentVMEntry {
         }
         if let proofAccount = settings.proofAccount {
             try requireProofAccount(proofAccount, record: record, library: library, offline: offline, proof: proof)
-        } else if proof == .install {
+        } else if proof == .install, record.guestAccount?.installGuestAutomatically != true {
             throw AgentVMError("The SSH proof requires a disposable guest account.")
         }
         return settings
@@ -119,6 +117,13 @@ enum AgentVMEntry {
     private static func checkPrivateNetworkProof(
         _ record: VMRecord, in library: VMLibrary, offline: Bool, proof: VMPrivateSetupProof?
     ) throws {
+        if record.guestAccount?.installGuestAutomatically == true, let proof, proof != .network {
+            guard offline, record.supportsGuestAccount, record.baseRevisionID == nil, record.temporaryTest != true
+            else {
+                throw AgentVMError("Automatic setup requires an isolated, standalone macOS 27 or later VM.")
+            }
+            return
+        }
         #if DEBUG
             guard let proof else {
                 let workspace = VMPrivateSetupProof.network.workspace

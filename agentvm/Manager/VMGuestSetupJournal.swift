@@ -6,33 +6,58 @@ struct VMGuestSetupJournal: Codable, Equatable, Sendable {
         case installing, retired, verified
     }
 
-    let phase: Phase
+    var phase: Phase
     let machineIdentifier: Data
     let request: GuestSSHBootstrapRequest
+    var firstBootClaimed = false
     var retirement: GuestSSHBootstrapReceipt?
     var coldBootID: UUID?
 
     var provesCompletion: Bool {
-        guard phase == .verified, let coldBootID, coldBootID != request.bootID, let retirement else { return false }
+        phase == .verified && coldBootID != nil && coldBootID != request.bootID && provesRetirement
+    }
+
+    var provesRetirement: Bool {
+        guard firstBootClaimed, let retirement else { return false }
         return retirement.request == request && retirement.installed && retirement.remoteLoginOff
     }
 }
 
 extension VMRuntime {
     var guestSetupJournal: URL { directory.appending(path: "automatic-guest-setup.json") }
+    var automaticSetupAccount: VMGuestAccount? {
+        guard let account = record.guestAccount, account.installGuestAutomatically == true else { return nil }
+        return account
+    }
 
     func requireGuestSetupComplete() throws {
         guard try !hasBootstrapQuarantine() else {
             throw AgentVMError("This VM is isolated until temporary SSH cleanup is verified.")
         }
-        guard let account = record.guestAccount, account.installGuestAutomatically == true else { return }
+        guard automaticSetupAccount != nil else { return }
+        guard try readGuestSetupJournal()?.provesCompletion == true else {
+            throw AgentVMError("Finish automatic guest setup before starting or saving this VM.")
+        }
+    }
+
+    func readGuestSetupJournal() throws -> VMGuestSetupJournal? {
+        guard let account = automaticSetupAccount, record.baseRevisionID == nil, record.supportsGuestAccount else {
+            throw AgentVMError("Automatic guest setup requires a standalone macOS 27 or later VM.")
+        }
         try account.validateAutomaticSetup()
-        guard let data = try readGuestSetupFile(guestSetupJournal),
-            let journal = try? JSONDecoder().decode(VMGuestSetupJournal.self, from: data),
-            journal.provesCompletion, journal.request.vmID == record.id, journal.request.username == account.username,
-            record.baseRevisionID == nil, record.supportsGuestAccount,
-            try readGuestSetupFile(directory.appending(path: "identity")) == journal.machineIdentifier
+        guard let data = try readGuestSetupFile(guestSetupJournal) else { return nil }
+        guard let journal = try? JSONDecoder().decode(VMGuestSetupJournal.self, from: data),
+            journal.request.vmID == record.id, journal.request.username == account.username,
+            try guestSetupMachineIdentifier() == journal.machineIdentifier
         else { throw AgentVMError("Finish automatic guest setup before starting or saving this VM.") }
+        return journal
+    }
+
+    func guestSetupMachineIdentifier() throws -> Data {
+        guard let data = try readGuestSetupFile(directory.appending(path: "identity")) else {
+            throw AgentVMError("Could not verify the VM’s machine identity.")
+        }
+        return data
     }
 
     private func readGuestSetupFile(_ url: URL) throws -> Data? {

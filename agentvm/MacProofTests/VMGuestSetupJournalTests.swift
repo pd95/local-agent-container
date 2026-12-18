@@ -43,15 +43,30 @@ struct VMGuestSetupJournalTests {
 
         let request = GuestSSHBootstrapRequest(
             vmID: record.id, bootID: UUID(), nonce: UUID(), username: account.username)
+        let coordinator = VMGuestSetupCoordinator(runtime: runtime)
+        let unclaimed = VMGuestSetupJournal(phase: .installing, machineIdentifier: identity, request: request)
+        try library.write(unclaimed, to: runtime.guestSetupJournal)
+        let needsPassword = await #expect(throws: AgentVMError.self) {
+            try await coordinator.runAutomaticSetup(password: nil) { _ in }
+        }
+        #expect(needsPassword?.message == "Enter the guest password to finish automatic setup.")
+        try runtime.recordPrivateSetupClaim(bootID: request.bootID)
+        let isIsolated = await #expect(throws: AgentVMError.self) {
+            try await coordinator.runAutomaticSetup(password: nil) { _ in }
+        }
+        #expect(isIsolated?.message == "This VM may have started with temporary SSH and needs isolated recovery.")
+
         let retirement = GuestSSHBootstrapReceipt(
             request: request, kernelBootID: UUID(), installed: true, remoteLoginOff: true)
         let pending = VMGuestSetupJournal(
-            phase: .retired, machineIdentifier: identity, request: request, retirement: retirement)
+            phase: .retired, machineIdentifier: identity, request: request, firstBootClaimed: true,
+            retirement: retirement)
         let otherMachine = VMGuestSetupJournal(
             phase: .verified, machineIdentifier: Data("other identity".utf8), request: request,
-            retirement: retirement, coldBootID: UUID())
+            firstBootClaimed: true, retirement: retirement, coldBootID: UUID())
         var verified = VMGuestSetupJournal(
-            phase: .verified, machineIdentifier: identity, request: request, retirement: retirement, coldBootID: UUID())
+            phase: .verified, machineIdentifier: identity, request: request, firstBootClaimed: true,
+            retirement: retirement, coldBootID: UUID())
         var replay = verified
         replay.coldBootID = request.bootID
         for journal in [pending, otherMachine, replay] {
