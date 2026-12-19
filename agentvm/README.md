@@ -147,6 +147,19 @@ warnings-as-errors apply to the project.
 Use **AgentVM Mac Proofs** on **My Mac** for the unattended fixture tests.
 For a real restore and restart, use these focused tests in Xcode.
 
+To verify an image already on disk, select **AgentVM Cached Restore Proof**
+and run `CachedRestoreProofTests/preparesNextCachedImage()` individually. It
+uses the newest compatible cached build without a boot record on this Mac.
+Switch to **AgentVM Cached Boot Proof** and run `bootsPreparedCachedImage()`.
+Once Setup Assistant is visible,
+save the console evidence and write the version and build (for example,
+`27.3 26C62`), followed by a newline, to `setup-assistant-<boot ID>` in
+the active `agentvm/.build/cached-restore-proof-*` directory. Its `proof-status`
+file gives the boot ID. The test stops the runner, records the observed boot,
+and removes the disposable VM. To abandon a failed or prepared VM, run
+`discardsPreparedCachedImage()` in **AgentVM Cached Restore Cleanup**.
+The installer in the configured library is reused in place.
+
 Use **AgentVM Sonoma Restore Proof** to run `SonomaRestoreProofTests/downloadsSonoma()`
 and then `restoresAndBootsSonoma()`. These download and boot macOS 14.6.1 build
 23G93 in a disposable library. Once Setup Assistant is visible, save the

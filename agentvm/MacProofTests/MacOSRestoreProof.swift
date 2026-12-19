@@ -6,14 +6,18 @@ import Testing
 
 @MainActor
 struct MacOSRestoreProof {
-    enum Release: String {
+    enum Release {
         case monterey, ventura, sonoma
+        case cached(VMRestoreImageCatalog.Key)
 
         var version: OperatingSystemVersion {
             switch self {
             case .monterey: OperatingSystemVersion(majorVersion: 12, minorVersion: 6, patchVersion: 0)
             case .ventura: OperatingSystemVersion(majorVersion: 13, minorVersion: 6, patchVersion: 0)
             case .sonoma: OperatingSystemVersion(majorVersion: 14, minorVersion: 6, patchVersion: 1)
+            case .cached(let key):
+                OperatingSystemVersion(
+                    majorVersion: key.major, minorVersion: key.minor, patchVersion: key.patch)
             }
         }
 
@@ -22,6 +26,7 @@ struct MacOSRestoreProof {
             case .monterey: "21G115"
             case .ventura: "22G120"
             case .sonoma: "23G93"
+            case .cached(let key): key.build
             }
         }
 
@@ -29,9 +34,31 @@ struct MacOSRestoreProof {
         var displayVersion: String {
             version.patchVersion == 0 ? "\(version.majorVersion).\(version.minorVersion)" : recordVersion
         }
-        var proofPrefix: String { "\(rawValue)-proof-" }
-        var name: String { "AgentVM \(rawValue.capitalized) \(displayVersion) Proof" }
+        var label: String {
+            switch self {
+            case .monterey: "Monterey"
+            case .ventura: "Ventura"
+            case .sonoma: "Sonoma"
+            case .cached: "macOS"
+            }
+        }
+        var proofPrefix: String {
+            if case .cached = self { return MacOSRestoreProof.cachedProofPrefix }
+            return "\(label.lowercased())-proof-"
+        }
+        var name: String {
+            if case .cached = self { return "AgentVM macOS \(displayVersion) (\(build)) Proof" }
+            return "AgentVM \(label) \(displayVersion) Proof"
+        }
     }
+
+    private struct CachedPreparation: Codable {
+        let image: VMRestoreImageCatalog.Key
+        let options: VMCreation
+    }
+
+    private nonisolated static let cachedProofPrefix = "cached-restore-proof-"
+    private static let cachedPreparationFile = "cached-preparation.json"
 
     let release: Release
 
@@ -44,7 +71,7 @@ struct MacOSRestoreProof {
         let offer = try #require(catalog.offers.first { $0.build == release.build })
         let library = try existingLibrary() ?? makeLibrary()
         let root = library.root
-        _ = try requireProofIdentity(library)
+        _ = try Self.requireProofIdentity(library)
         let lock = try VMFileLock(at: root.appending(path: "proof-operation.lock"))
         defer { lock.release() }
 
@@ -72,9 +99,58 @@ struct MacOSRestoreProof {
     }
 
     func restore() async throws {
-        let library = try requireDownloadedLibrary()
-        let root = library.root
+        try await restore(in: requireDownloadedLibrary())
+    }
+
+    static func prepareNextCachedImage() async throws {
+        let lock = try VMFileLock(at: proofParent.appending(path: ".cached-restore-prepare.lock"))
+        defer { lock.release() }
+        let previous = try existingLibrary(prefix: cachedProofPrefix)
+        try #require(previous == nil, "Boot or discard the current cached proof before preparing another one.")
+        let receipts = VMRestoreImageBootHistory().receipts()
+        let cache = VMRestoreImageCache(library: .configured())
+        let entries = try await cache.availableImages()
+        let entry = try #require(
+            entries.first { receipts[imageKey($0.info)] == nil },
+            "Every compatible cached build already has an observed boot on this Mac.")
+        let lease = try VMRestoreImageFileLease(entry.url, access: .read)
+        defer { lease.release() }
+        try #require(lease.holds(entry.identity), "The cached IPSW changed before the proof started.")
+        let image = imageKey(entry.info)
+        let proof = MacOSRestoreProof(release: .cached(image))
+        let preparation = CachedPreparation(image: image, options: proof.options(for: entry))
+        let library = try proof.makeLibrary(preparation: preparation)
+        try await proof.restore(in: library, preparedOptions: preparation.options)
+    }
+
+    static func bootPreparedCachedImage() async throws {
+        let (library, preparation) = try cachedPreparation()
+        let proof = MacOSRestoreProof(release: .cached(preparation.image))
+        try await proof.boot(in: library, preparedOptions: preparation.options)
+    }
+
+    static func discardPreparedCachedImage() throws {
+        let (library, preparation) = try cachedPreparation()
+        try MacOSRestoreProof(release: .cached(preparation.image)).discard(library)
+    }
+
+    private static func cachedPreparation() throws -> (VMLibrary, CachedPreparation) {
+        let library = try #require(
+            try existingLibrary(prefix: cachedProofPrefix),
+            "Prepare a cached restore proof first.")
         _ = try requireProofIdentity(library)
+        let preparation = try library.read(
+            CachedPreparation.self, from: library.root.appending(path: cachedPreparationFile))
+        return (library, preparation)
+    }
+
+    private static func imageKey(_ info: VMRestoreImageInfo) -> VMRestoreImageCatalog.Key {
+        .init(info.version, build: info.build)
+    }
+
+    private func restore(in library: VMLibrary, preparedOptions: VMCreation? = nil) async throws {
+        let root = library.root
+        _ = try Self.requireProofIdentity(library)
         let lock = try VMFileLock(at: root.appending(path: "proof-operation.lock"))
         defer { lock.release() }
         let progress = RestoreProofProgress()
@@ -82,7 +158,7 @@ struct MacOSRestoreProof {
         progress.detail = "The disposable VM will stay stopped after the restore."
         progress.show()
         defer { progress.close() }
-        let options = try await options(for: library)
+        let options = if let preparedOptions { preparedOptions } else { try await self.options(for: library) }
         try writeStatus("Restoring macOS \(release.displayVersion) on \(try hostDescription())", to: root)
         let record = try await restoreOrResume(options, in: library, progress: progress)
         try validate(record, for: options)
@@ -90,9 +166,14 @@ struct MacOSRestoreProof {
     }
 
     func boot(restoringIfNeeded: Bool = false) async throws {
-        let library = try requireDownloadedLibrary()
+        try await boot(in: requireDownloadedLibrary(), restoringIfNeeded: restoringIfNeeded)
+    }
+
+    private func boot(in library: VMLibrary, restoringIfNeeded: Bool = false, preparedOptions: VMCreation? = nil)
+        async throws
+    {
         let root = library.root
-        let identity = try requireProofIdentity(library)
+        let identity = try Self.requireProofIdentity(library)
         let lock = try VMFileLock(at: root.appending(path: "proof-operation.lock"))
         defer { lock.release() }
         var succeeded = false
@@ -108,7 +189,7 @@ struct MacOSRestoreProof {
         let progress = RestoreProofProgress()
         progress.show()
         defer { progress.close() }
-        let options = try await options(for: library)
+        let options = if let preparedOptions { preparedOptions } else { try await self.options(for: library) }
         progress.title = "Starting macOS \(release.displayVersion)…"
         progress.detail = "The disposable VM will boot with networking disconnected."
         let record: VMRecord
@@ -143,8 +224,11 @@ struct MacOSRestoreProof {
     }
 
     func discard() throws {
-        let library = try requireDownloadedLibrary()
-        let identity = try requireProofIdentity(library)
+        try discard(requireDownloadedLibrary())
+    }
+
+    private func discard(_ library: VMLibrary) throws {
+        let identity = try Self.requireProofIdentity(library)
         let lock = try VMFileLock(at: library.root.appending(path: "proof-operation.lock"))
         defer { lock.release() }
         try retire(library, identity: identity)
@@ -188,13 +272,13 @@ struct MacOSRestoreProof {
         try #require(library.records() == records)
         let currentAttempts = try library.attempts()
         try #require(currentAttempts.map(\.id) == attempts.map(\.id))
-        let current = try requireProofIdentity(library)
+        let current = try Self.requireProofIdentity(library)
         try #require(current == identity)
         let retired = root.deletingLastPathComponent().appending(path: ".retired-\(UUID().uuidString)")
         guard renamex_np(root.path, retired.path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not retire the disposable proof library at \(root.path).")
         }
-        let retiredIdentity = try requireProofIdentity(VMLibrary(root: retired), ownerName: root.lastPathComponent)
+        let retiredIdentity = try Self.requireProofIdentity(VMLibrary(root: retired), ownerName: root.lastPathComponent)
         try #require(retiredIdentity == identity)
         try FileManager.default.removeItem(at: retired)
     }
@@ -206,11 +290,18 @@ struct MacOSRestoreProof {
     private func options(for library: VMLibrary) async throws -> VMCreation {
         let images = try await VMRestoreImageCache(library: library).availableImages()
         let entry = try #require(images.first { matchesRelease($0.info) })
+        return options(for: entry)
+    }
+
+    private func options(for entry: VMRestoreImageCache.Entry) -> VMCreation {
         let resources = entry.info.resourceBounds
         var options = VMCreation(image: entry.url, name: release.name)
-        options.diskGiB = 64
-        options.cpuCount = max(4, resources.cpuCount.lowerBound)
-        options.memoryGiB = max(8, resources.memoryGiB.lowerBound)
+        switch release {
+        case .cached: break  // Use the same default disk size as Create VM.
+        default: options.diskGiB = 64
+        }
+        options.cpuCount = min(max(4, resources.cpuCount.lowerBound), resources.cpuCount.upperBound)
+        options.memoryGiB = min(max(8, resources.memoryGiB.lowerBound), resources.memoryGiB.upperBound)
         options.networkOnStart = false
         return options
     }
@@ -306,27 +397,39 @@ struct MacOSRestoreProof {
         throw AgentVMError("Setup Assistant was not observed for macOS \(release.displayVersion): \(state).")
     }
 
-    private func makeLibrary() throws -> VMLibrary {
+    private func makeLibrary(preparation: CachedPreparation? = nil) throws -> VMLibrary {
         let name = release.proofPrefix + UUID().uuidString
         let root = Self.proofParent.appending(path: name, directoryHint: .isDirectory)
         guard mkdir(root.path, 0o700) == 0 else { throw AgentVMError("Could not create a disposable restore library.") }
-        try Data(root.lastPathComponent.utf8).write(to: root.appending(path: ".proof-owner"), options: .atomic)
-        return VMLibrary(root: root)
+        let library = VMLibrary(root: root)
+        do {
+            if let preparation {
+                try library.write(preparation, to: root.appending(path: Self.cachedPreparationFile))
+            }
+            try Data(root.lastPathComponent.utf8).write(to: root.appending(path: ".proof-owner"), options: .atomic)
+            return library
+        } catch {
+            try FileManager.default.removeItem(at: root)
+            throw error
+        }
     }
 
     private func existingLibrary() throws -> VMLibrary? {
+        try Self.existingLibrary(prefix: release.proofPrefix)
+    }
+
+    private static func existingLibrary(prefix: String) throws -> VMLibrary? {
         let contents = try FileManager.default.contentsOfDirectory(
             at: Self.proofParent, includingPropertiesForKeys: nil)
         let candidates = contents.filter { location in
             let name = location.lastPathComponent
-            return name.hasPrefix(release.proofPrefix)
-                && UUID(uuidString: String(name.dropFirst(release.proofPrefix.count))) != nil
+            return name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
         }
         try #require(candidates.count <= 1, "Keep one proof library for this release.")
         return candidates.first.map { VMLibrary(root: $0, mustExist: true) }
     }
 
-    private func requireProofIdentity(_ library: VMLibrary, ownerName: String? = nil) throws -> (dev_t, ino_t) {
+    private static func requireProofIdentity(_ library: VMLibrary, ownerName: String? = nil) throws -> (dev_t, ino_t) {
         let root = library.root
         try library.requireOwnedDirectory(root)
         let marker = root.appending(path: ".proof-owner")
