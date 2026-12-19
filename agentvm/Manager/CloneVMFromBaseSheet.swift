@@ -22,27 +22,26 @@ struct CloneVMFromBaseSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("New VM from Base").font(.title2.bold())
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Clone VM").font(.title2.bold())
+                Text("From \(base.name)")
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(base.name)
+            }
             Form {
-                Section("Base") {
-                    LabeledContent("Name", value: base.name)
-                    LabeledContent("macOS", value: base.release)
-                    LabeledContent("Disk Capacity", value: "\(base.diskGiB) GiB")
-                }
-                Section("Virtual Machine") {
-                    TextField("Name", text: $name, prompt: Text("Automatic"))
-                    VMResourceField(title: "CPU Cores", bounds: resourceBounds?.cpuCount, text: $cpuCount)
-                    VMResourceField(title: "Memory (GiB)", bounds: resourceBounds?.memoryGiB, text: $memory)
-                    Picker("Network on Startup", selection: $networkOnStart) {
-                        Text("Disconnected").tag(false)
-                        Text("Connected").tag(true)
-                    }
+                TextField("Name", text: $name, prompt: Text("Automatic"))
+                VMResourceField(title: "CPU Cores", bounds: resourceBounds?.cpuCount, text: $cpuCount)
+                VMResourceField(title: "Memory (GiB)", bounds: resourceBounds?.memoryGiB, text: $memory)
+                Picker("Network on Startup", selection: $networkOnStart) {
+                    Text("Disconnected").tag(false)
+                    Text("Connected").tag(true)
                 }
             }
-            .formStyle(.grouped)
+            .formStyle(.columns)
             .disabled(creating)
             if creating {
-                ProgressView("Creating VM…")
+                ProgressView("Cloning VM…")
             } else if case .failure(let error) = resources {
                 Text(error.localizedDescription).foregroundStyle(.red)
             } else if let problem {
@@ -52,7 +51,7 @@ struct CloneVMFromBaseSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Create VM") { Task { await submit() } }
+                Button("Clone") { Task { await submit() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!resourcesAreValid)
             }

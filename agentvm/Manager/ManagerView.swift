@@ -399,7 +399,7 @@ struct ManagerView: View {
                 metadata("Disk Capacity", "\(base.diskGiB) GiB")
             }
             HStack {
-                Button("New VM from Base…") { sheet = .clone(base) }
+                Button("Clone…") { sheet = .clone(base) }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.cloningBases.contains(base.id))
                 if model.baseTests[base.id] == nil || model.baseTests[base.id]?.phase == .passed {

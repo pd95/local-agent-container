@@ -18,11 +18,13 @@ struct VMResourceField: View {
                         .multilineTextAlignment(.trailing)
                         .frame(width: 84)
                         .focused($focused)
-                    if let bounds {
-                        Stepper(title, value: stepperValue(in: bounds), in: bounds)
-                            .labelsHidden()
-                            .accessibilityHint(rangeDescription(bounds))
-                    }
+                    let currentValue = value ?? 0
+                    let stepperBounds = bounds ?? currentValue...currentValue
+                    Stepper(title, value: stepperValue(in: stepperBounds), in: stepperBounds)
+                        .labelsHidden()
+                        .disabled(bounds == nil)
+                        .accessibilityHint(
+                            bounds.map(rangeDescription) ?? "Available after checking the resource limits.")
                 }
                 if let bounds, showError, value.map(bounds.contains) != true {
                     Text(rangeDescription(bounds))

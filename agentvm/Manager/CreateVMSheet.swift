@@ -10,6 +10,11 @@ struct CreateVMSheet: View {
     @State private var cpuCount: String
     @State private var memory: String
     @State private var pickerPresented = false
+    @State private var restoreImagesPresented = false
+    @State private var cachedImages: [VMRestoreImageCache.Entry] = []
+    @State private var catalogError: String?
+    @State private var catalogRevision = UUID()
+    @State private var inspectionRevision = UUID()
     @State private var pickerError: String?
     @State private var imageInfo: VMRestoreImageInfo?
     @State private var inspectedImage: URL?
@@ -36,56 +41,29 @@ struct CreateVMSheet: View {
         self.submit = submit
     }
 
-    private static let installerPage = URL(string: "https://developer.apple.com/download/os/")
-
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Create VM").font(.title2.bold())
             Form {
-                Section("macOS Restore Image") {
-                    LabeledContent("Restore Image") {
-                        HStack {
-                            if let image = options.image {
-                                Text(image.lastPathComponent)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .help(image.path)
-                            }
-                            Button(options.image == nil ? "Choose Restore Image…" : "Change…") {
-                                pickerPresented = true
-                            }
-                            .help("Select a local .ipsw file.")
-                        }
-                    }
-                    if let imageInfo, inspectedImage == options.image {
-                        LabeledContent("Version", value: imageInfo.title)
-                    } else if let inspectionError {
-                        Text(inspectionError).foregroundStyle(.secondary)
-                    } else if options.image != nil {
-                        ProgressView("Checking the restore image…")
-                            .controlSize(.small)
-                    }
-                    VMLatestRestoreImageControls(
-                        cache: VMRestoreImageCache(library: library), selectedImage: imageSelection,
-                        clearsGuestSetup: configuresGuest && options.image != nil)
-                    if let installerPage = Self.installerPage {
-                        Link("Download macOS restore images from Apple", destination: installerPage)
+                restoreImageRow
+                if let inspectionError {
+                    LabeledContent("") { Text(inspectionError).foregroundStyle(.red) }
+                } else if options.image != nil, imageInfo == nil {
+                    LabeledContent("") {
+                        ProgressView("Checking the restore image…").controlSize(.small)
                     }
                 }
-                Section("Virtual Machine") {
-                    TextField("Name", text: $options.name, prompt: Text("Automatic"))
-                    VMResourceField(title: "Disk Size (GiB)", bounds: VMResourceBounds.diskGiB, text: $diskSize)
-                    VMResourceField(title: "CPU Cores", bounds: resourceBounds?.cpuCount, text: $cpuCount)
-                    VMResourceField(title: "Memory (GiB)", bounds: resourceBounds?.memoryGiB, text: $memory)
-                    Picker("Network on Startup", selection: networkOnStart) {
-                        Text("Connected").tag(true)
-                        Text("Disconnected").tag(false)
-                    }
+                TextField("Name", text: $options.name, prompt: Text("Automatic"))
+                VMResourceField(title: "Disk Size (GiB)", bounds: VMResourceBounds.diskGiB, text: $diskSize)
+                VMResourceField(title: "CPU Cores", bounds: resourceBounds?.cpuCount, text: $cpuCount)
+                VMResourceField(title: "Memory (GiB)", bounds: resourceBounds?.memoryGiB, text: $memory)
+                Picker("Network on Startup", selection: networkOnStart) {
+                    Text("Connected").tag(true)
+                    Text("Disconnected").tag(false)
                 }
-                guestSetup
             }
-            .formStyle(.grouped)
-            .frame(minHeight: 380)
+            .formStyle(.columns)
+            guestSetup
             if let pickerError {
                 Text(pickerError).foregroundStyle(.red)
             }
@@ -108,8 +86,14 @@ struct CreateVMSheet: View {
             }
         }
         .padding(24)
-        .frame(width: 530)
-        .task(id: options.image) { await inspectImage(options.image) }
+        .frame(width: 550)
+        .task(id: inspectionRevision) { await inspectImage(options.image, revision: inspectionRevision) }
+        .task(id: catalogRevision) { await loadCatalog() }
+        .sheet(isPresented: $restoreImagesPresented) {
+            VMRestoreImagesSheet(
+                cache: VMRestoreImageCache(library: library), images: cachedImages, catalogError: catalogError,
+                refreshCatalog: { catalogRevision = UUID() })
+        }
         .fileImporter(
             isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]
         ) { result in
@@ -122,8 +106,53 @@ struct CreateVMSheet: View {
         }
     }
 
-    private var imageSelection: Binding<URL?> {
-        Binding(get: { options.image }, set: { if let image = $0 { selectImage(image) } })
+    private var restoreImageRow: some View {
+        LabeledContent("Restore Image") {
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(cachedImages) { image in
+                        Button {
+                            selectImage(image.url)
+                        } label: {
+                            if image.url == options.image {
+                                Label(image.info.title, systemImage: "checkmark")
+                            } else {
+                                Text(image.info.title)
+                            }
+                        }
+                    }
+                    if !cachedImages.isEmpty { Divider() }
+                    Button("Choose Local IPSW…") { pickerPresented = true }
+                } label: {
+                    Text(selectedImageTitle).lineLimit(1).truncationMode(.middle)
+                }
+                .accessibilityLabel("Restore Image")
+                .accessibilityValue(selectedImageTitle)
+                .help(options.image?.path ?? "Choose a cached restore image or a local IPSW.")
+                Button("Restore Images…") { restoreImagesPresented = true }
+            }
+        }
+    }
+
+    private var selectedImageTitle: String {
+        if let image = options.image {
+            return imageInfo?.title ?? cachedImages.first(where: { $0.url == image })?.info.title
+                ?? image.lastPathComponent
+        }
+        return "Select a restore image"
+    }
+
+    private func loadCatalog() async {
+        do {
+            let images = try await VMRestoreImageCache(library: library).availableImages()
+            guard !Task.isCancelled else { return }
+            cachedImages = images
+            catalogError = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            cachedImages = []
+            catalogError = error.localizedDescription
+        }
     }
 
     private var networkOnStart: Binding<Bool> {
@@ -136,11 +165,12 @@ struct CreateVMSheet: View {
             configuresGuest = false
             remoteLogin = false
             installGuestAutomatically = false
-            inspectedImage = nil
-            imageInfo = nil
-            inspectionError = nil
         }
+        inspectedImage = nil
+        imageInfo = nil
+        inspectionError = nil
         options.image = url
+        inspectionRevision = UUID()
         pickerError = nil
     }
 
@@ -158,7 +188,7 @@ struct CreateVMSheet: View {
 
     @ViewBuilder private var guestSetup: some View {
         if offersGuestAccount {
-            Section("Guest Setup") {
+            VStack(alignment: .leading, spacing: 8) {
                 Toggle("Create a guest administrator on first startup", isOn: $configuresGuest)
                     .onChange(of: configuresGuest) { _, enabled in
                         if !enabled {
@@ -168,34 +198,14 @@ struct CreateVMSheet: View {
                         }
                     }
                 if configuresGuest {
-                    TextField("Full Name", text: $fullName)
-                    TextField("Account Name", text: $accountName)
-                        .autocorrectionDisabled()
-                    SecureField("Password", text: $password)
-                    SecureField("Verify Password", text: $confirmation)
-                    Text("AgentVM uses this password for guest setup and does not save it.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Toggle("Enable Remote Login (SSH)", isOn: $remoteLogin)
-                        .disabled(installGuestAutomatically)
-                        .help("An SSH client needs network access to the VM.")
-                    Toggle("Install AgentVM-Guest automatically", isOn: $installGuestAutomatically)
-                        .disabled(remoteLogin)
-                    Text(
-                        "Turns on automatic sign-in and opens AgentVM-Guest at login. AgentVM uses temporary SSH "
-                            + "on a private network and turns it off before normal networking."
-                    )
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    if installGuestAutomatically || remoteLogin {
-                        Text("You can enable one of these options at a time.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                    ScrollView {
+                        guestAccountFields
                     }
+                    .frame(height: 200)
                 }
             }
         } else if imageInfo != nil || inspectionError != nil {
-            Section("Guest Setup") {
+            VStack(alignment: .leading, spacing: 8) {
                 if configuresGuest {
                     Text("Choose a supported image to use your saved account settings.")
                         .foregroundStyle(.secondary)
@@ -206,6 +216,39 @@ struct CreateVMSheet: View {
                 }
             }
         }
+    }
+
+    private var guestAccountFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Form {
+                TextField("Full Name", text: $fullName)
+                TextField("Account Name", text: $accountName)
+                    .autocorrectionDisabled()
+                SecureField("Password", text: $password)
+                SecureField("Verify Password", text: $confirmation)
+            }
+            .formStyle(.columns)
+            Text("AgentVM uses this password for guest setup and does not save it.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Toggle("Enable Remote Login (SSH)", isOn: $remoteLogin)
+                .disabled(installGuestAutomatically)
+                .help("An SSH client needs network access to the VM.")
+            Toggle("Install AgentVM-Guest automatically", isOn: $installGuestAutomatically)
+                .disabled(remoteLogin)
+            Text(
+                "Turns on automatic sign-in and opens AgentVM-Guest at login. AgentVM uses temporary SSH "
+                    + "on a private network and turns it off before normal networking."
+            )
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            if installGuestAutomatically || remoteLogin {
+                Text("You can enable one of these options at a time.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.trailing, 8)
     }
 
     private func validatedOptions() throws -> VMCreation {
@@ -235,15 +278,15 @@ struct CreateVMSheet: View {
         confirmation = ""
     }
 
-    private func inspectImage(_ selection: URL?) async {
+    private func inspectImage(_ selection: URL?, revision: UUID) async {
         guard let selection else { return }
         do {
             let info = try await VMRestoreImageInfo.load(selection)
-            guard !Task.isCancelled, selection == options.image else { return }
+            guard !Task.isCancelled, selection == options.image, revision == inspectionRevision else { return }
             inspectedImage = selection
             imageInfo = info
         } catch {
-            guard !Task.isCancelled, selection == options.image else { return }
+            guard !Task.isCancelled, selection == options.image, revision == inspectionRevision else { return }
             inspectionError = error.localizedDescription
         }
     }

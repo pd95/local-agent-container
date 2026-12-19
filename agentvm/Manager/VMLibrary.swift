@@ -51,7 +51,9 @@ struct VMLibrary: Sendable {
         try library.requireOwnedDirectory(library.root)
         let catalog = [library.instances, library.attemptsDirectory, library.basesDirectory]
         let contents = try FileManager.default.contentsOfDirectory(atPath: library.root.path)
-        if contents.allSatisfy({ $0 == ".DS_Store" }) {
+            .filter { $0 != ".DS_Store" }
+        let cacheOnly = try contents == ["installers"] && VMRestoreImageCache.recognizesCatalog(in: library)
+        if contents.isEmpty || cacheOnly {
             try library.prepare()
         } else {
             guard Set(catalog.map(\.lastPathComponent)).isSubset(of: Set(contents)) else {
@@ -72,13 +74,21 @@ struct VMLibrary: Sendable {
     }
 
     func prepare() throws {
-        try requireAvailableLocation()
-        for directory in [root, instances, attemptsDirectory, basesDirectory] {
+        try prepareRoot()
+        for directory in [instances, attemptsDirectory, basesDirectory] {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
             try requireOwnedDirectory(directory)
         }
+    }
+
+    func prepareRoot() throws {
+        if !mustExist {
+            try FileManager.default.createDirectory(
+                at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try requireOwnedDirectory(root)
     }
 
     func records() throws -> [VMRecord] {
@@ -223,7 +233,7 @@ struct VMLibrary: Sendable {
             }
     }
 
-    private func requireAvailableLocation() throws {
+    func requireAvailableLocation() throws {
         if mustExist { try requireOwnedDirectory(root) }
     }
 

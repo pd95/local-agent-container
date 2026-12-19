@@ -6,11 +6,11 @@ scheme in Xcode. The Manager opens on its local library.
 
 Choose **Create VM…**, pick an existing macOS restore image, and review the
 name and resources. Manager opens the console when the restored VM starts.
-Use **Get Latest Restore Image…** to see Apple's latest compatible image for
-this Mac. Choose **Download and Use** to save it in the AgentVM library's
-`installers` folder, or **Use Cached Image** to select a matching download.
-The download shows progress and can be cancelled from the Create VM sheet.
-**Choose Restore Image…** also accepts local IPSWs, including older releases.
+The **Restore Image** menu lists compatible, cached downloads and includes
+**Choose Local IPSW…** for an existing file. Open **Restore Images…** to check
+Apple's latest compatible release for this Mac and download it to the
+AgentVM library's `installers` folder. Download progress and cancellation are
+in that sheet. Choose the cached image in Create VM once it is ready.
 For macOS 27 or later, **Guest Setup** can create the initial administrator on
 the first startup. Choose **Install AgentVM-Guest automatically** to turn on
 automatic sign-in and have AgentVM-Guest open at login. AgentVM uses temporary
@@ -41,7 +41,7 @@ guest’s disk, including accounts and settings. The source VM stays available
 with its own disk. From the CLI, use `agentctl vm base save --vm NAME --name BASE`
 and `agentctl vm base list`.
 
-Select a saved base under **Bases** and choose **New VM from Base…**. The new
+Select a saved base under **Bases** and choose **Clone…**. The new
 VM inherits the base’s guest files, accounts, and settings and appears in the
 library stopped. Its disk writes are private to that VM. Use
 `agentctl vm create --base BASE --name NAME` for the same operation from the CLI.

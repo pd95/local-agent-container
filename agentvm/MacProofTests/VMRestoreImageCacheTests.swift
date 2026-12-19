@@ -5,6 +5,65 @@ import Testing
 
 @MainActor
 struct VMRestoreImageCacheTests {
+    @Test func listsCompatibleCacheEntriesWithoutFetchingAndSkipsInvalidFiles() async throws {
+        try await withLibrary { library in
+            let cache = VMRestoreImageCache(library: library, inspect: inspect) { _, _, _ in
+                Issue.record("Listing cached restore images must not start a download.")
+            }
+            #expect(try await cache.availableImages().isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: library.root.path))
+            try FileManager.default.createDirectory(at: cache.directory, withIntermediateDirectories: true)
+            let valid = cache.directory.appending(path: "macOS-26C62.ipsw")
+            try Data("26C62".utf8).write(to: valid)
+            for name in ["macOS-26C63.ipsw", "user-copy.ipsw", "macOS-.ipsw", "macOS-26.C62.ipsw"] {
+                try Data("26C62".utf8).write(to: cache.directory.appending(path: name))
+            }
+            try FileManager.default.createSymbolicLink(
+                at: cache.directory.appending(path: "macOS-26C64.ipsw"), withDestinationURL: valid)
+            let writable = cache.directory.appending(path: "macOS-26C65.ipsw")
+            try Data("26C65".utf8).write(to: writable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o660], ofItemAtPath: writable.path)
+            let entries = try await cache.availableImages()
+            #expect(entries.map(\.url) == [valid])
+            #expect(entries.map(\.info.build) == ["26C62"])
+        }
+    }
+
+    @Test func prefetchCannotRecreateAnUnavailableLibrary() async throws {
+        try await withLibrary { library in
+            let unavailable = VMLibrary(root: library.root, mustExist: true)
+            let cache = VMRestoreImageCache(library: unavailable, inspect: inspect) { _, _, _ in
+                Issue.record("A missing library must not start a download.")
+            }
+            await #expect(throws: AgentVMError.self) { try await cache.availableImages() }
+            await #expect(throws: AgentVMError.self) { try await cache.acquire(offer()) { _ in } }
+            #expect(!FileManager.default.fileExists(atPath: library.root.path))
+        }
+    }
+
+    @Test func cacheOnlyLibraryCanBeSelectedAfterPrefetch() async throws {
+        try await withLibrary { library in
+            let suite = "local.agentctl.AgentVM.cache-choice-test-\(UUID().uuidString)"
+            let preferences = try #require(UserDefaults(suiteName: suite))
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let cache = VMRestoreImageCache(library: library, inspect: inspect) { _, destination, _ in
+                try Data("26C62".utf8).write(to: destination)
+            }
+            let downloaded = try await cache.acquire(offer()) { _ in }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: library.root.path) == ["installers"])
+            let selected = try VMLibrary.choose(library.root, preferences: preferences)
+            #expect(try selected.records().isEmpty)
+            let selectedCache = VMRestoreImageCache(library: selected, inspect: inspect)
+            #expect(try await selectedCache.availableImages().map(\.url) == [downloaded])
+
+            let unrelated = library.root.appending(path: "unrelated")
+            let genericInstallers = unrelated.appending(path: "installers")
+            try FileManager.default.createDirectory(at: genericInstallers, withIntermediateDirectories: true)
+            try Data("notes".utf8).write(to: genericInstallers.appending(path: "notes.txt"))
+            #expect(throws: AgentVMError.self) { try VMLibrary.choose(unrelated, preferences: preferences) }
+        }
+    }
+
     @Test func readOnlyLookupAndReuseOfVerifiedBuild() async throws {
         try await withLibrary { library in
             var transfers = 0

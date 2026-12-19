@@ -8,6 +8,13 @@ struct VMRestoreImageCache {
         case inspecting
     }
 
+    struct Entry: Identifiable {
+        let url: URL
+        let info: VMRestoreImageInfo
+
+        var id: URL { url }
+    }
+
     typealias Download = (URL, URL, @escaping VMRestoreImageDownload.Report) async throws -> Void
 
     let library: VMLibrary
@@ -18,14 +25,45 @@ struct VMRestoreImageCache {
 
     func cachedImage(for offer: VMLatestRestoreImage) async throws -> URL? {
         let destination = try cacheLocation(for: offer.info.build)
+        return try await verifiedEntry(at: destination, build: offer.info.build)?.url
+    }
+
+    func availableImages() async throws -> [Entry] {
+        try library.requireAvailableLocation()
+        var statInfo = stat()
+        if lstat(library.root.path, &statInfo) == -1, errno == ENOENT { return [] }
+        try library.requireOwnedDirectory(library.root)
+        if lstat(directory.path, &statInfo) == -1, errno == ENOENT { return [] }
+        try library.requireOwnedDirectory(directory)
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        var entries: [Entry] = []
+        for name in names {
+            try Task.checkCancellation()
+            guard let build = Self.cachedBuild(from: name) else { continue }
+            let location = directory.appending(path: name)
+            do {
+                if let entry = try await verifiedEntry(at: location, build: build) { entries.append(entry) }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                continue
+            }
+        }
+        try Task.checkCancellation()
+        try library.requireOwnedDirectory(library.root)
+        try library.requireOwnedDirectory(directory)
+        return entries.sorted { $0.info.title.compare($1.info.title, options: .numeric) == .orderedDescending }
+    }
+
+    private func verifiedEntry(at destination: URL, build: String) async throws -> Entry? {
         guard let identity = try cacheIdentity(of: destination) else { return nil }
         do {
             let information = try await inspect(destination)
             try Task.checkCancellation()
-            guard information.build == offer.info.build, try cacheIdentity(of: destination) == identity else {
+            guard information.build == build, try cacheIdentity(of: destination) == identity else {
                 return nil
             }
-            return destination
+            return Entry(url: destination, info: information)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -37,11 +75,11 @@ struct VMRestoreImageCache {
     func acquire(_ offer: VMLatestRestoreImage, report: @escaping @MainActor (Activity) -> Void) async throws -> URL {
         let destination = try cacheLocation(for: offer.info.build)
         let files = FileManager.default
-        for parent in [library.root, directory] {
-            try files.createDirectory(
-                at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try library.requireOwnedDirectory(parent)
+        try library.prepareRoot()
+        if mkdir(directory.path, 0o700) != 0, errno != EEXIST {
+            throw AgentVMError("Could not create the restore image cache: \(String(cString: strerror(errno)))")
         }
+        try library.requireOwnedDirectory(directory)
         let lock = try VMFileLock(at: directory.appending(path: ".\(offer.info.build).lock"))
         defer { lock.release() }
         try Task.checkCancellation()
@@ -79,17 +117,41 @@ struct VMRestoreImageCache {
     }
 
     private func cacheLocation(for build: String) throws -> URL {
-        let bytes = build.utf8
-        let safe = bytes.allSatisfy {
-            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
-        }
-        guard safe, !bytes.isEmpty, bytes.count <= 32 else {
+        guard Self.isSafeBuild(build) else {
             throw AgentVMError("Apple returned an invalid restore image build number.")
         }
         return directory.appending(path: "macOS-\(build).ipsw")
     }
 
+    private nonisolated static func isSafeBuild(_ build: String) -> Bool {
+        let bytes = build.utf8
+        guard !bytes.isEmpty, bytes.count <= 32 else { return false }
+        return bytes.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+        }
+    }
+
+    private nonisolated static func cachedBuild(from name: String) -> String? {
+        guard name.hasPrefix("macOS-"), name.hasSuffix(".ipsw") else { return nil }
+        let build = String(name.dropFirst("macOS-".count).dropLast(".ipsw".count))
+        return isSafeBuild(build) ? build : nil
+    }
+
+    nonisolated static func recognizesCatalog(in library: VMLibrary) throws -> Bool {
+        let folder = library.root.appending(path: "installers", directoryHint: .isDirectory)
+        try library.requireOwnedDirectory(folder)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0 != ".DS_Store" }
+        guard !names.isEmpty else { return false }
+        return names.allSatisfy { name in
+            let isBuildLock =
+                name.hasPrefix(".") && name.hasSuffix(".lock")
+                && isSafeBuild(String(name.dropFirst().dropLast(".lock".count)))
+            return (cachedBuild(from: name) != nil || isBuildLock) && isOwnedCacheFile(folder.appending(path: name))
+        }
+    }
+
     private func cacheIdentity(of url: URL) throws -> VMFileIdentity? {
+        try library.requireAvailableLocation()
         var info = stat()
         if lstat(url.path, &info) == -1, errno == ENOENT { return nil }
         try library.requireOwnedDirectory(library.root)
@@ -98,10 +160,15 @@ struct VMRestoreImageCache {
     }
 
     private func imageIdentity(at url: URL) throws -> VMFileIdentity {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-            info.st_mode & 0o022 == 0
-        else { throw AgentVMError("The restore image must be a regular file owned by this macOS user.") }
+        guard Self.isOwnedCacheFile(url) else {
+            throw AgentVMError("The restore image must be a regular file owned by this macOS user.")
+        }
         return try VMFileIdentity(of: url)
+    }
+
+    private nonisolated static func isOwnedCacheFile(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && info.st_uid == geteuid()
+            && info.st_mode & 0o022 == 0
     }
 }
