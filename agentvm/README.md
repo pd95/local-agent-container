@@ -151,6 +151,17 @@ console evidence and write `14.6.1 23G93` followed by a newline to
 directory. Its `proof-status` file gives the boot ID. The test stops the
 runner and removes the proof library on success.
 
+For older releases, use **AgentVM Legacy Restore Proof**. Run the named
+`downloadsVentura()`, `restoresVentura()`, and `bootsVentura()` tests in order
+for macOS 13.6 build 22G120. Use the three corresponding Monterey tests for
+macOS 12.6 build 21G115. For each visible Setup Assistant, follow the same
+boot ID confirmation procedure in the `ventura-proof-*` or `monterey-proof-*`
+library, using that release's version and build in the evidence file. A
+failed observation keeps the stopped proof VM for a cold-boot retry. Use
+**AgentVM Legacy Restore Cleanup** to run `discardsVentura()` or
+`discardsMonterey()` after the final failed observation and remove that VM
+and its downloaded installer.
+
 To check installer discovery against Apple, run
 `VMRestoreImageCacheTests/findsLatestCompatibleImageAndDownloadsSmallAppleFile()`
 in **AgentVM Prepare Proof**. It fetches restore image metadata and checks the
