@@ -3,6 +3,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ManagerView: View {
+    private struct ForceStopTarget {
+        let record: VMRecord
+        let bootID: UUID
+    }
+
     private struct VMActionState {
         let boot: VMBoot?
         let starting: Bool
@@ -49,6 +54,7 @@ struct ManagerView: View {
     @State private var choosingLibrary = false
     @State private var newLibrary: VMLibrary.Selection?
     @State private var itemToTrash: VMLibraryTrash.Candidate?
+    @State private var forceStopTarget: ForceStopTarget?
     private let onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)?
 
     init(library: VMLibrary, onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)? = nil) {
@@ -213,6 +219,16 @@ struct ManagerView: View {
             } else {
                 Text("AgentVM will create a new library in \(selection.root.path).")
             }
+        }
+        .alert(
+            "Force Stop “\(forceStopTarget?.record.name ?? "")”?",
+            isPresented: Binding(get: { forceStopTarget != nil }, set: { if !$0 { forceStopTarget = nil } }),
+            presenting: forceStopTarget
+        ) { target in
+            Button("Cancel", role: .cancel) {}
+            Button("Force Stop", role: .destructive) { model.forceStop(target.record, bootID: target.bootID) }
+        } message: { _ in
+            Text("This immediately powers off the VM. Unsaved changes in macOS may be lost.")
         }
         .safeAreaInset(edge: .bottom) {
             if let notice = model.notice {
@@ -486,6 +502,11 @@ struct ManagerView: View {
 
     @ViewBuilder
     private func vmMoreActions(_ record: VMRecord, state: VMActionState) -> some View {
+        if let boot = state.boot, boot.shutdown == .forceAvailable {
+            Button("Force Stop…", role: .destructive) {
+                forceStopTarget = ForceStopTarget(record: record, bootID: boot.id)
+            }
+        }
         if state.showsMoreActions, state.canSaveBase, !state.needsAutomaticSetup {
             Button("Save as New Base…") { sheet = .saveBase(record) }
                 .disabled(!state.canSave)

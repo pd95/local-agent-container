@@ -6,22 +6,42 @@ import Virtualization
 @Observable
 final class VMConsoleStatus {
     var shutdownHint: String?
+    var canForceStop = false
     var networkHint: String?
 }
 
 struct VMConsoleContent: View {
     let machine: VZVirtualMachine
     let status: VMConsoleStatus
+    let name: String
+    let forceStop: () -> Void
+    @State private var confirmingForceStop = false
 
     var body: some View {
         VStack(spacing: 0) {
             if let hint = status.shutdownHint {
-                notice(hint, image: "power")
+                HStack(spacing: 12) {
+                    Label(hint, systemImage: "power")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if status.canForceStop {
+                        Button("Force Stop…") { confirmingForceStop = true }
+                    }
+                }
+                .font(.callout)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(.regularMaterial)
             }
             if let hint = status.networkHint {
                 notice(hint, image: "network.slash")
             }
             VMConsole(machine: machine)
+        }
+        .alert("Force Stop “\(name)”?", isPresented: $confirmingForceStop) {
+            Button("Cancel", role: .cancel) {}
+            Button("Force Stop", role: .destructive, action: forceStop)
+        } message: {
+            Text("This immediately powers off the VM. Unsaved changes in macOS may be lost.")
         }
     }
 

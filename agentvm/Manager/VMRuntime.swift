@@ -5,8 +5,13 @@ import SwiftUI
 import Virtualization
 
 struct VMBoot: Codable, Equatable, Sendable {
+    enum Shutdown: String, Codable, Sendable {
+        case waiting, forceAvailable, forcing
+    }
+
     let id: UUID
     var networkConnected: Bool
+    var shutdown: Shutdown?
     var lastGuestContact: TimeInterval?
     var guestSetupCompleted: Bool?
     var startupWarning: String?
@@ -29,7 +34,7 @@ struct VMBoot: Codable, Equatable, Sendable {
 
 struct VMRuntime {
     enum Request: String {
-        case console, stop, detachPrivateSetup
+        case console, stop, forceStop, detachPrivateSetup
         #if DEBUG
             case clipboardProof, connectivityProof
         #endif
@@ -232,6 +237,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var work: Task<Void, Never>?
     private var clipboardWork: Task<Void, Never>?
     private var networkChange: Task<Void, Never>?
+    private var forceStopWork: Task<Void, Never>?
+    private var forceStopDeadline: ContinuousClock.Instant?
+    private var forceStopAttempted = false
     private var bootNetworkAttachment: VZNATNetworkDeviceAttachment?
     private var finishing = false
     private var privateSetupNetwork: VMPrivateSetupNetwork?
@@ -295,7 +303,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let message = error.localizedDescription
         Task { @MainActor in
             guard machine.map(ObjectIdentifier.init) == vmID, let device = machine?.networkDevices.first,
-                ObjectIdentifier(device) == deviceID, ordinaryNetworkingAvailable,
+                ObjectIdentifier(device) == deviceID, isOrdinarySession,
                 bootNetworkAttachment != nil, device.attachment == nil, !finishing
             else { return }
             consoleStatus.networkHint = "The VM network disconnected. \(message)"
@@ -352,6 +360,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             allowVerifiedNetworking()
             if consume(.console) { showConsole() }
             if consume(.stop) { requestStop() }
+            offerForceStopIfOverdue()
+            if consume(.forceStop) { forceStop() }
             #if DEBUG
                 if consume(.clipboardProof), AgentVMEntry.permitsClipboardProof(in: runtime.library) {
                     runClipboardProof()
@@ -375,7 +385,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
-    private var ordinaryNetworkingAvailable: Bool {
+    private var isOrdinarySession: Bool {
         runtime.record.temporaryTest != true && (privateNetworkProof == nil || verifiedNetworkAvailable)
     }
 
@@ -597,14 +607,17 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func requestStop() {
+        guard !finishing, boot.shutdown == nil else { return }
         guard let machine, machine.canRequestStop else {
-            showConsole()
-            present(AgentVMError("macOS did not accept the shutdown request. Use Shut Down inside the guest."))
+            shutdownRequestFailed(AgentVMError("macOS did not accept the shutdown request."))
             return
         }
         do {
             try machine.requestStop()
-            if runtime.record.temporaryTest == true {
+            if isOrdinarySession {
+                forceStopDeadline = .now + .seconds(15)
+                updateShutdown(.waiting, hint: "Shutdown requested. Confirm Shut Down in macOS if prompted.")
+            } else if runtime.record.temporaryTest == true {
                 consoleStatus.shutdownHint =
                     "To finish the test, confirm Shut Down in macOS. If no prompt appears, choose Apple menu → Shut Down."
             } else {
@@ -612,8 +625,59 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     "Shutdown requested. Confirm Shut Down in macOS if prompted."
             }
         } catch {
-            showConsole()
+            shutdownRequestFailed(error)
+        }
+    }
+
+    private var canForceStop: Bool {
+        !finishing && isOrdinarySession && machine?.canStop == true
+    }
+
+    private func shutdownRequestFailed(_ error: any Error) {
+        showConsole()
+        if canForceStop {
+            updateShutdown(.forceAvailable, hint: "macOS did not accept the shutdown request.")
+        } else {
             present(error)
+        }
+    }
+
+    private func offerForceStopIfOverdue() {
+        guard let deadline = forceStopDeadline, ContinuousClock.now >= deadline, canForceStop else { return }
+        forceStopDeadline = nil
+        updateShutdown(.forceAvailable, hint: "Still waiting for macOS. Confirm Shut Down in the guest if prompted.")
+    }
+
+    private func updateShutdown(_ state: VMBoot.Shutdown, hint: String) {
+        boot.shutdown = state
+        consoleStatus.shutdownHint = hint
+        consoleStatus.canForceStop = state == .forceAvailable
+        do {
+            try publish()
+        } catch {
+            NSLog("Could not publish the VM shutdown status: %@", error.localizedDescription)
+        }
+    }
+
+    private func forceStop() {
+        guard boot.shutdown == .forceAvailable, canForceStop, let machine else { return }
+        forceStopAttempted = true
+        updateShutdown(.forcing, hint: "Force stopping the VM…")
+        forceStopWork = Task {
+            defer { forceStopWork = nil }
+            do {
+                try await machine.stop()
+                finish(exitCode: EXIT_SUCCESS)
+            } catch {
+                guard !finishing else { return }
+                if machine.state == .stopped {
+                    finish(exitCode: EXIT_FAILURE)
+                } else {
+                    updateShutdown(.forceAvailable, hint: "Force Stop failed. You can try again.")
+                    showConsole()
+                    present(error)
+                }
+            }
         }
     }
 
@@ -622,13 +686,15 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if window == nil {
             let toolbar = VMConsoleToolbar(
                 networkConnected: boot.networkConnected,
-                networkAvailable: ordinaryNetworkingAvailable,
+                networkAvailable: isOrdinarySession,
                 networkCanConnectLive: bootNetworkAttachment != nil,
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) },
                 sendClipboard: { [weak self] in self?.sendClipboard() },
                 receiveClipboard: { [weak self] in self?.copyClipboard() })
-            let content = VMConsoleContent(machine: machine, status: consoleStatus)
+            let content = VMConsoleContent(machine: machine, status: consoleStatus, name: runtime.record.name) {
+                [weak self] in self?.forceStop()
+            }
             let newWindow = NSWindow(contentViewController: NSHostingController(rootView: content))
             newWindow.title = "AgentVM — \(runtime.record.name)"
             toolbar.attach(to: newWindow)
@@ -693,7 +759,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private var clipboardDevice: VZVirtioSocketDevice? {
-        guard !finishing, ordinaryNetworkingAvailable, boot.guestIsConnected(), machine?.state == .running else {
+        guard !finishing, isOrdinarySession, boot.guestIsConnected(), machine?.state == .running else {
             return nil
         }
         return machine?.socketDevices.first as? VZVirtioSocketDevice
@@ -790,7 +856,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     #endif
 
     private func changeNetwork(_ connected: Bool) {
-        guard ordinaryNetworkingAvailable, networkChange == nil, machine?.state == .running else { return }
+        guard isOrdinarySession, networkChange == nil, machine?.state == .running else { return }
         guard let bootNetworkAttachment, let device = machine?.networkDevices.first else {
             consoleStatus.networkHint =
                 "To connect networking, shut down this VM, choose Connected under Network on Startup in Manager, "
@@ -840,8 +906,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         work?.cancel()
         networkChange?.cancel()
         clipboardWork?.cancel()
+        let forceStopWork = self.forceStopWork
         Task {
             await work?.value
+            await forceStopWork?.value
             consolePlacement?.flush()
             window?.close()
             window?.contentViewController = nil
@@ -852,7 +920,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             machine?.delegate = nil
             machine = nil
             if lock != nil {
-                if cleanShutdown {
+                if cleanShutdown, !forceStopAttempted {
                     do {
                         try runtime.recordCleanShutdown(bootID: boot.id)
                     } catch {

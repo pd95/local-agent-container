@@ -362,4 +362,17 @@ final class ManagerModel {
             notice = error.localizedDescription
         }
     }
+
+    func forceStop(_ record: VMRecord, bootID: UUID) {
+        let runtime = VMRuntime(library: library, record: record)
+        do {
+            guard let boot = runtime.status(), boot.id == bootID, boot.shutdown == .forceAvailable else {
+                throw AgentVMError("The VM is no longer waiting to shut down.")
+            }
+            try runtime.request(.forceStop, boot: boot)
+            notice = "Force stop requested."
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
 }
