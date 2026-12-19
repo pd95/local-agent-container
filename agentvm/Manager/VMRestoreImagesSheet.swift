@@ -28,51 +28,32 @@ struct VMRestoreImagesSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Restore Images").font(.title2.bold())
-            if let catalogError {
-                Text(catalogError).foregroundStyle(.secondary)
-            } else if images.isEmpty {
-                Text("No cached restore images.").foregroundStyle(.secondary)
-            } else {
-                List(images) { image in
-                    HStack {
-                        Text(image.info.title)
-                            .help(image.url.path)
-                        if image.info.build == latest?.info.build {
-                            Spacer()
-                            Text("Latest for This Mac")
-                                .foregroundStyle(.secondary)
-                                .font(.caption)
-                        }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Downloaded")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                if let catalogError {
+                    Text(catalogError).foregroundStyle(.secondary)
+                } else if images.isEmpty {
+                    Text("No restore images downloaded.").foregroundStyle(.secondary)
+                } else {
+                    ViewThatFits(in: .vertical) {
+                        downloadedRows
+                        ScrollView { downloadedRows }
                     }
+                    .frame(maxHeight: 144)
                 }
-                .frame(height: min(130, CGFloat(images.count) * 28 + 12))
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                appleActivity
+                if let failure {
+                    Text(failure).font(.callout).foregroundStyle(.secondary)
+                }
             }
             HStack {
-                Button("Check for Latest") { begin(.lookup) }
-                    .disabled(operation != nil)
                 if let installerPage = Self.installerPage {
-                    Link("Download from Apple", destination: installerPage)
+                    Link("Apple Downloads", destination: installerPage)
                 }
-            }
-            if let latest, !isDownloaded(latest.info.build) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Latest for This Mac").font(.caption).foregroundStyle(.secondary)
-                        Text(latest.info.title)
-                    }
-                    Spacer()
-                    if operation == nil {
-                        Button("Download") { begin(.download(latest)) }
-                    }
-                }
-            }
-            if let operation {
-                operationProgress(operation.action)
-            }
-            if let failure {
-                Text(failure).font(.callout).foregroundStyle(.secondary)
-            }
-            HStack {
                 Spacer()
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.defaultAction)
@@ -86,6 +67,45 @@ struct VMRestoreImagesSheet: View {
         }
     }
 
+    private var downloadedRows: some View {
+        VStack(spacing: 0) {
+            ForEach(images) { image in
+                HStack {
+                    Text(image.info.title)
+                        .help(image.url.path)
+                    Spacer()
+                    if image.info.build == latest?.info.build {
+                        Text("Latest for This Mac")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 5)
+                if image.id != images.last?.id {
+                    Divider()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var appleActivity: some View {
+        if let operation {
+            operationProgress(operation.action)
+        } else if let latest, !isDownloaded(latest.info.build) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Latest for This Mac").font(.callout).foregroundStyle(.secondary)
+                    Text(latest.info.title)
+                }
+                Spacer()
+                Button("Check Again") { begin(.lookup) }
+                Button("Download") { begin(.download(latest)) }
+            }
+        } else {
+            Button("Check for Latest") { begin(.lookup) }
+        }
+    }
+
     private func isDownloaded(_ build: String) -> Bool {
         downloadedBuild == build || images.contains { $0.info.build == build }
     }
@@ -93,22 +113,29 @@ struct VMRestoreImagesSheet: View {
     @ViewBuilder private func operationProgress(_ action: Action) -> some View {
         switch action {
         case .lookup:
-            ProgressView("Checking Apple for a restore image…")
-                .controlSize(.small)
-            Button("Cancel Search") { operation = nil }
-        case .download(let offer):
-            if case .inspecting = activity {
-                ProgressView("Checking the restore image…").controlSize(.small)
-            } else {
-                downloadProgress(offer)
+            HStack {
+                ProgressView("Checking Apple for a restore image…")
+                    .controlSize(.small)
+                Spacer()
+                Button("Cancel Search") { operation = nil }
             }
-            Button("Cancel Download") { operation = nil }
+        case .download(let offer):
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    if case .inspecting = activity {
+                        ProgressView("Checking the restore image…").controlSize(.small)
+                    } else {
+                        downloadProgress(offer)
+                    }
+                }
+                Spacer()
+                Button("Cancel Download") { operation = nil }
+            }
         }
     }
 
     @ViewBuilder private func downloadProgress(_ offer: VMLatestRestoreImage) -> some View {
-        let version = offer.info.version
-        let label = "Downloading macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)…"
+        let label = "Downloading \(offer.info.title)…"
         if case .downloading(let progress) = activity {
             if let expected = progress.expected {
                 ProgressView(label, value: Double(progress.received), total: Double(expected))
