@@ -3,8 +3,16 @@ import SwiftUI
 struct VMRestoreImagesSheet: View {
     private enum Action {
         case lookup(deadline: ContinuousClock.Instant)
+        case versions(deadline: ContinuousClock.Instant)
         case download(VMRestoreImageOffer)
         case remove(VMRestoreImageCache.Entry)
+
+        var lookupDeadline: ContinuousClock.Instant? {
+            switch self {
+            case .lookup(let deadline), .versions(let deadline): deadline
+            case .download, .remove: nil
+            }
+        }
     }
 
     private struct Operation: Identifiable {
@@ -17,6 +25,7 @@ struct VMRestoreImagesSheet: View {
     let catalogError: String?
     let refreshCatalog: () async -> Void
     @Binding var latest: VMRestoreImageOffer?
+    @Binding var versionCatalog: VMRestoreImageReleaseService.Catalog?
     @Environment(\.dismiss) private var dismiss
 
     @State private var operation: Operation?
@@ -25,15 +34,17 @@ struct VMRestoreImagesSheet: View {
     @State private var removal: VMRestoreImageCache.Entry?
     @State private var confirmsRemoval = false
 
-    private static let installerPage = URL(string: "https://developer.apple.com/download/os/")
+    private static let catalogPage = URL(string: "https://ipsw.me/VirtualMac2,1/")
 
     var body: some View {
         let work = operation
         let pendingDownload: VMRestoreImageOffer? = if case .download(let offer) = work?.action { offer } else { nil }
+        let rows = VMRestoreImageCatalog.rows(
+            cached: images, offers: versionCatalog?.latestPerMajor ?? [], latest: latest)
         VStack(alignment: .leading, spacing: 16) {
             Text("Restore Images").font(.title2.bold())
             VMRestoreImageReleaseList(
-                rows: VMRestoreImageCatalog.rows(cached: images, latest: latest),
+                rows: rows,
                 allowsDownload: operation == nil, download: { begin(.download($0)) }, remove: confirmRemoval)
             if let catalogError {
                 Text(catalogError).font(.callout).foregroundStyle(.secondary)
@@ -47,8 +58,15 @@ struct VMRestoreImagesSheet: View {
                 Text(failure).font(.callout).foregroundStyle(.secondary)
             }
             HStack {
-                if let installerPage = Self.installerPage {
-                    Link("Apple Downloads", destination: installerPage)
+                if let catalogPage = Self.catalogPage {
+                    Link("Catalog from IPSW.me", destination: catalogPage)
+                        .help("One latest listed release per macOS major.")
+                        .font(.callout)
+                }
+                if let checked = versionCatalog?.checkedAt {
+                    Text("Checked \(checked, format: .relative(presentation: .named))")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Done") { dismiss() }
@@ -68,7 +86,7 @@ struct VMRestoreImagesSheet: View {
             Text("Move \(entry.info.title) to the Finder Trash. Existing VMs and bases keep working.")
         }
         .task(id: work?.id) {
-            if let work, case .lookup(let deadline) = work.action {
+            if let work, let deadline = work.action.lookupDeadline {
                 await waitForLookupDeadline(deadline, work: work)
             }
         }
@@ -78,16 +96,26 @@ struct VMRestoreImagesSheet: View {
         HStack {
             Button("Check for Latest", action: checkForLatest)
                 .disabled(operation != nil)
-            if case .lookup = operation?.action {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel("Checking Apple for a restore image")
+            Button(versionCatalog == nil ? "Load Version List" : "Refresh Version List", action: refreshVersions)
+                .disabled(operation != nil)
+            if let action = operation?.action, action.lookupDeadline != nil {
+                ProgressView().controlSize(.small)
+                    .accessibilityLabel(lookupLabel(for: action))
             }
         }
     }
 
     private func checkForLatest() {
         begin(.lookup(deadline: ContinuousClock().now.advanced(by: .seconds(15))))
+    }
+
+    private func refreshVersions() {
+        begin(.versions(deadline: ContinuousClock().now.advanced(by: .seconds(15))))
+    }
+
+    private func lookupLabel(for action: Action) -> String {
+        if case .versions = action { return "Loading the version list" }
+        return "Checking Apple for a restore image"
     }
 
     private func confirmRemoval(_ entry: VMRestoreImageCache.Entry) {
@@ -98,7 +126,7 @@ struct VMRestoreImagesSheet: View {
     private func begin(_ action: Action) {
         guard operation == nil else { return }
         switch action {
-        case .lookup: break
+        case .lookup, .versions: break
         case .download, .remove: failure = nil
         }
         activity = nil
@@ -114,6 +142,12 @@ struct VMRestoreImagesSheet: View {
                 guard acceptsResult(work) else { return }
                 latest = result
                 failure = nil
+            case .versions:
+                let result = try await VMRestoreImageReleaseService.fetch()
+                guard acceptsResult(work) else { return }
+                VMRestoreImageReleaseService.save(result)
+                versionCatalog = result
+                failure = nil
             case .download(let offer):
                 _ = try await cache.acquire(offer) { update in
                     if isCurrent(work) { activity = update }
@@ -126,7 +160,11 @@ struct VMRestoreImagesSheet: View {
             }
         } catch {
             guard acceptsResult(work) else { return }
-            failure = error.localizedDescription
+            if case .versions = work.action, !(error is AgentVMError) {
+                failure = "Couldn’t refresh the version list. Try again."
+            } else {
+                failure = error.localizedDescription
+            }
         }
     }
 
@@ -136,20 +174,24 @@ struct VMRestoreImagesSheet: View {
         } catch {
             return
         }
-        if isCurrent(work) { failLookup() }
+        if isCurrent(work) { failLookup(work.action) }
     }
 
     private func acceptsResult(_ work: Operation) -> Bool {
         guard isCurrent(work) else { return false }
-        if case .lookup(let deadline) = work.action, ContinuousClock().now >= deadline {
-            failLookup()
+        if let deadline = work.action.lookupDeadline, ContinuousClock().now >= deadline {
+            failLookup(work.action)
             return false
         }
         return true
     }
 
-    private func failLookup() {
-        failure = "The request to Apple timed out. Try again."
+    private func failLookup(_ action: Action) {
+        if case .versions = action {
+            failure = "The request to IPSW.me timed out. Try again."
+        } else {
+            failure = "The request to Apple timed out. Try again."
+        }
         operation = nil
     }
 

@@ -8,15 +8,19 @@ struct VMRestoreImageReleaseList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("AgentVM checks compatibility with this Mac after downloading an image.")
+            Text("Images download from Apple. AgentVM checks compatibility after download.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
-            ViewThatFits(in: .vertical) {
-                releases
-                ScrollView { releases }
+            if rows.isEmpty {
+                Text("Load the version list to browse available images.").foregroundStyle(.secondary)
+            } else {
+                ViewThatFits(in: .vertical) {
+                    releases
+                    ScrollView { releases }
+                }
+                .frame(maxHeight: 330)
             }
-            .frame(maxHeight: 330)
         }
     }
 

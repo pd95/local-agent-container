@@ -1,7 +1,7 @@
 import Foundation
 
 enum VMRestoreImageCatalog {
-    struct Key: Hashable {
+    struct Key: Hashable, Comparable {
         let major: Int
         let minor: Int
         let patch: Int
@@ -12,6 +12,14 @@ enum VMRestoreImageCatalog {
             minor = version.minorVersion
             patch = version.patchVersion
             self.build = build
+        }
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            let leftVersion = (lhs.major, lhs.minor, lhs.patch)
+            let rightVersion = (rhs.major, rhs.minor, rhs.patch)
+            if leftVersion != rightVersion { return leftVersion < rightVersion }
+            let order = lhs.build.compare(rhs.build, options: .numeric)
+            return order == .orderedSame ? lhs.build < rhs.build : order == .orderedAscending
         }
     }
 
@@ -24,9 +32,11 @@ enum VMRestoreImageCatalog {
         var title: String { offer?.title ?? local?.info.title ?? id.build }
     }
 
-    static func rows(cached: [VMRestoreImageCache.Entry], latest: VMRestoreImageOffer?) -> [Row] {
+    static func rows(cached: [VMRestoreImageCache.Entry], offers: [VMRestoreImageOffer], latest: VMRestoreImageOffer?)
+        -> [Row]
+    {
         var rows: [Key: Row] = [:]
-        for offer in VMRestoreImageOffer.selectedReleases {
+        for offer in offers {
             let key = Key(offer.version, build: offer.build)
             rows[key] = Row(id: key, offer: offer)
         }
@@ -38,10 +48,6 @@ enum VMRestoreImageCatalog {
             let key = Key(image.info.version, build: image.info.build)
             rows[key, default: Row(id: key)].local = image
         }
-        return rows.values.sorted {
-            let lhs = $0.id
-            let rhs = $1.id
-            return (lhs.major, lhs.minor, lhs.patch, lhs.build) > (rhs.major, rhs.minor, rhs.patch, rhs.build)
-        }
+        return rows.values.sorted { $0.id > $1.id }
     }
 }

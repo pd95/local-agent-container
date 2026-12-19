@@ -116,7 +116,7 @@ struct VMRestoreImageCacheTests {
     }
 
     @Test func selectedReleaseReusesCacheOnlyAfterVerifyingItsVersionAndBuild() async throws {
-        let offer = try #require(VMRestoreImageOffer.selectedReleases.first { $0.version.majorVersion == 14 })
+        let offer = VMRestoreImageCatalogFixture.sonoma
         try await withLibrary { library in
             let wrongVersion = OperatingSystemVersion(majorVersion: 14, minorVersion: 7, patchVersion: 1)
             var usesWrongVersion = true
@@ -141,22 +141,6 @@ struct VMRestoreImageCacheTests {
         }
     }
 
-    @Test func selectedReleasesUseDistinctAppleCDNFiles() {
-        let releases = VMRestoreImageOffer.selectedReleases
-        #expect(releases.map(\.version.majorVersion) == [27, 26, 15, 14, 13, 12])
-        #expect(Set(releases.map(\.build)).count == releases.count)
-        for offer in releases {
-            #expect(offer.hasValidDownloadURL)
-            #expect(offer.url.host == "updates.cdn-apple.com")
-            #expect(offer.url.pathComponents.count >= 4)
-            #expect((offer.downloadSize ?? 0) > 0)
-            let otherHost = URL(string: "https://www.apple.com/robots.txt")
-            let allowsOtherHost = VMRestoreImageDownload.permitsDownload(
-                from: otherHost, requiredHost: offer.requiredDownloadHost)
-            #expect(allowsOtherHost == false)
-        }
-    }
-
     @Test func catalogMergesExactReleasesAndPreservesCacheOnlyImages() throws {
         let file = FileManager.default.temporaryDirectory.appending(path: "avm-catalog-\(UUID().uuidString)")
         try Data().write(to: file)
@@ -172,8 +156,9 @@ struct VMRestoreImageCacheTests {
             url: URL(filePath: "/tmp/cached.ipsw"),
             info: VMRestoreImageInfo(version: newest.version, build: newest.build, resourceBounds: try fixtureBounds()),
             allocatedBytes: 4096, identity: identity)
-        let rows = VMRestoreImageCatalog.rows(cached: [cacheOnly, cachedNewest], latest: newest)
-        #expect(rows.count == VMRestoreImageOffer.selectedReleases.count + 1)
+        let offers = [VMRestoreImageCatalogFixture.goldenGate, VMRestoreImageCatalogFixture.sonoma]
+        let rows = VMRestoreImageCatalog.rows(cached: [cacheOnly, cachedNewest], offers: offers, latest: newest)
+        #expect(rows.count == offers.count + 1)
         #expect(rows.first?.isLatest == true)
         #expect(rows.first?.offer?.requiredDownloadHost == "updates.cdn-apple.com")
         #expect(rows.first?.local?.allocatedBytes == 4096)
@@ -181,7 +166,7 @@ struct VMRestoreImageCacheTests {
         #expect(second.local?.url == cacheOnly.url)
         #expect(second.local?.allocatedBytes == nil)
         #expect(second.offer == nil)
-        let reordered = VMRestoreImageCatalog.rows(cached: [cachedNewest, cacheOnly], latest: newest)
+        let reordered = VMRestoreImageCatalog.rows(cached: [cachedNewest, cacheOnly], offers: offers, latest: newest)
         #expect(rows.map(\.id) == reordered.map(\.id))
     }
 

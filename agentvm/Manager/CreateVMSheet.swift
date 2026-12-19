@@ -13,6 +13,7 @@ struct CreateVMSheet: View {
     @State private var restoreImagesPresented = false
     @State private var cachedImages: [VMRestoreImageCache.Entry] = []
     @State private var latestImage: VMRestoreImageOffer?
+    @State private var versionCatalog = VMRestoreImageReleaseService.cached()
     @State private var imageSelection = VMRestoreImageSelection()
     @State private var catalogError: String?
     @State private var catalogRevision = UUID()
@@ -99,7 +100,7 @@ struct CreateVMSheet: View {
         .sheet(isPresented: $restoreImagesPresented) {
             VMRestoreImagesSheet(
                 cache: VMRestoreImageCache(library: library), images: cachedImages, catalogError: catalogError,
-                refreshCatalog: loadCatalog, latest: $latestImage)
+                refreshCatalog: loadCatalog, latest: $latestImage, versionCatalog: $versionCatalog)
         }
         .fileImporter(
             isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]
@@ -114,7 +115,8 @@ struct CreateVMSheet: View {
     }
 
     private var restoreImageRow: some View {
-        let rows = VMRestoreImageCatalog.rows(cached: cachedImages, latest: latestImage)
+        let rows = VMRestoreImageCatalog.rows(
+            cached: cachedImages, offers: versionCatalog?.latestPerMajor ?? [], latest: latestImage)
         return LabeledContent("Restore Image") {
             HStack(spacing: 8) {
                 Menu {
@@ -136,7 +138,7 @@ struct CreateVMSheet: View {
                             }
                         }
                     }
-                    Divider()
+                    if !rows.isEmpty { Divider() }
                     Button("Choose Local IPSW…") { pickerPresented = true }
                 } label: {
                     Text(selectedImageTitle).lineLimit(1).truncationMode(.middle)

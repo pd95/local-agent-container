@@ -101,10 +101,13 @@ and publishes the file to the local cache after Virtualization confirms the
 downloaded image's build and host compatibility. Cancelling preserves the
 previously selected image. [Apple's restore image documentation](https://developer.apple.com/documentation/virtualization/vzmacosrestoreimage/latestsupported)
 
-Use **Restore Images** to see downloaded images and selected releases from
-Apple, starting with macOS 12 Monterey. Manager ships one verified Apple
-CDN link per listed macOS major and checks the version, build, and compatibility
-with this Mac before adding a downloaded image to the **Create VM** picker.
+In **Restore Images**, use **Load Version List** to fetch the virtual Mac
+catalog from IPSW.me. AgentVM remembers the last successful list and shows
+one latest listed release per macOS major alongside every cached image.
+Use **Check for Latest** to ask Apple which latest image this Mac supports.
+Links from IPSW.me must use Apple's CDN, including any redirects. AgentVM
+verifies the exact version, build, and host compatibility before caching them.
+[IPSW.me virtual Mac catalog](https://ipsw.me/VirtualMac2,1/)
 In **Create VM**, choose an image marked **Download** and click **Download &
 Continue** to get it without leaving the form. Create becomes available after
 AgentVM verifies the image and the form satisfies its resource requirements.

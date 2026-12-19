@@ -5,8 +5,8 @@ import Testing
 @MainActor
 struct VMRestoreImageSelectionTests {
     @Test func remoteSelectionRequiresConfirmationAndIgnoresCancelledWork() throws {
-        let firstOffer = try #require(VMRestoreImageOffer.selectedReleases.first)
-        let secondOffer = try #require(VMRestoreImageOffer.selectedReleases.last)
+        let firstOffer = VMRestoreImageCatalogFixture.goldenGate
+        let secondOffer = VMRestoreImageCatalogFixture.sonoma
         var selection = VMRestoreImageSelection()
         selection.select(firstOffer)
         #expect(selection.request == nil)
@@ -31,7 +31,7 @@ struct VMRestoreImageSelectionTests {
     }
 
     @Test func failedDownloadKeepsTheOfferAvailableForRetry() throws {
-        let offer = try #require(VMRestoreImageOffer.selectedReleases.first)
+        let offer = VMRestoreImageCatalogFixture.goldenGate
         var selection = VMRestoreImageSelection()
         selection.select(offer)
         selection.begin()
