@@ -19,7 +19,7 @@ struct VMResourceBounds: Equatable, Sendable {
         memoryGiB = Int(minimumGiB)...Int(maximumGiB)
     }
 
-    @MainActor static func host(minimum: VMResourceMinimum) throws -> Self {
+    @MainActor static func host(minimum: VMResourceMinimum = .init(cpuCount: 0, memoryBytes: 0)) throws -> Self {
         try Self(
             minimum: VMResourceMinimum(
                 cpuCount: max(minimum.cpuCount, VZVirtualMachineConfiguration.minimumAllowedCPUCount),

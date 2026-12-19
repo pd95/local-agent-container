@@ -38,6 +38,9 @@ enum VMRestoreWorker {
         if attempt.options.guestAccount != nil, image.operatingSystemVersion.majorVersion < 27 {
             throw AgentVMError("Guest account setup requires a macOS 27 or later restore image.")
         }
+        let shares = try VMSharedFolder.validated(
+            attempt.options.sharedFolders ?? [],
+            supported: image.operatingSystemVersion.majorVersion >= VMSharedFolder.minimumGuestMajor)
         guard !FileManager.default.fileExists(atPath: cancellation.path) else { throw CancellationError() }
         try FileManager.default.createDirectory(
             at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -67,7 +70,8 @@ enum VMRestoreWorker {
             id: id, name: attempt.options.name.trimmingCharacters(in: .whitespacesAndNewlines),
             release: release, build: image.buildVersion, diskGiB: attempt.options.diskGiB,
             cpuCount: attempt.options.cpuCount, memoryGiB: attempt.options.memoryGiB, minimumResources: minimum,
-            networkOnStart: attempt.options.networkOnStart, guestAccount: attempt.options.guestAccount)
+            networkOnStart: attempt.options.networkOnStart, guestAccount: attempt.options.guestAccount,
+            sharedFolders: shares)
         try library.write(record, to: exchange.appending(path: "restored.json"))
     }
 }

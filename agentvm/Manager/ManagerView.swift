@@ -32,7 +32,6 @@ struct ManagerView: View {
         case firstStartup(VMRecord)
         case renameVM(VMRecord)
         case renameBase(VMBaseRevision)
-        case vmSettings(VMRecord)
 
         var id: String {
             switch self {
@@ -44,7 +43,6 @@ struct ManagerView: View {
             case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
             case .renameVM(let record): "rename-vm-\(record.id.uuidString)"
             case .renameBase(let base): "rename-base-\(base.id.uuidString)"
-            case .vmSettings(let vm): "settings-\(vm.id.uuidString)"
             }
         }
     }
@@ -59,6 +57,7 @@ struct ManagerView: View {
     @State private var newLibrary: VMLibrary.Selection?
     @State private var itemToTrash: VMLibraryTrash.Candidate?
     @State private var forceStopTarget: ForceStopTarget?
+    @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
     private let onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)?
 
     init(library: VMLibrary, onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)? = nil) {
@@ -160,10 +159,6 @@ struct ManagerView: View {
                     title: "Rename Base", name: base.name, message: "Applies to all revisions of this base.",
                     validate: VMBaseStore.validatedName
                 ) { try await model.rename(base, to: $0) }
-            case .vmSettings(let vm):
-                VMSettingsSheet(record: vm) { cpu, memory, folders in
-                    try model.updateSettings(vm, cpuCount: cpu, memoryGiB: memory, sharedFolders: folders)
-                }
             }
         }
         .confirmationDialog(
@@ -344,6 +339,8 @@ struct ManagerView: View {
         let boot = state.boot
         let pendingRefresh = model.isRefreshPending(record)
         let refreshBase = refreshPredecessor(for: record)
+        let editable = record.isCloneSource && canEditSettings(record, state: state)
+        let canEditHardware = editable && shareDrafts[record.id] == nil
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
                 Text(record.name).font(.title2.bold())
@@ -387,7 +384,13 @@ struct ManagerView: View {
                     }
                 }
                 metadata("macOS", "\(record.release) (\(record.build))")
-                metadata("Resources", "\(record.cpuCount) vCPUs · \(record.memoryGiB) GiB RAM")
+                GridRow {
+                    Text("Resources").foregroundStyle(.secondary)
+                    VMResourceValues(record: record, editable: canEditHardware) { record, cpu, memory in
+                        try model.updateResources(record, cpuCount: cpu, memoryGiB: memory)
+                    }
+                    .id(record.id)
+                }
                 metadata("Disk Capacity", "\(record.diskGiB) GiB")
                 if let boot {
                     if state.setupActive, boot.privateSetupLeaseUntil != nil {
@@ -399,15 +402,11 @@ struct ManagerView: View {
                 } else {
                     GridRow {
                         Text("Network on Startup").foregroundStyle(.secondary)
-                        Picker(
-                            "Network on Startup",
-                            selection: Binding(
+                        VMStartupNetworkPicker(
+                            isConnected: Binding(
                                 get: { record.connectsNetworkOnStart },
                                 set: { model.setNetworkOnStart($0, for: record) })
-                        ) {
-                            Text("Connected").tag(true)
-                            Text("Disconnected").tag(false)
-                        }
+                        )
                         .labelsHidden()
                         .disabled(
                             state.starting || state.setupActive || state.saving || model.trashing.contains(record.id))
@@ -448,11 +447,12 @@ struct ManagerView: View {
             }
             if record.isCloneSource {
                 VMSharedFoldersOverview(
-                    record: record, editable: canEditSettings(record, state: state),
-                    needsGuestSetup: state.needsAutomaticSetup
-                ) {
-                    sheet = .vmSettings(record)
+                    record: record, editable: editable,
+                    draft: Binding(get: { shareDrafts[record.id] }, set: { shareDrafts[record.id] = $0 })
+                ) { draft in
+                    try model.updateSharedFolders(record, folders: draft.folders, replacing: draft.original)
                 }
+                .id(record.id)
             }
             if pendingRefresh {
                 VStack(alignment: .leading, spacing: 8) {
@@ -509,6 +509,7 @@ struct ManagerView: View {
                 .buttonStyle(.borderedProminent)
             Button("Shut Down") { model.request(.stop, for: record) }
         } else {
+            let waitingForShares = shareDrafts[record.id] != nil
             Button(startButtonTitle(for: record)) {
                 if state.requirement.needsPassword {
                     sheet = .firstStartup(record)
@@ -517,7 +518,8 @@ struct ManagerView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(state.starting || state.saving || model.cloningVMs.contains(record.id))
+            .disabled(state.starting || state.saving || model.cloningVMs.contains(record.id) || waitingForShares)
+            .help(waitingForShares ? "Apply or cancel the shared folder changes first." : "Start this VM.")
         }
     }
 
@@ -540,10 +542,6 @@ struct ManagerView: View {
                 .help("Shut down this VM normally before saving it as a base.")
         }
         let busy = state.starting || state.saving || state.setupActive || cloning || model.trashing.contains(record.id)
-        if record.isCloneSource {
-            Button("Edit Settings…") { sheet = .vmSettings(record) }
-                .disabled(!canEditSettings(record, state: state))
-        }
         Button("Rename…") { sheet = .renameVM(record) }
             .disabled(state.boot != nil || busy || model.activeAttempt == record.id)
             .help(state.boot == nil ? "Change this VM’s name." : "Shut down this VM before renaming it.")

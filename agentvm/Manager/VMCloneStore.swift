@@ -7,6 +7,7 @@ struct VMCloneOptions: Sendable {
     var cpuCount: Int
     var memoryGiB: Int
     var networkOnStart = false
+    var sharedFolders: [VMSharedFolder] = []
 
     init(base: VMBaseRevision) {
         cpuCount = base.cpuCount
@@ -55,6 +56,7 @@ struct VMCloneStore: Sendable {
 
         let minimum = try source.resourceMinimum()
         try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
+        let shares = try VMSharedFolder.validated(options.sharedFolders, supported: source.supportsSharedFolders)
         let bases = VMBaseStore(library: library)
         let baseDisk = try source.baseRevisionID.map { id in
             _ = try bases.snapshot(id)
@@ -77,7 +79,7 @@ struct VMCloneStore: Sendable {
         let record = VMRecord(
             id: id, name: name, release: source.release, build: source.build, diskGiB: source.diskGiB,
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
-            baseRevisionID: source.baseRevisionID, networkOnStart: options.networkOnStart)
+            baseRevisionID: source.baseRevisionID, networkOnStart: options.networkOnStart, sharedFolders: shares)
         return try library.publish(record, from: stage)
     }
 
@@ -110,9 +112,14 @@ struct VMCloneStore: Sendable {
         }
         let name = try VMCreation.validatedName(requestedName)
         let networkOnStart = testRunID == nil && options.networkOnStart
+        guard (testRunID == nil && !refreshing) || options.sharedFolders.isEmpty else {
+            throw AgentVMError("Base refresh and Test Run do not use Mac shared folders.")
+        }
         try library.checkNameAvailability(name)
         let minimum = try base.resourceMinimum()
         try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
+        let shares = try VMSharedFolder.validated(
+            options.sharedFolders, supported: VMSharedFolder.supported(in: base.release))
         let stage = library.root.appending(path: ".cloning-\(id.uuidString)", directoryHint: .isDirectory)
         try registerStage(at: stage)
         defer { removeStage(at: stage) }
@@ -134,7 +141,8 @@ struct VMCloneStore: Sendable {
             id: id, name: name, release: base.release, build: base.build, diskGiB: base.diskGiB,
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
             baseRevisionID: refreshing ? nil : base.id, networkOnStart: networkOnStart,
-            temporaryTest: testRunID == nil ? nil : true, refreshSourceRevisionID: refreshing ? base.id : nil)
+            temporaryTest: testRunID == nil ? nil : true, refreshSourceRevisionID: refreshing ? base.id : nil,
+            sharedFolders: shares)
         return try library.publish(record, from: stage)
     }
 

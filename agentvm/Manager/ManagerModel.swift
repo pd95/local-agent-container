@@ -235,10 +235,15 @@ final class ManagerModel {
         reload()
     }
 
-    func updateSettings(_ record: VMRecord, cpuCount: Int, memoryGiB: Int, sharedFolders: [VMSharedFolder]) throws {
-        try VMRuntime(library: library, record: record).updateSettings(
-            cpuCount: cpuCount, memoryGiB: memoryGiB, sharedFolders: sharedFolders)
-        selection = record.id
+    func updateResources(_ record: VMRecord, cpuCount: Int, memoryGiB: Int) throws {
+        try VMRuntime(library: library, record: record).updateResources(cpuCount: cpuCount, memoryGiB: memoryGiB)
+        reload()
+    }
+
+    func updateSharedFolders(
+        _ record: VMRecord, folders: [VMSharedFolder], replacing original: [VMSharedFolder]
+    ) throws {
+        try VMRuntime(library: library, record: record).updateSharedFolders(folders, replacing: original)
         reload()
     }
 

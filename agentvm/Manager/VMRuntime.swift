@@ -102,21 +102,31 @@ struct VMRuntime {
     }
 
     @MainActor
-    func updateSettings(cpuCount: Int, memoryGiB: Int, sharedFolders: [VMSharedFolder]) throws {
-        guard record.isCloneSource else { throw AgentVMError("Settings are available for ordinary VMs.") }
-        try updateStoppedRecord(busy: "Shut down this VM before editing its settings.") {
-            try requireGuestSetupComplete()
+    func updateResources(cpuCount: Int, memoryGiB: Int) throws {
+        try updateEditableSettings { updated in
             let minimum = try record.resourceMinimum()
             try VMResourceBounds.host(minimum: minimum).validate(cpu: cpuCount, memory: memoryGiB)
-            guard sharedFolders.isEmpty || record.supportsSharedFolders else {
-                throw AgentVMError("Shared folders require a macOS 13 or later guest.")
-            }
-            _ = try VMSharedFolder.resolveAll(sharedFolders)
-            var updated = record
             updated.cpuCount = cpuCount
             updated.memoryGiB = memoryGiB
             updated.minimumResources = minimum
-            updated.sharedFolders = sharedFolders.isEmpty ? nil : sharedFolders
+        }
+    }
+
+    func updateSharedFolders(_ folders: [VMSharedFolder], replacing original: [VMSharedFolder]) throws {
+        try updateEditableSettings { updated in
+            guard (updated.sharedFolders ?? []) == original else {
+                throw AgentVMError("Shared folders changed elsewhere. Cancel this draft to see the saved folders.")
+            }
+            updated.sharedFolders = try VMSharedFolder.validated(folders, supported: record.supportsSharedFolders)
+        }
+    }
+
+    private func updateEditableSettings(_ update: (inout VMRecord) throws -> Void) throws {
+        guard record.isCloneSource else { throw AgentVMError("Settings are available for ordinary VMs.") }
+        try updateStoppedRecord(busy: "Shut down this VM before editing its settings.") {
+            try requireGuestSetupComplete()
+            var updated = record
+            try update(&updated)
             try library.write(updated, to: directory.appending(path: "vm.json"))
         }
     }

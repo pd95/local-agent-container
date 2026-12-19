@@ -5,10 +5,15 @@ import Virtualization
 struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     static let setupName = "AgentVM Setup"
     static let developerToolsName = "AgentVM Developer Tools"
+    static let minimumGuestMajor = 13
+
+    static func supported(in release: String) -> Bool {
+        (GuestMacOSVersion(release)?.major ?? 0) >= minimumGuestMajor
+    }
 
     let id: UUID
     let path: String
-    private let bookmark: Data
+    let bookmark: Data
     var name: String
     var readOnly: Bool
 
@@ -24,13 +29,13 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
         bookmark = try physical.bookmarkData()
     }
 
-    func resolve() throws -> URL {
+    func resolve(readOnly override: Bool? = nil) throws -> URL {
         var stale = false
         let location = try? URL(
             resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale)
         guard let location, location.isFileURL, !stale, let saved = Self.physicalDirectory(location), saved.path == path
         else { throw AgentVMError("“\(name)” moved or is unavailable. Choose its Mac folder again.") }
-        try Self.checkAccess(to: saved, readOnly: readOnly)
+        try Self.checkAccess(to: saved, readOnly: override ?? readOnly)
         return saved
     }
 
@@ -57,6 +62,22 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     static func resolveAll(_ folders: [Self]) throws -> [(folder: Self, url: URL)] {
         try validateNames(folders)
         return try folders.map { ($0, try $0.resolve()) }
+    }
+
+    static func validated(_ folders: [Self], supported: Bool) throws -> [Self]? {
+        guard !folders.isEmpty else { return nil }
+        guard supported else { throw AgentVMError("Shared folders require a macOS 13 or later guest.") }
+        _ = try resolveAll(folders)
+        return folders
+    }
+
+    static func nameError(in folders: [Self]) -> String? {
+        do {
+            try validateNames(folders)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 
     private static func nameKey(_ name: String) -> String {

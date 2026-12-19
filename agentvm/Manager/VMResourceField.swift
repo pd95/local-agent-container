@@ -4,6 +4,7 @@ struct VMResourceField: View {
     let title: String
     let bounds: ClosedRange<Int>?
     @Binding var text: String
+    var initiallyFocused = false
     @FocusState private var focused: Bool
     @State private var showError = false
 
@@ -18,6 +19,7 @@ struct VMResourceField: View {
                         .multilineTextAlignment(.trailing)
                         .frame(width: 84)
                         .focused($focused)
+                        .onAppear { if initiallyFocused { focused = true } }
                     let currentValue = value ?? 0
                     let stepperBounds = bounds ?? currentValue...currentValue
                     Stepper(title, value: stepperValue(in: stepperBounds), in: stepperBounds)

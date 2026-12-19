@@ -14,19 +14,20 @@ struct VMSettingsTests {
             #expect(original.sharedFolders == nil)
 
             let model = ManagerModel(library: library)
-            try model.updateSettings(original, cpuCount: 2, memoryGiB: 6, sharedFolders: [folder])
+            try model.updateResources(original, cpuCount: 2, memoryGiB: 6)
             var updated = original
             updated.cpuCount = 2
             updated.memoryGiB = 6
+            try model.updateSharedFolders(updated, folders: [folder], replacing: [])
             updated.sharedFolders = [folder]
-            #expect(model.selection == original.id)
             #expect(try library.records() == [updated])
 
             #expect(throws: AgentVMError.self) {
-                try runtime.updateSettings(cpuCount: 2, memoryGiB: 6, sharedFolders: [])
+                try runtime.updateResources(cpuCount: 3, memoryGiB: 6)
             }
             let current = VMRuntime(library: library, record: updated)
-            try current.updateSettings(cpuCount: 2, memoryGiB: 6, sharedFolders: [])
+            #expect(throws: AgentVMError.self) { try current.updateSharedFolders([], replacing: []) }
+            try current.updateSharedFolders([], replacing: [folder])
             updated.sharedFolders = nil
             #expect(try library.records() == [updated])
             #expect(try folder.resolve().path == folder.path)
@@ -38,13 +39,14 @@ struct VMSettingsTests {
             let record = try addVM(to: library)
             let runtime = VMRuntime(library: library, record: record)
             #expect(throws: AgentVMError.self) {
-                try runtime.updateSettings(cpuCount: 1, memoryGiB: 0, sharedFolders: [])
+                try runtime.updateResources(cpuCount: 1, memoryGiB: 0)
             }
             let lease = try VMFileLock(at: runtime.lock)
             defer { lease.release() }
             #expect(throws: AgentVMError.self) {
-                try runtime.updateSettings(cpuCount: 2, memoryGiB: 6, sharedFolders: [])
+                try runtime.updateResources(cpuCount: 2, memoryGiB: 6)
             }
+            #expect(throws: AgentVMError.self) { try runtime.updateSharedFolders([], replacing: []) }
             #expect(try library.records() == [record])
         }
     }
@@ -83,9 +85,39 @@ struct VMSettingsTests {
             #expect(try runtime.startRequirement() == .automaticPassword)
             let folder = try makeFolder("Projects", in: library)
             #expect(throws: AgentVMError.self) {
-                try runtime.updateSettings(cpuCount: 2, memoryGiB: 6, sharedFolders: [folder])
+                try runtime.updateSharedFolders([folder], replacing: [])
             }
+            #expect(throws: AgentVMError.self) { try runtime.updateResources(cpuCount: 2, memoryGiB: 6) }
             #expect(try library.records() == [record])
+        }
+    }
+
+    @Test func changesHardwareEvenWhenASavedFolderIsUnavailable() throws {
+        try withLibrary { library in
+            let original = try addVM(to: library)
+            let folder = try makeFolder("Projects", in: library)
+            try VMRuntime(library: library, record: original).updateSharedFolders([folder], replacing: [])
+            let configured = try #require(library.records().first)
+            try FileManager.default.removeItem(at: URL(filePath: folder.path))
+            #expect(throws: AgentVMError.self) { try folder.resolve() }
+            try VMRuntime(library: library, record: configured).updateResources(cpuCount: 2, memoryGiB: 6)
+            let edited = try #require(library.records().first)
+            #expect(edited.cpuCount == 2 && edited.memoryGiB == 6)
+            #expect(edited.sharedFolders == [folder])
+        }
+    }
+
+    @Test func restoreDraftKeepsExplicitFoldersAcrossRetriesAndDecodesLegacyAttempts() throws {
+        try withLibrary { library in
+            let share = try makeFolder("Projects", in: library)
+            let attempt = try library.begin(VMCreation(sharedFolders: [share]))
+            #expect(try library.attempts().first?.options.sharedFolders == [share])
+            let originalOptions = try JSONEncoder().encode(VMCreation())
+            let legacy = try JSONDecoder().decode(VMCreation.self, from: originalOptions)
+            #expect(legacy.sharedFolders == nil)
+            #expect(legacy.networkOnStart != false)
+            #expect(throws: AgentVMError.self) { try VMSharedFolder.validated([share], supported: false) }
+            #expect(attempt.options.sharedFolders == [share])
         }
     }
 

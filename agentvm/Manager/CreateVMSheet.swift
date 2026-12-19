@@ -9,6 +9,7 @@ struct CreateVMSheet: View {
     @State private var diskSize: String
     @State private var cpuCount: String
     @State private var memory: String
+    @State private var sharedFolders: [VMSharedFolder]
     @State private var pickerPresented = false
     @State private var restoreImagesPresented = false
     @State private var cachedImages: [VMRestoreImageCache.Entry] = []
@@ -36,6 +37,7 @@ struct CreateVMSheet: View {
         _diskSize = State(initialValue: String(options.diskGiB))
         _cpuCount = State(initialValue: String(options.cpuCount))
         _memory = State(initialValue: String(options.memoryGiB))
+        _sharedFolders = State(initialValue: options.sharedFolders ?? [])
         _configuresGuest = State(initialValue: options.guestAccount != nil)
         _fullName = State(initialValue: options.guestAccount?.fullName ?? "")
         _accountName = State(initialValue: options.guestAccount?.username ?? "")
@@ -48,31 +50,11 @@ struct CreateVMSheet: View {
         let imageDownload = imageSelection.request
         VStack(alignment: .leading, spacing: 16) {
             Text("Create VM").font(.title2.bold())
-            Form {
-                restoreImageRow
-                if let pending = imageSelection.pending {
-                    pendingImageStatus(pending)
-                } else if let inspectionError {
-                    LabeledContent("") { Text(inspectionError).foregroundStyle(.red) }
-                } else if options.image != nil, imageInfo == nil {
-                    LabeledContent("") {
-                        ProgressView("Checking the restore image…").controlSize(.small)
-                    }
-                }
-                TextField("Name", text: $options.name, prompt: Text("Automatic"))
-                VMResourceField(title: "Disk Size (GiB)", bounds: VMResourceBounds.diskGiB, text: $diskSize)
-                VMResourceField(title: "CPU Cores", bounds: resourceBounds?.cpuCount, text: $cpuCount)
-                VMResourceField(title: "Memory (GiB)", bounds: resourceBounds?.memoryGiB, text: $memory)
-                Picker("Network on Startup", selection: networkOnStart) {
-                    Text("Connected").tag(true)
-                    Text("Disconnected").tag(false)
-                }
+            ViewThatFits(in: .vertical) {
+                configuration
+                ScrollView { configuration }
             }
-            .formStyle(.columns)
-            if imageSelection.pending == nil { guestSetup }
-            if let pickerError {
-                Text(pickerError).foregroundStyle(.red)
-            }
+            .frame(maxHeight: 380)
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
@@ -84,7 +66,7 @@ struct CreateVMSheet: View {
                 } else {
                     Button("Create VM", action: create)
                         .keyboardShortcut(.defaultAction)
-                        .disabled(!resourcesAreValid || (configuresGuest && !offersGuestAccount))
+                        .disabled(!resourcesAreValid || !foldersAreValid || (configuresGuest && !offersGuestAccount))
                 }
             }
         }
@@ -110,6 +92,41 @@ struct CreateVMSheet: View {
                 selectImage(url)
             case .failure(let error):
                 pickerError = error.localizedDescription
+            }
+        }
+    }
+
+    private var configuration: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Form {
+                restoreImageRow
+                if let pending = imageSelection.pending {
+                    pendingImageStatus(pending)
+                } else if let inspectionError {
+                    LabeledContent("") { Text(inspectionError).foregroundStyle(.red) }
+                } else if options.image != nil, imageInfo == nil {
+                    LabeledContent("") {
+                        ProgressView("Checking the restore image…").controlSize(.small)
+                    }
+                }
+                TextField("Name", text: $options.name, prompt: Text("Automatic"))
+                VMResourceField(title: "Disk Size (GiB)", bounds: VMResourceBounds.diskGiB, text: $diskSize)
+                VMConfigurationFields(
+                    bounds: resourceBounds ?? (try? VMResourceBounds.host()), cpu: $cpuCount, memory: $memory,
+                    networkOnStart: networkOnStart)
+            }
+            .formStyle(.columns)
+            Divider()
+            VMSharedFoldersEditor(supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
+            if configuresGuest, installGuestAutomatically, !sharedFolders.isEmpty {
+                Text("Shared folders appear the next time you start the VM after automatic Guest setup finishes.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if imageSelection.pending == nil { guestSetup }
+            if let pickerError {
+                Text(pickerError).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -259,6 +276,15 @@ struct CreateVMSheet: View {
 
     private var offersGuestAccount: Bool { inspectedImage == options.image && imageInfo?.offersGuestAccount == true }
 
+    private var supportsSharedFolders: Bool? {
+        guard imageSelection.pending == nil, inspectedImage == options.image, let imageInfo else { return nil }
+        return imageInfo.version.majorVersion >= VMSharedFolder.minimumGuestMajor
+    }
+
+    private var foldersAreValid: Bool {
+        sharedFolders.isEmpty || (supportsSharedFolders == true && VMSharedFolder.nameError(in: sharedFolders) == nil)
+    }
+
     private var resourceBounds: VMResourceBounds? {
         guard imageSelection.pending == nil, inspectedImage == options.image else { return nil }
         return imageInfo?.resourceBounds
@@ -283,12 +309,7 @@ struct CreateVMSheet: View {
                             installGuestAutomatically = false
                         }
                     }
-                if configuresGuest {
-                    ScrollView {
-                        guestAccountFields
-                    }
-                    .frame(height: 200)
-                }
+                if configuresGuest { guestAccountFields }
             }
         } else if imageInfo != nil || inspectionError != nil {
             VStack(alignment: .leading, spacing: 8) {
@@ -345,6 +366,7 @@ struct CreateVMSheet: View {
         _ = try settings.validatedImage()
         guard let resourceBounds else { throw AgentVMError("Wait for the restore image check to finish.") }
         try resourceBounds.validate(cpu: settings.cpuCount, memory: settings.memoryGiB)
+        settings.sharedFolders = try VMSharedFolder.validated(sharedFolders, supported: supportsSharedFolders == true)
         settings.guestAccount = nil
         if configuresGuest {
             guard offersGuestAccount else { throw AgentVMError("Choose a supported macOS 27 or later restore image.") }
