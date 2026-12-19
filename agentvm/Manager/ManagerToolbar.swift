@@ -87,7 +87,7 @@ struct ManagerToolbar: NSViewRepresentable {
             let title = String(localized: "Create VM…")
             let button = NSButton(title: title, target: self, action: #selector(startCreation))
             button.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
-            button.imagePosition = .imageLeading
+            button.imagePosition = .imageOnly
             button.bezelStyle = .rounded
             button.isEnabled = canCreateVM
             button.setAccessibilityLabel(title)
