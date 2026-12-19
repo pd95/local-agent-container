@@ -24,6 +24,8 @@ struct ManagerView: View {
         case clone(VMBaseRevision)
         case refresh(VMBaseRevision)
         case firstStartup(VMRecord)
+        case renameVM(VMRecord)
+        case renameBase(VMBaseRevision)
 
         var id: String {
             switch self {
@@ -32,6 +34,8 @@ struct ManagerView: View {
             case .clone(let base): "clone-\(base.id.uuidString)"
             case .refresh(let base): "refresh-\(base.id.uuidString)"
             case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
+            case .renameVM(let record): "rename-vm-\(record.id.uuidString)"
+            case .renameBase(let base): "rename-base-\(base.id.uuidString)"
             }
         }
     }
@@ -130,6 +134,17 @@ struct ManagerView: View {
                 ) { password in
                     Task { await model.start(record, password: password) }
                 }
+            case .renameVM(let record):
+                RenameSheet(title: "Rename VM", name: record.name) {
+                    try VMCreation.validatedName($0, requiresName: true)
+                } rename: {
+                    try await model.rename(record, to: $0)
+                }
+            case .renameBase(let base):
+                RenameSheet(
+                    title: "Rename Base", name: base.name, message: "Applies to all revisions of this base.",
+                    validate: VMBaseStore.validatedName
+                ) { try await model.rename(base, to: $0) }
             }
         }
         .confirmationDialog(
@@ -475,8 +490,12 @@ struct ManagerView: View {
             Button("Save as New Base…") { sheet = .saveBase(record) }
                 .disabled(!state.canSave)
                 .help("Shut down this VM normally before saving it as a base.")
-            Divider()
         }
+        let busy = state.starting || state.saving || state.setupActive || model.trashing.contains(record.id)
+        Button("Rename…") { sheet = .renameVM(record) }
+            .disabled(state.boot != nil || busy || model.activeAttempt == record.id)
+            .help(state.boot == nil ? "Change this VM’s name." : "Shut down this VM before renaming it.")
+        Divider()
         deleteVMButton(record)
     }
 
@@ -667,7 +686,11 @@ struct ManagerView: View {
                 Button("Test Run…") { baseToTest = base }
                     .disabled(model.activeTests.contains(base.id))
             }
-            if !hasDraft || canRunTest { Divider() }
+            Button("Rename…") { sheet = .renameBase(base) }
+                .disabled(
+                    model.cloningBases.contains(base.id) || model.activeTests.contains(base.id)
+                        || model.baseTestLeases.contains(base.id) || model.trashing.contains(base.id))
+            Divider()
         }
         deleteBaseButton(base)
     }

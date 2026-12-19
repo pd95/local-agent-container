@@ -220,6 +220,20 @@ final class ManagerModel {
         try await publishBase(from: source) { try $0.saveRevision(source: source, replacing: base) }
     }
 
+    func rename(_ record: VMRecord, to name: String) async throws {
+        let runtime = VMRuntime(library: library, record: record)
+        try await Task.detached { try runtime.rename(name) }.value
+        selection = record.id
+        reload()
+    }
+
+    func rename(_ base: VMBaseRevision, to name: String) async throws {
+        let store = VMBaseStore(library: library)
+        try await Task.detached { try store.rename(base, to: name) }.value
+        selection = base.id
+        reload()
+    }
+
     private func publishBase(from source: VMRecord, save: @escaping @Sendable (VMBaseStore) throws -> VMBaseRevision)
         async throws
     {

@@ -2,7 +2,7 @@ import Foundation
 
 struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     let id: UUID
-    let name: String
+    var name: String
     let release: String
     let build: String
     let diskGiB: Int
@@ -53,8 +53,9 @@ struct VMCreation: Codable, Equatable, Sendable {
         return image
     }
 
-    static func validatedName(_ name: String) throws -> String {
+    static func validatedName(_ name: String, requiresName: Bool = false) throws -> String {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if requiresName, trimmedName.isEmpty { throw AgentVMError("Enter a VM name.") }
         guard trimmedName.utf8.count <= 80,
             !trimmedName.unicodeScalars.contains(where: {
                 CharacterSet.controlCharacters.contains($0)

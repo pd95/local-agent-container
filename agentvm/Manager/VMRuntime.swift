@@ -72,20 +72,42 @@ struct VMRuntime {
         guard record.temporaryTest != true else {
             throw AgentVMError("Base Test Runs always start with networking disconnected.")
         }
+        try updateStoppedRecord(busy: "Shut down this VM before changing its startup network.") {
+            var updated = record
+            updated.networkOnStart = connected
+            try library.write(updated, to: directory.appending(path: "vm.json"))
+        }
+    }
+
+    func rename(_ enteredName: String) throws {
+        guard record.temporaryTest != true else { throw AgentVMError("Temporary test VMs cannot be renamed.") }
+        let name = try VMCreation.validatedName(enteredName, requiresName: true)
+        try updateStoppedRecord(busy: "Shut down this VM before renaming it.") {
+            let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
+            defer { publish.release() }
+            guard !VMFileLock.isHeld(at: library.attemptLock(record.id)) else {
+                throw AgentVMError("Wait for the restore to finish before renaming this VM.")
+            }
+            try library.checkNameAvailability(name, excluding: record.id)
+            var updated = record
+            updated.name = name
+            try library.write(updated, to: directory.appending(path: "vm.json"))
+        }
+    }
+
+    private func updateStoppedRecord(busy: String, update: () throws -> Void) throws {
         try library.requireOwnedDirectory(directory)
         let setup = try VMFileLock(at: privateSetupLock)
         defer { setup.release() }
         let launch = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launch.release() }
         guard !VMFileLock.isHeld(at: lock) else {
-            throw AgentVMError("Shut down this VM before changing its startup network.")
+            throw AgentVMError(busy)
         }
         let runner = try VMFileLock(at: lock)
         defer { runner.release() }
         try requireCurrentRecord()
-        var updated = record
-        updated.networkOnStart = connected
-        try library.write(updated, to: directory.appending(path: "vm.json"))
+        try update()
     }
 
     private func requireCurrentRecord() throws {
@@ -472,7 +494,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func startOnce() async throws -> VZVirtualMachine {
         let baseDisk = try runtime.record.baseRevisionID.map { id in
             let store = VMBaseStore(library: runtime.library)
-            _ = try store.revision(id)
+            _ = try store.snapshot(id)
             return store.directory(id).appending(path: "disk.asif")
         }
         let privateNetwork = privateSetupNetwork?.attachment

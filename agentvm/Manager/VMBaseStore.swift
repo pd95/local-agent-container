@@ -10,7 +10,7 @@ struct VMBaseRevision: Codable, Equatable, Identifiable, Sendable {
     }
 
     let id: UUID
-    let name: String
+    var name: String
     let sourceVMID: UUID
     let release: String
     let build: String
@@ -37,13 +37,21 @@ struct VMBaseStore: Sendable {
     let library: VMLibrary
 
     func revisions() throws -> [VMBaseRevision] {
-        try library.entries(in: library.basesDirectory).map { directory in
+        let snapshots = try library.entries(in: library.basesDirectory).map { directory in
             guard let id = UUID(uuidString: directory.lastPathComponent) else {
                 throw AgentVMError("The base revision directory is invalid.")
             }
-            return try revision(id)
+            return try snapshot(id)
         }
-        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        var names: [UUID: String] = [:]
+        for family in Set(snapshots.map(\.familyID)) {
+            names[family] = try nameOverride(for: family)
+        }
+        return snapshots.map { snapshot in
+            var revision = snapshot
+            revision.name = names[snapshot.familyID] ?? snapshot.name
+            return revision
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     static func currentRevisions(in revisions: [VMBaseRevision]) -> [VMBaseRevision] {
@@ -62,6 +70,12 @@ struct VMBaseStore: Sendable {
     }
 
     func revision(_ id: UUID) throws -> VMBaseRevision {
+        var revision = try snapshot(id)
+        if let name = try nameOverride(for: revision.familyID) { revision.name = name }
+        return revision
+    }
+
+    func snapshot(_ id: UUID) throws -> VMBaseRevision {
         let revisionDirectory = directory(id)
         guard FileManager.default.fileExists(atPath: revisionDirectory.path) else {
             throw AgentVMError("Base revision \(id.uuidString) is missing from this library.")
@@ -93,18 +107,61 @@ struct VMBaseStore: Sendable {
         library.root.appending(path: ".base-\(id.uuidString).lock")
     }
 
-    func checkedName(_ enteredName: String) throws -> String {
+    static func validatedName(_ enteredName: String) throws -> String {
         let name = enteredName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf8.count <= 80,
             !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
         else {
             throw AgentVMError("Enter a base name up to 80 bytes without control characters.")
         }
+        return name
+    }
+
+    func checkedName(_ enteredName: String, excludingFamily family: UUID? = nil) throws -> String {
+        let name = try Self.validatedName(enteredName)
         let key = library.canonicalName(name)
-        guard try !revisions().contains(where: { library.canonicalName($0.name) == key }) else {
+        guard try !revisions().contains(where: { $0.familyID != family && library.canonicalName($0.name) == key })
+        else {
             throw AgentVMError("A base already uses the name “\(name)”.")
         }
         return name
+    }
+
+    func rename(_ expected: VMBaseRevision, to enteredName: String) throws {
+        let name = try Self.validatedName(enteredName)
+        let test = try VMBaseTestStore(library: library).lockOperation(expected.id)
+        defer { test.release() }
+        let revision = try VMFileLock(at: leaseURL(expected.id))
+        defer { revision.release() }
+        let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
+        defer { publish.release() }
+        guard try currentRevisions().contains(expected) else {
+            throw AgentVMError("This base changed. Select its current revision before renaming it.")
+        }
+        let checked = try checkedName(name, excludingFamily: expected.familyID)
+        try library.write(checked, to: nameOverrideURL(for: expected.familyID))
+    }
+
+    private func nameOverride(for family: UUID) throws -> String? {
+        let file = nameOverrideURL(for: family)
+        let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if descriptor == -1, errno == ENOENT { return nil }
+        guard descriptor >= 0 else { throw AgentVMError("Could not open the base name record.") }
+        let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let limit = 1024
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+            info.st_mode & 0o022 == 0, 0 < info.st_size, info.st_size <= limit,
+            let data = try input.read(upToCount: limit + 1), data.count <= limit,
+            let name = try? JSONDecoder().decode(String.self, from: data), let validated = try? Self.validatedName(name)
+        else {
+            throw AgentVMError("The base name record is invalid.")
+        }
+        return validated
+    }
+
+    private func nameOverrideURL(for family: UUID) -> URL {
+        library.basesDirectory.appending(path: ".name-\(family.uuidString).json")
     }
 
     func save(source: VMRecord, name enteredName: String) throws -> VMBaseRevision {

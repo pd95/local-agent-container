@@ -205,11 +205,11 @@ struct VMLibrary: Sendable {
         try write(attempt, to: attemptDirectory(attempt.id).appending(path: "attempt.json"))
     }
 
-    func checkNameAvailability(_ enteredName: String) throws {
+    func checkNameAvailability(_ enteredName: String, excluding id: UUID? = nil) throws {
         let name = enteredName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         let key = canonicalName(name)
-        guard try !records().contains(where: { canonicalName($0.name) == key }) else {
+        guard try !records().contains(where: { $0.id != id && canonicalName($0.name) == key }) else {
             throw AgentVMError("A VM already uses the name “\(name)”.")
         }
     }
