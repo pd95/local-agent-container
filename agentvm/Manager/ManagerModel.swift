@@ -29,14 +29,23 @@ final class ManagerModel {
 
     @ObservationIgnored private var restore: VMRestore?
 
+    var hasOwnedOperations: Bool {
+        activeAttempt != nil || !starting.isEmpty || !savingBases.isEmpty || !cloningBases.isEmpty
+            || !activeTests.isEmpty
+    }
+
     init(library: VMLibrary) {
         self.library = library
     }
 
     func reload() {
+        progress = restore?.progress
         do {
-            records = try library.records().filter { $0.temporaryTest != true }
-            attempts = try library.attempts()
+            let savedAttempts = try library.attempts()
+            let savedRecords = try library.records().filter { $0.temporaryTest != true }
+            records = savedRecords
+            let recordIDs = Set(records.map(\.id))
+            attempts = savedAttempts.filter { !recordIDs.contains($0.id) }
             boots = Dictionary(
                 uniqueKeysWithValues: records.compactMap { record in
                     VMRuntime(library: library, record: record).status().map { (record.id, $0) }
@@ -60,16 +69,11 @@ final class ManagerModel {
                     return runtime.automaticSetupAccount != nil && VMFileLock.isHeld(at: runtime.privateSetupLock)
                         ? record.id : nil
                 })
-            progress = restore?.progress
-            do {
-                bases = try VMBaseStore(library: library).revisions()
-                reloadBaseTests()
-            } catch {
-                notice = error.localizedDescription
-            }
-            if selection == nil, records.count + attempts.count + bases.count == 1 {
-                selection = records.first?.id ?? attempts.first?.id ?? bases.first?.id
-            }
+            bases = try VMBaseStore(library: library).revisions()
+            reloadBaseTests()
+            let visible = records.map(\.id) + attempts.map(\.id) + bases.map(\.id)
+            if let selection, !visible.contains(selection) { self.selection = nil }
+            if selection == nil, visible.count == 1 { selection = visible.first }
         } catch {
             notice = error.localizedDescription
         }

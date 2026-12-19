@@ -1,0 +1,99 @@
+import Foundation
+import Testing
+
+@testable import AgentVM
+
+@MainActor
+struct VMLibraryLocationTests {
+    @Test func sharesTheChosenPathAndKeepsTheEnvironmentOverride() throws {
+        try withFixture { folder, preferences in
+            let chosen = try VMLibrary.choose(folder, preferences: preferences)
+            #expect(chosen.root.path == folder.path)
+            #expect(try chosen.records().isEmpty)
+            #expect(VMLibrary.configured(environment: [:], preferences: preferences).root.path == folder.path)
+            let override = folder.appending(path: "override", directoryHint: .isDirectory)
+            let configured = VMLibrary.configured(
+                environment: ["AGENTVM_STATE_DIR": override.path], preferences: preferences)
+            #expect(configured.root.path == override.path)
+            try FileManager.default.removeItem(at: folder)
+            let unavailable = VMLibrary.configured(environment: [:], preferences: preferences)
+            #expect(unavailable.root.path == folder.path)
+            #expect(throws: AgentVMError.self) { try unavailable.records() }
+            #expect(throws: AgentVMError.self) { try unavailable.prepare() }
+            #expect(!FileManager.default.fileExists(atPath: folder.path))
+        }
+    }
+
+    @Test func leavesAnUnrecognizedFolderAndTheSavedChoiceAlone() throws {
+        try withFixture { folder, preferences in
+            _ = try VMLibrary.choose(folder, preferences: preferences)
+            let other = folder.appending(path: "other")
+            try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+            let file = other.appending(path: "unrelated.txt")
+            try Data("fixture".utf8).write(to: file)
+            #expect(throws: AgentVMError.self) { try VMLibrary.choose(other, preferences: preferences) }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: other.path) == ["unrelated.txt"])
+            #expect(VMLibrary.configured(environment: [:], preferences: preferences).root.path == folder.path)
+        }
+    }
+
+    @Test func clearsASelectionAfterTheSelectedBundleDisappears() throws {
+        try withFixture { folder, preferences in
+            let library = try VMLibrary.choose(folder, preferences: preferences)
+            let base = VMBaseRevision(
+                id: UUID(), name: "Fixture", sourceVMID: UUID(), release: "27.3", build: "fixture",
+                diskGiB: 1, cpuCount: 2, memoryGiB: 4)
+            let directory = VMBaseStore(library: library).directory(base.id)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try library.write(base, to: directory.appending(path: "base.json"))
+            let model = ManagerModel(library: library)
+            model.reload()
+            #expect(model.selection == base.id)
+            try FileManager.default.removeItem(at: directory)
+            model.reload()
+            #expect(model.bases.isEmpty)
+            #expect(model.selection == nil)
+        }
+    }
+
+    @Test func aBrokenBaseCatalogDoesNotFreezeVMUpdates() throws {
+        try withFixture { folder, preferences in
+            let library = try VMLibrary.choose(folder, preferences: preferences)
+            let first = UUID()
+            let next = UUID()
+            try publishFixtureVM(first, in: library)
+            let model = ManagerModel(library: library)
+            model.reload()
+            #expect(model.selection == first)
+
+            let brokenBase = VMBaseStore(library: library).directory(UUID())
+            try FileManager.default.createDirectory(at: brokenBase, withIntermediateDirectories: false)
+            try publishFixtureVM(next, in: library)
+            model.reload()
+            #expect(Set(model.records.map(\.id)) == [first, next])
+            #expect(model.selection == first)
+            #expect(model.notice != nil)
+        }
+    }
+
+    private func publishFixtureVM(_ id: UUID, in library: VMLibrary) throws {
+        let stage = library.root.appending(path: "stage-\(id.uuidString)")
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        _ = try library.publish(
+            VMRecord(
+                id: id, name: id.uuidString, release: "27.3", build: "fixture", diskGiB: 1, cpuCount: 2, memoryGiB: 4),
+            from: stage)
+    }
+
+    private func withFixture(_ test: (URL, UserDefaults) throws -> Void) throws {
+        let suite = "local.agentctl.AgentVM.location-test-\(UUID().uuidString)"
+        let preferences = try #require(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appending(path: suite)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer {
+            preferences.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        try test(folder, preferences)
+    }
+}

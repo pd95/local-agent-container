@@ -197,13 +197,21 @@ enum AgentVMEntry {
 }
 
 struct AgentVMApp: App {
+    @State private var library = VMLibrary.configured()
+
     var body: some Scene {
         Window("AgentVM", id: "manager") {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-                ManagerView(library: .configured())
+                ManagerView(library: library, onLibraryChange: changeLibrary)
+                    .id(library.root)
                     .frame(minWidth: 580, minHeight: 380)
             }
         }
         .defaultSize(width: 820, height: 560)
+    }
+
+    private var changeLibrary: ((URL) throws -> Void)? {
+        guard !VMLibrary.hasEnvironmentOverride() else { return nil }
+        return { library = try VMLibrary.choose($0) }
     }
 }

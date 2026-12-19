@@ -14,17 +14,65 @@ struct VMCreationAttempt: Codable, Equatable, Identifiable, Sendable {
 
 struct VMLibrary: Sendable {
     let root: URL
+    private let mustExist: Bool
 
-    static func configured(environment: [String: String] = ProcessInfo.processInfo.environment) -> Self {
+    init(root: URL, mustExist: Bool = false) {
+        self.root = root
+        self.mustExist = mustExist
+    }
+
+    private static var preferences: UserDefaults {
+        UserDefaults(suiteName: "local.agentctl.AgentVM.Manager") ?? .standard
+    }
+    private static let locationKey = "LibraryLocation"
+
+    static func hasEnvironmentOverride(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        environment["AGENTVM_STATE_DIR"].map { !$0.isEmpty } == true
+    }
+
+    static func configured(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        preferences: UserDefaults = Self.preferences
+    ) -> Self {
         if let path = environment["AGENTVM_STATE_DIR"], !path.isEmpty {
             return Self(root: URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL)
+        }
+        if let path = preferences.string(forKey: locationKey), path.hasPrefix("/") {
+            return Self(root: URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL, mustExist: true)
         }
         return Self(
             root: FileManager.default.homeDirectoryForCurrentUser
                 .appending(path: "Library/Application Support/AgentVM", directoryHint: .isDirectory))
     }
 
+    static func choose(_ url: URL, preferences: UserDefaults = Self.preferences) throws -> Self {
+        guard url.isFileURL else { throw AgentVMError("Choose an AgentVM library folder in Finder.") }
+        let library = Self(root: url.standardizedFileURL, mustExist: true)
+        try library.requireOwnedDirectory(library.root)
+        let catalog = [library.instances, library.attemptsDirectory, library.basesDirectory]
+        let contents = try FileManager.default.contentsOfDirectory(atPath: library.root.path)
+        if contents.allSatisfy({ $0 == ".DS_Store" }) {
+            try library.prepare()
+        } else {
+            guard Set(catalog.map(\.lastPathComponent)).isSubset(of: Set(contents)) else {
+                throw AgentVMError("Choose an existing AgentVM library or an empty folder.")
+            }
+            for directory in catalog { try library.requireOwnedDirectory(directory) }
+            _ = try library.records()
+            _ = try library.attempts()
+            _ = try VMBaseStore(library: library).revisions()
+        }
+        preferences.set(library.root.path, forKey: locationKey)
+        return library
+    }
+
+    func prepareForFinder() throws {
+        if !mustExist, !FileManager.default.fileExists(atPath: root.path) { try prepare() }
+        try requireOwnedDirectory(root)
+    }
+
     func prepare() throws {
+        try requireAvailableLocation()
         for directory in [root, instances, attemptsDirectory, basesDirectory] {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true,
@@ -159,6 +207,7 @@ struct VMLibrary: Sendable {
     var basesDirectory: URL { root.appending(path: "bases", directoryHint: .isDirectory) }
 
     func entries(in directory: URL) throws -> [URL] {
+        try requireAvailableLocation()
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
         try requireOwnedDirectory(directory)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
@@ -172,6 +221,10 @@ struct VMLibrary: Sendable {
                     return false
                 }
             }
+    }
+
+    private func requireAvailableLocation() throws {
+        if mustExist { try requireOwnedDirectory(root) }
     }
 
     func requireOwnedDirectory(_ url: URL) throws {

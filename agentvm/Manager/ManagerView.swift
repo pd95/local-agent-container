@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ManagerView: View {
     private enum ManagerSheet: Identifiable {
@@ -22,13 +24,16 @@ struct ManagerView: View {
     @State private var discardedAttempt: VMCreationAttempt?
     @State private var baseToTest: VMBaseRevision?
     @State private var testToDiscard: VMBaseTest?
+    @State private var choosingLibrary = false
+    private let onLibraryChange: ((URL) throws -> Void)?
 
-    init(library: VMLibrary) {
-        self.init(model: ManagerModel(library: library))
+    init(library: VMLibrary, onLibraryChange: ((URL) throws -> Void)? = nil) {
+        self.init(model: ManagerModel(library: library), onLibraryChange: onLibraryChange)
     }
 
-    init(model: ManagerModel) {
+    init(model: ManagerModel, onLibraryChange: ((URL) throws -> Void)? = nil) {
         _model = State(initialValue: model)
+        self.onLibraryChange = onLibraryChange
     }
 
     var body: some View {
@@ -65,13 +70,7 @@ struct ManagerView: View {
                     .padding(.vertical, 8)
             }
             .safeAreaInset(edge: .bottom) {
-                Label(model.library.root.path, systemImage: "folder")
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(model.library.root.path)
-                    .foregroundStyle(.secondary)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                libraryFooter
             }
         } detail: {
             if let record = model.records.first(where: { $0.id == model.selection }) {
@@ -155,6 +154,54 @@ struct ManagerView: View {
             }
         }
         .task { await model.observeLibrary() }
+        .fileImporter(isPresented: $choosingLibrary, allowedContentTypes: [.folder]) { result in
+            do {
+                guard !model.hasOwnedOperations else {
+                    throw AgentVMError("Wait for the current operation to finish before changing libraries.")
+                }
+                try onLibraryChange?(result.get())
+            } catch {
+                model.notice = error.localizedDescription
+            }
+        }
+    }
+
+    private var libraryFooter: some View {
+        HStack(spacing: 8) {
+            Button(action: openLibraryInFinder) {
+                Label(model.library.root.path, systemImage: "folder")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .buttonStyle(.borderless)
+            .help("Show in Finder: \(model.library.root.path)")
+            .accessibilityLabel("Show Library in Finder")
+            .accessibilityValue(model.library.root.path)
+            Spacer(minLength: 0)
+            if onLibraryChange != nil {
+                Menu("Library Options", systemImage: "ellipsis.circle") {
+                    Button("Show in Finder", action: openLibraryInFinder)
+                    Button("Choose Library…") { choosingLibrary = true }
+                        .disabled(model.hasOwnedOperations)
+                }
+                .labelStyle(.iconOnly)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+        }
+        .padding(12)
+    }
+
+    private func openLibraryInFinder() {
+        do {
+            try model.library.prepareForFinder()
+            guard NSWorkspace.shared.open(model.library.root) else {
+                throw AgentVMError("Finder could not open the AgentVM library.")
+            }
+        } catch {
+            model.notice = error.localizedDescription
+        }
     }
 
     private func detail(@ViewBuilder content: () -> some View) -> some View {
