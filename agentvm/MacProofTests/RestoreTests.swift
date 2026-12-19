@@ -312,6 +312,11 @@ struct RestoreTests {
         let manual = try await VMRestoreImageInfo.load(images[1])
         #expect(supported.offersGuestAccount)
         #expect(manual.offersGuestAccount == false)
+        let bounds = manual.resourceBounds
+        try bounds.validate(cpu: bounds.cpuCount.lowerBound, memory: bounds.memoryGiB.lowerBound)
+        #expect(throws: AgentVMError.self) {
+            try bounds.validate(cpu: bounds.cpuCount.lowerBound - 1, memory: bounds.memoryGiB.lowerBound)
+        }
     }
 
     private func verifyGuestAccount(from seed: AssistedRestoreCheckpoint, remoteLogin: Bool) async throws {

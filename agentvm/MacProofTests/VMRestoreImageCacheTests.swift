@@ -103,14 +103,18 @@ struct VMRestoreImageCacheTests {
 
     private func offer() -> VMLatestRestoreImage {
         let version = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        let bounds = try! VMResourceBounds(
+            minimum: VMResourceMinimum(cpuCount: 2, memoryBytes: 4 << 30),
+            maximum: VMResourceMinimum(cpuCount: 8, memoryBytes: 32 << 30))
         return VMLatestRestoreImage(
-            info: VMRestoreImageInfo(version: version, build: "26C62"),
+            info: VMRestoreImageInfo(version: version, build: "26C62", resourceBounds: bounds),
             url: URL(string: "https://updates.cdn-apple.com/example.ipsw")!)
     }
 
     private func inspect(_ url: URL) throws -> VMRestoreImageInfo {
         let build = try String(contentsOf: url, encoding: .utf8)
-        return VMRestoreImageInfo(version: offer().info.version, build: build)
+        let fixture = offer().info
+        return VMRestoreImageInfo(version: fixture.version, build: build, resourceBounds: fixture.resourceBounds)
     }
 
     private func expectNoStaging(in directory: URL) throws {

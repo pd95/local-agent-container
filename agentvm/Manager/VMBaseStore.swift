@@ -12,6 +12,14 @@ struct VMBaseRevision: Codable, Equatable, Identifiable, Sendable {
     let cpuCount: Int
     let memoryGiB: Int
     var minimumResources: VMResourceMinimum?
+
+    func resourceMinimum() throws -> VMResourceMinimum {
+        guard let memory = UInt64(exactly: memoryGiB), memory <= UInt64.max / VMResourceBounds.gibibyte else {
+            throw AgentVMError("The selected base has invalid memory settings.")
+        }
+        return minimumResources
+            ?? VMResourceMinimum(cpuCount: cpuCount, memoryBytes: memory * VMResourceBounds.gibibyte)
+    }
 }
 
 struct VMBaseStore: Sendable {

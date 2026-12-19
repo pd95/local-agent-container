@@ -40,7 +40,7 @@ struct VMCreation: Codable, Equatable, Sendable {
         else {
             throw AgentVMError("Choose a readable macOS restore image (.ipsw).")
         }
-        guard diskGiB > 0, diskGiB <= Int.max >> 30, cpuCount > 0,
+        guard VMResourceBounds.diskGiB.contains(diskGiB), cpuCount > 0,
             memoryGiB > 0, UInt64(memoryGiB) <= UInt64.max >> 30
         else {
             throw AgentVMError("Enter positive whole values for disk size, CPU cores, and memory.")

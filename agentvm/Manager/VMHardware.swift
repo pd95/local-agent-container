@@ -12,21 +12,9 @@ enum VMHardware {
         guard let requirements = image.mostFeaturefulSupportedConfiguration else {
             throw AgentVMError("This Mac does not support the selected restore image.")
         }
-        let minCPU = max(
-            requirements.minimumSupportedCPUCount, VZVirtualMachineConfiguration.minimumAllowedCPUCount)
-        let maxCPU = VZVirtualMachineConfiguration.maximumAllowedCPUCount
-        let minMemory = max(
-            requirements.minimumSupportedMemorySize, VZVirtualMachineConfiguration.minimumAllowedMemorySize)
-        let maxMemory = VZVirtualMachineConfiguration.maximumAllowedMemorySize
-        let memory = UInt64(options.memoryGiB) << 30
-        guard options.cpuCount >= minCPU, options.cpuCount <= maxCPU,
-            memory >= minMemory, memory <= maxMemory
-        else {
-            throw AgentVMError(
-                "This image needs \(minCPU)–\(maxCPU) CPU cores and "
-                    + "\((minMemory + (1 << 30) - 1) >> 30)–\(maxMemory >> 30) GiB of memory."
-            )
-        }
+        let minimum = VMResourceMinimum(
+            cpuCount: requirements.minimumSupportedCPUCount, memoryBytes: requirements.minimumSupportedMemorySize)
+        try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
         let model = requirements.hardwareModel
         try model.dataRepresentation.write(to: directory.appending(path: "hardware"))
         try newIdentity().write(to: directory)
@@ -35,8 +23,6 @@ enum VMHardware {
         _ = try DiskImage(
             creating: .asif(
                 url: directory.appending(path: "disk.asif"), blockCount: options.diskGiB << 21, blockSize: .bytes512))
-        let minimum = VMResourceMinimum(
-            cpuCount: requirements.minimumSupportedCPUCount, memoryBytes: requirements.minimumSupportedMemorySize)
         let vm = try machine(directory: directory, cpuCount: options.cpuCount, memoryGiB: options.memoryGiB)
         return (vm, minimum)
     }

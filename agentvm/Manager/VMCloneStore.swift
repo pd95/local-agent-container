@@ -1,7 +1,6 @@
 import Darwin
 import DiskImageKit
 import Foundation
-import Virtualization
 
 struct VMCloneOptions: Sendable {
     var name = ""
@@ -29,7 +28,8 @@ struct VMCloneStore: Sendable {
         let name = try VMCreation.validatedName(testRunID == nil ? options.name : "Test VM \(id.uuidString)")
         let networkOnStart = testRunID == nil && options.networkOnStart
         try library.checkNameAvailability(name)
-        let minimum = try validateResources(options, for: base)
+        let minimum = try base.resourceMinimum()
+        try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
         try library.prepare()
         let stage = library.root.appending(path: ".cloning-\(id.uuidString)", directoryHint: .isDirectory)
         try registerStage(at: stage)
@@ -108,30 +108,6 @@ struct VMCloneStore: Sendable {
         defer { publish.release() }
         try FileManager.default.createDirectory(
             at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-    }
-
-    @MainActor
-    private func validateResources(_ options: VMCloneOptions, for base: VMBaseRevision) throws -> VMResourceMinimum {
-        guard let baseMemory = UInt64(exactly: base.memoryGiB), baseMemory <= UInt64.max >> 30 else {
-            throw AgentVMError("The selected base has invalid memory settings.")
-        }
-        let minimum = base.minimumResources ?? VMResourceMinimum(cpuCount: base.cpuCount, memoryBytes: baseMemory << 30)
-        let minCPU = max(minimum.cpuCount, VZVirtualMachineConfiguration.minimumAllowedCPUCount)
-        let maxCPU = VZVirtualMachineConfiguration.maximumAllowedCPUCount
-        let lowerMemory = max(minimum.memoryBytes, VZVirtualMachineConfiguration.minimumAllowedMemorySize)
-        let upperMemory = VZVirtualMachineConfiguration.maximumAllowedMemorySize
-        let gibibyte: UInt64 = 1 << 30
-        let minMemory = lowerMemory / gibibyte + (lowerMemory % gibibyte == 0 ? 0 : 1)
-        let maxMemory = upperMemory / gibibyte
-        guard minCPU <= maxCPU, minMemory <= maxMemory else {
-            throw AgentVMError("This Mac cannot provide the minimum CPU and memory for the selected base.")
-        }
-        guard (minCPU...maxCPU).contains(options.cpuCount), let memory = UInt64(exactly: options.memoryGiB),
-            (minMemory...maxMemory).contains(memory)
-        else {
-            throw AgentVMError("Choose \(minCPU)–\(maxCPU) CPU cores and \(minMemory)–\(maxMemory) GiB of memory.")
-        }
-        return minimum
     }
 
     private func stageClone(from source: URL, into stage: URL, identity: VMHardware.Identity, capacity: Int) throws {

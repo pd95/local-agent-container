@@ -74,13 +74,14 @@ struct CreateVMSheet: View {
                 }
                 Section("Virtual Machine") {
                     TextField("Name", text: $options.name, prompt: Text("Automatic"))
-                    TextField("Disk Size (GiB)", text: $diskSize)
-                    TextField("CPU Cores", text: $cpuCount)
-                    TextField("Memory (GiB)", text: $memory)
+                    VMResourceField(title: "Disk Size (GiB)", bounds: VMResourceBounds.diskGiB, text: $diskSize)
+                    VMResourceField(title: "CPU Cores", bounds: resourceBounds?.cpuCount, text: $cpuCount)
+                    VMResourceField(title: "Memory (GiB)", bounds: resourceBounds?.memoryGiB, text: $memory)
                 }
                 guestSetup
             }
             .formStyle(.grouped)
+            .frame(minHeight: 380)
             if let pickerError {
                 Text(pickerError).foregroundStyle(.red)
             }
@@ -99,7 +100,7 @@ struct CreateVMSheet: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(options.image == nil || inspectionError != nil || (configuresGuest && !offersGuestAccount))
+                .disabled(!resourcesAreValid || (configuresGuest && !offersGuestAccount))
             }
         }
         .padding(24)
@@ -136,6 +137,16 @@ struct CreateVMSheet: View {
     }
 
     private var offersGuestAccount: Bool { inspectedImage == options.image && imageInfo?.offersGuestAccount == true }
+
+    private var resourceBounds: VMResourceBounds? { inspectedImage == options.image ? imageInfo?.resourceBounds : nil }
+
+    private var resourcesAreValid: Bool {
+        guard let resources = resourceBounds, let disk = Int(diskSize), let cpu = Int(cpuCount),
+            let memory = Int(memory)
+        else { return false }
+        return VMResourceBounds.diskGiB.contains(disk) && resources.cpuCount.contains(cpu)
+            && resources.memoryGiB.contains(memory)
+    }
 
     @ViewBuilder private var guestSetup: some View {
         if offersGuestAccount {
@@ -195,6 +206,8 @@ struct CreateVMSheet: View {
         settings.cpuCount = Int(cpuCount) ?? 0
         settings.memoryGiB = Int(memory) ?? 0
         _ = try settings.validatedImage()
+        guard let resourceBounds else { throw AgentVMError("Wait for the restore image check to finish.") }
+        try resourceBounds.validate(cpu: settings.cpuCount, memory: settings.memoryGiB)
         settings.guestAccount = nil
         if configuresGuest {
             guard offersGuestAccount else { throw AgentVMError("Choose a supported macOS 27 or later restore image.") }

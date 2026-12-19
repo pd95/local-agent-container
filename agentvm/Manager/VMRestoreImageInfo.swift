@@ -4,6 +4,7 @@ import Virtualization
 struct VMRestoreImageInfo: Sendable {
     let version: OperatingSystemVersion
     let build: String
+    let resourceBounds: VMResourceBounds
 
     var offersGuestAccount: Bool { version.majorVersion >= 27 }
     var title: String { "macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion) (\(build))" }
@@ -16,10 +17,13 @@ struct VMRestoreImageInfo: Sendable {
 
     @MainActor
     fileprivate static func supportedInfo(for image: VZMacOSRestoreImage) throws -> Self {
-        guard image.mostFeaturefulSupportedConfiguration != nil else {
+        guard let configuration = image.mostFeaturefulSupportedConfiguration else {
             throw AgentVMError("This Mac does not support the selected restore image.")
         }
-        return Self(version: image.operatingSystemVersion, build: image.buildVersion)
+        let resources = VMResourceMinimum(
+            cpuCount: configuration.minimumSupportedCPUCount, memoryBytes: configuration.minimumSupportedMemorySize)
+        return try Self(
+            version: image.operatingSystemVersion, build: image.buildVersion, resourceBounds: .host(minimum: resources))
     }
 }
 
