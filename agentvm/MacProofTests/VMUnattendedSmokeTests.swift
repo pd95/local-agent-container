@@ -9,15 +9,18 @@ struct VMUnattendedSmokeTests {
     private let cloneName = "Unattended Smoke Copy"
     private let cue = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .appending(path: ".build/unattended-smoke-library.json")
+    private var refreshCue: URL { cue.deletingLastPathComponent().appending(path: "unattended-refresh-library.json") }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
-    func verifiesManagerCloneAndLiveTestRunDetails() async throws {
+    func verifiesManagerCloneAndRefreshAndLiveTestRunDetails() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
-        guard unlink(cue.path) == 0 || errno == ENOENT else {
-            throw AgentVMError("Could not clear the unattended proof cue.")
+        for file in [cue, refreshCue] {
+            guard unlink(file.path) == 0 || errno == ENOENT else {
+                throw AgentVMError("Could not clear an unattended proof cue.")
+            }
         }
-        defer { _ = unlink(cue.path) }
+        defer { for file in [cue, refreshCue] { _ = unlink(file.path) } }
         let progress = RestoreProofProgress()
         progress.title = "Preparing the unattended proof…"
         progress.detail = "Using a disposable copy of the saved guest."
@@ -49,12 +52,23 @@ struct VMUnattendedSmokeTests {
             let boot = try await waitForGuest(in: clonedRuntime)
             try #require(!boot.networkConnected && clone.networkOnStart == false)
             progress.title = "Manager clone booted offline"
-            try await stopManagerClone(clonedRuntime, boot: boot)
+            try await stopManagerVM(clonedRuntime, boot: boot)
 
             progress.title = "Checking Guest Details in a temporary Test Run…"
             let base = try VMBaseStore(library: library).save(source: source, name: "Guest Details Proof Base")
             revision = base
             try await verifyReport(from: base, in: library)
+
+            let draft = try await VMCloneStore(library: library).createRefresh(from: base, networkOnStart: false)
+            records.append(draft)
+            let refreshRuntime = VMRuntime(library: library, record: draft)
+            progress.title = "Waiting for Start Refresh VM in Manager…"
+            progress.detail = "Use the saved base's action to resume its stopped draft."
+            try library.write(library.root.path, to: refreshCue)
+            let resumed = try await waitForGuest(in: refreshRuntime, timeout: .seconds(90))
+            try #require(!resumed.networkConnected && draft.refreshSourceRevisionID == base.id)
+            try #require(try library.records().count == records.count)
+            try await stopManagerVM(refreshRuntime, boot: resumed, after: .seconds(12))
         } catch {
             try work.removeUnattendedSmoke(matching: checkpoint, records: records, revision: revision)
             throw error
@@ -87,17 +101,17 @@ struct VMUnattendedSmokeTests {
         throw AgentVMError("Manager did not publish the disposable clone.")
     }
 
-    private func waitForGuest(in runtime: VMRuntime) async throws -> VMBoot {
-        let deadline = ContinuousClock.now + .seconds(50)
+    private func waitForGuest(in runtime: VMRuntime, timeout: Duration = .seconds(50)) async throws -> VMBoot {
+        let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
             if let boot = runtime.status(), boot.guestIsConnected() { return boot }
             try await Task.sleep(for: .milliseconds(150))
         }
-        throw AgentVMError("AgentVM-Guest did not connect in the Manager clone.")
+        throw AgentVMError("AgentVM-Guest did not connect in \(runtime.record.name).")
     }
 
-    private func stopManagerClone(_ runtime: VMRuntime, boot: VMBoot) async throws {
-        try await Task.sleep(for: .seconds(6))
+    private func stopManagerVM(_ runtime: VMRuntime, boot: VMBoot, after delay: Duration = .seconds(6)) async throws {
+        try await Task.sleep(for: delay)
         guard let current = runtime.status(), current.id == boot.id else { return }
         try runtime.request(.stop, boot: current)
         let deadline = ContinuousClock.now + .seconds(28)
@@ -107,7 +121,7 @@ struct VMUnattendedSmokeTests {
             }
             try await Task.sleep(for: .milliseconds(200))
         }
-        try #require(!VMFileLock.isHeld(at: runtime.lock), "The owned Manager clone could not be stopped for cleanup.")
+        try #require(!VMFileLock.isHeld(at: runtime.lock), "The owned Manager VM could not be stopped for cleanup.")
     }
 
     private func verifyReport(from base: VMBaseRevision, in library: VMLibrary) async throws {

@@ -60,8 +60,10 @@ and shut down normally. In Manager, choose
 `agentctl vm create --base NAME` now use the new current revision, and existing
 VMs keep their exact original disk dependency. Use **Previous Revisions** to
 inspect older revisions. The restore image shown for the base describes where
-it originated. To resume an unfinished refresh, use **Open Refresh VM** on
-that base.
+it originated. On that base, choose **Start Refresh VM** to resume a stopped
+draft with its saved network setting, or **Open Refresh VM** to bring up a
+running draft's console. Select the draft in the sidebar to review its settings
+while stopped.
 
 On a saved base, choose **Test Run…** in **More Actions** to check that macOS
 starts and AgentVM-Guest connects while networking is disconnected. AgentVM

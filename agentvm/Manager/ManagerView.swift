@@ -672,7 +672,7 @@ struct ManagerView: View {
             if isCurrent, let draft {
                 HStack {
                     Text("Refresh in progress").foregroundStyle(.secondary)
-                    openRefreshButton(draft)
+                    refreshVMButton(draft)
                 }
             }
             if let test { baseTestDetail(test, base: base) }
@@ -700,11 +700,20 @@ struct ManagerView: View {
             .disabled(model.cloningBases.contains(base.id))
     }
 
-    private func openRefreshButton(_ draft: VMRecord) -> some View {
-        Button("Open Refresh VM") {
+    private func refreshVMButton(_ draft: VMRecord) -> some View {
+        let starting = model.starting.contains(draft.id)
+        let running = model.boots[draft.id] != nil
+        let label: LocalizedStringKey =
+            if starting { "Starting Refresh VM…" } else if running { "Open Refresh VM" } else { "Start Refresh VM" }
+        return Button(label) {
             model.selection = draft.id
-            if model.boots[draft.id] != nil { model.request(.console, for: draft) }
+            if running {
+                model.request(.console, for: draft)
+            } else {
+                Task { await model.start(draft) }
+            }
         }
+        .disabled(starting || model.savingBases.contains(draft.id) || model.trashing.contains(draft.id))
     }
 
     @ViewBuilder
@@ -735,7 +744,7 @@ struct ManagerView: View {
         let draft = model.refreshDraft(for: base)
         if isCurrent {
             cloneBaseButton(base)
-            if let draft { openRefreshButton(draft) }
+            if let draft { refreshVMButton(draft) }
             Divider()
         }
         baseMoreActions(base, isCurrent: isCurrent, hasDraft: draft != nil)
