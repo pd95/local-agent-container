@@ -156,6 +156,82 @@ struct SSHBootstrapTests {
     }
 
     #if DEBUG
+        @Test(.enabled(if: SSHBootstrapTests.automaticSetupEnabled, "Use AgentVM Automatic Setup Proof."))
+        func verifiesGuestInternetAcrossLiveNetworkChanges() async throws {
+            let progress = RestoreProofProgress()
+            progress.title = "Preparing the guest traffic proof…"
+            progress.detail = "Using a disposable copy of the saved restore."
+            progress.show()
+            defer { progress.close() }
+            let seed = try AssistedRestoreCheckpoint()
+            defer { seed.operationLock.release() }
+            let account = VMGuestAccount(
+                fullName: "Automatic Guest Proof", username: "proofoperator", installGuestAutomatically: true)
+            let (store, leases) = try await seed.workingCopy(for: .automaticGuest, guestAccount: account)
+            defer { for lease in leases.reversed() { lease.release() } }
+            let checkpoint = try #require(try store.reservation())
+            let record = try #require(try store.preparedVM(matching: checkpoint))
+            let runtime = VMRuntime(library: store.library, record: record)
+            do {
+                let setup = try await VMGuestSetupCoordinator(runtime: runtime).runAutomaticSetup(
+                    password: UUID().uuidString + "aA7!"
+                ) { progress.title = $0.rawValue }
+                if let setup { try await VMGuestSetupCoordinator.stopOwnedRunner(setup) }
+                progress.title = "Booting with networking connected…"
+                try await verifyOnlineBoot(runtime, progress: progress)
+            } catch {
+                try store.removeVerifiedLibrary(matching: checkpoint)
+                throw error
+            }
+            try store.removeVerifiedLibrary(matching: checkpoint)
+        }
+
+        private func verifyOnlineBoot(_ runtime: VMRuntime, progress: RestoreProofProgress) async throws {
+            let id = UUID()
+            let runner = try runtime.spawn(bootID: id, showConsole: true)
+            do {
+                let boot = try await runtime.waitForBoot(runner, id: id)
+                try #require(boot.networkConnected)
+                let guestDeadline = ContinuousClock.now + .seconds(35)
+                while runtime.status()?.guestIsConnected() != true, runner.isRunning,
+                    ContinuousClock.now < guestDeadline
+                {
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+                try #require(runtime.status()?.guestIsConnected() == true)
+                progress.title = "Checking guest HTTPS before and after disconnect…"
+                try runtime.request(.connectivityProof, boot: boot)
+                let deadline = ContinuousClock.now + .seconds(65)
+                while runner.isRunning, ContinuousClock.now < deadline {
+                    if let observed = runtime.status(), observed.id == id {
+                        if let error = observed.connectivityProofError {
+                            print("Completed guest samples: \(observed.connectivityProof ?? [])")
+                            throw AgentVMError(error)
+                        }
+                        if let samples = observed.connectivityProof, samples.count == 3 {
+                            #expect(samples.map(\.transfer.statusCode) == [200, 0, 200])
+                            #expect(Set(samples.map(\.bootID)).count == 1)
+                            #expect(observed.networkConnected && observed.guestIsConnected())
+                            let offline = samples[1]
+                            print("Guest HTTPS: 200 → curl exit \(offline.transfer.exitCode) → 200 on the same boot.")
+                            if let fallback = offline.defaultRouteTransfer {
+                                print("Detached guest default route curl exit: \(fallback.exitCode).")
+                            }
+                            break
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+                try #require(runtime.status()?.connectivityProof?.count == 3, "The guest traffic proof did not finish.")
+            } catch {
+                try await VMGuestSetupCoordinator.stopOwnedRunner(runner)
+                throw error
+            }
+            try await VMGuestSetupCoordinator.stopOwnedRunner(runner)
+        }
+    #endif
+
+    #if DEBUG
         @Test func rejectsOrdinaryAndUnreservedBootsBeforeOpeningAQuarantinedDisk() throws {
             let root = FileManager.default.temporaryDirectory.appending(path: "avm-ssh-gate-\(UUID().uuidString)")
             let library = VMLibrary(root: root)

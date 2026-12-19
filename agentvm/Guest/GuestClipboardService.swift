@@ -6,6 +6,10 @@ import Dispatch
 final class GuestClipboardService {
     private let source: any DispatchSourceRead
     private var serving = false
+    #if DEBUG
+        private var connectivityProofInterface: String?
+        private var connectivityProofAddress: String?
+    #endif
 
     init?() {
         guard GuestInstall.isInstalled, geteuid() != 0, let listener = Self.makeListener() else { return nil }
@@ -76,6 +80,24 @@ final class GuestClipboardService {
                 _ = await GuestSocketIO.perform {
                     GuestClipboardWire.returnText(text, for: request, on: descriptor, until: deadline)
                 }
+            #if DEBUG
+                case .connectivityProof(let mac):
+                    guard isConsoleUser else { return }
+                    let pin = connectivityProofAddress
+                    let priorInterface = connectivityProofInterface
+                    let sample = await GuestSocketIO.perform {
+                        GuestConnectivityProof.guestSample(mac: mac, priorInterface: priorInterface, pin: pin)
+                    }
+                    guard isConsoleUser else { return }
+                    if pin == nil, let sample, sample.matchedCurrentMAC, sample.transfer.reachedApple {
+                        connectivityProofInterface = sample.interface
+                        connectivityProofAddress = sample.transfer.remoteAddress
+                    }
+                    _ = await GuestSocketIO.perform {
+                        GuestClipboardWire.returnText(
+                            sample?.encoded, for: request, on: descriptor, until: .now + .seconds(1))
+                    }
+            #endif
             }
         }
     }

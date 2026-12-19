@@ -52,6 +52,24 @@ enum GuestClipboardTransfer {
         }
     }
 
+    #if DEBUG
+        static func connectivityProof(mac: String, on device: VZVirtioSocketDevice) async throws
+            -> GuestConnectivityProof
+        {
+            let reply = try await transfer(on: device) { descriptor in
+                GuestClipboardWire.connectivityProof(mac: mac, on: descriptor, until: .now + .seconds(8))
+            }
+            switch reply {
+            case .copied(let text):
+                return try JSONDecoder().decode(GuestConnectivityProof.self, from: Data(text.utf8))
+            case .rejected:
+                throw AgentVMError("AgentVM-Guest could not sample the requested interface or guest boot.")
+            case .unconfirmed:
+                throw AgentVMError("AgentVM-Guest did not return the connectivity reply over Virtio.")
+            }
+        }
+    #endif
+
     private static func transfer<Value: Sendable>(
         on device: VZVirtioSocketDevice, operation: @escaping @Sendable (Int32) -> Value
     ) async throws -> Value {

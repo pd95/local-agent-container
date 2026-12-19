@@ -17,6 +17,8 @@ struct VMBoot: Codable, Equatable, Sendable {
     var privateSetupLeaseUntil: TimeInterval?
     #if DEBUG
         var clipboardProofPassed: Bool?
+        var connectivityProof: [GuestConnectivityProof]?
+        var connectivityProofError: String?
     #endif
 
     func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
@@ -29,7 +31,7 @@ struct VMRuntime {
     enum Request: String {
         case console, stop, detachPrivateSetup
         #if DEBUG
-            case clipboardProof
+            case clipboardProof, connectivityProof
         #endif
     }
 
@@ -331,6 +333,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             #if DEBUG
                 if consume(.clipboardProof), AgentVMEntry.permitsClipboardProof(in: runtime.library) {
                     runClipboardProof()
+                }
+                if consume(.connectivityProof), AgentVMEntry.permitsClipboardProof(in: runtime.library) {
+                    runConnectivityProof()
                 }
             #endif
             if privateNetworkProof == .verify, runtime.automaticSetupAccount != nil,
@@ -673,6 +678,64 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     #if DEBUG
+        private func runConnectivityProof() {
+            guard clipboardWork == nil, let device = clipboardDevice, boot.networkConnected,
+                machine?.networkDevices.count == 1
+            else { return }
+            clipboardWork = Task {
+                defer { clipboardWork = nil }
+                var phase = "Connected guest"
+                do {
+                    let address = try String(
+                        contentsOf: runtime.directory.appending(path: "mac-address"), encoding: .utf8)
+                    let before = try await waitForGuestHTTPS(mac: address, on: device)
+                    boot.connectivityProof = [before]
+                    phase = "Disconnected guest"
+                    changeNetwork(false)
+                    guard !boot.networkConnected else { throw AgentVMError("The runner did not disconnect NAT.") }
+                    let detached = try await GuestClipboardTransfer.connectivityProof(mac: address, on: device)
+                    boot.connectivityProof = [before, detached]
+                    let appleIP = before.transfer.remoteAddress
+                    let host = await GuestSocketIO.perform { GuestConnectivityProof.requestApple(pin: appleIP) }
+                    guard detached.connectionFailed, detached.pinnedAddress == appleIP,
+                        host?.reachedApple == true, host?.remoteAddress == appleIP, !boot.networkConnected
+                    else {
+                        throw AgentVMError(
+                            "Detached guest and host comparison failed. Guest: \(detached). "
+                                + "Host: \(String(describing: host)).")
+                    }
+                    phase = "Reconnected guest"
+                    changeNetwork(true)
+                    await networkChange?.value
+                    let after = try await waitForGuestHTTPS(mac: address, on: device)
+                    guard boot.networkConnected, after.pinnedAddress == appleIP,
+                        after.transfer.remoteAddress == appleIP,
+                        before.bootID == detached.bootID, before.bootID == after.bootID,
+                        before.interface == detached.interface, before.interface == after.interface
+                    else { throw AgentVMError("The guest boot, interface, or network verification state changed.") }
+                    boot.connectivityProof = [before, detached, after]
+                } catch {
+                    boot.connectivityProofError = "\(phase): \(error.localizedDescription)"
+                }
+                try? publish()
+            }
+        }
+
+        private func waitForGuestHTTPS(mac: String, on device: VZVirtioSocketDevice) async throws
+            -> GuestConnectivityProof
+        {
+            let deadline = ContinuousClock.now + .seconds(24)
+            var sample: GuestConnectivityProof?
+            repeat {
+                let current = try await GuestClipboardTransfer.connectivityProof(mac: mac, on: device)
+                if current.matchedCurrentMAC, current.transfer.reachedApple { return current }
+                sample = current
+                try await Task.sleep(for: .seconds(1))
+            } while ContinuousClock.now < deadline
+            let hint = consoleStatus.networkHint ?? ""
+            throw AgentVMError("Guest HTTPS did not connect: \(String(describing: sample?.transfer)). \(hint)")
+        }
+
         private func runClipboardProof() {
             guard clipboardWork == nil, let device = clipboardDevice, !boot.networkConnected else { return }
             clipboardWork = Task {

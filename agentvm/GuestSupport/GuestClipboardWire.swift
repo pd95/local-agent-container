@@ -12,6 +12,9 @@ enum GuestClipboardWire {
         enum Action: Sendable {
             case write(String)
             case read
+            #if DEBUG
+                case connectivityProof(String)
+            #endif
         }
 
         let action: Action
@@ -27,6 +30,9 @@ enum GuestClipboardWire {
     private static let rejected: UInt8 = 3
     private static let readKind: UInt8 = 4
     private static let textKind: UInt8 = 5
+    #if DEBUG
+        private static let connectivityProofKind: UInt8 = 6
+    #endif
     private static let replyLength = 21
     private static let requestLength = 25
 
@@ -50,9 +56,24 @@ enum GuestClipboardWire {
     }
 
     static func copy(on descriptor: Int32, until deadline: ContinuousClock.Instant) -> CopyResult {
+        expectText(kind: readKind, request: [], on: descriptor, until: deadline)
+    }
+
+    #if DEBUG
+        static func connectivityProof(mac: String, on descriptor: Int32, until deadline: ContinuousClock.Instant)
+            -> CopyResult
+        {
+            expectText(kind: connectivityProofKind, request: Array(mac.utf8), on: descriptor, until: deadline)
+        }
+    #endif
+
+    private static func expectText(
+        kind: UInt8, request: [UInt8], on descriptor: Int32, until deadline: ContinuousClock.Instant
+    ) -> CopyResult {
         let id = makeNonce()
-        let header = frame(readKind, nonce: id) + encodeLength(0)
+        let header = frame(kind, nonce: id) + encodeLength(request.count)
         guard GuestSocketIO.prepare(descriptor), GuestSocketIO.write(header, on: descriptor, deadline: deadline),
+            GuestSocketIO.write(request, on: descriptor, deadline: deadline),
             let reply = GuestSocketIO.read(count: replyLength, on: descriptor, deadline: deadline)
         else { return .unconfirmed }
         if reply == frame(rejected, nonce: id) { return .rejected }
@@ -71,6 +92,13 @@ enum GuestClipboardWire {
         let id = Array(header[5..<replyLength])
         let length = Array(header.suffix(4))
         if header[4] == readKind, length == encodeLength(0) { return Request(action: .read, nonce: id) }
+        #if DEBUG
+            if header[4] == connectivityProofKind, length == encodeLength(17),
+                let mac = readText(ofLength: length, on: descriptor, until: deadline)
+            {
+                return Request(action: .connectivityProof(mac), nonce: id)
+            }
+        #endif
         guard header[4] == writeKind, let text = readText(ofLength: length, on: descriptor, until: deadline)
         else { return nil }
         return Request(action: .write(text), nonce: id)
