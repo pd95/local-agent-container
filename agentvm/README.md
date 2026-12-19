@@ -36,7 +36,7 @@ For an older installation, quit AgentVM-Guest inside the VM, move its copy in
 AgentVM Setup** to install the current copy.
 
 To capture a restored VM as a base, shut down macOS normally in the guest
-and choose **Save as New Base…** from the VM’s details. The base captures the
+and choose **Save as New Base…** from **More Actions**. The base captures the
 guest’s disk, including accounts and settings. The source VM stays available
 with its own disk. From the CLI, use `agentctl vm base save --vm NAME --name BASE`
 and `agentctl vm base list`.
@@ -51,7 +51,8 @@ forces a disconnected start for that boot. Both `create --ipsw` and `create --ba
 accept `--network connected` or `--network disconnected` to set the preference.
 Clones inherit guest settings, including any enabled Remote Login service.
 
-Use **Refresh…** on a current base revision to open a writable refresh VM.
+Use **Refresh…** in **More Actions** on a current base revision to open a
+writable refresh VM.
 **Network on Startup** defaults to **Connected** so the VM can download updates.
 Choose **Disconnected** for an offline refresh. Make your changes inside macOS
 and shut down normally. In Manager, choose
@@ -62,10 +63,10 @@ inspect older revisions. The restore image shown for the base describes where
 it originated. To resume an unfinished refresh, use **Open Refresh VM** on
 that base.
 
-On a saved base, choose **Test Run…** to check that macOS starts and
-AgentVM-Guest connects while networking is disconnected. AgentVM requests a
-clean shutdown and removes the temporary VM after a pass. If Guest does not
-connect, open the test console, sign in, and open AgentVM-Guest. Choose
+On a saved base, choose **Test Run…** in **More Actions** to check that macOS
+starts and AgentVM-Guest connects while networking is disconnected. AgentVM
+requests a clean shutdown and removes the temporary VM after a pass. If Guest
+does not connect, open the test console, sign in, and open AgentVM-Guest. Choose
 **Check Again** to continue checking that boot, or shut it down and discard it.
 If macOS asks you to confirm shutdown, AgentVM opens the test console.
 The CLI uses `agentctl vm base test --name BASE` with the same test controls.
@@ -101,10 +102,11 @@ Set `AGENTVM_STATE_DIR` to use a specific library for a separate run. This
 setting takes precedence over the saved location. `agentctl vm --help`
 lists the available operations.
 
-Use **Delete** for a stopped VM or a base revision. Manager asks for
-confirmation and moves the item to Finder Trash. Its files still use disk
-space until the Trash is emptied. Finish any active operations and remove
-dependent clones before moving their base to Trash.
+Use **Delete** in **More Actions** for a stopped VM or a base revision.
+Manager asks for confirmation and moves the item to Finder
+Trash. Its files still use disk space until the Trash is emptied. Finish any
+active operations and remove dependent clones before moving their base to Trash.
+Control-click a VM or base in the sidebar to use its actions directly.
 
 ## Installer discovery
 
