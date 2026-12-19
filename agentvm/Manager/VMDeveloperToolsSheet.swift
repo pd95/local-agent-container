@@ -47,24 +47,9 @@ struct VMDeveloperToolsSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Developer Tools").font(.title2.bold())
             Text(record.name).foregroundStyle(.secondary)
-            ForEach(GuestDeveloperTool.allCases) { tool in
-                Toggle(tool.title, isOn: selection(for: tool))
-                if selected.contains(tool) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let url = installers[tool] {
-                            Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
-                        }
-                        HStack {
-                            Button("Choose Installer…") {
-                                choosing = .installer(tool)
-                                importer = true
-                            }
-                            Button("Browse Apple Downloads…") { browsing = tool }
-                        }
-                    }
-                    .padding(.leading, 21)
-                }
-            }
+            Text("Drop an installer on its tool, or drop files in Additional Files.")
+                .foregroundStyle(.secondary)
+            ForEach(GuestDeveloperTool.allCases, content: toolRow)
             additionalFilesSection
             if !selected.isEmpty {
                 Text("Approve the macOS administrator prompt inside the VM to install the selected tools.")
@@ -82,6 +67,29 @@ struct VMDeveloperToolsSheet: View {
             }
         }
         .disabled(preparing)
+    }
+
+    private func toolRow(_ tool: GuestDeveloperTool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(tool.title, isOn: selection(for: tool))
+            if selected.contains(tool) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let url = installers[tool] {
+                        Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
+                    }
+                    HStack {
+                        Button("Choose Installer…") {
+                            choosing = .installer(tool)
+                            importer = true
+                        }
+                        Button("Browse Apple Downloads…") { browsing = tool }
+                    }
+                }
+                .padding(.leading, 21)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fileDropTarget(enabled: !preparing && !importer) { acceptFiles($0.map { [$0] }, for: .installer(tool)) }
     }
 
     private var canStart: Bool {
@@ -122,6 +130,7 @@ struct VMDeveloperToolsSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .filesDropTarget(enabled: !preparing && !importer) { acceptFiles($0, for: .additionalFiles) }
     }
 
     private func selection(for tool: GuestDeveloperTool) -> Binding<Bool> {
@@ -135,11 +144,19 @@ struct VMDeveloperToolsSheet: View {
     private func chooseFiles(_ result: Result<[URL], any Error>) {
         guard let choosing else { return }
         defer { self.choosing = nil }
+        acceptFiles(result, for: choosing)
+    }
+
+    private func acceptFiles(_ result: Result<[URL], any Error>, for picker: Picker) {
+        guard !preparing else { return }
         do {
             let urls = try result.get()
-            switch choosing {
+            switch picker {
             case .installer(let tool):
-                if let url = urls.first { installers[tool] = try tool.installer(at: url).url }
+                if let url = urls.first {
+                    installers[tool] = try tool.installer(at: url).url
+                    selected.insert(tool)
+                }
             case .additionalFiles:
                 let selection = additionalFiles + urls.filter { !additionalFiles.contains($0) }
                 try VMInstallerSelection.validateAdditionalFiles(selection)

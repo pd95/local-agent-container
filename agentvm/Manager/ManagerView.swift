@@ -56,7 +56,7 @@ struct ManagerView: View {
     @State private var revisionToSave: VMRecord?
     @State private var testToDiscard: VMBaseTest?
     @State private var choosingLibrary = false
-    @State private var newLibrary: VMLibrary.Selection?
+    @State private var libraryToConfirm: VMLibrary.Selection?
     @State private var itemToTrash: VMLibraryTrash.Candidate?
     @State private var forceStopTarget: ForceStopTarget?
     @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
@@ -222,13 +222,15 @@ struct ManagerView: View {
             Text("You can recover it from Finder Trash until the Trash is emptied.")
         }
         .confirmationDialog(
-            "Create an AgentVM library?",
-            isPresented: Binding(get: { newLibrary != nil }, set: { if !$0 { newLibrary = nil } }),
-            titleVisibility: .visible, presenting: newLibrary
+            libraryToConfirm?.kind == .existing ? "Open this AgentVM library?" : "Create an AgentVM library?",
+            isPresented: Binding(get: { libraryToConfirm != nil }, set: { if !$0 { libraryToConfirm = nil } }),
+            titleVisibility: .visible, presenting: libraryToConfirm
         ) { selection in
-            Button("Create Library") { changeLibrary(to: selection) }
+            Button(selection.kind == .existing ? "Open Library" : "Create Library") { changeLibrary(to: selection) }
         } message: { selection in
-            if selection.kind == .installersOnly {
+            if selection.kind == .existing {
+                Text(selection.root.path)
+            } else if selection.kind == .installersOnly {
                 Text("AgentVM will add the VM catalog and keep the installers in \(selection.root.path).")
             } else {
                 Text("AgentVM will create a new library in \(selection.root.path).")
@@ -282,16 +284,20 @@ struct ManagerView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
+                .fileDropTarget(enabled: !choosingLibrary && !model.hasOwnedOperations) {
+                    libraryPicked($0, confirmExisting: true)
+                }
+                .help("Drop an AgentVM library folder here.")
             }
         }
         .padding(12)
-        .fileImporter(isPresented: $choosingLibrary, allowedContentTypes: [.folder], onCompletion: libraryPicked)
+        .fileImporter(isPresented: $choosingLibrary, allowedContentTypes: [.folder]) { libraryPicked($0) }
         .fileDialogDefaultDirectory(model.library.libraryPickerDirectory)
         .fileDialogMessage("Current library: \(model.library.root.path)")
         .fileDialogConfirmationLabel("Choose Library")
     }
 
-    private func libraryPicked(_ result: Result<URL, any Error>) {
+    private func libraryPicked(_ result: Result<URL, any Error>, confirmExisting: Bool = false) {
         do {
             let url = try result.get()
             guard url.standardizedFileURL.path != model.library.root.path else { return }
@@ -299,11 +305,13 @@ struct ManagerView: View {
                 throw AgentVMError("Wait for the current operation to finish before changing libraries.")
             }
             let selection = try VMLibrary.inspectSelection(url)
-            if selection.kind == .existing {
+            if selection.kind == .existing, !confirmExisting {
                 changeLibrary(to: selection)
             } else {
-                newLibrary = selection
+                libraryToConfirm = selection
             }
+        } catch CocoaError.userCancelled {
+            return
         } catch {
             model.notice = error.localizedDescription
         }

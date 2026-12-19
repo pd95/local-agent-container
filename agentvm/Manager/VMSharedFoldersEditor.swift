@@ -18,6 +18,7 @@ struct VMSharedFoldersEditor: View {
                 Button("Add Folder…", systemImage: "plus") { pickFolder() }
                     .disabled(supported != true)
             }
+            .fileDropTarget(enabled: supported == true && !choosing) { chooseFolder($0, replacing: nil) }
             if supported != true {
                 let hint = supported == nil ? "Choose a restore image first." : "Requires macOS 13 or later in the VM."
                 Text(hint).foregroundStyle(.secondary)
@@ -33,7 +34,10 @@ struct VMSharedFoldersEditor: View {
                 Text(issue).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder], onCompletion: chooseFolder)
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
+            defer { replacing = nil }
+            chooseFolder(result, replacing: replacing)
+        }
         .onChange(of: folders) { _, _ in problem = nil }
     }
 
@@ -60,6 +64,7 @@ struct VMSharedFoldersEditor: View {
                         .disabled(supported != true)
                         .accessibilityLabel("Change Mac folder for \(value.name)")
                 }
+                .fileDropTarget(enabled: supported == true && !choosing) { chooseFolder($0, replacing: value.id) }
             }
             Picker("Access", selection: folder.readOnly) {
                 Text("Read Only").tag(true)
@@ -81,11 +86,12 @@ struct VMSharedFoldersEditor: View {
         choosing = true
     }
 
-    private func chooseFolder(_ result: Result<URL, any Error>) {
-        defer { replacing = nil }
+    private func chooseFolder(_ result: Result<URL, any Error>, replacing id: UUID?) {
+        guard supported == true else { return }
         do {
             let url = try result.get()
-            if let index = folders.firstIndex(where: { $0.id == replacing }) {
+            if let id {
+                guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
                 let previous = folders[index]
                 folders[index] = try VMSharedFolder(
                     directory: url, name: previous.name, readOnly: previous.readOnly, id: previous.id)

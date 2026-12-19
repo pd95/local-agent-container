@@ -74,6 +74,8 @@ struct GuestDeveloperToolSheet: View {
                 Button("Choose Installer…") { choosingInstaller = true }
                 Button("Browse Apple Downloads…") { browsing = true }
             }
+            .fileDropTarget(enabled: !choosingInstaller && !openingInstaller && !checkingInstallation, accept: select)
+            .help("Drop a local \(tool.title) installer here.")
             if let installer {
                 HStack {
                     Text(installer.url.lastPathComponent)

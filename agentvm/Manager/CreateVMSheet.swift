@@ -85,15 +85,8 @@ struct CreateVMSheet: View {
                 refreshCatalog: loadCatalog, latest: $latestImage, versionCatalog: $versionCatalog)
         }
         .fileImporter(
-            isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]
-        ) { result in
-            switch result {
-            case .success(let url):
-                selectImage(url)
-            case .failure(let error):
-                pickerError = error.localizedDescription
-            }
-        }
+            isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data],
+            onCompletion: chooseLocalImage)
     }
 
     private var configuration: some View {
@@ -166,6 +159,24 @@ struct CreateVMSheet: View {
                 Button("Restore Images…") { restoreImagesPresented = true }
             }
             .disabled(imageSelection.request != nil)
+        }
+        .fileDropTarget(enabled: imageSelection.request == nil && !pickerPresented, accept: chooseLocalImage)
+        .id(inspectionRevision)
+        .help("Drop a local macOS restore image (.ipsw) here.")
+    }
+
+    private func chooseLocalImage(_ result: Result<URL, any Error>) {
+        do {
+            let url = try result.get()
+            guard url.pathExtension.lowercased() == "ipsw",
+                try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+                FileManager.default.isReadableFile(atPath: url.path)
+            else { throw AgentVMError("Choose a readable macOS restore image (.ipsw).") }
+            selectImage(url)
+        } catch CocoaError.userCancelled {
+            return
+        } catch {
+            pickerError = error.localizedDescription
         }
     }
 
