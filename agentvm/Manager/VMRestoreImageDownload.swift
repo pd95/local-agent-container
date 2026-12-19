@@ -9,12 +9,22 @@ enum VMRestoreImageDownload {
 
     typealias Report = @MainActor (Progress) -> Void
 
+    static func permitsDownload(from url: URL?, requiredHost: String? = nil) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https", let host = url.host?.lowercased(), !host.isEmpty,
+            url.user == nil, url.password == nil
+        else { return false }
+        return requiredHost == nil || (host == requiredHost && (url.port == nil || url.port == 443))
+    }
+
     @MainActor
-    static func fetch(from source: URL, to destination: URL, report: @escaping Report) async throws {
-        guard VMLatestRestoreImage.permitsDownload(from: source) else {
+    static func fetch(from source: URL, to destination: URL, requiredHost: String? = nil, report: @escaping Report)
+        async throws
+    {
+        guard permitsDownload(from: source, requiredHost: requiredHost) else {
             throw AgentVMError("The restore image requires a secure download URL.")
         }
-        let session = URLSession(configuration: .ephemeral, delegate: SecureRedirects(), delegateQueue: nil)
+        let session = URLSession(
+            configuration: .ephemeral, delegate: SecureRedirects(requiredHost: requiredHost), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let transfer = Transfer()
         let progress = Task {
@@ -40,7 +50,7 @@ enum VMRestoreImageDownload {
                         let result = Result {
                             if let error { throw error }
                             guard let file, let http = response as? HTTPURLResponse, http.statusCode == 200,
-                                VMLatestRestoreImage.permitsDownload(from: http.url)
+                                permitsDownload(from: http.url, requiredHost: requiredHost)
                             else { throw AgentVMError("Apple did not return a complete restore image.") }
                             try FileManager.default.moveItem(at: file, to: destination)
                         }
@@ -56,11 +66,15 @@ enum VMRestoreImageDownload {
     }
 
     private final class SecureRedirects: NSObject, URLSessionTaskDelegate {
+        let requiredHost: String?
+
+        init(requiredHost: String?) { self.requiredHost = requiredHost }
+
         func urlSession(
             _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
             newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
         ) {
-            completionHandler(VMLatestRestoreImage.permitsDownload(from: request.url) ? request : nil)
+            completionHandler(permitsDownload(from: request.url, requiredHost: requiredHost) ? request : nil)
         }
     }
 

@@ -15,17 +15,23 @@ struct VMRestoreImageCache {
         var id: URL { url }
     }
 
-    typealias Download = (URL, URL, @escaping VMRestoreImageDownload.Report) async throws -> Void
+    typealias Download = (VMRestoreImageOffer, URL, @escaping VMRestoreImageDownload.Report) async throws -> Void
 
     let library: VMLibrary
     var inspect: (URL) async throws -> VMRestoreImageInfo = VMRestoreImageInfo.load
-    var download: Download = VMRestoreImageDownload.fetch
+    var download: Download = { offer, destination, report in
+        try await VMRestoreImageDownload.fetch(
+            from: offer.url, to: destination, requiredHost: offer.requiredDownloadHost, report: report)
+    }
 
     var directory: URL { library.root.appending(path: "installers", directoryHint: .isDirectory) }
 
-    func cachedImage(for offer: VMLatestRestoreImage) async throws -> URL? {
-        let destination = try cacheLocation(for: offer.info.build)
-        return try await verifiedEntry(at: destination, build: offer.info.build)?.url
+    func cachedImage(for offer: VMRestoreImageOffer) async throws -> URL? {
+        let destination = try cacheLocation(for: offer.build)
+        guard let entry = try await verifiedEntry(at: destination, build: offer.build), offer.matches(entry.info) else {
+            return nil
+        }
+        return entry.url
     }
 
     func availableImages() async throws -> [Entry] {
@@ -72,15 +78,16 @@ struct VMRestoreImageCache {
         }
     }
 
-    func acquire(_ offer: VMLatestRestoreImage, report: @escaping @MainActor (Activity) -> Void) async throws -> URL {
-        let destination = try cacheLocation(for: offer.info.build)
+    func acquire(_ offer: VMRestoreImageOffer, report: @escaping @MainActor (Activity) -> Void) async throws -> URL {
+        guard offer.hasValidDownloadURL else { throw AgentVMError("The restore image requires a secure download URL.") }
+        let destination = try cacheLocation(for: offer.build)
         let files = FileManager.default
         try library.prepareRoot()
         if mkdir(directory.path, 0o700) != 0, errno != EEXIST {
             throw AgentVMError("Could not create the restore image cache: \(String(cString: strerror(errno)))")
         }
         try library.requireOwnedDirectory(directory)
-        let lock = try VMFileLock(at: directory.appending(path: ".\(offer.info.build).lock"))
+        let lock = try VMFileLock(at: directory.appending(path: ".\(offer.build).lock"))
         defer { lock.release() }
         try Task.checkCancellation()
         let original = try cacheIdentity(of: destination)
@@ -91,13 +98,13 @@ struct VMRestoreImageCache {
             at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: staging) }
         let temporary = staging.appending(path: "restore.ipsw")
-        try await download(offer.url, temporary) { report(.downloading($0)) }
+        try await download(offer, temporary) { report(.downloading($0)) }
         try Task.checkCancellation()
         let transferred = try imageIdentity(at: temporary)
         report(.inspecting)
-        guard try await inspect(temporary).build == offer.info.build, try imageIdentity(at: temporary) == transferred
+        guard try await offer.matches(inspect(temporary)), try imageIdentity(at: temporary) == transferred
         else {
-            throw AgentVMError("The downloaded restore image has a different build than Apple listed.")
+            throw AgentVMError("The downloaded restore image does not match the version and build Apple listed.")
         }
         try Task.checkCancellation()
 

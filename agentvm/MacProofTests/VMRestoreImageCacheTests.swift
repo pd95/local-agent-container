@@ -113,6 +113,48 @@ struct VMRestoreImageCacheTests {
         }
     }
 
+    @Test func selectedReleaseReusesCacheOnlyAfterVerifyingItsVersionAndBuild() async throws {
+        let offer = try #require(VMRestoreImageOffer.selectedReleases.first { $0.version.majorVersion == 14 })
+        try await withLibrary { library in
+            let wrongVersion = OperatingSystemVersion(majorVersion: 14, minorVersion: 7, patchVersion: 1)
+            var usesWrongVersion = true
+            var requests: [URL] = []
+            let cache = VMRestoreImageCache(library: library) { location in
+                let build = try String(contentsOf: location, encoding: .utf8)
+                let version = usesWrongVersion ? wrongVersion : offer.version
+                return VMRestoreImageInfo(version: version, build: build, resourceBounds: try fixtureBounds())
+            } download: { requested, destination, _ in
+                requests.append(requested.url)
+                try Data(offer.build.utf8).write(to: destination)
+            }
+            await #expect(throws: AgentVMError.self) { try await cache.acquire(offer) { _ in } }
+            #expect(try await cache.availableImages().isEmpty)
+
+            usesWrongVersion = false
+            let downloaded = try await cache.acquire(offer) { _ in }
+            #expect(downloaded.lastPathComponent == "macOS-\(offer.build).ipsw")
+            #expect(try await cache.acquire(offer) { _ in } == downloaded)
+            #expect(requests == [offer.url, offer.url])
+            try expectNoStaging(in: cache.directory)
+        }
+    }
+
+    @Test func selectedReleasesUseDistinctAppleCDNFiles() {
+        let releases = VMRestoreImageOffer.selectedReleases
+        #expect(releases.map(\.version.majorVersion) == [27, 26, 15, 14, 13, 12])
+        #expect(Set(releases.map(\.build)).count == releases.count)
+        for offer in releases {
+            #expect(offer.hasValidDownloadURL)
+            #expect(offer.url.host == "updates.cdn-apple.com")
+            #expect(offer.url.pathComponents.count >= 4)
+            #expect((offer.downloadSize ?? 0) > 0)
+            let otherHost = URL(string: "https://www.apple.com/robots.txt")
+            let allowsOtherHost = VMRestoreImageDownload.permitsDownload(
+                from: otherHost, requiredHost: offer.requiredDownloadHost)
+            #expect(allowsOtherHost == false)
+        }
+    }
+
     @Test func cacheRejectsSymbolicLinksAndConcurrentWriters() async throws {
         try await withLibrary { library in
             let cache = VMRestoreImageCache(library: library, inspect: inspect) { _, _, _ in
@@ -141,10 +183,10 @@ struct VMRestoreImageCacheTests {
 
     @Test(.enabled(if: VMRestoreImageCacheTests.liveLookupEnabled, "Use AgentVM Prepare Proof."))
     func findsLatestCompatibleImageAndDownloadsSmallAppleFile() async throws {
-        let latest = try await VMLatestRestoreImage.lookup()
-        #expect(VMLatestRestoreImage.permitsDownload(from: latest.url))
-        #expect(!latest.info.build.isEmpty)
-        print("Apple offers \(latest.info.title) for this Mac.")
+        let latest = try await VMRestoreImageOffer.lookup()
+        #expect(latest.hasValidDownloadURL)
+        #expect(latest.build.isEmpty == false)
+        print("Apple offers \(latest.title) for this Mac.")
 
         try await withLibrary { library in
             try FileManager.default.createDirectory(at: library.root, withIntermediateDirectories: false)
@@ -160,20 +202,21 @@ struct VMRestoreImageCacheTests {
         ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "prepare"
     }
 
-    private func offer() -> VMLatestRestoreImage {
-        let version = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
-        let bounds = try! VMResourceBounds(
+    private func fixtureBounds() throws -> VMResourceBounds {
+        try VMResourceBounds(
             minimum: VMResourceMinimum(cpuCount: 2, memoryBytes: 4 << 30),
             maximum: VMResourceMinimum(cpuCount: 8, memoryBytes: 32 << 30))
-        return VMLatestRestoreImage(
-            info: VMRestoreImageInfo(version: version, build: "26C62", resourceBounds: bounds),
-            url: URL(string: "https://updates.cdn-apple.com/example.ipsw")!)
+    }
+
+    private func offer() -> VMRestoreImageOffer {
+        VMRestoreImageOffer(
+            version: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0), build: "26C62",
+            url: URL(string: "https://updates.cdn-apple.com/example.ipsw")!, source: .latestSupported)
     }
 
     private func inspect(_ url: URL) throws -> VMRestoreImageInfo {
         let build = try String(contentsOf: url, encoding: .utf8)
-        let fixture = offer().info
-        return VMRestoreImageInfo(version: fixture.version, build: build, resourceBounds: fixture.resourceBounds)
+        return VMRestoreImageInfo(version: offer().version, build: build, resourceBounds: try fixtureBounds())
     }
 
     private func expectNoStaging(in directory: URL) throws {
