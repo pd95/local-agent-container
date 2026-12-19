@@ -28,7 +28,7 @@ struct RefreshBaseSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Open Refresh VM") { Task { await submit() } }
+                Button("Start Refresh VM") { Task { await submit() } }
                     .keyboardShortcut(.defaultAction)
             }
             .disabled(opening)

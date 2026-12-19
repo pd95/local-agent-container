@@ -90,10 +90,12 @@ menu to see connection details again. Opening at login is optional.
 Manager shows AgentVM-Guest’s connection independently of the VM’s network setting.
 
 Manager and `agentctl vm` use `~/Library/Application Support/AgentVM` by
-default. Click the library path in Manager to open it in Finder. Use the
-adjacent Library Options menu to choose an existing library or an empty
-folder. Choosing a folder opens that library and saves the choice for
-Manager and `agentctl vm`. To relocate the current library, shut down its
+default. Click the library path in Manager to open it in Finder. Use **Choose
+Library…** in the adjacent Library Options menu. The chooser starts at the
+current library. A valid existing library opens directly. If the folder is
+empty or contains only cached installers, choose **Create Library** to
+initialize it. AgentVM saves the choice for Manager and `agentctl vm`.
+To relocate the current library, shut down its
 VMs, move the folder in Finder, and choose its new location in Manager.
 Set `AGENTVM_STATE_DIR` to use a specific library for a separate run. This
 setting takes precedence over the saved location. `agentctl vm --help`

@@ -210,8 +210,13 @@ struct AgentVMApp: App {
         .defaultSize(width: 820, height: 560)
     }
 
-    private var changeLibrary: ((URL) throws -> Void)? {
+    private var changeLibrary: ((VMLibrary.Selection, URL) throws -> Void)? {
         guard !VMLibrary.hasEnvironmentOverride() else { return nil }
-        return { library = try VMLibrary.choose($0) }
+        return { selection, previous in
+            guard library.root == previous else {
+                throw AgentVMError("The current library changed. Choose the library again.")
+            }
+            library = try VMLibrary.choose(selection)
+        }
     }
 }

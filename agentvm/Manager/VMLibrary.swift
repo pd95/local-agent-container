@@ -13,6 +13,17 @@ struct VMCreationAttempt: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct VMLibrary: Sendable {
+    struct Selection: Equatable, Sendable {
+        enum Kind: Equatable, Sendable {
+            case existing, empty, installersOnly
+        }
+
+        let root: URL
+        let kind: Kind
+        fileprivate let device: dev_t
+        fileprivate let inode: ino_t
+    }
+
     let root: URL
     private let mustExist: Bool
 
@@ -46,15 +57,22 @@ struct VMLibrary: Sendable {
     }
 
     static func choose(_ url: URL, preferences: UserDefaults = Self.preferences) throws -> Self {
+        try choose(inspectSelection(url), preferences: preferences)
+    }
+
+    static func inspectSelection(_ url: URL) throws -> Selection {
         guard url.isFileURL else { throw AgentVMError("Choose an AgentVM library folder in Finder.") }
         let library = Self(root: url.standardizedFileURL, mustExist: true)
-        try library.requireOwnedDirectory(library.root)
+        let identity = try library.ownedDirectoryStatus(at: library.root)
         let catalog = [library.instances, library.attemptsDirectory, library.basesDirectory]
         let contents = try FileManager.default.contentsOfDirectory(atPath: library.root.path)
             .filter { $0 != ".DS_Store" }
         let cacheOnly = try contents == ["installers"] && VMRestoreImageCache.recognizesCatalog(in: library)
-        if contents.isEmpty || cacheOnly {
-            try library.prepare()
+        let kind: Selection.Kind
+        if contents.isEmpty {
+            kind = .empty
+        } else if cacheOnly {
+            kind = .installersOnly
         } else {
             guard Set(catalog.map(\.lastPathComponent)).isSubset(of: Set(contents)) else {
                 throw AgentVMError("Choose an existing AgentVM library or an empty folder.")
@@ -63,9 +81,56 @@ struct VMLibrary: Sendable {
             _ = try library.records()
             _ = try library.attempts()
             _ = try VMBaseStore(library: library).revisions()
+            kind = .existing
         }
-        preferences.set(library.root.path, forKey: locationKey)
+        return Selection(root: library.root, kind: kind, device: identity.st_dev, inode: identity.st_ino)
+    }
+
+    static func choose(_ selection: Selection, preferences: UserDefaults = Self.preferences) throws -> Self {
+        guard (try? inspectSelection(selection.root)) == selection else {
+            throw AgentVMError("The selected folder changed. Choose the library again.")
+        }
+        let library = Self(root: selection.root, mustExist: true)
+        if selection.kind != .existing { try library.initializeCatalog(for: selection) }
+        let identity = try library.ownedDirectoryStatus(at: selection.root)
+        guard identity.st_dev == selection.device, identity.st_ino == selection.inode else {
+            throw AgentVMError("The selected folder changed. Choose the library again.")
+        }
+        preferences.set(selection.root.path, forKey: locationKey)
         return library
+    }
+
+    private func initializeCatalog(for selection: Selection) throws {
+        let directory = open(selection.root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw AgentVMError("The selected folder changed. Choose the library again.") }
+        defer { close(directory) }
+        var identity = stat()
+        guard fstat(directory, &identity) == 0, Self.isOwnedDirectory(identity),
+            identity.st_dev == selection.device, identity.st_ino == selection.inode
+        else { throw AgentVMError("The selected folder changed. Choose the library again.") }
+
+        for path in [instances, attemptsDirectory, basesDirectory] {
+            let name = path.lastPathComponent
+            if mkdirat(directory, name, 0o700) != 0, errno != EEXIST {
+                throw AgentVMError("Could not create “\(name)”: \(String(cString: strerror(errno)))")
+            }
+            var child = stat()
+            guard fstatat(directory, name, &child, AT_SYMLINK_NOFOLLOW) == 0, Self.isOwnedDirectory(child) else {
+                throw AgentVMError("Could not verify the selected library’s “\(name)” folder.")
+            }
+        }
+    }
+
+    var libraryPickerDirectory: URL {
+        var folder = root
+        while folder.path != "/" {
+            var isDirectory = ObjCBool(false)
+            if FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                return folder
+            }
+            folder = folder.deletingLastPathComponent()
+        }
+        return folder
     }
 
     func prepareForFinder() throws {
@@ -238,12 +303,19 @@ struct VMLibrary: Sendable {
     }
 
     func requireOwnedDirectory(_ url: URL) throws {
+        _ = try ownedDirectoryStatus(at: url)
+    }
+
+    private func ownedDirectoryStatus(at url: URL) throws -> stat {
         var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-            info.st_uid == geteuid(), info.st_mode & 0o022 == 0
-        else {
+        guard lstat(url.path, &info) == 0, Self.isOwnedDirectory(info) else {
             throw AgentVMError("Choose a library directory you own that other users cannot modify: \(url.path)")
         }
+        return info
+    }
+
+    private static func isOwnedDirectory(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFDIR && info.st_uid == geteuid() && info.st_mode & 0o022 == 0
     }
 
     func write(_ value: some Encodable, to location: URL) throws {

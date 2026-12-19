@@ -28,14 +28,15 @@ struct ManagerView: View {
     @State private var revisionToSave: VMRecord?
     @State private var testToDiscard: VMBaseTest?
     @State private var choosingLibrary = false
+    @State private var newLibrary: VMLibrary.Selection?
     @State private var itemToTrash: VMLibraryTrash.Candidate?
-    private let onLibraryChange: ((URL) throws -> Void)?
+    private let onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)?
 
-    init(library: VMLibrary, onLibraryChange: ((URL) throws -> Void)? = nil) {
+    init(library: VMLibrary, onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)? = nil) {
         self.init(model: ManagerModel(library: library), onLibraryChange: onLibraryChange)
     }
 
-    init(model: ManagerModel, onLibraryChange: ((URL) throws -> Void)? = nil) {
+    init(model: ManagerModel, onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)? = nil) {
         _model = State(initialValue: model)
         self.onLibraryChange = onLibraryChange
     }
@@ -174,6 +175,19 @@ struct ManagerView: View {
         } message: { _ in
             Text("You can recover it from Finder Trash until the Trash is emptied.")
         }
+        .confirmationDialog(
+            "Create an AgentVM library?",
+            isPresented: Binding(get: { newLibrary != nil }, set: { if !$0 { newLibrary = nil } }),
+            titleVisibility: .visible, presenting: newLibrary
+        ) { selection in
+            Button("Create Library") { changeLibrary(to: selection) }
+        } message: { selection in
+            if selection.kind == .installersOnly {
+                Text("AgentVM will add the VM catalog and keep the installers in \(selection.root.path).")
+            } else {
+                Text("AgentVM will create a new library in \(selection.root.path).")
+            }
+        }
         .safeAreaInset(edge: .bottom) {
             if let notice = model.notice {
                 HStack {
@@ -188,16 +202,6 @@ struct ManagerView: View {
             }
         }
         .task { await model.observeLibrary() }
-        .fileImporter(isPresented: $choosingLibrary, allowedContentTypes: [.folder]) { result in
-            do {
-                guard !model.hasOwnedOperations else {
-                    throw AgentVMError("Wait for the current operation to finish before changing libraries.")
-                }
-                try onLibraryChange?(result.get())
-            } catch {
-                model.notice = error.localizedDescription
-            }
-        }
     }
 
     private var libraryFooter: some View {
@@ -225,6 +229,39 @@ struct ManagerView: View {
             }
         }
         .padding(12)
+        .fileImporter(isPresented: $choosingLibrary, allowedContentTypes: [.folder], onCompletion: libraryPicked)
+        .fileDialogDefaultDirectory(model.library.libraryPickerDirectory)
+        .fileDialogMessage("Current library: \(model.library.root.path)")
+        .fileDialogConfirmationLabel("Choose Library")
+    }
+
+    private func libraryPicked(_ result: Result<URL, any Error>) {
+        do {
+            let url = try result.get()
+            guard url.standardizedFileURL.path != model.library.root.path else { return }
+            guard !model.hasOwnedOperations else {
+                throw AgentVMError("Wait for the current operation to finish before changing libraries.")
+            }
+            let selection = try VMLibrary.inspectSelection(url)
+            if selection.kind == .existing {
+                changeLibrary(to: selection)
+            } else {
+                newLibrary = selection
+            }
+        } catch {
+            model.notice = error.localizedDescription
+        }
+    }
+
+    private func changeLibrary(to selection: VMLibrary.Selection) {
+        do {
+            guard !model.hasOwnedOperations else {
+                throw AgentVMError("Wait for the current operation to finish before changing libraries.")
+            }
+            try onLibraryChange?(selection, model.library.root)
+        } catch {
+            model.notice = error.localizedDescription
+        }
     }
 
     private func openLibraryInFinder() {
@@ -323,6 +360,7 @@ struct ManagerView: View {
                 ProgressView(model.guestSetupProgress[record.id]?.rawValue ?? "Starting private guest setup…")
             } else if automatic, requirement != .normal {
                 guestSetupActions(for: record, requirement: requirement)
+                if boot == nil { deleteVMButton(record) }
             } else if let boot {
                 if let warning = boot.startupWarning { Text(warning).foregroundStyle(.secondary) }
                 if automatic {
@@ -334,7 +372,7 @@ struct ManagerView: View {
                     )
                     .foregroundStyle(.secondary)
                 }
-                HStack {
+                vmActions(for: record) {
                     Button("Open Console") { model.request(.console, for: record) }
                         .buttonStyle(.borderedProminent)
                     Button("Shut Down") { model.request(.stop, for: record) }
@@ -348,7 +386,7 @@ struct ManagerView: View {
                 if let failure = model.startupFailures[record.id] {
                     Text(failure).foregroundStyle(.secondary)
                 }
-                HStack {
+                vmActions(for: record) {
                     Button(startButtonTitle(for: record)) {
                         if requirement.needsPassword {
                             sheet = .firstStartup(record)
@@ -375,10 +413,23 @@ struct ManagerView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            if boot == nil, !setupActive {
+        }
+    }
+
+    private func vmActions(for record: VMRecord, @ViewBuilder primary: () -> some View) -> some View {
+        let actions = HStack(spacing: 8, content: primary)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 20) {
+                actions.fixedSize()
+                Spacer(minLength: 0)
+                deleteVMButton(record).fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                actions
                 deleteVMButton(record)
             }
         }
+        .frame(maxWidth: 400, alignment: .leading)
     }
 
     private func refreshPredecessor(for record: VMRecord) -> VMBaseRevision? {
@@ -404,6 +455,7 @@ struct ManagerView: View {
     private func deleteVMButton(_ record: VMRecord) -> some View {
         deleteButton(.vm(record))
             .accessibilityLabel("Delete VM")
+            .help(model.boots[record.id] == nil ? "Delete this VM" : "Shut down this VM before deleting it.")
             .disabled(
                 model.boots[record.id] != nil || model.starting.contains(record.id)
                     || model.activeGuestSetups.contains(record.id) || model.savingBases.contains(record.id)

@@ -37,6 +37,43 @@ struct VMLibraryLocationTests {
         }
     }
 
+    @Test func browsesFromTheCurrentLibraryOrItsNearestExistingParent() throws {
+        try withFixture { folder, _ in
+            let current = VMLibrary(root: folder, mustExist: true)
+            #expect(current.libraryPickerDirectory.path == folder.path)
+            let unavailable = folder.appending(path: "missing/library", directoryHint: .isDirectory)
+            let library = VMLibrary(root: unavailable, mustExist: true)
+            #expect(library.libraryPickerDirectory.path == folder.path)
+            #expect(!FileManager.default.fileExists(atPath: unavailable.path))
+        }
+    }
+
+    @Test func inspectionIsReadOnlyAndConfirmingAReplacedFolderFails() throws {
+        try withFixture { folder, preferences in
+            _ = try VMLibrary.choose(folder, preferences: preferences)
+            let selected = folder.appending(path: "Selected", directoryHint: .isDirectory)
+            let original = folder.appending(path: "Original", directoryHint: .isDirectory)
+            let files = FileManager.default
+            try files.createDirectory(at: selected, withIntermediateDirectories: false)
+            let preview = try VMLibrary.inspectSelection(selected)
+            #expect(preview.kind == .empty)
+            #expect(try files.contentsOfDirectory(atPath: selected.path).isEmpty)
+            #expect(VMLibrary.configured(environment: [:], preferences: preferences).root.path == folder.path)
+
+            try files.moveItem(at: selected, to: original)
+            try files.createDirectory(at: selected, withIntermediateDirectories: false)
+            #expect(throws: AgentVMError.self) { try VMLibrary.choose(preview, preferences: preferences) }
+            #expect(try files.contentsOfDirectory(atPath: selected.path).isEmpty)
+            #expect(try files.contentsOfDirectory(atPath: original.path).isEmpty)
+            #expect(VMLibrary.configured(environment: [:], preferences: preferences).root.path == folder.path)
+
+            let confirmed = try VMLibrary.choose(VMLibrary.inspectSelection(selected), preferences: preferences)
+            #expect(confirmed.root.path == selected.path)
+            #expect(try confirmed.records().isEmpty)
+            #expect(try VMLibrary.inspectSelection(selected).kind == .existing)
+        }
+    }
+
     @Test func clearsASelectionAfterTheSelectedBundleDisappears() throws {
         try withFixture { folder, preferences in
             let library = try VMLibrary.choose(folder, preferences: preferences)
