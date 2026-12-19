@@ -83,15 +83,6 @@ struct ManagerView: View {
             }
             .navigationSplitViewColumnWidth(min: 185, ideal: 244, max: 360)
             .toolbar(removing: .sidebarToggle)
-            .safeAreaInset(edge: .top) {
-                Button("Create VM…", systemImage: "plus") { sheet = .create(nil) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .disabled(model.activeAttempt != nil)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-            }
             .safeAreaInset(edge: .bottom) {
                 libraryFooter
             }
@@ -114,6 +105,10 @@ struct ManagerView: View {
             } else {
                 ContentUnavailableView("Select a Virtual Machine", systemImage: "macwindow")
             }
+        }
+        .background {
+            ManagerToolbar(canCreateVM: model.activeAttempt == nil) { sheet = .create(nil) }
+                .frame(width: 0, height: 0)
         }
         .sheet(item: $sheet) { item in
             switch item {
@@ -314,15 +309,29 @@ struct ManagerView: View {
                 }
             }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                if let id = record.baseRevisionID {
-                    GridRow {
-                        Text("Base").foregroundStyle(.secondary)
+                GridRow {
+                    Text("Base").foregroundStyle(.secondary)
+                    if let id = record.baseRevisionID {
                         if let base = model.bases.first(where: { $0.id == id }) {
-                            Button("\(base.name) · \(base.revisionTitle)") { model.selection = base.id }
-                                .buttonStyle(.link)
+                            let title = "\(base.name) · \(base.revisionTitle)"
+                            Button {
+                                model.selection = base.id
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(base.name).lineLimit(1)
+                                    Text("· \(base.revisionTitle)").fixedSize()
+                                }
+                            }
+                            .buttonStyle(.link)
+                            .accessibilityLabel(title)
+                            .help(title)
                         } else {
                             Text("Base revision unavailable")
+                                .lineLimit(1)
+                                .help("Base revision unavailable")
                         }
+                    } else {
+                        Text("None").foregroundStyle(.secondary)
                     }
                 }
                 if pendingRefresh, let refreshBase {
@@ -367,7 +376,12 @@ struct ManagerView: View {
                 if state.needsAutomaticSetup {
                     guestSetupStatus(for: record, requirement: state.requirement)
                 }
-                HStack { vmPrimaryActions(record, state: state) }
+                HStack {
+                    vmPrimaryActions(record, state: state)
+                    if state.showsMoreActions {
+                        moreActionsMenu { vmMoreActions(record, state: state) }
+                    }
+                }
                 if !state.needsAutomaticSetup {
                     if let boot {
                         if let warning = boot.startupWarning { Text(warning).foregroundStyle(.secondary) }
@@ -407,12 +421,17 @@ struct ManagerView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            if state.showsMoreActions {
-                Menu("More Actions") {
-                    vmMoreActions(record, state: state)
-                }
-            }
         }
+    }
+
+    private func moreActionsMenu(@ViewBuilder content: () -> some View) -> some View {
+        Menu("More Actions", systemImage: "ellipsis.circle", content: content)
+            .labelStyle(.iconOnly)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("More Actions")
+            .help("More Actions")
     }
 
     private func vmActionState(for record: VMRecord) -> VMActionState {
@@ -586,17 +605,22 @@ struct ManagerView: View {
                 metadata("Resources", "\(base.cpuCount) vCPUs · \(base.memoryGiB) GiB RAM")
                 metadata("Disk Capacity", "\(base.diskGiB) GiB")
             }
-            if isCurrent {
-                cloneBaseButton(base)
-                if let draft {
-                    HStack {
-                        Text("Refresh in progress").foregroundStyle(.secondary)
-                        openRefreshButton(draft)
-                    }
+            HStack {
+                if isCurrent {
+                    cloneBaseButton(base)
+                } else if let current {
+                    Button("Show Current Revision") { model.selection = current.id }
+                        .buttonStyle(.link)
                 }
-            } else if let current {
-                Button("Show Current Revision") { model.selection = current.id }
-                    .buttonStyle(.link)
+                moreActionsMenu {
+                    baseMoreActions(base, isCurrent: isCurrent, hasDraft: draft != nil)
+                }
+            }
+            if isCurrent, let draft {
+                HStack {
+                    Text("Refresh in progress").foregroundStyle(.secondary)
+                    openRefreshButton(draft)
+                }
             }
             if let test { baseTestDetail(test, base: base) }
             if isCurrent, !previous.isEmpty {
@@ -613,9 +637,6 @@ struct ManagerView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-            }
-            Menu("More Actions") {
-                baseMoreActions(base, isCurrent: isCurrent, hasDraft: draft != nil)
             }
         }
     }

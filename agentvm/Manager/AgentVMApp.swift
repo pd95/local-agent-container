@@ -208,6 +208,7 @@ struct AgentVMApp: App {
             }
         }
         .defaultSize(width: 820, height: 560)
+        .windowToolbarStyle(.unified)
     }
 
     private var changeLibrary: ((VMLibrary.Selection, URL) throws -> Void)? {
