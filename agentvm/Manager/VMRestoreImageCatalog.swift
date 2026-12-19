@@ -1,7 +1,7 @@
 import Foundation
 
 enum VMRestoreImageCatalog {
-    struct Key: Hashable, Comparable {
+    struct Key: Codable, Hashable, Comparable {
         let major: Int
         let minor: Int
         let patch: Int
@@ -28,13 +28,15 @@ enum VMRestoreImageCatalog {
         var local: VMRestoreImageCache.Entry?
         var offer: VMRestoreImageOffer?
         var isLatest = false
+        var boot: VMRestoreImageBootHistory.Receipt?
 
         var title: String { offer?.title ?? local?.info.title ?? id.build }
     }
 
-    static func rows(cached: [VMRestoreImageCache.Entry], offers: [VMRestoreImageOffer], latest: VMRestoreImageOffer?)
-        -> [Row]
-    {
+    static func rows(
+        cached: [VMRestoreImageCache.Entry], offers: [VMRestoreImageOffer], latest: VMRestoreImageOffer?,
+        bootHistory: [Key: VMRestoreImageBootHistory.Receipt] = [:]
+    ) -> [Row] {
         var rows: [Key: Row] = [:]
         for offer in offers {
             let key = Key(offer.version, build: offer.build)
@@ -47,6 +49,9 @@ enum VMRestoreImageCatalog {
         for image in cached {
             let key = Key(image.info.version, build: image.info.build)
             rows[key, default: Row(id: key)].local = image
+        }
+        for (key, receipt) in bootHistory where receipt.image == key {
+            rows[key]?.boot = receipt
         }
         return rows.values.sorted { $0.id > $1.id }
     }

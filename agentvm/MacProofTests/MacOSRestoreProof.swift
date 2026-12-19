@@ -124,8 +124,10 @@ struct MacOSRestoreProof {
         try #require(!VMFileLock.isHeld(at: runtime.lock))
         let bootID = UUID()
         let process = try runtime.spawn(bootID: bootID, showConsole: true, offline: true)
+        let observedAt: Date
         do {
-            try await verifyConsole(runtime, process: process, bootID: bootID, root: root, progress: progress)
+            observedAt = try await verifyConsole(
+                runtime, process: process, bootID: bootID, root: root, progress: progress)
         } catch {
             let startup = (try? String(contentsOf: runtime.logFile, encoding: .utf8)) ?? ""
             let host = (try? hostDescription()) ?? "unknown host"
@@ -136,6 +138,8 @@ struct MacOSRestoreProof {
         try await VMGuestSetupCoordinator.stopOwnedRunner(process)
         try #require(!VMFileLock.isHeld(at: runtime.lock))
         succeeded = true
+        let image = VMRestoreImageCatalog.Key(release.version, build: record.build)
+        try VMRestoreImageBootHistory().record(.init(image: image, host: .current(), observedAt: observedAt))
     }
 
     func discard() throws {
@@ -280,7 +284,7 @@ struct MacOSRestoreProof {
 
     private func verifyConsole(
         _ runtime: VMRuntime, process: Process, bootID: UUID, root: URL, progress: RestoreProofProgress
-    ) async throws {
+    ) async throws -> Date {
         let boot = try await runtime.waitForBoot(process, id: bootID)
         try #require(!boot.networkConnected)
         try writeStatus(
@@ -293,7 +297,7 @@ struct MacOSRestoreProof {
         while process.isRunning, ContinuousClock.now < deadline {
             if (try? String(contentsOf: evidence, encoding: .utf8)) == "\(release.displayVersion) \(release.build)\n" {
                 print("Verified Setup Assistant for \(release.name) on \(try hostDescription()).")
-                return
+                return .now
             }
             try await Task.sleep(for: .milliseconds(250))
         }
@@ -345,19 +349,7 @@ struct MacOSRestoreProof {
     }
 
     private func hostDescription() throws -> String {
-        let chip = try systemValue("machdep.cpu.brand_string")
-        let model = try systemValue("hw.model")
-        let build = try systemValue("kern.osversion")
-        return "\(chip) (\(model)), host build \(build)"
-    }
-
-    private func systemValue(_ name: String) throws -> String {
-        var value = [CChar](repeating: 0, count: 128)
-        var size = value.count
-        guard sysctlbyname(name, &value, &size, nil, 0) == 0 else {
-            throw AgentVMError("Could not read the host property \(name).")
-        }
-        return String(decoding: value.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+        try VMRestoreImageBootHistory.Host.current().description
     }
 
 }

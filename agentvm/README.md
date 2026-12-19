@@ -108,6 +108,10 @@ Use **Check for Latest** to ask Apple which latest image this Mac supports.
 Links from IPSW.me must use Apple's CDN, including any redirects. AgentVM
 verifies the exact version, build, and host compatibility before caching them.
 [IPSW.me virtual Mac catalog](https://ipsw.me/VirtualMac2,1/)
+
+**Booted on This Mac** marks an exact build that an AgentVM proof observed at
+Setup Assistant. The label’s help gives the date and host macOS build. Boot
+history is specific to this Mac and survives removal of the downloaded IPSW.
 In **Create VM**, choose an image marked **Download** and click **Download &
 Continue** to get it without leaving the form. Create becomes available after
 AgentVM verifies the image and the form satisfies its resource requirements.

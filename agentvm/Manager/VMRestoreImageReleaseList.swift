@@ -30,12 +30,21 @@ struct VMRestoreImageReleaseList: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(row.title).help(row.local?.url.path ?? row.title)
-                        if let detail = sizeDetail(row) {
-                            Text(detail)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            if let detail = sizeDetail(row) {
+                                Text(detail)
+                                if row.boot != nil { Text("·").accessibilityHidden(true) }
+                            }
+                            if let boot = row.boot {
+                                Text("Booted on This Mac")
+                                    .help(boot.detail)
+                                    .accessibilityHint(boot.detail)
+                            }
                         }
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     }
+                    .accessibilityElement(children: .combine)
                     Spacer()
                     if row.isLatest {
                         Text("Latest for This Mac").font(.callout).foregroundStyle(.secondary)

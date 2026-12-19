@@ -33,14 +33,20 @@ struct VMRestoreImagesSheet: View {
     @State private var failure: String?
     @State private var removal: VMRestoreImageCache.Entry?
     @State private var confirmsRemoval = false
+    @State private var bootHistory: [VMRestoreImageCatalog.Key: VMRestoreImageBootHistory.Receipt] = [:]
 
     private static let catalogPage = URL(string: "https://ipsw.me/VirtualMac2,1/")
 
     var body: some View {
         let work = operation
         let pendingDownload: VMRestoreImageOffer? = if case .download(let offer) = work?.action { offer } else { nil }
+        let testedOffers =
+            versionCatalog?.offers.filter {
+                bootHistory[VMRestoreImageCatalog.Key($0.version, build: $0.build)] != nil
+            } ?? []
         let rows = VMRestoreImageCatalog.rows(
-            cached: images, offers: versionCatalog?.latestPerMajor ?? [], latest: latest)
+            cached: images, offers: (versionCatalog?.latestPerMajor ?? []) + testedOffers,
+            latest: latest, bootHistory: bootHistory)
         VStack(alignment: .leading, spacing: 16) {
             Text("Restore Images").font(.title2.bold())
             VMRestoreImageReleaseList(
@@ -75,7 +81,10 @@ struct VMRestoreImagesSheet: View {
         }
         .padding(24)
         .frame(width: 430)
-        .task { await refreshCatalog() }
+        .task {
+            bootHistory = VMRestoreImageBootHistory().receipts()
+            await refreshCatalog()
+        }
         .task(id: work?.id) {
             if let work, isCurrent(work) { await perform(work) }
         }
