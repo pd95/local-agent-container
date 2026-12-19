@@ -2,7 +2,7 @@ import SwiftUI
 
 struct VMRestoreImagesSheet: View {
     private enum Action {
-        case lookup
+        case lookup(deadline: ContinuousClock.Instant)
         case download(VMLatestRestoreImage)
     }
 
@@ -26,6 +26,7 @@ struct VMRestoreImagesSheet: View {
     private static let installerPage = URL(string: "https://developer.apple.com/download/os/")
 
     var body: some View {
+        let work = operation
         VStack(alignment: .leading, spacing: 16) {
             Text("Restore Images").font(.title2.bold())
             VStack(alignment: .leading, spacing: 4) {
@@ -62,8 +63,13 @@ struct VMRestoreImagesSheet: View {
         .padding(24)
         .frame(width: 430)
         .onAppear(perform: refreshCatalog)
-        .task(id: operation?.id) {
-            if let operation { await perform(operation) }
+        .task(id: work?.id) {
+            if let work, isCurrent(work) { await perform(work) }
+        }
+        .task(id: work?.id) {
+            if let work, case .lookup(let deadline) = work.action {
+                await waitForLookupDeadline(deadline, work: work)
+            }
         }
     }
 
@@ -103,16 +109,12 @@ struct VMRestoreImagesSheet: View {
             }
         } else {
             HStack {
-                Button("Check for Latest") { begin(.lookup) }
+                Button("Check for Latest", action: checkForLatest)
                     .disabled(operation != nil)
                 if operation != nil {
                     ProgressView()
                         .controlSize(.small)
                         .accessibilityLabel("Checking Apple for a restore image")
-                }
-                Spacer()
-                if operation != nil {
-                    Button("Cancel Search") { operation = nil }
                 }
             }
             if let latest, !isDownloaded(latest.info.build) {
@@ -154,6 +156,10 @@ struct VMRestoreImagesSheet: View {
 
     private func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 
+    private func checkForLatest() {
+        begin(.lookup(deadline: ContinuousClock().now.advanced(by: .seconds(15))))
+    }
+
     private func begin(_ action: Action) {
         if case .download = action { failure = nil }
         activity = nil
@@ -166,7 +172,7 @@ struct VMRestoreImagesSheet: View {
             switch work.action {
             case .lookup:
                 let result = try await VMLatestRestoreImage.lookup()
-                guard isCurrent(work) else { return }
+                guard acceptsResult(work) else { return }
                 latest = result
                 failure = nil
             case .download(let offer):
@@ -178,9 +184,32 @@ struct VMRestoreImagesSheet: View {
                 refreshCatalog()
             }
         } catch {
-            guard isCurrent(work) else { return }
+            guard acceptsResult(work) else { return }
             failure = error.localizedDescription
         }
+    }
+
+    private func waitForLookupDeadline(_ deadline: ContinuousClock.Instant, work: Operation) async {
+        do {
+            try await Task.sleep(until: deadline, clock: .continuous)
+        } catch {
+            return
+        }
+        if isCurrent(work) { failLookup() }
+    }
+
+    private func acceptsResult(_ work: Operation) -> Bool {
+        guard isCurrent(work) else { return false }
+        if case .lookup(let deadline) = work.action, ContinuousClock().now >= deadline {
+            failLookup()
+            return false
+        }
+        return true
+    }
+
+    private func failLookup() {
+        failure = "The request to Apple timed out. Try again."
+        operation = nil
     }
 
     private func isCurrent(_ work: Operation) -> Bool {
