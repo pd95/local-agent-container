@@ -38,7 +38,8 @@ final class VMRestore {
         let exchange = work.appending(path: "installer", directoryHint: .isDirectory)
         let files = FileManager.default
         do {
-            _ = try attempt.options.validatedImage()
+            let imageLease = try VMRestoreImageFileLease(attempt.options.validatedImage(), access: .read)
+            defer { imageLease.release() }
             try library.checkNameAvailability(attempt.options.name)
             try removeIfPresent(stage)
             try removeIfPresent(exchange)

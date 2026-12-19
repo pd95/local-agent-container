@@ -184,10 +184,20 @@ struct CreateVMSheet: View {
         let revision = UUID()
         catalogRevision = revision
         do {
-            let images = try await VMRestoreImageCache(library: library).availableImages()
+            let cache = VMRestoreImageCache(library: library)
+            let images = try await cache.availableImages()
             guard !Task.isCancelled, catalogRevision == revision else { return }
             cachedImages = images
             catalogError = nil
+            if let selected = options.image, cache.manages(selected),
+                !FileManager.default.fileExists(atPath: selected.path)
+            {
+                options.image = nil
+                inspectedImage = nil
+                imageInfo = nil
+                inspectionRevision = UUID()
+                inspectionError = "The selected restore image is no longer available in the cache. Choose an image."
+            }
         } catch {
             guard !Task.isCancelled, catalogRevision == revision else { return }
             cachedImages = []

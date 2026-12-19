@@ -4,6 +4,7 @@ struct VMRestoreImageReleaseList: View {
     let rows: [VMRestoreImageCatalog.Row]
     let allowsDownload: Bool
     let download: (VMRestoreImageOffer) -> Void
+    let remove: (VMRestoreImageCache.Entry) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -45,8 +46,22 @@ struct VMRestoreImageReleaseList: View {
                     }
                 }
                 .padding(.vertical, 2)
+                .contentShape(Rectangle())
                 .accessibilityElement(children: .contain)
                 .accessibilityValue(row.local == nil ? "Available to download" : "Downloaded")
+                .accessibilityActions {
+                    if let local = row.local, allowsDownload {
+                        Button("Move Download to Trash…") { remove(local) }
+                    }
+                }
+                .contextMenu {
+                    if let local = row.local {
+                        Button("Move Download to Trash…", systemImage: "trash", role: .destructive) {
+                            remove(local)
+                        }
+                        .disabled(!allowsDownload)
+                    }
+                }
                 if row.id != rows.last?.id {
                     Divider()
                 }

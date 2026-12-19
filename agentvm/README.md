@@ -108,6 +108,10 @@ with this Mac before adding a downloaded image to the **Create VM** picker.
 In **Create VM**, choose an image marked **Download** and click **Download &
 Continue** to get it without leaving the form. Create becomes available after
 AgentVM verifies the image and the form satisfies its resource requirements.
+Control-click a cached image in **Restore Images** to move that installer to
+the Finder Trash. AgentVM blocks removal while a restore is using the image.
+The **on disk** value describes file allocation. Shared APFS blocks can affect
+the space reclaimed when the trash is emptied.
 
 For Xcode, use the [stable-release JSON feed](https://xcodereleases.com/api/gm.json)
 to find releases whose minimum macOS version fits the guest. Cross-check

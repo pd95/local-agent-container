@@ -158,16 +158,20 @@ struct VMRestoreImageCacheTests {
     }
 
     @Test func catalogMergesExactReleasesAndPreservesCacheOnlyImages() throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "avm-catalog-\(UUID().uuidString)")
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let identity = try VMFileIdentity(of: file)
         let newest = offer()
         let otherVersion = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)
         let cacheOnly = VMRestoreImageCache.Entry(
             url: URL(filePath: "/tmp/cache-only.ipsw"),
             info: VMRestoreImageInfo(version: otherVersion, build: newest.build, resourceBounds: try fixtureBounds()),
-            allocatedBytes: nil)
+            allocatedBytes: nil, identity: identity)
         let cachedNewest = VMRestoreImageCache.Entry(
             url: URL(filePath: "/tmp/cached.ipsw"),
             info: VMRestoreImageInfo(version: newest.version, build: newest.build, resourceBounds: try fixtureBounds()),
-            allocatedBytes: 4096)
+            allocatedBytes: 4096, identity: identity)
         let rows = VMRestoreImageCatalog.rows(cached: [cacheOnly, cachedNewest], latest: newest)
         #expect(rows.count == VMRestoreImageOffer.selectedReleases.count + 1)
         #expect(rows.first?.isLatest == true)
@@ -204,6 +208,98 @@ struct VMRestoreImageCacheTests {
             defer { lock.release() }
             await #expect(throws: AgentVMError.self) { try await cache.acquire(offer()) { _ in } }
             try expectNoStaging(in: cache.directory)
+        }
+    }
+
+    @Test func trashMovesOnlyTheConfirmedFileAndRejectsAnActiveReaderThroughAnAlias() async throws {
+        try await withLibrary { library in
+            let files = FileManager.default
+            let cache = VMRestoreImageCache(library: library, inspect: inspect) { _, destination, _ in
+                try Data("26C62".utf8).write(to: destination)
+            }
+            let url = try await cache.acquire(offer()) { _ in }
+            let entries = try await cache.availableImages()
+            let entry = try #require(entries.first)
+            try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
+
+            let hardLink = library.root.appending(path: "linked.ipsw")
+            try files.linkItem(at: url, to: hardLink)
+            let symlink = library.root.appending(path: "alias.ipsw")
+            try files.createSymbolicLink(at: symlink, withDestinationURL: hardLink)
+            let reader = try VMRestoreImageFileLease(symlink, access: .read)
+            defer { reader.release() }
+            let secondReader = try VMRestoreImageFileLease(url, access: .read)
+            defer { secondReader.release() }
+            #expect(reader.holds(entry.identity))
+            #expect(throws: AgentVMError.self) {
+                try cache.moveToTrash(entry) { _ in Issue.record("A restore reader still holds this image.") }
+            }
+            #expect(files.fileExists(atPath: url.path))
+
+            reader.release()
+            #expect(throws: AgentVMError.self) {
+                try cache.moveToTrash(entry) { _ in Issue.record("The second restore reader still holds this image.") }
+            }
+            secondReader.release()
+            var trashed: NSURL?
+            defer { if let trashed { try? files.removeItem(at: trashed as URL) } }
+            try cache.moveToTrash(entry) { try files.trashItem(at: $0, resultingItemURL: &trashed) }
+            let trashURL = try #require(trashed as URL?)
+            #expect(files.fileExists(atPath: trashURL.path))
+            #expect(try VMFileIdentity(of: trashURL) == entry.identity)
+            #expect(files.fileExists(atPath: url.path) == false)
+            #expect(files.fileExists(atPath: hardLink.path))
+            #expect(try await cache.availableImages().isEmpty)
+        }
+    }
+
+    @Test func trashRejectsExternalAndReplacedImages() async throws {
+        try await withLibrary { library in
+            let cache = VMRestoreImageCache(library: library, inspect: inspect) { _, destination, _ in
+                try Data("26C62".utf8).write(to: destination)
+            }
+            let url = try await cache.acquire(offer()) { _ in }
+            let entries = try await cache.availableImages()
+            let entry = try #require(entries.first)
+            let externalURL = library.root.appending(path: url.lastPathComponent)
+            try FileManager.default.copyItem(at: url, to: externalURL)
+            let external = VMRestoreImageCache.Entry(
+                url: externalURL, info: entry.info, allocatedBytes: nil, identity: try VMFileIdentity(of: externalURL))
+            #expect(cache.manages(externalURL) == false)
+            #expect(throws: AgentVMError.self) {
+                try cache.moveToTrash(external) { _ in Issue.record("An external file reached Trash.") }
+            }
+
+            try Data("26C62".utf8).write(to: url, options: .atomic)
+            #expect(throws: AgentVMError.self) {
+                try cache.moveToTrash(entry) { _ in Issue.record("A replacement file reached Trash.") }
+            }
+        }
+    }
+
+    @Test func cacheCannotReplaceAnImageWhileItHasARestoreReader() async throws {
+        try await withLibrary { library in
+            let offer = offer()
+            let wrong = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)
+            let cache = VMRestoreImageCache(library: library) { location in
+                let text = try String(contentsOf: location, encoding: .utf8)
+                let version = text == "old" ? wrong : offer.version
+                return VMRestoreImageInfo(version: version, build: offer.build, resourceBounds: try fixtureBounds())
+            } download: { _, destination, _ in
+                try Data("new".utf8).write(to: destination)
+            }
+            try FileManager.default.createDirectory(at: cache.directory, withIntermediateDirectories: true)
+            let url = cache.directory.appending(path: "macOS-\(offer.build).ipsw")
+            try Data("old".utf8).write(to: url)
+            let reader = try VMRestoreImageFileLease(url, access: .read)
+            defer { reader.release() }
+            await #expect(throws: AgentVMError.self) { try await cache.acquire(offer) { _ in } }
+            #expect(try String(contentsOf: url, encoding: .utf8) == "old")
+            try expectNoStaging(in: cache.directory)
+
+            reader.release()
+            #expect(try await cache.acquire(offer) { _ in } == url)
+            #expect(try String(contentsOf: url, encoding: .utf8) == "new")
         }
     }
 

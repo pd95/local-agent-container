@@ -11,7 +11,9 @@ struct VMRestoreImageInfo: Sendable {
 
     @MainActor
     static func load(_ location: URL) async throws -> Self {
-        let image = try await VZMacOSRestoreImage.image(from: location)
+        let imageLease = try VMRestoreImageFileLease(location, access: .read)
+        defer { imageLease.release() }
+        let image = try await VZMacOSRestoreImage.image(from: imageLease.url)
         return try supportedInfo(for: image)
     }
 

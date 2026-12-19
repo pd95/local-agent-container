@@ -31,7 +31,9 @@ enum VMRestoreWorker {
             throw AgentVMError("The restore attempt changed before installation.")
         }
         try attempt.options.guestAccount?.validateAutomaticSetup()
-        let imageURL = try attempt.options.validatedImage()
+        let imageLease = try VMRestoreImageFileLease(attempt.options.validatedImage(), access: .read)
+        defer { imageLease.release() }
+        let imageURL = imageLease.url
         let image = try await VZMacOSRestoreImage.image(from: imageURL)
         if attempt.options.guestAccount != nil, image.operatingSystemVersion.majorVersion < 27 {
             throw AgentVMError("Guest account setup requires a macOS 27 or later restore image.")

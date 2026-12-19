@@ -12,6 +12,7 @@ struct VMRestoreImageCache {
         let url: URL
         let info: VMRestoreImageInfo
         let allocatedBytes: Int?
+        let identity: VMFileIdentity
 
         var id: URL { url }
     }
@@ -72,7 +73,7 @@ struct VMRestoreImageCache {
                 return nil
             }
             let allocatedBytes = sizes?.totalFileAllocatedSize ?? sizes?.fileAllocatedSize
-            return Entry(url: destination, info: information, allocatedBytes: allocatedBytes)
+            return Entry(url: destination, info: information, allocatedBytes: allocatedBytes, identity: identity)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -90,7 +91,7 @@ struct VMRestoreImageCache {
             throw AgentVMError("Could not create the restore image cache: \(String(cString: strerror(errno)))")
         }
         try library.requireOwnedDirectory(directory)
-        let lock = try VMFileLock(at: directory.appending(path: ".\(offer.build).lock"))
+        let lock = try lockBuild(offer.build)
         defer { lock.release() }
         try Task.checkCancellation()
         let original = try cacheIdentity(of: destination)
@@ -116,6 +117,17 @@ struct VMRestoreImageCache {
             if let cached = try await cachedImage(for: offer) { return cached }
             throw AgentVMError("The restore image cache changed during the download.")
         }
+        let replacementLease: VMRestoreImageFileLease?
+        if let original {
+            let lease = try VMRestoreImageFileLease(destination, access: .change)
+            guard lease.holds(original), try cacheIdentity(of: destination) == original else {
+                throw AgentVMError("The restore image cache changed during the download.")
+            }
+            replacementLease = lease
+        } else {
+            replacementLease = nil
+        }
+        defer { replacementLease?.release() }
         let result =
             original == nil
             ? renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL))
@@ -124,6 +136,38 @@ struct VMRestoreImageCache {
             throw AgentVMError("Could not save the verified restore image: \(String(cString: strerror(errno)))")
         }
         return destination
+    }
+
+    func manages(_ url: URL) -> Bool {
+        guard url.isFileURL, let build = Self.cachedBuild(from: url.lastPathComponent),
+            let destination = try? cacheLocation(for: build)
+        else { return false }
+        return url.standardizedFileURL.path == destination.standardizedFileURL.path
+    }
+
+    func moveToTrash(
+        _ entry: Entry,
+        move: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    ) throws {
+        let destination = try cacheLocation(for: entry.info.build)
+        guard entry.url.isFileURL, entry.url.standardizedFileURL.path == destination.standardizedFileURL.path else {
+            throw AgentVMError("Only images in the AgentVM installer cache can be moved to Trash here.")
+        }
+        guard try cacheIdentity(of: destination) == entry.identity else {
+            throw AgentVMError("The cached restore image changed. Refresh the list and try again.")
+        }
+        let lock = try lockBuild(entry.info.build)
+        defer { lock.release() }
+        let lease = try VMRestoreImageFileLease(destination, access: .change)
+        defer { lease.release() }
+        guard lease.holds(entry.identity), try cacheIdentity(of: destination) == entry.identity else {
+            throw AgentVMError("The cached restore image changed. Refresh the list and try again.")
+        }
+        try move(destination)
+    }
+
+    private func lockBuild(_ build: String) throws -> VMFileLock {
+        try VMFileLock(at: directory.appending(path: ".\(build).lock"))
     }
 
     private func cacheLocation(for build: String) throws -> URL {

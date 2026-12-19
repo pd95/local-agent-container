@@ -4,6 +4,7 @@ struct VMRestoreImagesSheet: View {
     private enum Action {
         case lookup(deadline: ContinuousClock.Instant)
         case download(VMRestoreImageOffer)
+        case remove(VMRestoreImageCache.Entry)
     }
 
     private struct Operation: Identifiable {
@@ -21,6 +22,8 @@ struct VMRestoreImagesSheet: View {
     @State private var operation: Operation?
     @State private var activity: VMRestoreImageCache.Activity?
     @State private var failure: String?
+    @State private var removal: VMRestoreImageCache.Entry?
+    @State private var confirmsRemoval = false
 
     private static let installerPage = URL(string: "https://developer.apple.com/download/os/")
 
@@ -31,7 +34,7 @@ struct VMRestoreImagesSheet: View {
             Text("Restore Images").font(.title2.bold())
             VMRestoreImageReleaseList(
                 rows: VMRestoreImageCatalog.rows(cached: images, latest: latest),
-                allowsDownload: operation == nil, download: { begin(.download($0)) })
+                allowsDownload: operation == nil, download: { begin(.download($0)) }, remove: confirmRemoval)
             if let catalogError {
                 Text(catalogError).font(.callout).foregroundStyle(.secondary)
             }
@@ -58,6 +61,12 @@ struct VMRestoreImagesSheet: View {
         .task(id: work?.id) {
             if let work, isCurrent(work) { await perform(work) }
         }
+        .alert("Move Download to Trash?", isPresented: $confirmsRemoval, presenting: removal) { entry in
+            Button("Move to Trash", role: .destructive) { begin(.remove(entry)) }
+            Button("Cancel", role: .cancel) {}
+        } message: { entry in
+            Text("Move \(entry.info.title) to the Finder Trash. Existing VMs and bases keep working.")
+        }
         .task(id: work?.id) {
             if let work, case .lookup(let deadline) = work.action {
                 await waitForLookupDeadline(deadline, work: work)
@@ -69,7 +78,7 @@ struct VMRestoreImagesSheet: View {
         HStack {
             Button("Check for Latest", action: checkForLatest)
                 .disabled(operation != nil)
-            if operation != nil {
+            if case .lookup = operation?.action {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityLabel("Checking Apple for a restore image")
@@ -81,9 +90,17 @@ struct VMRestoreImagesSheet: View {
         begin(.lookup(deadline: ContinuousClock().now.advanced(by: .seconds(15))))
     }
 
+    private func confirmRemoval(_ entry: VMRestoreImageCache.Entry) {
+        removal = entry
+        confirmsRemoval = true
+    }
+
     private func begin(_ action: Action) {
         guard operation == nil else { return }
-        if case .download = action { failure = nil }
+        switch action {
+        case .lookup: break
+        case .download, .remove: failure = nil
+        }
         activity = nil
         operation = Operation(action: action)
     }
@@ -102,6 +119,9 @@ struct VMRestoreImagesSheet: View {
                     if isCurrent(work) { activity = update }
                 }
                 guard isCurrent(work) else { return }
+                await refreshCatalog()
+            case .remove(let entry):
+                try cache.moveToTrash(entry)
                 await refreshCatalog()
             }
         } catch {
