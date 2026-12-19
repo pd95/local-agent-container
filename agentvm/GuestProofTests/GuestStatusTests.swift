@@ -16,13 +16,99 @@ struct GuestStatusTests {
     @Test func confirmsBothSidesOfTheExchange() async throws {
         let sockets = try makeSocketPair()
         defer { for socket in sockets { close(socket) } }
-        async let host = GuestStatusWire.withSocketIO { GuestStatusWire.checkGuest(on: sockets[0]) }
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0]) }
         async let guest = GuestStatusWire.withSocketIO {
             GuestStatusWire.respond(on: sockets[1], deadline: .now + .seconds(1))
         }
         let results = await (host, guest)
-        #expect(results.0)
+        #expect(results.0 != nil)
         #expect(results.1)
+    }
+
+    @Test func requestsGuestDetailsAfterTheHeartbeat() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let report = GuestDetails(
+            macOSVersion: "27.3.0", macOSBuild: "26C62", availableBytes: 12_345,
+            xcode: .detected, commandLineTools: .notDetected, homebrew: .unavailable)
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], requestDetails: true) }
+        async let guest = GuestStatusWire.withSocketIO {
+            GuestStatusWire.respond(on: sockets[1], deadline: .now + .seconds(1)) { report }
+        }
+        let result = await (host, guest)
+        #expect(result.0?.details == report)
+        #expect(result.1)
+    }
+
+    @Test func acceptsAnOlderGuestWithoutDetails() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], requestDetails: true) }
+        async let guest = GuestStatusWire.withSocketIO {
+            defer { _ = shutdown(sockets[1], SHUT_WR) }
+            return GuestStatusWire.respond(on: sockets[1], deadline: .now + .seconds(1))
+        }
+        let result = await (host, guest)
+        #expect(result.0 == GuestStatusWire.Contact(details: nil))
+        #expect(result.1)
+    }
+
+    @Test func newGuestDoesNotCollectDetailsWithoutARequest() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        async let host = GuestSocketIO.perform {
+            defer { _ = shutdown(sockets[0], SHUT_WR) }
+            return GuestStatusWire.checkGuest(on: sockets[0])
+        }
+        async let guest = GuestStatusWire.withSocketIO {
+            GuestStatusWire.respond(on: sockets[1], deadline: .now + .seconds(1)) {
+                Issue.record("An ordinary heartbeat must not collect guest details.")
+                return GuestDetails(
+                    macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
+                    xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+            }
+        }
+        let result = await (host, guest)
+        #expect(result.0 == GuestStatusWire.Contact(details: nil))
+        #expect(result.1)
+    }
+
+    enum InvalidDetails: CaseIterable {
+        case oversized, wrongNonce, invalidJSON, invalidFields
+    }
+
+    @Test(arguments: InvalidDetails.allCases)
+    func ignoresInvalidDetailsWithoutLosingTheHeartbeat(_ invalid: InvalidDetails) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], requestDetails: true) }
+        async let guest = GuestStatusWire.withSocketIO {
+            let deadline = ContinuousClock.now + .seconds(1)
+            guard GuestStatusWire.respond(on: sockets[1], deadline: deadline),
+                var header = GuestSocketIO.read(count: 20, on: sockets[1], deadline: deadline)
+            else { return false }
+            header[3] = 5
+            let tail: [UInt8]
+            switch invalid {
+            case .oversized:
+                tail = [4, 1]
+            case .wrongNonce:
+                header[4] ^= 1
+                tail = [0, 1, 0]
+            case .invalidJSON:
+                tail = [0, 1, 0]
+            case .invalidFields:
+                let invalidReport = GuestDetails(
+                    macOSVersion: "27.3\n", macOSBuild: nil, availableBytes: -1,
+                    xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+                guard let body = try? JSONEncoder().encode(invalidReport) else { return false }
+                tail = [0, UInt8(body.count)] + Array(body)
+            }
+            return GuestSocketIO.write(header + tail, on: sockets[1], deadline: deadline)
+        }
+        let result = await (host, guest)
+        #expect(result.0 == GuestStatusWire.Contact(details: nil))
+        #expect(result.1)
     }
 
     @Test func rejectsAnUnknownProtocolVersion() throws {

@@ -760,6 +760,7 @@ struct ManagerView: View {
             }
             Text("macOS started, AgentVM-Guest connected offline, and the test VM shut down cleanly and was removed.")
                 .foregroundStyle(.secondary)
+            guestTestDetails(test.guestDetails)
         } else {
             let waiting = test.message == nil && test.phase != .needsGuest
             Text(waiting ? "Test interrupted" : test.phase.title).font(.headline)
@@ -778,6 +779,30 @@ struct ManagerView: View {
                 if !model.busyTestVMs.contains(base.id), test.phase != .retiring {
                     Button("Discard Test VM…", role: .destructive) { testToDiscard = test }
                 }
+            }
+        }
+    }
+
+    private func guestTestDetails(_ details: GuestDetails?) -> some View {
+        DisclosureGroup("Guest Details") {
+            if let details {
+                VStack(alignment: .leading, spacing: 8) {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                        metadata("macOS", details.macOSSummary)
+                        metadata("Free Guest Storage", details.freeStorageSummary)
+                        metadata("Xcode", details.xcode.summary)
+                        metadata("Command Line Tools", details.commandLineTools.summary)
+                        metadata("Homebrew", details.homebrew.summary)
+                    }
+                    Text("Tools are checked at standard installation paths.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text("Guest details unavailable.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }

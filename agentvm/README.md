@@ -69,6 +69,9 @@ requests a clean shutdown and removes the temporary VM after a pass. If Guest
 does not connect, open the test console, sign in, and open AgentVM-Guest. Choose
 **Check Again** to continue checking that boot, or shut it down and discard it.
 If macOS asks you to confirm shutdown, AgentVM opens the test console.
+After a pass, open **Guest Details** to see the macOS version and build,
+free storage, and tools detected at standard installation paths inside the
+test VM. Older AgentVM-Guest versions can still pass with details unavailable.
 The CLI uses `agentctl vm base test --name BASE` with the same test controls.
 
 With a macOS 27 or later IPSW, the CLI accepts `--guest-user NAME` and

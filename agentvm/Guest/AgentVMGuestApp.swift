@@ -101,7 +101,9 @@ final class GuestAppState {
         guard statusTask == nil else { return }
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
-                let reachedHost = await GuestStatusWire.withSocketIO { GuestStatusWire.probeHost() }
+                let reachedHost = await GuestStatusWire.withSocketIO {
+                    GuestStatusWire.probeHost(details: GuestDetailsReporter.collect)
+                }
                 guard let self else { return }
                 connected = reachedHost
                 setupPresentation.updateConnection(reachedHost)

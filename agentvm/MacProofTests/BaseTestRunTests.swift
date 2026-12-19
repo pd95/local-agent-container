@@ -118,9 +118,11 @@ struct BaseTestRunTests {
         }
     }
 
-    @Test func revealsTheConsoleWhileWaitingForTheSameBootToShutDown() async throws {
+    @Test(arguments: [false, true])
+    func savesOptionalDetailsBeforeRevealingTheConsoleForShutdown(hasDetails: Bool) async throws {
         try await withFixture { originalStore, test, record in
             var store = originalStore
+            store.guestTimeout = .seconds(2)
             store.shutdownConsoleGrace = .milliseconds(10)
             store.shutdownTimeout = .seconds(2)
             let runtime = VMRuntime(library: store.library, record: record)
@@ -132,7 +134,18 @@ struct BaseTestRunTests {
                 sessionLease.release()
                 runner.release()
             }
-            try store.library.write(VMBoot(id: test.bootID, networkConnected: false), to: runtime.statusFile)
+            var connecting = test
+            connecting.phase = .connecting
+            try store.library.write(connecting, to: journal(for: test, in: store.library))
+            let details =
+                hasDetails
+                ? GuestDetails(
+                    macOSVersion: "27.3.0", macOSBuild: "26C62", availableBytes: 100_000,
+                    xcode: .notDetected, commandLineTools: .detected, homebrew: .unavailable) : nil
+            let boot = VMBoot(
+                id: test.bootID, networkConnected: false, lastGuestContact: ProcessInfo.processInfo.systemUptime,
+                guestDetails: details)
+            try store.library.write(boot, to: runtime.statusFile)
             let operation = Task { try await store.checkAgain(test.baseID) }
             defer { operation.cancel() }
             let console = session.appending(path: VMRuntime.Request.console.rawValue)
@@ -141,11 +154,27 @@ struct BaseTestRunTests {
                 try await Task.sleep(for: .milliseconds(20))
             }
             try #require(FileManager.default.fileExists(atPath: console.path))
+            let stopping = try store.journal(test.baseID)
+            #expect(stopping?.phase == .stopping)
+            #expect(stopping?.guestDetails == details)
             try runtime.recordCleanShutdown(bootID: test.bootID)
             sessionLease.release()
             runner.release()
             try await operation.value
-            #expect(try store.journal(test.baseID)?.phase == .passed)
+            let passed = try store.journal(test.baseID)
+            #expect(passed?.phase == .passed)
+            #expect(passed?.guestDetails == details)
+        }
+    }
+
+    @Test func malformedOptionalDetailsDoNotPreventJournalRecovery() async throws {
+        try await withFixture { store, test, _ in
+            let path = journal(for: test, in: store.library)
+            let encoded = try Data(contentsOf: path)
+            var values = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            values["guestDetails"] = "invalid"
+            try JSONSerialization.data(withJSONObject: values).write(to: path, options: .atomic)
+            #expect(try store.journal(test.baseID) == test)
         }
     }
 

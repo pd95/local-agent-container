@@ -132,8 +132,10 @@ enum VMCommand {
         switch arguments.dropFirst(2).first {
         case nil:
             try await store.run(base) { print($0.title) }
+            printGuestDetails(try store.journal(base.id))
         case "--check-again":
             try await store.checkAgain(base.id) { print($0.title) }
+            printGuestDetails(try store.journal(base.id))
         case "--status":
             guard let test = try store.journal(base.id) else {
                 print("No test run for \(base.name)")
@@ -141,6 +143,7 @@ enum VMCommand {
             }
             print(test.phase.title)
             if let message = test.message { print(message) }
+            printGuestDetails(test)
         case "--console":
             try store.request(.console, for: base.id)
         case "--stop":
@@ -150,6 +153,20 @@ enum VMCommand {
         default:
             throw AgentVMError("Unknown test control. See agentctl vm --help.")
         }
+    }
+
+    private static func printGuestDetails(_ test: VMBaseTest?) {
+        guard test?.phase == .passed else { return }
+        guard let details = test?.guestDetails else {
+            print("Guest details unavailable.")
+            return
+        }
+        print("macOS: \(details.macOSSummary)")
+        print("Free Guest Storage: \(details.freeStorageSummary)")
+        print("Tools at standard installation paths:")
+        print("  Xcode: \(details.xcode.summary)")
+        print("  Command Line Tools: \(details.commandLineTools.summary)")
+        print("  Homebrew: \(details.homebrew.summary)")
     }
 
     private static func create(_ arguments: [String], library: VMLibrary) async throws {

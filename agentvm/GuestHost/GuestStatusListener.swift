@@ -6,11 +6,16 @@ import Virtualization
 @MainActor
 final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListenerDelegate {
     private let listener = VZVirtioSocketListener()
-    private let onContact: () -> Void
+    private let onContact: (GuestStatusWire.Contact) -> Void
+    private var requestsDetails: Bool
     private var activeConnection: VZVirtioSocketConnection?
 
-    init(device: VZVirtioSocketDevice, onContact: @escaping () -> Void) {
+    init(
+        device: VZVirtioSocketDevice, requestsDetails: Bool,
+        onContact: @escaping (GuestStatusWire.Contact) -> Void
+    ) {
         self.onContact = onContact
+        self.requestsDetails = requestsDetails
         super.init()
         listener.delegate = self
         device.setSocketListener(listener, forPort: GuestStatusWire.port)
@@ -25,16 +30,20 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         let descriptor = fcntl(connection.fileDescriptor, F_DUPFD_CLOEXEC, 3)
         guard descriptor >= 0 else { return false }
         activeConnection = connection
+        let request = requestsDetails
         Task {
             defer {
                 activeConnection?.close()
                 activeConnection = nil
             }
-            let verified = await GuestStatusWire.withSocketIO {
+            let verified = await GuestSocketIO.perform {
                 defer { close(descriptor) }
-                return GuestStatusWire.checkGuest(on: descriptor)
+                return GuestStatusWire.checkGuest(on: descriptor, requestDetails: request)
             }
-            if verified { onContact() }
+            if let verified {
+                requestsDetails = false
+                onContact(verified)
+            }
         }
         return true
     }

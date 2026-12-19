@@ -48,6 +48,7 @@ struct AssistedRestoreCheckpoint {
         case automaticGuest = "automatic-guest-work"
         case startupNetwork = "startup-network-work"
         case forceStop = "force-stop-work"
+        case unattendedSmoke = "unattended-smoke-work"
         case directClone = "direct-clone-work"
     }
 
@@ -178,6 +179,19 @@ struct AssistedRestoreCheckpoint {
         try retire(records: records, revisions: revisions) {
             guard try machineIdentifier(of: checkpoint.vmID) == identity else {
                 throw AgentVMError("The prepared VM identity changed before direct clone cleanup.")
+            }
+        }
+    }
+
+    func removeUnattendedSmoke(
+        matching checkpoint: Record, records: [VMRecord], revision: VMBaseRevision?
+    ) throws {
+        guard library.root.lastPathComponent == Workspace.unattendedSmoke.rawValue,
+            let identity = checkpoint.machineIdentifier, records.contains(where: { $0.id == checkpoint.vmID })
+        else { throw AgentVMError("The unattended proof workspace could not be identified for cleanup.") }
+        try retire(records: records, revisions: [revision].compactMap { $0 }) {
+            guard try machineIdentifier(of: checkpoint.vmID) == identity else {
+                throw AgentVMError("The prepared VM identity changed before unattended proof cleanup.")
             }
         }
     }

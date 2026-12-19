@@ -13,6 +13,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var networkConnected: Bool
     var shutdown: Shutdown?
     var lastGuestContact: TimeInterval?
+    var guestDetails: GuestDetails?
     var guestSetupCompleted: Bool?
     var startupWarning: String?
     var privateSetupEndpoint: VMPrivateSetupEndpoint?
@@ -343,7 +344,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         provisioning = nil
         boot.guestSetupCompleted = FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path)
         if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
-            guestStatus = GuestStatusListener(device: device) { [weak self] in self?.recordGuestContact() }
+            guestStatus = GuestStatusListener(device: device, requestsDetails: runtime.record.temporaryTest == true) {
+                [weak self] contact in self?.recordGuestContact(contact)
+            }
         }
         var statusWarning: String?
         do {
@@ -581,9 +584,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         try runtime.library.write(boot, to: runtime.statusFile)
     }
 
-    private func recordGuestContact() {
+    private func recordGuestContact(_ contact: GuestStatusWire.Contact) {
         guard !finishing, machine?.state == .running else { return }
         boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        if let details = contact.details { boot.guestDetails = details }
         if boot.guestSetupCompleted != true {
             do {
                 try Data().write(to: runtime.guestSetupReceipt, options: .atomic)

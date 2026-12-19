@@ -44,6 +44,24 @@ struct VMBaseTest: Codable, Equatable {
     var message: String?
     var passedBeforeRetirement: Bool?
     var completedAt: Date?
+    var guestDetails: GuestDetails?
+}
+
+extension VMBaseTest {
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        baseID = try values.decode(UUID.self, forKey: .baseID)
+        vmID = try values.decode(UUID.self, forKey: .vmID)
+        bootID = try values.decode(UUID.self, forKey: .bootID)
+        phase = try values.decode(Phase.self, forKey: .phase)
+        directory = try values.decodeIfPresent(Directory.self, forKey: .directory)
+        message = try values.decodeIfPresent(String.self, forKey: .message)
+        passedBeforeRetirement = try values.decodeIfPresent(Bool.self, forKey: .passedBeforeRetirement)
+        completedAt = try values.decodeIfPresent(Date.self, forKey: .completedAt)
+        if let report = try? values.decode(GuestDetails.self, forKey: .guestDetails), report.isValid {
+            guestDetails = report
+        }
+    }
 }
 
 struct VMBaseTestStore: Sendable {
@@ -263,6 +281,7 @@ struct VMBaseTestStore: Sendable {
             }
             try validate(boot, for: test)
             if boot.guestIsConnected() {
+                test.guestDetails = boot.guestDetails
                 try advance(&test, to: .stopping, onPhase: onPhase)
                 try requestShutdown(runtime, boot: boot)
                 try await waitForShutdown(&test, runtime: runtime, onPhase: onPhase)
