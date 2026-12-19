@@ -89,37 +89,7 @@ struct VMRestoreImagesSheet: View {
     }
 
     @ViewBuilder private var appleActivity: some View {
-        if let operation {
-            operationProgress(operation.action)
-        } else if let latest, !isDownloaded(latest.info.build) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Latest for This Mac").font(.callout).foregroundStyle(.secondary)
-                    Text(latest.info.title)
-                }
-                Spacer()
-                Button("Check Again") { begin(.lookup) }
-                Button("Download") { begin(.download(latest)) }
-            }
-        } else {
-            Button("Check for Latest") { begin(.lookup) }
-        }
-    }
-
-    private func isDownloaded(_ build: String) -> Bool {
-        downloadedBuild == build || images.contains { $0.info.build == build }
-    }
-
-    @ViewBuilder private func operationProgress(_ action: Action) -> some View {
-        switch action {
-        case .lookup:
-            HStack {
-                ProgressView("Checking Apple for a restore image…")
-                    .controlSize(.small)
-                Spacer()
-                Button("Cancel Search") { operation = nil }
-            }
-        case .download(let offer):
+        if case .download(let offer) = operation?.action {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     if case .inspecting = activity {
@@ -131,7 +101,36 @@ struct VMRestoreImagesSheet: View {
                 Spacer()
                 Button("Cancel Download") { operation = nil }
             }
+        } else {
+            HStack {
+                Button("Check for Latest") { begin(.lookup) }
+                    .disabled(operation != nil)
+                if operation != nil {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Checking Apple for a restore image")
+                }
+                Spacer()
+                if operation != nil {
+                    Button("Cancel Search") { operation = nil }
+                }
+            }
+            if let latest, !isDownloaded(latest.info.build) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Latest for This Mac").font(.callout).foregroundStyle(.secondary)
+                        Text(latest.info.title)
+                    }
+                    Spacer()
+                    Button("Download") { begin(.download(latest)) }
+                        .disabled(operation != nil)
+                }
+            }
         }
+    }
+
+    private func isDownloaded(_ build: String) -> Bool {
+        downloadedBuild == build || images.contains { $0.info.build == build }
     }
 
     @ViewBuilder private func downloadProgress(_ offer: VMLatestRestoreImage) -> some View {
@@ -156,7 +155,7 @@ struct VMRestoreImagesSheet: View {
     private func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 
     private func begin(_ action: Action) {
-        failure = nil
+        if case .download = action { failure = nil }
         activity = nil
         operation = Operation(action: action)
     }
@@ -169,6 +168,7 @@ struct VMRestoreImagesSheet: View {
                 let result = try await VMLatestRestoreImage.lookup()
                 guard isCurrent(work) else { return }
                 latest = result
+                failure = nil
             case .download(let offer):
                 _ = try await cache.acquire(offer) { update in
                     if isCurrent(work) { activity = update }
