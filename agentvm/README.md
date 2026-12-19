@@ -140,14 +140,17 @@ the Finder Trash. AgentVM blocks removal while a restore is using the image.
 The **on disk** value describes file allocation. Shared APFS blocks can affect
 the space reclaimed when the trash is emptied.
 
-For Xcode, use the [stable-release JSON feed](https://xcodereleases.com/api/gm.json)
-to find releases whose minimum macOS version fits the guest. Cross-check
-compatibility against Apple's supported macOS versions, then link to Apple's
-archive download. Let the user supply the downloaded archive for installation.
-Plan support for both `.xip` and `.aea`. Xcode 27.3 is Apple's last release
-with `.xip` support. [Xcode Releases API](https://xcodereleases.com/api/),
-[Apple's Xcode system requirements](https://developer.apple.com/xcode/system-requirements),
-[Apple's Xcode 27.3 release notes](https://developer.apple.com/documentation/xcode-release-notes/xcode-27_3-release-notes)
+In the installed **AgentVM-Guest** window, use **Developer Tools** to choose a
+local Xcode `.xip` or `.aea`, or a Command Line Tools `.dmg` or `.pkg`. macOS
+opens the selected file. Finish in Archive Utility or Installer as directed,
+then choose **Check Installation**. Copy Xcode archives from read-only shares
+to guest Downloads before expanding them. AgentVM-Guest requires macOS 15 or later.
+
+**Browse Apple Downloads…** uses the [public release list](https://xcodereleases.com/api/1/released.json)
+to find releases that match the guest's macOS version and Apple's published
+support ranges. Xcode archive links go to Apple. For Command Line Tools, the
+sheet opens Apple's filtered download list, where you can check package requirements.
+[Apple's Xcode system requirements](https://developer.apple.com/xcode/system-requirements)
 
 ## Swift style
 

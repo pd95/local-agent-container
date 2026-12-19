@@ -43,15 +43,36 @@ struct GuestDeveloperToolSheet: View {
     @State private var choosingInstaller = false
     @State private var openingInstaller = false
     @State private var checkingInstallation = false
+    @State private var browsing = false
     @State private var opened = false
     @State private var problem: String?
 
     var body: some View {
+        Group {
+            if browsing {
+                GuestDeveloperDownloadsView(tool: tool) { browsing = false }
+            } else {
+                localSetup
+            }
+        }
+        .padding(24)
+        .frame(width: 450)
+        .disabled(openingInstaller || checkingInstallation)
+        .interactiveDismissDisabled(openingInstaller || checkingInstallation)
+        .fileImporter(
+            isPresented: $choosingInstaller,
+            allowedContentTypes: tool.extensions.compactMap { UTType(filenameExtension: $0) }, onCompletion: select)
+    }
+
+    private var localSetup: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(tool.title).font(.title2.bold())
             Text("Use an Apple installer already in this VM or available on a shared folder.")
                 .foregroundStyle(.secondary)
-            Button("Choose Installer…") { choosingInstaller = true }
+            HStack {
+                Button("Choose Installer…") { choosingInstaller = true }
+                Button("Browse Apple Downloads…") { browsing = true }
+            }
             if let installer {
                 HStack {
                     Text(installer.url.lastPathComponent)
@@ -74,13 +95,6 @@ struct GuestDeveloperToolSheet: View {
                     .keyboardShortcut(.cancelAction)
             }
         }
-        .padding(24)
-        .frame(width: 450)
-        .disabled(openingInstaller || checkingInstallation)
-        .interactiveDismissDisabled(openingInstaller || checkingInstallation)
-        .fileImporter(
-            isPresented: $choosingInstaller,
-            allowedContentTypes: tool.extensions.compactMap { UTType(filenameExtension: $0) }, onCompletion: select)
     }
 
     private func select(_ result: Result<URL, any Error>) {
