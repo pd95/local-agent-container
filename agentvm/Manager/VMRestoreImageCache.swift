@@ -11,6 +11,7 @@ struct VMRestoreImageCache {
     struct Entry: Identifiable {
         let url: URL
         let info: VMRestoreImageInfo
+        let allocatedBytes: Int?
 
         var id: URL { url }
     }
@@ -66,10 +67,12 @@ struct VMRestoreImageCache {
         do {
             let information = try await inspect(destination)
             try Task.checkCancellation()
+            let sizes = try? destination.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
             guard information.build == build, try cacheIdentity(of: destination) == identity else {
                 return nil
             }
-            return Entry(url: destination, info: information)
+            let allocatedBytes = sizes?.totalFileAllocatedSize ?? sizes?.fileAllocatedSize
+            return Entry(url: destination, info: information, allocatedBytes: allocatedBytes)
         } catch is CancellationError {
             throw CancellationError()
         } catch {

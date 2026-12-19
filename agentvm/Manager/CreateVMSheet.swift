@@ -88,11 +88,13 @@ struct CreateVMSheet: View {
         .padding(24)
         .frame(width: 550)
         .task(id: inspectionRevision) { await inspectImage(options.image, revision: inspectionRevision) }
-        .task(id: catalogRevision) { await loadCatalog() }
+        .task(id: restoreImagesPresented) {
+            if !restoreImagesPresented { await loadCatalog() }
+        }
         .sheet(isPresented: $restoreImagesPresented) {
             VMRestoreImagesSheet(
                 cache: VMRestoreImageCache(library: library), images: cachedImages, catalogError: catalogError,
-                refreshCatalog: { catalogRevision = UUID() })
+                refreshCatalog: loadCatalog)
         }
         .fileImporter(
             isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]
@@ -143,13 +145,15 @@ struct CreateVMSheet: View {
     }
 
     private func loadCatalog() async {
+        let revision = UUID()
+        catalogRevision = revision
         do {
             let images = try await VMRestoreImageCache(library: library).availableImages()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, catalogRevision == revision else { return }
             cachedImages = images
             catalogError = nil
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, catalogRevision == revision else { return }
             cachedImages = []
             catalogError = error.localizedDescription
         }

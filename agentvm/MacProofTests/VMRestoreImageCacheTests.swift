@@ -26,6 +26,8 @@ struct VMRestoreImageCacheTests {
             let entries = try await cache.availableImages()
             #expect(entries.map(\.url) == [valid])
             #expect(entries.map(\.info.build) == ["26C62"])
+            let sizes = try valid.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
+            #expect(entries.first?.allocatedBytes == (sizes.totalFileAllocatedSize ?? sizes.fileAllocatedSize))
         }
     }
 
@@ -153,6 +155,30 @@ struct VMRestoreImageCacheTests {
                 from: otherHost, requiredHost: offer.requiredDownloadHost)
             #expect(allowsOtherHost == false)
         }
+    }
+
+    @Test func catalogMergesExactReleasesAndPreservesCacheOnlyImages() throws {
+        let newest = offer()
+        let otherVersion = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)
+        let cacheOnly = VMRestoreImageCache.Entry(
+            url: URL(filePath: "/tmp/cache-only.ipsw"),
+            info: VMRestoreImageInfo(version: otherVersion, build: newest.build, resourceBounds: try fixtureBounds()),
+            allocatedBytes: nil)
+        let cachedNewest = VMRestoreImageCache.Entry(
+            url: URL(filePath: "/tmp/cached.ipsw"),
+            info: VMRestoreImageInfo(version: newest.version, build: newest.build, resourceBounds: try fixtureBounds()),
+            allocatedBytes: 4096)
+        let rows = VMRestoreImageCatalog.rows(cached: [cacheOnly, cachedNewest], latest: newest)
+        #expect(rows.count == VMRestoreImageOffer.selectedReleases.count + 1)
+        #expect(rows.first?.isLatest == true)
+        #expect(rows.first?.offer?.requiredDownloadHost == "updates.cdn-apple.com")
+        #expect(rows.first?.local?.allocatedBytes == 4096)
+        let second = try #require(rows.dropFirst().first)
+        #expect(second.local?.url == cacheOnly.url)
+        #expect(second.local?.allocatedBytes == nil)
+        #expect(second.offer == nil)
+        let reordered = VMRestoreImageCatalog.rows(cached: [cachedNewest, cacheOnly], latest: newest)
+        #expect(rows.map(\.id) == reordered.map(\.id))
     }
 
     @Test func cacheRejectsSymbolicLinksAndConcurrentWriters() async throws {

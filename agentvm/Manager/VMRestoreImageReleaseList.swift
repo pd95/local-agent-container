@@ -1,16 +1,13 @@
 import SwiftUI
 
 struct VMRestoreImageReleaseList: View {
+    let rows: [VMRestoreImageCatalog.Row]
     let allowsDownload: Bool
-    let isDownloaded: (VMRestoreImageOffer) -> Bool
     let download: (VMRestoreImageOffer) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Selected Apple Restore Images")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-            Text("AgentVM checks whether this Mac supports the image after downloading it.")
+            Text("AgentVM checks compatibility with this Mac after downloading an image.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
@@ -18,37 +15,53 @@ struct VMRestoreImageReleaseList: View {
                 releases
                 ScrollView { releases }
             }
-            .frame(maxHeight: 265)
+            .frame(maxHeight: 330)
         }
     }
 
     private var releases: some View {
         VStack(spacing: 0) {
-            ForEach(VMRestoreImageOffer.selectedReleases) { offer in
+            ForEach(rows) { row in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(offer.title)
-                        if let bytes = offer.downloadSize {
-                            Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                        Text(row.title)
+                        if let detail = sizeDetail(row) {
+                            Text(detail)
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
-                    if isDownloaded(offer) {
-                        Text("Downloaded").foregroundStyle(.secondary)
-                    } else {
-                        Button("Download") { download(offer) }
-                            .accessibilityLabel("Download \(offer.title)")
+                    if row.isLatest {
+                        Text("Latest for This Mac").font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let local = row.local {
+                        Text("Downloaded").foregroundStyle(.secondary).help(local.url.path)
+                    } else if let offer = row.offer {
+                        Button("Download", systemImage: "icloud.and.arrow.down") { download(offer) }
+                            .labelStyle(.iconOnly)
+                            .accessibilityLabel("Download \(row.title)")
+                            .help("Download from Apple")
                             .disabled(!allowsDownload)
                     }
                 }
-                .padding(.vertical, 5)
+                .padding(.vertical, 2)
                 .accessibilityElement(children: .contain)
-                if offer.id != VMRestoreImageOffer.selectedReleases.last?.id {
+                if row.id != rows.last?.id {
                     Divider()
                 }
             }
         }
+    }
+
+    private func sizeDetail(_ row: VMRestoreImageCatalog.Row) -> String? {
+        if let local = row.local {
+            return local.allocatedBytes.map { "\(size(Int64($0))) on disk" }
+        }
+        return row.offer?.downloadSize.map { "\(size($0)) download" }
+    }
+
+    private func size(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }

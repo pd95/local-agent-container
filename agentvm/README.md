@@ -101,8 +101,8 @@ and publishes the file to the local cache after Virtualization confirms the
 downloaded image's build and host compatibility. Cancelling preserves the
 previously selected image. [Apple's restore image documentation](https://developer.apple.com/documentation/virtualization/vzmacosrestoreimage/latestsupported)
 
-Use **Browse Versions…** in **Restore Images** to download selected releases
-from Apple, starting with macOS 12 Monterey. Manager ships one verified Apple
+Use **Restore Images** to see downloaded images and selected releases from
+Apple, starting with macOS 12 Monterey. Manager ships one verified Apple
 CDN link per listed macOS major and checks the version, build, and compatibility
 with this Mac before adding a downloaded image to the **Create VM** picker.
 
