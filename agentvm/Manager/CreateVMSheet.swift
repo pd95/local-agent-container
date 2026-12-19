@@ -12,6 +12,8 @@ struct CreateVMSheet: View {
     @State private var pickerPresented = false
     @State private var restoreImagesPresented = false
     @State private var cachedImages: [VMRestoreImageCache.Entry] = []
+    @State private var latestImage: VMRestoreImageOffer?
+    @State private var imageSelection = VMRestoreImageSelection()
     @State private var catalogError: String?
     @State private var catalogRevision = UUID()
     @State private var inspectionRevision = UUID()
@@ -42,11 +44,14 @@ struct CreateVMSheet: View {
     }
 
     var body: some View {
+        let imageDownload = imageSelection.request
         VStack(alignment: .leading, spacing: 16) {
             Text("Create VM").font(.title2.bold())
             Form {
                 restoreImageRow
-                if let inspectionError {
+                if let pending = imageSelection.pending {
+                    pendingImageStatus(pending)
+                } else if let inspectionError {
                     LabeledContent("") { Text(inspectionError).foregroundStyle(.red) }
                 } else if options.image != nil, imageInfo == nil {
                     LabeledContent("") {
@@ -63,7 +68,7 @@ struct CreateVMSheet: View {
                 }
             }
             .formStyle(.columns)
-            guestSetup
+            if imageSelection.pending == nil { guestSetup }
             if let pickerError {
                 Text(pickerError).foregroundStyle(.red)
             }
@@ -71,30 +76,30 @@ struct CreateVMSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Create VM") {
-                    do {
-                        let settings = try validatedOptions()
-                        try submit(settings, settings.guestAccount == nil ? nil : password)
-                        clearPassword()
-                        dismiss()
-                    } catch {
-                        pickerError = error.localizedDescription
-                    }
+                if imageSelection.pending != nil {
+                    Button("Download & Continue") { imageSelection.begin() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(imageDownload != nil)
+                } else {
+                    Button("Create VM", action: create)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!resourcesAreValid || (configuresGuest && !offersGuestAccount))
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!resourcesAreValid || (configuresGuest && !offersGuestAccount))
             }
         }
         .padding(24)
         .frame(width: 550)
         .task(id: inspectionRevision) { await inspectImage(options.image, revision: inspectionRevision) }
+        .task(id: imageDownload?.id) {
+            if let imageDownload { await downloadImage(imageDownload) }
+        }
         .task(id: restoreImagesPresented) {
             if !restoreImagesPresented { await loadCatalog() }
         }
         .sheet(isPresented: $restoreImagesPresented) {
             VMRestoreImagesSheet(
                 cache: VMRestoreImageCache(library: library), images: cachedImages, catalogError: catalogError,
-                refreshCatalog: loadCatalog)
+                refreshCatalog: loadCatalog, latest: $latestImage)
         }
         .fileImporter(
             isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]
@@ -109,39 +114,70 @@ struct CreateVMSheet: View {
     }
 
     private var restoreImageRow: some View {
-        LabeledContent("Restore Image") {
+        let rows = VMRestoreImageCatalog.rows(cached: cachedImages, latest: latestImage)
+        return LabeledContent("Restore Image") {
             HStack(spacing: 8) {
                 Menu {
-                    ForEach(cachedImages) { image in
-                        Button {
-                            selectImage(image.url)
-                        } label: {
-                            if image.url == options.image {
-                                Label(image.info.title, systemImage: "checkmark")
-                            } else {
-                                Text(image.info.title)
+                    ForEach(rows) { row in
+                        if let local = row.local {
+                            Button {
+                                selectImage(local.url)
+                            } label: {
+                                if local.url == options.image, imageSelection.pending == nil {
+                                    Label(row.title, systemImage: "checkmark")
+                                } else {
+                                    Text(row.title)
+                                }
+                            }
+                        } else if let offer = row.offer {
+                            Button("\(row.title) · Download", systemImage: "icloud.and.arrow.down") {
+                                pickerError = nil
+                                imageSelection.select(offer)
                             }
                         }
                     }
-                    if !cachedImages.isEmpty { Divider() }
+                    Divider()
                     Button("Choose Local IPSW…") { pickerPresented = true }
                 } label: {
                     Text(selectedImageTitle).lineLimit(1).truncationMode(.middle)
                 }
                 .accessibilityLabel("Restore Image")
                 .accessibilityValue(selectedImageTitle)
-                .help(options.image?.path ?? "Choose a cached restore image or a local IPSW.")
+                .help(imageSelection.pending?.title ?? options.image?.path ?? "Choose a restore image or a local IPSW.")
                 Button("Restore Images…") { restoreImagesPresented = true }
             }
+            .disabled(imageSelection.request != nil)
         }
     }
 
     private var selectedImageTitle: String {
+        if let pending = imageSelection.pending { return pending.title }
         if let image = options.image {
             return imageInfo?.title ?? cachedImages.first(where: { $0.url == image })?.info.title
                 ?? image.lastPathComponent
         }
         return "Select a restore image"
+    }
+
+    private func pendingImageStatus(_ offer: VMRestoreImageOffer) -> some View {
+        LabeledContent("") {
+            if imageSelection.request != nil {
+                VMRestoreImageTransferProgress(offer: offer, activity: imageSelection.activity) {
+                    imageSelection.cancel()
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let bytes = offer.downloadSize {
+                        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+                        Text("\(size) download from Apple")
+                    } else {
+                        Text("Download from Apple. Size unavailable.")
+                    }
+                    if let failure = imageSelection.failure { Text(failure).foregroundStyle(.red) }
+                }
+                .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private func loadCatalog() async {
@@ -163,24 +199,58 @@ struct CreateVMSheet: View {
         Binding(get: { options.networkOnStart != false }, set: { options.networkOnStart = $0 })
     }
 
-    private func selectImage(_ url: URL) {
-        if url != options.image {
+    private func selectImage(_ url: URL, verifiedInfo: VMRestoreImageInfo? = nil) {
+        imageSelection.cancel()
+        if url != options.image, verifiedInfo?.offersGuestAccount != true {
             clearPassword()
             configuresGuest = false
             remoteLogin = false
             installGuestAutomatically = false
         }
-        inspectedImage = nil
-        imageInfo = nil
+        inspectedImage = verifiedInfo == nil ? nil : url
+        imageInfo = verifiedInfo
         inspectionError = nil
         options.image = url
         inspectionRevision = UUID()
         pickerError = nil
     }
 
+    private func downloadImage(_ work: VMRestoreImageSelection.Request) async {
+        guard !Task.isCancelled, imageSelection.isCurrent(work) else { return }
+        do {
+            let url = try await VMRestoreImageCache(library: library).acquire(work.offer) { update in
+                if !Task.isCancelled { imageSelection.report(update, for: work) }
+            }
+            guard !Task.isCancelled, imageSelection.isCurrent(work) else { return }
+            imageSelection.report(.inspecting, for: work)
+            let info = try await VMRestoreImageInfo.load(url)
+            guard work.offer.matches(info) else { throw AgentVMError("The downloaded restore image changed.") }
+            guard !Task.isCancelled, imageSelection.isCurrent(work) else { return }
+            await loadCatalog()
+            guard !Task.isCancelled, imageSelection.complete(work) else { return }
+            selectImage(url, verifiedInfo: info)
+        } catch {
+            if !Task.isCancelled { imageSelection.fail(error, for: work) }
+        }
+    }
+
+    private func create() {
+        do {
+            let settings = try validatedOptions()
+            try submit(settings, settings.guestAccount == nil ? nil : password)
+            clearPassword()
+            dismiss()
+        } catch {
+            pickerError = error.localizedDescription
+        }
+    }
+
     private var offersGuestAccount: Bool { inspectedImage == options.image && imageInfo?.offersGuestAccount == true }
 
-    private var resourceBounds: VMResourceBounds? { inspectedImage == options.image ? imageInfo?.resourceBounds : nil }
+    private var resourceBounds: VMResourceBounds? {
+        guard imageSelection.pending == nil, inspectedImage == options.image else { return nil }
+        return imageInfo?.resourceBounds
+    }
 
     private var resourcesAreValid: Bool {
         guard let resources = resourceBounds, let disk = Int(diskSize), let cpu = Int(cpuCount),
@@ -283,7 +353,7 @@ struct CreateVMSheet: View {
     }
 
     private func inspectImage(_ selection: URL?, revision: UUID) async {
-        guard let selection else { return }
+        guard let selection, inspectedImage != selection || imageInfo == nil else { return }
         do {
             let info = try await VMRestoreImageInfo.load(selection)
             guard !Task.isCancelled, selection == options.image, revision == inspectionRevision else { return }

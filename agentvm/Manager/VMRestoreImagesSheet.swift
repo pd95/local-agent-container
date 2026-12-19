@@ -15,10 +15,10 @@ struct VMRestoreImagesSheet: View {
     let images: [VMRestoreImageCache.Entry]
     let catalogError: String?
     let refreshCatalog: () async -> Void
+    @Binding var latest: VMRestoreImageOffer?
     @Environment(\.dismiss) private var dismiss
 
     @State private var operation: Operation?
-    @State private var latest: VMRestoreImageOffer?
     @State private var activity: VMRestoreImageCache.Activity?
     @State private var failure: String?
 
@@ -36,7 +36,7 @@ struct VMRestoreImagesSheet: View {
                 Text(catalogError).font(.callout).foregroundStyle(.secondary)
             }
             if let pendingDownload {
-                downloadActivity(pendingDownload)
+                VMRestoreImageTransferProgress(offer: pendingDownload, activity: activity) { operation = nil }
             } else {
                 lookupControls
             }
@@ -76,41 +76,6 @@ struct VMRestoreImagesSheet: View {
             }
         }
     }
-
-    private func downloadActivity(_ offer: VMRestoreImageOffer) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                if case .inspecting = activity {
-                    ProgressView("Checking the restore image…").controlSize(.small)
-                } else {
-                    downloadProgress(offer)
-                }
-            }
-            Spacer()
-            Button("Cancel Download") { operation = nil }
-        }
-    }
-
-    @ViewBuilder private func downloadProgress(_ offer: VMRestoreImageOffer) -> some View {
-        let label = "Downloading \(offer.title)…"
-        if case .downloading(let progress) = activity {
-            if let expected = progress.expected {
-                ProgressView(label, value: Double(progress.received), total: Double(expected))
-                Text("\(size(progress.received)) of \(size(expected)) downloaded")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            } else {
-                ProgressView(label).controlSize(.small)
-                Text("\(size(progress.received)) downloaded")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-        } else {
-            ProgressView(label).controlSize(.small)
-        }
-    }
-
-    private func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 
     private func checkForLatest() {
         begin(.lookup(deadline: ContinuousClock().now.advanced(by: .seconds(15))))

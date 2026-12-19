@@ -105,6 +105,9 @@ Use **Restore Images** to see downloaded images and selected releases from
 Apple, starting with macOS 12 Monterey. Manager ships one verified Apple
 CDN link per listed macOS major and checks the version, build, and compatibility
 with this Mac before adding a downloaded image to the **Create VM** picker.
+In **Create VM**, choose an image marked **Download** and click **Download &
+Continue** to get it without leaving the form. Create becomes available after
+AgentVM verifies the image and the form satisfies its resource requirements.
 
 For Xcode, use the [stable-release JSON feed](https://xcodereleases.com/api/gm.json)
 to find releases whose minimum macOS version fits the guest. Cross-check

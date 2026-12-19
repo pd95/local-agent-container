@@ -24,7 +24,7 @@ struct VMRestoreImageReleaseList: View {
             ForEach(rows) { row in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(row.title)
+                        Text(row.title).help(row.local?.url.path ?? row.title)
                         if let detail = sizeDetail(row) {
                             Text(detail)
                                 .font(.callout)
@@ -35,10 +35,9 @@ struct VMRestoreImageReleaseList: View {
                     if row.isLatest {
                         Text("Latest for This Mac").font(.callout).foregroundStyle(.secondary)
                     }
-                    if let local = row.local {
-                        Text("Downloaded").foregroundStyle(.secondary).help(local.url.path)
-                    } else if let offer = row.offer {
+                    if row.local == nil, let offer = row.offer {
                         Button("Download", systemImage: "icloud.and.arrow.down") { download(offer) }
+                            .buttonStyle(.borderless)
                             .labelStyle(.iconOnly)
                             .accessibilityLabel("Download \(row.title)")
                             .help("Download from Apple")
@@ -47,6 +46,7 @@ struct VMRestoreImageReleaseList: View {
                 }
                 .padding(.vertical, 2)
                 .accessibilityElement(children: .contain)
+                .accessibilityValue(row.local == nil ? "Available to download" : "Downloaded")
                 if row.id != rows.last?.id {
                     Divider()
                 }
