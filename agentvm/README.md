@@ -84,6 +84,11 @@ Set `AGENTVM_STATE_DIR` to use a specific library for a separate run. This
 setting takes precedence over the saved location. `agentctl vm --help`
 lists the available operations.
 
+Use **Move VM to Trash…** for a stopped VM or **Move Base to Trash…** for a
+base. Manager asks for confirmation and moves the entire item to the Mac’s
+Trash. Finish any active operations and remove dependent clones before
+moving their base to Trash.
+
 ## Installer discovery
 
 Manager uses `VZMacOSRestoreImage.latestSupported` to discover a compatible

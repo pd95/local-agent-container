@@ -23,6 +23,9 @@ struct VMCloneStore: Sendable {
         didStage: ((URL) throws -> Void)? = nil
     ) async throws -> VMRecord {
         let bases = VMBaseStore(library: library)
+        try library.prepare()
+        let lease = try VMFileLock(at: bases.leaseURL(selected.id))
+        defer { lease.release() }
         let base = try bases.revision(selected.id)
         let id = testRunID ?? UUID()
         let name = try VMCreation.validatedName(testRunID == nil ? options.name : "Test VM \(id.uuidString)")
@@ -30,7 +33,6 @@ struct VMCloneStore: Sendable {
         try library.checkNameAvailability(name)
         let minimum = try base.resourceMinimum()
         try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
-        try library.prepare()
         let stage = library.root.appending(path: ".cloning-\(id.uuidString)", directoryHint: .isDirectory)
         try registerStage(at: stage)
         defer {

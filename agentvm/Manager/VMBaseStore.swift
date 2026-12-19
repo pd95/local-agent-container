@@ -57,6 +57,10 @@ struct VMBaseStore: Sendable {
         library.basesDirectory.appending(path: id.uuidString, directoryHint: .isDirectory)
     }
 
+    func leaseURL(_ id: UUID) -> URL {
+        library.root.appending(path: ".base-\(id.uuidString).lock")
+    }
+
     func checkedName(_ enteredName: String) throws -> String {
         let name = enteredName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf8.count <= 80,

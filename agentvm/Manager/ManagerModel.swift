@@ -20,6 +20,7 @@ final class ManagerModel {
     private(set) var testBoots: [UUID: VMBoot] = [:]
     private(set) var boots: [UUID: VMBoot] = [:]
     private(set) var starting: Set<UUID> = []
+    private(set) var trashing: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
     private(set) var progress: Double?
     private(set) var cancelling = false
@@ -31,7 +32,7 @@ final class ManagerModel {
 
     var hasOwnedOperations: Bool {
         activeAttempt != nil || !starting.isEmpty || !savingBases.isEmpty || !cloningBases.isEmpty
-            || !activeTests.isEmpty
+            || !activeTests.isEmpty || !trashing.isEmpty
     }
 
     init(library: VMLibrary) {
@@ -263,6 +264,20 @@ final class ManagerModel {
     func openTestConsole(_ test: VMBaseTest) {
         do {
             try VMBaseTestStore(library: library).openConsole(for: test)
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    func moveToTrash(_ item: VMLibraryTrash.Candidate) async {
+        guard trashing.insert(item.id).inserted else { return }
+        defer {
+            trashing.remove(item.id)
+            reload()
+        }
+        let trash = VMLibraryTrash(library: library)
+        do {
+            try await Task.detached { try trash.move(item) }.value
         } catch {
             notice = error.localizedDescription
         }

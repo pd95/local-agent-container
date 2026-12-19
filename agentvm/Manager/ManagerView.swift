@@ -25,6 +25,7 @@ struct ManagerView: View {
     @State private var baseToTest: VMBaseRevision?
     @State private var testToDiscard: VMBaseTest?
     @State private var choosingLibrary = false
+    @State private var itemToTrash: VMLibraryTrash.Candidate?
     private let onLibraryChange: ((URL) throws -> Void)?
 
     init(library: VMLibrary, onLibraryChange: ((URL) throws -> Void)? = nil) {
@@ -45,6 +46,7 @@ struct ManagerView: View {
                         ForEach(model.bases) { base in
                             Label(base.name, systemImage: "externaldrive")
                                 .tag(base.id)
+                                .contextMenu { trashBaseButton(base) }
                         }
                     }
                 }
@@ -52,6 +54,7 @@ struct ManagerView: View {
                     ForEach(model.records) { record in
                         Label(record.name, systemImage: "macwindow")
                             .tag(record.id)
+                            .contextMenu { trashVMButton(record) }
                     }
                     ForEach(model.attempts) { attempt in
                         Label(attemptName(attempt), systemImage: "arrow.down.circle")
@@ -139,6 +142,15 @@ struct ManagerView: View {
             Button("Discard Test VM", role: .destructive) { Task { await model.discardTest(test) } }
         } message: { _ in
             Text("Changes made during this test will be deleted.")
+        }
+        .confirmationDialog(
+            "Move “\(itemToTrash?.name ?? "")” to Trash?",
+            isPresented: Binding(get: { itemToTrash != nil }, set: { if !$0 { itemToTrash = nil } }),
+            titleVisibility: .visible, presenting: itemToTrash
+        ) { item in
+            Button("Move to Trash", role: .destructive) { Task { await model.moveToTrash(item) } }
+        } message: { _ in
+            Text("This removes the item from the AgentVM library.")
         }
         .safeAreaInset(edge: .bottom) {
             if let notice = model.notice {
@@ -307,6 +319,32 @@ struct ManagerView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if boot == nil, !setupActive {
+                trashVMButton(record)
+            }
+        }
+    }
+
+    private func trashVMButton(_ record: VMRecord) -> some View {
+        Button("Move VM to Trash…", role: .destructive) { confirmTrash(.vm(record)) }
+            .disabled(
+                model.boots[record.id] != nil || model.starting.contains(record.id)
+                    || model.activeGuestSetups.contains(record.id) || model.savingBases.contains(record.id)
+                    || model.trashing.contains(record.id))
+    }
+
+    private func trashBaseButton(_ base: VMBaseRevision) -> some View {
+        Button("Move Base to Trash…", role: .destructive) { confirmTrash(.base(base)) }
+            .disabled(
+                model.cloningBases.contains(base.id) || model.activeTests.contains(base.id)
+                    || model.baseTestLeases.contains(base.id) || model.trashing.contains(base.id))
+    }
+
+    private func confirmTrash(_ item: VMLibraryTrash.Item) {
+        do {
+            itemToTrash = try VMLibraryTrash(library: model.library).candidate(for: item)
+        } catch {
+            model.notice = error.localizedDescription
         }
     }
 
@@ -357,6 +395,7 @@ struct ManagerView: View {
                 }
             }
             if let test = model.baseTests[base.id] { baseTestDetail(test, base: base) }
+            trashBaseButton(base)
         }
     }
 
