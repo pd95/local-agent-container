@@ -35,6 +35,24 @@ final class ManagerModel {
             || !activeTests.isEmpty || !trashing.isEmpty
     }
 
+    var currentBases: [VMBaseRevision] { VMBaseStore.currentRevisions(in: bases) }
+
+    func currentBase(inFamilyOf base: VMBaseRevision) -> VMBaseRevision? {
+        currentBases.first { $0.familyID == base.familyID }
+    }
+
+    func previousRevisions(of base: VMBaseRevision) -> [VMBaseRevision] {
+        bases.filter { $0.familyID == base.familyID && $0.number < base.number }.sorted { $0.number > $1.number }
+    }
+
+    func refreshDraft(for base: VMBaseRevision) -> VMRecord? {
+        records.first { $0.refreshSourceRevisionID == base.id && isRefreshPending($0) }
+    }
+
+    func isRefreshPending(_ record: VMRecord) -> Bool {
+        record.refreshSourceRevisionID != nil && VMBaseStore.publishedRevision(from: record, in: bases) == nil
+    }
+
     init(library: VMLibrary) {
         self.library = library
     }
@@ -195,6 +213,16 @@ final class ManagerModel {
     }
 
     func saveBase(from source: VMRecord, name: String) async throws {
+        try await publishBase(from: source) { try $0.save(source: source, name: name) }
+    }
+
+    func saveRevision(from source: VMRecord, replacing base: VMBaseRevision) async throws {
+        try await publishBase(from: source) { try $0.saveRevision(source: source, replacing: base) }
+    }
+
+    private func publishBase(from source: VMRecord, save: @escaping @Sendable (VMBaseStore) throws -> VMBaseRevision)
+        async throws
+    {
         guard savingBases.insert(source.id).inserted else {
             throw AgentVMError("AgentVM is already saving a base from this VM.")
         }
@@ -203,13 +231,25 @@ final class ManagerModel {
             reload()
         }
         let store = VMBaseStore(library: library)
-        let revision = try await Task.detached(priority: .userInitiated) {
-            try store.save(source: source, name: name)
-        }.value
+        let revision = try await Task.detached(priority: .userInitiated) { try save(store) }.value
         selection = revision.id
     }
 
     func createClone(from base: VMBaseRevision, options: VMCloneOptions) async throws {
+        try await createFromBase(base) { try await $0.createVM(from: base, options: options) }
+    }
+
+    @discardableResult
+    func refresh(_ base: VMBaseRevision) async throws -> VMRecord {
+        let record = try await createFromBase(base) { try await $0.createRefresh(from: base) }
+        await start(record)
+        return record
+    }
+
+    @discardableResult
+    private func createFromBase(_ base: VMBaseRevision, create: (VMCloneStore) async throws -> VMRecord)
+        async throws -> VMRecord
+    {
         guard cloningBases.insert(base.id).inserted else {
             throw AgentVMError("AgentVM is already creating a VM from this base.")
         }
@@ -217,8 +257,9 @@ final class ManagerModel {
             cloningBases.remove(base.id)
             reload()
         }
-        let record = try await VMCloneStore(library: library).createVM(from: base, options: options)
+        let record = try await create(VMCloneStore(library: library))
         selection = record.id
+        return record
     }
 
     func test(_ base: VMBaseRevision, checkAgain: Bool = false) async {

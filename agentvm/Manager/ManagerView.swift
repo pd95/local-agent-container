@@ -23,6 +23,8 @@ struct ManagerView: View {
     @State private var sheet: ManagerSheet?
     @State private var discardedAttempt: VMCreationAttempt?
     @State private var baseToTest: VMBaseRevision?
+    @State private var baseToRefresh: VMBaseRevision?
+    @State private var revisionToSave: VMRecord?
     @State private var testToDiscard: VMBaseTest?
     @State private var choosingLibrary = false
     @State private var itemToTrash: VMLibraryTrash.Candidate?
@@ -43,7 +45,7 @@ struct ManagerView: View {
             List(selection: $model.selection) {
                 if !model.bases.isEmpty {
                     Section("Bases") {
-                        ForEach(model.bases) { base in
+                        ForEach(model.currentBases) { base in
                             Label(base.name, systemImage: "externaldrive")
                                 .tag(base.id)
                                 .contextMenu { trashBaseButton(base) }
@@ -133,6 +135,32 @@ struct ManagerView: View {
             Button("Run Test") { Task { await model.test(base) } }
         } message: { _ in
             Text("AgentVM checks the guest connection in a temporary VM with networking disconnected.")
+        }
+        .confirmationDialog(
+            "Refresh “\(baseToRefresh?.name ?? "")”?",
+            isPresented: Binding(get: { baseToRefresh != nil }, set: { if !$0 { baseToRefresh = nil } }),
+            titleVisibility: .visible, presenting: baseToRefresh
+        ) { base in
+            Button("Open Refresh VM") { Task { await refresh(base) } }
+        } message: { _ in
+            Text("AgentVM opens a writable VM for your changes. Future clones will use the revision you save from it.")
+        }
+        .confirmationDialog(
+            "Save as New Revision?",
+            isPresented: Binding(get: { revisionToSave != nil }, set: { if !$0 { revisionToSave = nil } }),
+            titleVisibility: .visible, presenting: revisionToSave
+        ) { record in
+            if let base = refreshPredecessor(for: record) {
+                Button("Save Revision") { Task { await saveRevision(from: record, replacing: base) } }
+            }
+        } message: { record in
+            if let base = refreshPredecessor(for: record) {
+                Text(
+                    """
+                    Save Revision \(base.number + 1) of “\(base.name)”. Future clones will use it. \
+                    Existing VMs keep the revision they were cloned from.
+                    """)
+            }
         }
         .confirmationDialog(
             "Discard this temporary test VM?",
@@ -229,6 +257,9 @@ struct ManagerView: View {
         let boot = model.boots[record.id]
         let starting = model.starting.contains(record.id)
         let saving = model.savingBases.contains(record.id)
+        let pendingRefresh = model.isRefreshPending(record)
+        let refreshBase = refreshPredecessor(for: record)
+        let canSaveBase = record.baseRevisionID == nil && record.refreshSourceRevisionID == nil
         let automatic = record.guestAccount?.installGuestAutomatically == true
         let requirement = model.startRequirements[record.id] ?? .normal
         let setupActive =
@@ -247,11 +278,19 @@ struct ManagerView: View {
                     GridRow {
                         Text("Base").foregroundStyle(.secondary)
                         if let base = model.bases.first(where: { $0.id == id }) {
-                            Button(base.name) { model.selection = base.id }
+                            Button("\(base.name) · \(base.revisionTitle)") { model.selection = base.id }
                                 .buttonStyle(.link)
                         } else {
                             Text("Base revision unavailable")
                         }
+                    }
+                }
+                if pendingRefresh, let refreshBase {
+                    GridRow {
+                        Text("Refreshing").foregroundStyle(.secondary)
+                        Button("\(refreshBase.name) · \(refreshBase.revisionTitle)") {
+                            model.selection = refreshBase.id
+                        }.buttonStyle(.link)
                     }
                 }
                 metadata("macOS", "\(record.release) (\(record.build))")
@@ -263,7 +302,7 @@ struct ManagerView: View {
                     } else {
                         metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
                     }
-                    metadata("AgentVM-Guest", guestStatusLabel(for: boot))
+                    metadata("AgentVM-Guest", guestStatusLabel(for: boot, refreshing: pendingRefresh))
                 } else {
                     GridRow {
                         Text("Network on Startup").foregroundStyle(.secondary)
@@ -281,6 +320,11 @@ struct ManagerView: View {
                     }
                 }
             }
+            if pendingRefresh {
+                Text("Refresh in progress").font(.headline)
+                Text(refreshInstructions(for: refreshBase, record: record, running: boot != nil))
+                    .foregroundStyle(.secondary)
+            }
             if setupActive {
                 ProgressView(model.guestSetupProgress[record.id]?.rawValue ?? "Starting private guest setup…")
             } else if automatic, requirement != .normal {
@@ -290,7 +334,7 @@ struct ManagerView: View {
                 if automatic {
                     Text("Guest setup complete. Temporary SSH is off.")
                         .foregroundStyle(.secondary)
-                } else if boot.guestSetupCompleted != true {
+                } else if boot.guestSetupCompleted != true, !pendingRefresh {
                     Text(
                         "After signing in to macOS, open AgentVM-Guest from My Shared Files → AgentVM Setup in Finder."
                     )
@@ -300,7 +344,7 @@ struct ManagerView: View {
                     Button("Open Console") { model.request(.console, for: record) }
                         .buttonStyle(.borderedProminent)
                     Button("Shut Down") { model.request(.stop, for: record) }
-                    if record.baseRevisionID == nil {
+                    if canSaveBase {
                         Button("Save as New Base…") { sheet = .saveBase(record) }
                             .disabled(true)
                             .help("Shut down this VM before saving it as a base.")
@@ -320,14 +364,19 @@ struct ManagerView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(starting || saving)
-                    if record.baseRevisionID == nil {
+                    if canSaveBase {
                         Button("Save as New Base…") { sheet = .saveBase(record) }
+                            .disabled(starting || !model.cleanVMs.contains(record.id) || saving)
+                    } else if pendingRefresh, let refreshBase,
+                        model.currentBase(inFamilyOf: refreshBase) == refreshBase
+                    {
+                        Button("Save as New Revision…") { revisionToSave = record }
                             .disabled(starting || !model.cleanVMs.contains(record.id) || saving)
                     }
                 }
                 if saving {
-                    ProgressView("Saving base…")
-                } else if record.baseRevisionID == nil, !model.cleanVMs.contains(record.id), !starting {
+                    ProgressView(pendingRefresh ? "Saving revision…" : "Saving base…")
+                } else if canSaveBase, !model.cleanVMs.contains(record.id), !starting {
                     Text("Start this VM and shut it down normally before saving it as a base.")
                         .foregroundStyle(.secondary)
                 }
@@ -335,6 +384,30 @@ struct ManagerView: View {
             if boot == nil, !setupActive {
                 trashVMButton(record)
             }
+        }
+    }
+
+    private func refreshPredecessor(for record: VMRecord) -> VMBaseRevision? {
+        model.bases.first { $0.id == record.refreshSourceRevisionID }
+    }
+
+    private func refreshInstructions(for base: VMBaseRevision?, record: VMRecord, running: Bool) -> String {
+        guard let base else { return "The source revision is unavailable." }
+        guard model.currentBase(inFamilyOf: base) == base else { return "The current base revision has changed." }
+        if running { return "Make your changes in macOS, then shut down to save a new revision." }
+        if model.cleanVMs.contains(record.id) { return "Save a new revision when your changes are ready." }
+        return "Start this VM and shut down macOS normally before saving a revision."
+    }
+
+    private func refresh(_ base: VMBaseRevision) async {
+        do { try await model.refresh(base) } catch { model.notice = error.localizedDescription }
+    }
+
+    private func saveRevision(from record: VMRecord, replacing base: VMBaseRevision) async {
+        do {
+            try await model.saveRevision(from: record, replacing: base)
+        } catch {
+            model.notice = error.localizedDescription
         }
     }
 
@@ -391,21 +464,53 @@ struct ManagerView: View {
     }
 
     private func baseDetail(_ base: VMBaseRevision) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let current = model.currentBase(inFamilyOf: base)
+        let isCurrent = current?.id == base.id
+        let previous = model.previousRevisions(of: base)
+        return VStack(alignment: .leading, spacing: 16) {
             Text(base.name).font(.title2.bold())
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                metadata("macOS", "\(base.release) (\(base.build))")
+                metadata(isCurrent ? "Current Revision" : "Previous Revision", base.revisionTitle)
+                metadata(base.lineage == nil ? "macOS" : "Restore Image", "\(base.release) (\(base.build))")
                 metadata("Resources", "\(base.cpuCount) vCPUs · \(base.memoryGiB) GiB RAM")
                 metadata("Disk Capacity", "\(base.diskGiB) GiB")
             }
-            HStack {
-                Button("Clone…") { sheet = .clone(base) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.cloningBases.contains(base.id))
-                if model.baseTests[base.id] == nil || model.baseTests[base.id]?.phase == .passed {
-                    Button("Test Run…") { baseToTest = base }
-                        .disabled(model.activeTests.contains(base.id))
+            if isCurrent {
+                HStack {
+                    Button("Clone…") { sheet = .clone(base) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.cloningBases.contains(base.id))
+                    if let draft = model.refreshDraft(for: base) {
+                        Button("Open Refresh VM") {
+                            model.selection = draft.id
+                            if model.boots[draft.id] != nil { model.request(.console, for: draft) }
+                        }
+                    } else {
+                        Button("Refresh Base…") { baseToRefresh = base }
+                            .disabled(model.cloningBases.contains(base.id))
+                    }
+                    if model.baseTests[base.id] == nil || model.baseTests[base.id]?.phase == .passed {
+                        Button("Test Run…") { baseToTest = base }
+                            .disabled(model.activeTests.contains(base.id))
+                    }
                 }
+                if !previous.isEmpty {
+                    DisclosureGroup("Previous Revisions") {
+                        ForEach(previous) { revision in
+                            HStack {
+                                Button(revision.revisionTitle) { model.selection = revision.id }
+                                    .buttonStyle(.link)
+                                let count = model.records.count { $0.baseRevisionID == revision.id }
+                                if count > 0 {
+                                    Text(count == 1 ? "1 VM" : "\(count) VMs").foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let current {
+                Button("Show Current Revision") { model.selection = current.id }
+                    .buttonStyle(.link)
             }
             if let test = model.baseTests[base.id] { baseTestDetail(test, base: base) }
             trashBaseButton(base)
@@ -453,9 +558,9 @@ struct ManagerView: View {
         }
     }
 
-    private func guestStatusLabel(for boot: VMBoot) -> String {
+    private func guestStatusLabel(for boot: VMBoot, refreshing: Bool) -> String {
         if boot.guestIsConnected() { return "Connected" }
-        return boot.guestSetupCompleted == true ? "Disconnected" : "Setup in progress"
+        return refreshing || boot.guestSetupCompleted == true ? "Disconnected" : "Setup in progress"
     }
 
     private func metadata(_ label: String, _ value: String) -> some View {

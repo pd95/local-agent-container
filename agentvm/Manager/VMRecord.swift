@@ -13,6 +13,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var networkOnStart: Bool?
     var guestAccount: VMGuestAccount?
     var temporaryTest: Bool?
+    var refreshSourceRevisionID: UUID?
 
     var connectsNetworkOnStart: Bool { networkOnStart != false }
 

@@ -22,13 +22,42 @@ struct VMCloneStore: Sendable {
         from selected: VMBaseRevision, options: VMCloneOptions, testRunID: UUID? = nil,
         didStage: ((URL) throws -> Void)? = nil
     ) async throws -> VMRecord {
+        try await create(from: selected, options: options, testRunID: testRunID, didStage: didStage)
+    }
+
+    @MainActor
+    func createRefresh(from base: VMBaseRevision) async throws -> VMRecord {
+        try await create(from: base, options: .init(base: base), refreshing: true)
+    }
+
+    @MainActor
+    private func create(
+        from selected: VMBaseRevision, options: VMCloneOptions, testRunID: UUID? = nil,
+        refreshing: Bool = false, didStage: ((URL) throws -> Void)? = nil
+    ) async throws -> VMRecord {
         let bases = VMBaseStore(library: library)
         try library.prepare()
         let lease = try VMFileLock(at: bases.leaseURL(selected.id))
         defer { lease.release() }
         let base = try bases.revision(selected.id)
+        guard try bases.currentRevisions().contains(selected) else {
+            throw AgentVMError("Select the current base revision and try again.")
+        }
         let id = testRunID ?? UUID()
-        let name = try VMCreation.validatedName(testRunID == nil ? options.name : "Test VM \(id.uuidString)")
+        var requestedName = testRunID == nil ? options.name : "Test VM \(id.uuidString)"
+        if refreshing {
+            let records = try library.records()
+            guard !records.contains(where: { $0.refreshSourceRevisionID == base.id }) else {
+                throw AgentVMError("Open the existing refresh VM for this base.")
+            }
+            let label = "\(base.name) Refresh \(base.number + 1)"
+            if (try? VMCreation.validatedName(label)) != nil,
+                !records.contains(where: { library.canonicalName($0.name) == library.canonicalName(label) })
+            {
+                requestedName = label
+            }
+        }
+        let name = try VMCreation.validatedName(requestedName)
         let networkOnStart = testRunID == nil && options.networkOnStart
         try library.checkNameAvailability(name)
         let minimum = try base.resourceMinimum()
@@ -50,19 +79,21 @@ struct VMCloneStore: Sendable {
         let baseDisk = source.appending(path: "disk.asif")
         let identity = VMHardware.newIdentity()
         try await Task.detached(priority: .userInitiated) {
-            try stageClone(from: source, into: stage, identity: identity, capacity: base.diskGiB)
+            try stageClone(
+                from: source, into: stage, identity: identity, capacity: base.diskGiB, refreshing: refreshing)
         }.value
         try Task.checkCancellation()
         try autoreleasepool {
             _ = try VMHardware.configuration(
                 directory: stage, cpuCount: options.cpuCount, memoryGiB: options.memoryGiB,
-                networkConnected: networkOnStart, offersGuestSetup: true, baseDisk: baseDisk)
+                networkConnected: networkOnStart, offersGuestSetup: true, baseDisk: refreshing ? nil : baseDisk)
         }
 
         let record = VMRecord(
             id: id, name: name, release: base.release, build: base.build, diskGiB: base.diskGiB,
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
-            baseRevisionID: base.id, networkOnStart: networkOnStart, temporaryTest: testRunID == nil ? nil : true)
+            baseRevisionID: refreshing ? nil : base.id, networkOnStart: networkOnStart,
+            temporaryTest: testRunID == nil ? nil : true, refreshSourceRevisionID: refreshing ? base.id : nil)
         return try library.publish(record, from: stage)
     }
 
@@ -112,13 +143,24 @@ struct VMCloneStore: Sendable {
             at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     }
 
-    private func stageClone(from source: URL, into stage: URL, identity: VMHardware.Identity, capacity: Int) throws {
+    private func stageClone(
+        from source: URL, into stage: URL, identity: VMHardware.Identity, capacity: Int, refreshing: Bool
+    ) throws {
         for name in ["hardware", "auxiliary"] {
             try VMBaseStore.copyFile(
                 at: source.appending(path: name), to: stage.appending(path: name), mode: 0o600)
         }
         try identity.write(to: stage)
-        try Self.createOverlay(
-            at: stage.appending(path: "disk.asif"), baseDisk: source.appending(path: "disk.asif"), capacity: capacity)
+        let disk = stage.appending(path: "disk.asif")
+        let baseDisk = source.appending(path: "disk.asif")
+        if refreshing {
+            let base = try Self.openBaseDisk(at: baseDisk)
+            guard capacity > 0, capacity <= Int.max >> 30, base.size == capacity << 30 else {
+                throw AgentVMError("The base disk capacity does not match the saved settings.")
+            }
+            try VMBaseStore.copyFile(at: baseDisk, to: disk, mode: 0o600)
+        } else {
+            try Self.createOverlay(at: disk, baseDisk: baseDisk, capacity: capacity)
+        }
     }
 }

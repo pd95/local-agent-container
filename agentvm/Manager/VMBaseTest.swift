@@ -125,6 +125,9 @@ struct VMBaseTestStore: Sendable {
     func run(_ base: VMBaseRevision, onPhase: (VMBaseTest.Phase) -> Void = { _ in }) async throws {
         let lease = try lockOperation(base.id)
         defer { lease.release() }
+        guard try VMBaseStore(library: library).currentRevisions().contains(base) else {
+            throw AgentVMError("Select the current base revision before starting a Test Run.")
+        }
         if let previous = try journal(base.id), previous.phase != .passed {
             throw AgentVMError("Finish or discard the previous test before starting another.")
         }

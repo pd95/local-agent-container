@@ -51,6 +51,15 @@ forces a disconnected start for that boot. Both `create --ipsw` and `create --ba
 accept `--network connected` or `--network disconnected` to set the preference.
 Clones inherit guest settings, including any enabled Remote Login service.
 
+Use **Refresh Base…** on a current base revision to open a writable refresh VM.
+Make your changes inside macOS and shut down normally. In Manager, choose
+**Save as New Revision…**. The working VM stays in your library. **Clone…** and
+`agentctl vm create --base NAME` now use the new current revision, and existing
+VMs keep their exact original disk dependency. Use **Previous Revisions** to
+inspect older revisions. The restore image shown for the base describes where
+it originated. To resume an unfinished refresh, use **Open Refresh VM** on
+that base.
+
 On a saved base, choose **Test Run…** to check that macOS starts and
 AgentVM-Guest connects while networking is disconnected. AgentVM requests a
 clean shutdown and removes the temporary VM after a pass. If Guest does not
@@ -256,6 +265,18 @@ In the clone, sign in to the same account, confirm the inherited folder,
 rename it to `Clone only`, and shut down again. The test checks offline
 reconnection and compares the source, base, and overlay files. The proof
 workspace is removed on success and retained for retry on failure.
+
+Select **AgentVM Base Refresh Proof** and run
+`BaseRefreshProofTests/verifiesPublicationKeepsExistingClonePinned()` five
+times, using the same saved seed. Each invocation starts one guest in a
+disposable library. The test writes the console PID, expected marker, and
+instruction to `agentvm/.build/base-refresh-proof-state.json`. Capture the
+Desktop evidence and write the observed folder name followed by a newline to
+`agentvm/.build/base-refresh-observed-<boot ID>` before shutting down normally.
+The source and the original clone first show folder `1`. The refresh VM
+changes it to `2`. After publication, the same original clone still shows `1`
+and a new clone shows `2`. Publish the refresh in the proof Manager with
+**Save as New Revision…**. The last pass removes the disposable library.
 
 Use **AgentVM Test Run Proof** and
 `RestoreTests/verifiesTheSavedBaseAndRemovesItsTestVM()` to exercise **Test Run…**.

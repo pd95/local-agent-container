@@ -96,7 +96,7 @@ enum VMCommand {
     private static func base(_ arguments: [String], library: VMLibrary) async throws {
         let store = VMBaseStore(library: library)
         if arguments == ["list"] {
-            for revision in try store.revisions() { print(revision.name) }
+            for revision in try store.currentRevisions() { print(revision.name) }
             return
         }
         if arguments.first == "test" {
@@ -124,7 +124,9 @@ enum VMCommand {
         }
         let name = arguments[1]
         let key = library.canonicalName(name)
-        let matching = try VMBaseStore(library: library).revisions().first { library.canonicalName($0.name) == key }
+        let matching = try VMBaseStore(library: library).currentRevisions().first {
+            library.canonicalName($0.name) == key
+        }
         guard let base = matching else { throw AgentVMError("No base named “\(name)”.") }
         let store = VMBaseTestStore(library: library)
         switch arguments.dropFirst(2).first {
@@ -158,7 +160,7 @@ enum VMCommand {
             }
             let key = library.canonicalName(baseName)
             guard
-                let base = try VMBaseStore(library: library).revisions().first(where: {
+                let base = try VMBaseStore(library: library).currentRevisions().first(where: {
                     library.canonicalName($0.name) == key
                 })
             else {

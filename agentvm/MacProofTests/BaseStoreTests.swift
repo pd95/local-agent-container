@@ -106,6 +106,95 @@ struct BaseStoreTests {
         }
     }
 
+    @Test func publishesAStandaloneRevisionAndPreservesThePreviouslyPinnedDisk() throws {
+        try withSource { original in
+            let library = original.library
+            let store = VMBaseStore(library: library)
+            try original.recordCleanShutdown(bootID: UUID())
+            let base = try store.save(source: original.record, name: "Reusable")
+            let firstDisk = store.directory(base.id).appending(path: "disk.asif")
+            let firstIdentity = try VMFileIdentity(of: firstDisk)
+            let oldOverlay = library.root.appending(path: "old-overlay.asif")
+            try VMCloneStore.createOverlay(at: oldOverlay, baseDisk: firstDisk, capacity: base.diskGiB)
+            let refresh = try makeRefresh(of: base, in: library)
+            try refresh.recordCleanShutdown(bootID: UUID())
+            #expect(throws: AgentVMError.self) { try store.save(source: refresh.record, name: "Bypass") }
+
+            let next = try store.saveRevision(source: refresh.record, replacing: base)
+            #expect(next.name == base.name)
+            #expect(next.number == 2 && next.familyID == base.id && next.lineage?.predecessorID == base.id)
+            #expect(try store.currentRevisions() == [next])
+            #expect(try store.revision(base.id) == base)
+            #expect(try VMFileIdentity(of: firstDisk) == firstIdentity)
+            let completed = try #require(try library.records().first { $0.id == refresh.record.id })
+            #expect(completed.refreshSourceRevisionID == nil)
+
+            let newDisk = store.directory(next.id).appending(path: "disk.asif")
+            #expect(try VMFileIdentity(of: newDisk).inode != firstIdentity.inode)
+            let newOverlay = library.root.appending(path: "new-overlay.asif")
+            try VMCloneStore.createOverlay(at: newOverlay, baseDisk: newDisk, capacity: next.diskGiB)
+            let previous = try VMCloneStore.openStack(at: oldOverlay, baseDisk: firstDisk)
+            let current = try VMCloneStore.openStack(at: newOverlay, baseDisk: newDisk)
+            #expect(previous.size == current.size)
+            #expect(throws: AgentVMError.self) { try store.saveRevision(source: refresh.record, replacing: base) }
+        }
+    }
+
+    @Test func pendingRefreshProtectsItsPredecessorAndRequiresACleanShutdown() throws {
+        try withSource { original in
+            let library = original.library
+            let store = VMBaseStore(library: library)
+            try original.recordCleanShutdown(bootID: UUID())
+            let base = try store.save(source: original.record, name: "Reusable")
+            let refresh = try makeRefresh(of: base, in: library)
+            let trash = VMLibraryTrash(library: library, moveToTrash: { _ in Issue.record("Unexpected removal") })
+            let removal = try trash.candidate(for: .base(base))
+            #expect(throws: AgentVMError.self) { try trash.move(removal) }
+            #expect(throws: AgentVMError.self) { try store.saveRevision(source: refresh.record, replacing: base) }
+            #expect(try store.currentRevisions() == [base])
+        }
+    }
+
+    @MainActor @Test func refusesNewClonesAndTestRunsFromAStaleRevision() async throws {
+        let original = try makeSource()
+        let library = original.library
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        let store = VMBaseStore(library: library)
+        try original.recordCleanShutdown(bootID: UUID())
+        let first = try store.save(source: original.record, name: "Reusable")
+        let draft = try makeRefresh(of: first, in: library)
+        try draft.recordCleanShutdown(bootID: UUID())
+        _ = try store.saveRevision(source: draft.record, replacing: first)
+
+        let clones = VMCloneStore(library: library)
+        let cloneError = await #expect(throws: AgentVMError.self) {
+            try await clones.createVM(from: first, options: .init(base: first))
+        }
+        #expect(cloneError?.message == "Select the current base revision and try again.")
+        let tests = VMBaseTestStore(library: library)
+        let testError = await #expect(throws: AgentVMError.self) {
+            try await tests.run(first)
+        }
+        #expect(testError?.message == "Select the current base revision before starting a Test Run.")
+        #expect(try tests.journal(first.id) == nil)
+    }
+
+    private func makeRefresh(of base: VMBaseRevision, in library: VMLibrary) throws -> VMRuntime {
+        let record = VMRecord(
+            id: UUID(), name: "Refresh", release: base.release, build: base.build, diskGiB: base.diskGiB,
+            cpuCount: base.cpuCount, memoryGiB: base.memoryGiB, refreshSourceRevisionID: base.id)
+        let runtime = VMRuntime(library: library, record: record)
+        try FileManager.default.createDirectory(at: runtime.directory, withIntermediateDirectories: false)
+        try library.write(record, to: runtime.directory.appending(path: "vm.json"))
+        let source = VMBaseStore(library: library).directory(base.id)
+        for name in ["disk.asif", "hardware", "auxiliary"] {
+            try VMBaseStore.copyFile(
+                at: source.appending(path: name), to: runtime.directory.appending(path: name), mode: 0o600)
+        }
+        try Data("refresh identity".utf8).write(to: runtime.directory.appending(path: "identity"))
+        return runtime
+    }
+
     private func withSource(_ body: (VMRuntime) throws -> Void) throws {
         let runtime = try makeSource()
         defer { try? FileManager.default.removeItem(at: runtime.library.root) }

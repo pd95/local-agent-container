@@ -9,6 +9,18 @@ struct AssistedRestoreCheckpoint {
         let vmID: UUID
         var machineIdentifier: Data?
         var baseProof: BaseProof?
+        var refreshProof: RefreshProof?
+    }
+
+    struct RefreshProof: Codable {
+        var original: VMBaseRevision?
+        var originalDisk: VMFileIdentity?
+        var existingClone: VMRecord?
+        var existingCloneBooted = false
+        var draftID: UUID?
+        var current: VMBaseRevision?
+        var newClone: VMRecord?
+        var verifiedPrevious = false
     }
 
     struct BaseProof: Codable {
@@ -27,6 +39,7 @@ struct AssistedRestoreCheckpoint {
         case setup = "setup-work"
         case guest = "guest-work"
         case base = "base-work"
+        case baseRefresh = "base-refresh-work"
         case testRun = "test-run-work"
         case account = "account-work"
         case remoteLogin = "remote-login-work"
@@ -196,11 +209,51 @@ struct AssistedRestoreCheckpoint {
         else {
             throw AgentVMError("The verified proof VM could not be identified for cleanup.")
         }
+        try retire(records: [record, clone].compactMap { $0 }, revisions: [base].compactMap { $0 }) {
+            guard try preparedVM(matching: checkpoint, cloneID: clone?.id, alreadyLocked: true) == record else {
+                throw AgentVMError("The verified proof VM could not be identified for cleanup.")
+            }
+            if let base {
+                guard checkpoint.baseProof?.baseID == base.id, base.sourceVMID == record.id,
+                    VMRuntime(library: library, record: record).hasCleanShutdown()
+                else {
+                    throw AgentVMError("The verified base could not be identified for cleanup.")
+                }
+                if let clone {
+                    guard checkpoint.baseProof?.cloneID == clone.id, clone.baseRevisionID == base.id,
+                        VMRuntime(library: library, record: clone).hasCleanShutdown()
+                    else {
+                        throw AgentVMError("The verified clone could not be identified for cleanup.")
+                    }
+                }
+            }
+        }
+    }
+
+    func removeVerifiedRefresh(matching checkpoint: Record) throws {
+        guard library.root.lastPathComponent == Workspace.baseRefresh.rawValue,
+            let proof = checkpoint.refreshProof, let original = proof.original, let current = proof.current,
+            let existing = proof.existingClone, let new = proof.newClone, proof.verifiedPrevious,
+            original.sourceVMID == checkpoint.vmID, current.lineage?.predecessorID == original.id,
+            existing.baseRevisionID == original.id, new.baseRevisionID == current.id
+        else { throw AgentVMError("The refresh proof could not be identified for cleanup.") }
+        let records = try library.records()
+        guard Set(records.map(\.id)) == Set([checkpoint.vmID, current.sourceVMID, existing.id, new.id]),
+            records.contains(existing), records.contains(new)
+        else { throw AgentVMError("The refresh proof library contains unexpected VMs.") }
+        try retire(records: records, revisions: [original, current]) {
+            guard try machineIdentifier(of: checkpoint.vmID) == checkpoint.machineIdentifier,
+                records.allSatisfy({ VMRuntime(library: library, record: $0).hasCleanShutdown() })
+            else { throw AgentVMError("The refresh proof has a VM without a verified clean shutdown.") }
+        }
+    }
+
+    private func retire(records: [VMRecord], revisions: [VMBaseRevision], verify: () throws -> Void) throws {
         var locks: [VMFileLock] = []
         defer {
             for lock in locks.reversed() { lock.release() }
         }
-        for vm in [record, clone].compactMap({ $0 }).sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
+        for vm in records.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
             let runtime = VMRuntime(library: library, record: vm)
             locks.append(try VMFileLock(at: runtime.directory.appending(path: "launch.lock")))
             locks.append(try VMFileLock(at: runtime.lock))
@@ -210,26 +263,15 @@ struct AssistedRestoreCheckpoint {
         guard directory.st_dev == rootIdentity.device, directory.st_ino == rootIdentity.inode else {
             throw AgentVMError("The disposable proof library was replaced before cleanup.")
         }
-        guard try preparedVM(matching: checkpoint, cloneID: clone?.id, alreadyLocked: true) == record else {
-            throw AgentVMError("The verified proof VM could not be identified for cleanup.")
+        let observed = try library.records()
+        guard observed.count == records.count, records.allSatisfy(observed.contains) else {
+            throw AgentVMError("The proof library contains unexpected VMs at \(library.root.path).")
         }
-        if let base {
-            guard checkpoint.baseProof?.baseID == base.id, base.sourceVMID == record.id,
-                VMRuntime(library: library, record: record).hasCleanShutdown()
-            else {
-                throw AgentVMError("The verified base could not be identified for cleanup.")
-            }
-            if let clone {
-                guard checkpoint.baseProof?.cloneID == clone.id, clone.baseRevisionID == base.id,
-                    try library.records().contains(clone), VMRuntime(library: library, record: clone).hasCleanShutdown()
-                else {
-                    throw AgentVMError("The verified clone could not be identified for cleanup.")
-                }
-            }
-        }
-        guard try VMBaseStore(library: library).revisions() == [base].compactMap({ $0 }) else {
+        let observedBases = try VMBaseStore(library: library).revisions()
+        guard observedBases.count == revisions.count, revisions.allSatisfy(observedBases.contains) else {
             throw AgentVMError("The proof library contains an unexpected base at \(library.root.path).")
         }
+        try verify()
         guard try library.attempts().isEmpty else {
             throw AgentVMError("The proof library contains another restore attempt at \(library.root.path).")
         }

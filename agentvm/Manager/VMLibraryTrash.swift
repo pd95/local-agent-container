@@ -92,10 +92,21 @@ struct VMLibraryTrash: Sendable {
         if let journal = try tests.journal(expected.id), journal.phase != .passed {
             throw AgentVMError("Finish or discard this base’s Test Run before moving the base to Trash.")
         }
-        let dependents = try library.records().filter { $0.baseRevisionID == expected.id }
+        let records = try library.records()
+        let dependents = records.filter { $0.baseRevisionID == expected.id }
         guard dependents.isEmpty else {
             let names = dependents.map(\.name).joined(separator: ", ")
             throw AgentVMError("Move the VMs that use this base to Trash first: \(names).")
+        }
+        let revisions = try store.revisions()
+        if let refresh = records.first(where: {
+            $0.refreshSourceRevisionID == expected.id && VMBaseStore.publishedRevision(from: $0, in: revisions) == nil
+        }) {
+            throw AgentVMError("Save a new revision or move “\(refresh.name)” to Trash first.")
+        }
+        let family = revisions.filter { $0.familyID == expected.familyID }
+        if family.count > 1, VMBaseStore.currentRevisions(in: family).contains(expected) {
+            throw AgentVMError("Move this base’s previous revisions to Trash before removing its current revision.")
         }
         try moveToTrash(directory)
     }

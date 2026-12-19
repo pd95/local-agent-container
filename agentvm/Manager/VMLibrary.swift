@@ -181,7 +181,7 @@ struct VMLibrary: Sendable {
             diskGiB: record.diskGiB, cpuCount: record.cpuCount, memoryGiB: record.memoryGiB,
             minimumResources: record.minimumResources, baseRevisionID: record.baseRevisionID,
             networkOnStart: record.networkOnStart, guestAccount: record.guestAccount,
-            temporaryTest: record.temporaryTest)
+            temporaryTest: record.temporaryTest, refreshSourceRevisionID: record.refreshSourceRevisionID)
         try write(published, to: stage.appending(path: "vm.json"))
         guard renamex_np(stage.path, instance(record.id).path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not publish the VM: \(String(cString: strerror(errno)))")

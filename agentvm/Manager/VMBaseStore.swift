@@ -3,6 +3,12 @@ import DiskImageKit
 import Foundation
 
 struct VMBaseRevision: Codable, Equatable, Identifiable, Sendable {
+    struct Lineage: Codable, Equatable, Sendable {
+        let familyID: UUID
+        let predecessorID: UUID
+        let number: Int
+    }
+
     let id: UUID
     let name: String
     let sourceVMID: UUID
@@ -12,6 +18,11 @@ struct VMBaseRevision: Codable, Equatable, Identifiable, Sendable {
     let cpuCount: Int
     let memoryGiB: Int
     var minimumResources: VMResourceMinimum?
+    var lineage: Lineage?
+
+    var familyID: UUID { lineage?.familyID ?? id }
+    var number: Int { lineage?.number ?? 1 }
+    var revisionTitle: String { "Revision \(number)" }
 
     func resourceMinimum() throws -> VMResourceMinimum {
         guard let memory = UInt64(exactly: memoryGiB), memory <= UInt64.max / VMResourceBounds.gibibyte else {
@@ -35,6 +46,21 @@ struct VMBaseStore: Sendable {
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    static func currentRevisions(in revisions: [VMBaseRevision]) -> [VMBaseRevision] {
+        Dictionary(grouping: revisions, by: \.familyID).values.compactMap { family in
+            family.max { $0.number < $1.number }
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func currentRevisions() throws -> [VMBaseRevision] {
+        Self.currentRevisions(in: try revisions())
+    }
+
+    static func publishedRevision(from draft: VMRecord, in revisions: [VMBaseRevision]) -> VMBaseRevision? {
+        guard let predecessor = draft.refreshSourceRevisionID else { return nil }
+        return revisions.first { $0.sourceVMID == draft.id && $0.lineage?.predecessorID == predecessor }
+    }
+
     func revision(_ id: UUID) throws -> VMBaseRevision {
         let revisionDirectory = directory(id)
         guard FileManager.default.fileExists(atPath: revisionDirectory.path) else {
@@ -50,6 +76,12 @@ struct VMBaseStore: Sendable {
             throw AgentVMError("Base revision \(id.uuidString) is missing from this library.")
         }
         guard revision.id == id else { throw AgentVMError("The base record does not match its revision directory.") }
+        if let lineage = revision.lineage {
+            guard lineage.number > 1, lineage.number < Int.max, lineage.familyID != id, lineage.predecessorID != id
+            else {
+                throw AgentVMError("The base has invalid revision history.")
+            }
+        }
         return revision
     }
 
@@ -76,7 +108,31 @@ struct VMBaseStore: Sendable {
     }
 
     func save(source: VMRecord, name enteredName: String) throws -> VMBaseRevision {
-        let name = try checkedName(enteredName)
+        guard source.refreshSourceRevisionID == nil else {
+            throw AgentVMError("Use Save as New Revision for a refresh VM.")
+        }
+        return try save(source: source, name: checkedName(enteredName), predecessor: nil)
+    }
+
+    func saveRevision(source: VMRecord, replacing expected: VMBaseRevision) throws -> VMBaseRevision {
+        guard source.refreshSourceRevisionID == expected.id, source.baseRevisionID == nil else {
+            throw AgentVMError("This VM is not the working copy for the selected revision.")
+        }
+        let tests = VMBaseTestStore(library: library)
+        let testLease = try tests.lockOperation(expected.id)
+        defer { testLease.release() }
+        let lease = try VMFileLock(at: leaseURL(expected.id))
+        defer { lease.release() }
+        guard try currentRevisions().contains(expected) else {
+            throw AgentVMError("The current base revision changed. Open its current revision to start a new refresh.")
+        }
+        if let test = try tests.journal(expected.id), test.phase != .passed {
+            throw AgentVMError("Finish or discard the current revision’s Test Run before saving a new revision.")
+        }
+        return try save(source: source, name: expected.name, predecessor: expected)
+    }
+
+    private func save(source: VMRecord, name: String, predecessor: VMBaseRevision?) throws -> VMBaseRevision {
         try library.prepare()
         let runtime = VMRuntime(library: library, record: source)
         let launch = try VMFileLock(at: runtime.directory.appending(path: "launch.lock"))
@@ -114,14 +170,31 @@ struct VMBaseStore: Sendable {
         let saved = VMBaseRevision(
             id: id, name: name, sourceVMID: source.id, release: source.release, build: source.build,
             diskGiB: source.diskGiB, cpuCount: source.cpuCount, memoryGiB: source.memoryGiB,
-            minimumResources: source.minimumResources)
+            minimumResources: source.minimumResources,
+            lineage: predecessor.map { .init(familyID: $0.familyID, predecessorID: $0.id, number: $0.number + 1) })
         try library.write(saved, to: stage.appending(path: "base.json"))
 
         let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
         defer { publish.release() }
-        _ = try checkedName(name)
+        if let predecessor {
+            guard try currentRevisions().contains(predecessor) else {
+                throw AgentVMError("The current base revision changed while AgentVM was saving the new revision.")
+            }
+        } else {
+            _ = try checkedName(name)
+        }
         guard renamex_np(stage.path, directory(id).path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not publish the base: \(String(cString: strerror(errno)))")
+        }
+        if predecessor != nil {
+            var completed = source
+            completed.refreshSourceRevisionID = nil
+            do {
+                try library.write(completed, to: runtime.directory.appending(path: "vm.json"))
+            } catch {
+                // The published revision still identifies the completed refresh if this write fails.
+                NSLog("Could not clear the refresh from VM %@: %@", source.id.uuidString, error.localizedDescription)
+            }
         }
         return saved
     }
