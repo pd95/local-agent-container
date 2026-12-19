@@ -1,0 +1,81 @@
+import Darwin
+import Foundation
+import Virtualization
+
+struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
+    static let setupName = "AgentVM Setup"
+    static let developerToolsName = "AgentVM Developer Tools"
+
+    let id: UUID
+    let path: String
+    private let bookmark: Data
+    var name: String
+    var readOnly: Bool
+
+    init(directory: URL, name: String? = nil, readOnly: Bool = true, id: UUID = UUID()) throws {
+        guard directory.isFileURL, let physical = Self.physicalDirectory(directory) else {
+            throw AgentVMError("Choose an available folder on this Mac.")
+        }
+        self.id = id
+        path = physical.path
+        self.name = name ?? physical.lastPathComponent
+        self.readOnly = readOnly
+        try Self.checkAccess(to: physical, readOnly: readOnly)
+        bookmark = try physical.bookmarkData()
+    }
+
+    func resolve() throws -> URL {
+        var stale = false
+        let location = try? URL(
+            resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale)
+        guard let location, location.isFileURL, !stale, let saved = Self.physicalDirectory(location), saved.path == path
+        else { throw AgentVMError("“\(name)” moved or is unavailable. Choose its Mac folder again.") }
+        try Self.checkAccess(to: saved, readOnly: readOnly)
+        return saved
+    }
+
+    static func validateNames(_ folders: [Self]) throws {
+        var names = Set([setupName, GuestSSHBootstrapRequest.shareName, developerToolsName].map(nameKey))
+        var paths: Set<String> = []
+        var ids: Set<UUID> = []
+        for folder in folders {
+            let name = folder.name
+            guard !name.isEmpty, name == name.trimmingCharacters(in: .whitespacesAndNewlines),
+                name != ".", name != "..", name.rangeOfCharacter(from: .controlCharacters) == nil,
+                !name.contains("/"), !name.contains(":"),
+                (try? VZMultipleDirectoryShare.validateName(name)) != nil
+            else { throw AgentVMError("Enter a valid guest name for “\(folder.path)”.") }
+            guard names.insert(nameKey(name)).inserted else {
+                throw AgentVMError("“\(name)” is already used or reserved. Choose another guest name.")
+            }
+            guard paths.insert(folder.path).inserted, ids.insert(folder.id).inserted else {
+                throw AgentVMError("Each Mac folder can be shared once per VM.")
+            }
+        }
+    }
+
+    static func resolveAll(_ folders: [Self]) throws -> [(folder: Self, url: URL)] {
+        try validateNames(folders)
+        return try folders.map { ($0, try $0.resolve()) }
+    }
+
+    private static func nameKey(_ name: String) -> String {
+        name.precomposedStringWithCanonicalMapping.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+    }
+
+    private static func physicalDirectory(_ folder: URL) -> URL? {
+        guard let path = realpath(folder.path, nil) else { return nil }
+        defer { free(path) }
+        return URL(filePath: String(cString: path), directoryHint: .isDirectory)
+    }
+
+    private static func checkAccess(to folder: URL, readOnly: Bool) throws {
+        let files = FileManager.default
+        guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+            files.isReadableFile(atPath: folder.path), files.isExecutableFile(atPath: folder.path)
+        else { throw AgentVMError("The Mac folder “\(folder.path)” is unavailable or unreadable.") }
+        guard readOnly || files.isWritableFile(atPath: folder.path) else {
+            throw AgentVMError("The Mac folder “\(folder.path)” is read-only. Change its access to Read Only.")
+        }
+    }
+}

@@ -235,6 +235,13 @@ final class ManagerModel {
         reload()
     }
 
+    func updateSettings(_ record: VMRecord, cpuCount: Int, memoryGiB: Int, sharedFolders: [VMSharedFolder]) throws {
+        try VMRuntime(library: library, record: record).updateSettings(
+            cpuCount: cpuCount, memoryGiB: memoryGiB, sharedFolders: sharedFolders)
+        selection = record.id
+        reload()
+    }
+
     private func publishBase(from source: VMRecord, save: @escaping @Sendable (VMBaseStore) throws -> VMBaseRevision)
         async throws
     {

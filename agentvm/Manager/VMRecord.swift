@@ -6,18 +6,21 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     let release: String
     let build: String
     let diskGiB: Int
-    let cpuCount: Int
-    let memoryGiB: Int
+    var cpuCount: Int
+    var memoryGiB: Int
     var minimumResources: VMResourceMinimum?
     var baseRevisionID: UUID?
     var networkOnStart: Bool?
     var guestAccount: VMGuestAccount?
     var temporaryTest: Bool?
     var refreshSourceRevisionID: UUID?
+    var sharedFolders: [VMSharedFolder]?
 
     var connectsNetworkOnStart: Bool { networkOnStart != false }
 
     var isCloneSource: Bool { temporaryTest != true && refreshSourceRevisionID == nil }
+
+    var supportsSharedFolders: Bool { (GuestMacOSVersion(release)?.major ?? 0) >= 13 }
 
     func resourceMinimum() throws -> VMResourceMinimum {
         if let minimumResources { return minimumResources }

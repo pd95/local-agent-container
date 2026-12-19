@@ -32,6 +32,7 @@ struct ManagerView: View {
         case firstStartup(VMRecord)
         case renameVM(VMRecord)
         case renameBase(VMBaseRevision)
+        case vmSettings(VMRecord)
 
         var id: String {
             switch self {
@@ -43,6 +44,7 @@ struct ManagerView: View {
             case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
             case .renameVM(let record): "rename-vm-\(record.id.uuidString)"
             case .renameBase(let base): "rename-base-\(base.id.uuidString)"
+            case .vmSettings(let vm): "settings-\(vm.id.uuidString)"
             }
         }
     }
@@ -158,6 +160,10 @@ struct ManagerView: View {
                     title: "Rename Base", name: base.name, message: "Applies to all revisions of this base.",
                     validate: VMBaseStore.validatedName
                 ) { try await model.rename(base, to: $0) }
+            case .vmSettings(let vm):
+                VMSettingsSheet(record: vm) { cpu, memory, folders in
+                    try model.updateSettings(vm, cpuCount: cpu, memoryGiB: memory, sharedFolders: folders)
+                }
             }
         }
         .confirmationDialog(
@@ -440,6 +446,14 @@ struct ManagerView: View {
                     }
                 }
             }
+            if record.isCloneSource {
+                VMSharedFoldersOverview(
+                    record: record, editable: canEditSettings(record, state: state),
+                    needsGuestSetup: state.needsAutomaticSetup
+                ) {
+                    sheet = .vmSettings(record)
+                }
+            }
             if pendingRefresh {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Refresh in progress").font(.headline)
@@ -526,6 +540,10 @@ struct ManagerView: View {
                 .help("Shut down this VM normally before saving it as a base.")
         }
         let busy = state.starting || state.saving || state.setupActive || cloning || model.trashing.contains(record.id)
+        if record.isCloneSource {
+            Button("Edit Settings…") { sheet = .vmSettings(record) }
+                .disabled(!canEditSettings(record, state: state))
+        }
         Button("Rename…") { sheet = .renameVM(record) }
             .disabled(state.boot != nil || busy || model.activeAttempt == record.id)
             .help(state.boot == nil ? "Change this VM’s name." : "Shut down this VM before renaming it.")
@@ -544,6 +562,11 @@ struct ManagerView: View {
             Divider()
         }
         vmMoreActions(record, state: state)
+    }
+
+    private func canEditSettings(_ record: VMRecord, state: VMActionState) -> Bool {
+        state.boot == nil && !state.starting && !state.saving && !state.setupActive && !state.needsAutomaticSetup
+            && !model.cloningVMs.contains(record.id) && !model.trashing.contains(record.id)
     }
 
     private func showsSaveRevision(for record: VMRecord, state: VMActionState) -> Bool {

@@ -101,6 +101,31 @@ struct VMRuntime {
         }
     }
 
+    @MainActor
+    func updateSettings(cpuCount: Int, memoryGiB: Int, sharedFolders: [VMSharedFolder]) throws {
+        guard record.isCloneSource else { throw AgentVMError("Settings are available for ordinary VMs.") }
+        try updateStoppedRecord(busy: "Shut down this VM before editing its settings.") {
+            try requireGuestSetupComplete()
+            let minimum = try record.resourceMinimum()
+            try VMResourceBounds.host(minimum: minimum).validate(cpu: cpuCount, memory: memoryGiB)
+            guard sharedFolders.isEmpty || record.supportsSharedFolders else {
+                throw AgentVMError("Shared folders require a macOS 13 or later guest.")
+            }
+            _ = try VMSharedFolder.resolveAll(sharedFolders)
+            var updated = record
+            updated.cpuCount = cpuCount
+            updated.memoryGiB = memoryGiB
+            updated.minimumResources = minimum
+            updated.sharedFolders = sharedFolders.isEmpty ? nil : sharedFolders
+            try library.write(updated, to: directory.appending(path: "vm.json"))
+        }
+    }
+
+    func sharedFoldersAtStartup(privateSetup: Bool) -> [VMSharedFolder] {
+        guard !privateSetup, record.temporaryTest != true, record.supportsSharedFolders else { return [] }
+        return record.sharedFolders ?? []
+    }
+
     private func updateStoppedRecord(busy: String, update: () throws -> Void) throws {
         let leases = try lockStoppedRecord(busy: busy)
         defer { for lease in leases.reversed() { lease.release() } }
@@ -521,7 +546,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let candidate = try VMHardware.machine(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
-            privateNetwork: privateNetwork, privateResult: result)
+            privateNetwork: privateNetwork, privateResult: result,
+            sharedFolders: runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil))
         if privateNetworkProof != nil { privateSetupCandidate = candidate }
         let options: VZMacOSVirtualMachineStartOptions
         if let provisioning, let account = runtime.record.guestAccount ?? provisioning.proofAccount {

@@ -50,6 +50,7 @@ struct AssistedRestoreCheckpoint {
         case forceStop = "force-stop-work"
         case unattendedSmoke = "unattended-smoke-work"
         case directClone = "direct-clone-work"
+        case settings = "settings-work"
     }
 
     let library: VMLibrary
