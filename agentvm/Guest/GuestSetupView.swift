@@ -11,6 +11,8 @@ struct GuestSetupView: View {
             Text("AgentVM-Guest").font(.title2.bold())
             if state.isInstalled {
                 Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
+                Divider()
+                GuestDeveloperToolsSection()
             } else {
                 Text(
                     "Install AgentVM-Guest for this macOS user. It runs in the menu bar and connects to AgentVM Manager."
