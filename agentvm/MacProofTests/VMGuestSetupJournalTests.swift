@@ -89,6 +89,27 @@ struct VMGuestSetupJournalTests {
             save: "Start this VM and shut it down normally before saving it as a base.")
     }
 
+    @Test func permitsInstallerPromotionOnlyForTheExactDetachedVerificationBoot() {
+        let request = GuestSSHBootstrapRequest(vmID: UUID(), bootID: UUID(), nonce: UUID(), username: "guestadmin")
+        let receipt = GuestSSHBootstrapReceipt(
+            request: request, kernelBootID: UUID(), installed: true, remoteLoginOff: true)
+        let coldBoot = UUID()
+        var boot = VMBoot(id: coldBoot, networkConnected: false)
+        var journal = VMGuestSetupJournal(
+            phase: .retired, machineIdentifier: Data("proof".utf8), request: request, firstBootClaimed: true,
+            retirement: receipt, coldBootID: coldBoot)
+        #expect(!boot.hasVerifiedGuestSetup(journal))
+        journal.phase = .verified
+        #expect(!boot.hasVerifiedGuestSetup(journal))
+        boot.privateSetupEnded = true
+        #expect(boot.hasVerifiedGuestSetup(journal))
+        journal.coldBootID = UUID()
+        #expect(!boot.hasVerifiedGuestSetup(journal))
+        journal.coldBootID = coldBoot
+        journal.retirement = nil
+        #expect(!boot.hasVerifiedGuestSetup(journal))
+    }
+
     private func checkGates(_ runtime: VMRuntime, start: String, save: String) async {
         let startError = await #expect(throws: AgentVMError.self) {
             try await runtime.start(showConsole: false)

@@ -8,7 +8,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private let listener = VZVirtioSocketListener()
     private let onContact: (GuestStatusWire.Contact) -> Void
     private var requestsDetails: Bool
-    private let developerToolsID: UUID?
+    var developerToolsID: UUID?
     private var activeConnection: VZVirtioSocketConnection?
 
     init(

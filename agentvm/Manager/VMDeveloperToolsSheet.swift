@@ -14,8 +14,10 @@ struct VMDeveloperToolsSheet: View {
         }
     }
 
-    let record: VMRecord
-    let start: (VMInstallerSelection) async throws -> Void
+    let name: String
+    let guest: GuestMacOSVersion
+    let configuresCreation: Bool
+    let submit: (VMInstallerSelection) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<GuestDeveloperTool> = []
@@ -27,9 +29,23 @@ struct VMDeveloperToolsSheet: View {
     @State private var preparing = false
     @State private var problem: String?
 
+    init(
+        name: String, guest: GuestMacOSVersion, selection: VMInstallerSelection? = nil,
+        configuresCreation: Bool = false, submit: @escaping (VMInstallerSelection) async throws -> Void
+    ) {
+        self.name = name
+        self.guest = guest
+        self.configuresCreation = configuresCreation
+        self.submit = submit
+        let tools = guest.major >= 15 ? selection?.tools ?? [:] : [:]
+        _selected = State(initialValue: Set(tools.keys))
+        _installers = State(initialValue: tools)
+        _additionalFiles = State(initialValue: selection?.additionalFiles ?? [])
+    }
+
     var body: some View {
         Group {
-            if let browsing, let guest = GuestMacOSVersion(record.release) {
+            if let browsing {
                 GuestDeveloperDownloadsView(tool: browsing, guest: guest) { self.browsing = nil }
             } else {
                 form
@@ -45,11 +61,16 @@ struct VMDeveloperToolsSheet: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Developer Tools").font(.title2.bold())
-            Text(record.name).foregroundStyle(.secondary)
-            Text("Drop an installer on its tool, or drop files in Additional Files.")
-                .foregroundStyle(.secondary)
-            ForEach(GuestDeveloperTool.allCases, content: toolRow)
+            Text(formTitle).font(.title2.bold())
+            if !name.isEmpty { Text(name).foregroundStyle(.secondary) }
+            if guest.major >= 15 {
+                Text("Drop an installer on its tool, or drop files in Additional Files.")
+                    .foregroundStyle(.secondary)
+                ForEach(GuestDeveloperTool.allCases, content: toolRow)
+            } else {
+                Text("Automatic Developer Tools installation requires macOS 15 or later.")
+                    .foregroundStyle(.secondary)
+            }
             additionalFilesSection
             if !selected.isEmpty {
                 Text("Approve the macOS administrator prompt inside the VM to install the selected tools.")
@@ -61,12 +82,17 @@ struct VMDeveloperToolsSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(selected.isEmpty ? "Start VM" : "Start VM and Install") { Task { await startInstallation() } }
+                Button(submitTitle) { Task { await submitSelection() } }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!canStart)
+                    .disabled(!canSubmit)
             }
         }
         .disabled(preparing)
+    }
+
+    private var formTitle: String {
+        if guest.major < 15 { return "Installer Files" }
+        return configuresCreation ? "Developer Tools & Files" : "Developer Tools"
     }
 
     private func toolRow(_ tool: GuestDeveloperTool) -> some View {
@@ -92,8 +118,14 @@ struct VMDeveloperToolsSheet: View {
         .fileDropTarget(enabled: !preparing && !importer) { acceptFiles($0.map { [$0] }, for: .installer(tool)) }
     }
 
-    private var canStart: Bool {
-        (!selected.isEmpty || !additionalFiles.isEmpty) && selected.allSatisfy { installers[$0] != nil }
+    private var submitTitle: String {
+        if configuresCreation { return "Done" }
+        return selected.isEmpty ? "Start VM" : "Start VM and Install"
+    }
+
+    private var canSubmit: Bool {
+        (configuresCreation || !selected.isEmpty || !additionalFiles.isEmpty)
+            && selected.allSatisfy { installers[$0] != nil }
     }
 
     private var additionalFilesSection: some View {
@@ -170,14 +202,14 @@ struct VMDeveloperToolsSheet: View {
         }
     }
 
-    private func startInstallation() async {
+    private func submitSelection() async {
         guard !preparing else { return }
         preparing = true
         problem = nil
         defer { preparing = false }
         do {
             let chosen = installers.filter { selected.contains($0.key) }
-            try await start(.init(tools: chosen, additionalFiles: additionalFiles))
+            try await submit(.init(tools: chosen, additionalFiles: additionalFiles))
             dismiss()
         } catch {
             problem = error.localizedDescription

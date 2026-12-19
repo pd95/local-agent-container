@@ -50,6 +50,7 @@ struct VMCreation: Codable, Equatable, Sendable {
     var guestAccount: VMGuestAccount?
     var networkOnStart: Bool?
     var sharedFolders: [VMSharedFolder]?
+    var installers: VMInstallerSelection?
 
     func validatedImage() throws -> URL {
         guard let image, image.isFileURL, image.pathExtension.lowercased() == "ipsw",

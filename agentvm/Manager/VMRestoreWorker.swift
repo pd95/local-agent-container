@@ -41,6 +41,8 @@ enum VMRestoreWorker {
         let shares = try VMSharedFolder.validated(
             attempt.options.sharedFolders ?? [],
             supported: image.operatingSystemVersion.majorVersion >= VMSharedFolder.minimumGuestMajor)
+        try attempt.options.installers?.validate(
+            guestMajor: image.operatingSystemVersion.majorVersion, sharedFolders: shares ?? [])
         guard !FileManager.default.fileExists(atPath: cancellation.path) else { throw CancellationError() }
         try FileManager.default.createDirectory(
             at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

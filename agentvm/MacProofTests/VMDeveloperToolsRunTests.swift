@@ -73,6 +73,27 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
+    @Test func preservesInstallerChoicesInRestoreOptionsAndChecksGuestSupport() throws {
+        try withRuntime { runtime in
+            let extra = runtime.library.root.appending(path: "extra.txt")
+            let media = runtime.library.root.appending(path: "Xcode.xip")
+            try Data().write(to: extra)
+            try Data("Xcode fixture".utf8).write(to: media)
+            let selection = VMInstallerSelection(tools: [.xcode: media], additionalFiles: [extra])
+            var options = VMCreation()
+            let legacy = try JSONEncoder().encode(options)
+            #expect(try JSONDecoder().decode(VMCreation.self, from: legacy).installers == nil)
+            options.installers = selection
+            let saved = try JSONEncoder().encode(options)
+            #expect(try JSONDecoder().decode(VMCreation.self, from: saved).installers == selection)
+            try selection.validate(guestMajor: 15, sharedFolders: [])
+            #expect(throws: AgentVMError.self) { try selection.validate(guestMajor: 14, sharedFolders: []) }
+            let filesOnly = VMInstallerSelection(tools: [:], additionalFiles: [extra])
+            try filesOnly.validate(guestMajor: 13, sharedFolders: [])
+            #expect(throws: AgentVMError.self) { try filesOnly.validate(guestMajor: 12, sharedFolders: []) }
+        }
+    }
+
     @Test func rejectsAReplacedInstallerPathAfterDigestVerification() throws {
         try withRuntime { runtime in
             let original = runtime.library.root.appending(path: "CLT.dmg")

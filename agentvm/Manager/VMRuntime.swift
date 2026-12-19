@@ -9,12 +9,17 @@ struct VMBoot: Codable, Equatable, Sendable {
         case waiting, forceAvailable, forcing
     }
 
+    enum InstallerShare: String, Codable, Sendable {
+        case attached, unavailable
+    }
+
     let id: UUID
     var networkConnected: Bool
     var shutdown: Shutdown?
     var lastGuestContact: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSetupCompleted: Bool?
+    var installerShare: InstallerShare?
     var additionalInstallerFiles: Bool?
     var startupWarning: String?
     var privateSetupEndpoint: VMPrivateSetupEndpoint?
@@ -31,6 +36,10 @@ struct VMBoot: Codable, Equatable, Sendable {
     func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard let lastGuestContact else { return false }
         return (0...GuestStatusWire.leaseDuration).contains(uptime - lastGuestContact)
+    }
+
+    func hasVerifiedGuestSetup(_ journal: VMGuestSetupJournal?) -> Bool {
+        privateSetupEnded == true && journal?.provesCompletion == true && journal?.coldBootID == id
     }
 }
 
@@ -184,19 +193,10 @@ struct VMRuntime {
         }
         let provisioning = password.map { VMGuestProvisioning(password: $0) }
         try checkGuestAccountInput(provisioning)
-        let toolsRun: (run: VMDeveloperToolsRun, identity: VMDeveloperToolsRun.MediaIdentity)?
+        let toolsRun: VMDeveloperToolsRun.Staged?
         if let installers {
-            try checkInstallerStartup(automated: !installers.tools.isEmpty)
-            let run = VMDeveloperToolsRun(runtime: self, id: bootID)
-            let preparation = Task.detached(priority: .userInitiated) {
-                try run.prepare(installers.tools, additionalFiles: installers.additionalFiles)
-            }
-            let identity = try await withTaskCancellationHandler {
-                try await preparation.value
-            } onCancel: {
-                preparation.cancel()
-            }
-            toolsRun = (run, identity)
+            toolsRun = try await stageInstallers(
+                installers, bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
         } else {
             toolsRun = nil
         }
@@ -210,18 +210,36 @@ struct VMRuntime {
             return try await waitForBoot(runner, id: bootID)
         } catch {
             if process?.isRunning != true, let toolsRun {
-                try? toolsRun.run.removeMedia(matching: toolsRun.identity)
+                try? toolsRun.remove()
             }
             throw error
         }
     }
 
-    func checkInstallerStartup(automated: Bool) throws {
-        guard record.isCloneSource, (GuestMacOSVersion(record.release)?.major ?? 0) >= 15,
-            try startRequirement() == .normal
-        else { throw AgentVMError("Developer Tools needs a stopped macOS 15 or later VM with guest setup complete.") }
+    @MainActor
+    func stageInstallers(
+        _ installers: VMInstallerSelection, bootID: UUID, requirement: VMStartRequirement
+    ) async throws -> VMDeveloperToolsRun.Staged {
+        try checkInstallerStartup(automated: !installers.tools.isEmpty, requirement: requirement)
+        let run = VMDeveloperToolsRun(runtime: self, id: bootID)
+        let preparation = Task.detached(priority: .userInitiated) {
+            try run.prepare(installers.tools, additionalFiles: installers.additionalFiles)
+        }
+        let identity = try await withTaskCancellationHandler {
+            try await preparation.value
+        } onCancel: {
+            preparation.cancel()
+        }
+        return .init(run: run, identity: identity)
+    }
+
+    func checkInstallerStartup(automated: Bool, requirement: VMStartRequirement) throws {
+        guard record.isCloneSource, try startRequirement() == requirement else {
+            throw AgentVMError("The VM’s guest setup state changed before the installer share could be prepared.")
+        }
+        try VMInstallerSelection.checkGuestSupport(GuestMacOSVersion(record.release)?.major ?? 0, automated: automated)
         try VMSharedFolder.requireInstallerShareNameAvailable(in: record.sharedFolders ?? [])
-        if automated { try requireGuestSetupComplete() }
+        if requirement != .verifyGuestSetup { try requireGuestSetupComplete() }
     }
 
     @MainActor
@@ -403,9 +421,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             developerToolsIdentity = try run.mediaIdentity()
             developerToolsRun = run
             let job = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id).job
-            try runtime.checkInstallerStartup(automated: !job.media.isEmpty)
-            if !job.media.isEmpty { developerToolsJob = job }
-            boot.additionalInstallerFiles = job.hasAdditionalFiles
+            let ordinary: VMStartRequirement = provisioning == nil ? .normal : .guestPassword
+            let requirement = privateNetworkProof == .verify ? .verifyGuestSetup : ordinary
+            try runtime.checkInstallerStartup(automated: !job.media.isEmpty, requirement: requirement)
+            developerToolsJob = job
         }
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
@@ -419,6 +438,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         machine = vm
         vm.delegate = self
         if privateNetworkProof == nil {
+            if let job = developerToolsJob { didAttachInstallers(job) }
             bootNetworkAttachment = vm.networkDevices.first?.attachment as? VZNATNetworkDeviceAttachment
             boot.networkConnected = bootNetworkAttachment != nil
         }
@@ -436,7 +456,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
             guestStatus = GuestStatusListener(
                 device: device, requestsDetails: runtime.record.temporaryTest == true,
-                developerToolsID: developerToolsJob?.id
+                developerToolsID: activeDeveloperToolsID
             ) {
                 [weak self] contact in self?.recordGuestContact(contact)
             }
@@ -489,16 +509,44 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func allowVerifiedNetworking() {
-        guard privateNetworkProof == .verify, !verifiedNetworkAvailable, boot.privateSetupEnded == true,
-            let device = machine?.networkDevices.first, device.attachment == nil, hasVerifiedSetupForCurrentBoot
+        guard privateNetworkProof == .verify, !verifiedNetworkAvailable,
+            let device = machine?.networkDevices.first, device.attachment == nil,
+            boot.hasVerifiedGuestSetup(try? runtime.readGuestSetupJournal())
         else { return }
         verifiedNetworkAvailable = true
+        activateInstallersAfterGuestSetup()
         if let window { consoleToolbar?.allowNetworkChanges(on: window) }
     }
 
-    private var hasVerifiedSetupForCurrentBoot: Bool {
-        guard let journal = try? runtime.readGuestSetupJournal() else { return false }
-        return journal.provesCompletion && journal.coldBootID == boot.id
+    private var activeDeveloperToolsID: UUID? {
+        guard boot.installerShare == .attached, let job = developerToolsJob, !job.media.isEmpty else { return nil }
+        return job.id
+    }
+
+    private func didAttachInstallers(_ job: GuestDeveloperToolsJob) {
+        boot.installerShare = .attached
+        boot.additionalInstallerFiles = job.hasAdditionalFiles
+    }
+
+    private func activateInstallersAfterGuestSetup() {
+        guard let job = developerToolsJob, let run = developerToolsRun, let machine else { return }
+        do {
+            guard job.media.isEmpty || guestStatus != nil else {
+                throw AgentVMError("The AgentVM-Guest connection is unavailable.")
+            }
+            try GuestSetupShare.addInstallers(run.directory, to: machine)
+            didAttachInstallers(job)
+            try publish()
+            guestStatus?.developerToolsID = activeDeveloperToolsID
+        } catch {
+            boot.installerShare = .unavailable
+            boot.additionalInstallerFiles = nil
+            boot.startupWarning = "\(error.localizedDescription) \(VMStartup.installerRetryHint)"
+            if !job.media.isEmpty {
+                try? run.write(.init(jobID: job.id, phase: .failed, message: "Could not attach AgentVM Installers."))
+            }
+            try? publish()
+        }
     }
 
     private func preparePrivateNetworkProof(_ proof: VMPrivateSetupProof) throws {
@@ -616,7 +664,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
             privateNetwork: privateNetwork, privateResult: result,
             sharedFolders: runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil),
-            developerTools: developerToolsRun?.directory)
+            developerTools: privateNetworkProof == nil ? developerToolsRun?.directory : nil)
         if privateNetworkProof != nil { privateSetupCandidate = candidate }
         let options: VZMacOSVirtualMachineStartOptions
         if let provisioning, let account = runtime.record.guestAccount ?? provisioning.proofAccount {
@@ -701,7 +749,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func recordDeveloperTools(_ report: GuestDeveloperToolsReport) {
         guard let job = developerToolsJob, let run = developerToolsRun, let machine,
-            report.jobID == job.id, developerToolsReport?.phase.isFinished != true, report != developerToolsReport
+            report.jobID == activeDeveloperToolsID, developerToolsReport?.phase.isFinished != true,
+            report != developerToolsReport
         else { return }
         let selected = Set(job.media.map(\.tool))
         let reported = Set(report.results.map(\.tool))

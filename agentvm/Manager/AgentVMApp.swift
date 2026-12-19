@@ -40,7 +40,7 @@ enum AgentVMEntry {
             let developerTools = options.contains("developer-tools")
             guard arguments.count >= 6, proofs.count <= 1, Set(options).count == options.count,
                 proofs.count + (provisionsGuest ? 1 : 0) + (developerTools ? 1 : 0) == options.count,
-                !developerTools || (privateNetworkProof == nil && !provisionsGuest),
+                !developerTools || privateNetworkProof == nil || privateNetworkProof == .verify,
                 privateNetworkProof == nil || provisionsGuest == (privateNetworkProof == .install),
                 let id = UUID(uuidString: arguments[2]), let boot = UUID(uuidString: arguments[3])
             else {

@@ -1,9 +1,27 @@
 import Darwin
 import Foundation
 
-struct VMInstallerSelection: Sendable {
+struct VMInstallerSelection: Codable, Equatable, Sendable {
     let tools: [GuestDeveloperTool: URL]
     let additionalFiles: [URL]
+
+    var isEmpty: Bool { tools.isEmpty && additionalFiles.isEmpty }
+
+    func validate(guestMajor: Int, sharedFolders: [VMSharedFolder]) throws {
+        guard !isEmpty else { throw AgentVMError("Choose an installer or add a file.") }
+        try Self.checkGuestSupport(guestMajor, automated: !tools.isEmpty)
+        try VMSharedFolder.requireInstallerShareNameAvailable(in: sharedFolders)
+        for (tool, url) in tools { _ = try tool.installer(at: url) }
+        try Self.validateAdditionalFiles(additionalFiles)
+    }
+
+    static func checkGuestSupport(_ guestMajor: Int, automated: Bool) throws {
+        let minimum = automated ? 15 : VMSharedFolder.minimumGuestMajor
+        guard guestMajor >= minimum else {
+            let feature = automated ? "Developer Tools" : "Installer file sharing"
+            throw AgentVMError("\(feature) requires macOS \(minimum) or later in the VM.")
+        }
+    }
 
     static func validateAdditionalFiles(_ files: [URL]) throws {
         var names: Set<String> = []
@@ -24,6 +42,13 @@ struct VMDeveloperToolsRun: Sendable {
     struct MediaIdentity: Equatable, Sendable {
         let device: dev_t
         let inode: ino_t
+    }
+
+    struct Staged: Sendable {
+        let run: VMDeveloperToolsRun
+        let identity: MediaIdentity
+
+        func remove() throws { try run.removeMedia(matching: identity) }
     }
     let directory: URL
     let statusFile: URL

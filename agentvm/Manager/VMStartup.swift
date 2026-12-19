@@ -7,6 +7,8 @@ enum VMStartRequirement: Equatable {
 }
 
 struct VMStartup {
+    static let installerRetryHint = "On the stopped VM, open Developer Tools or Installer Files to try again."
+
     let boot: VMBoot
     var setupRunner: Process?
 }
@@ -31,39 +33,62 @@ extension VMRuntime {
     @MainActor
     func startWithGuestSetup(
         showConsole: Bool, offline: Bool? = nil, password: String? = nil,
+        installers: VMInstallerSelection? = nil,
         progress: (VMGuestSetupCoordinator.Phase) -> Void = { _ in }
     ) async throws -> VMStartup {
         let requirement = try startRequirement()
         switch requirement {
         case .normal, .guestPassword:
-            return VMStartup(boot: try await start(showConsole: showConsole, offline: offline, password: password))
+            let boot = try await start(
+                showConsole: showConsole, offline: offline, password: password, installers: installers)
+            return VMStartup(boot: boot)
         case .automaticPassword, .verifyGuestSetup:
             let runner = try await VMGuestSetupCoordinator(runtime: self).runAutomaticSetup(
-                password: requirement.needsPassword ? password : nil, progress: progress)
+                password: requirement.needsPassword ? password : nil, installers: installers, progress: progress)
             guard let runner else {
-                return VMStartup(boot: try await start(showConsole: showConsole, offline: offline))
+                let boot = try await start(showConsole: showConsole, offline: offline, installers: installers)
+                return VMStartup(boot: boot)
             }
-            return try await finishAutomaticStart(runner, showConsole: showConsole, offline: offline)
+            return try await finishAutomaticStart(
+                runner, showConsole: showConsole, offline: offline, expectsInstallers: installers != nil)
         case .isolated:
             throw AgentVMError("AgentVM could not verify that temporary SSH was turned off. This VM is isolated.")
         }
     }
 
     @MainActor
-    private func finishAutomaticStart(_ runner: Process, showConsole: Bool, offline: Bool?) async throws -> VMStartup {
+    private func finishAutomaticStart(
+        _ runner: Process, showConsole: Bool, offline: Bool?, expectsInstallers: Bool
+    ) async throws -> VMStartup {
         guard runner.isRunning, var boot = status(), offline != true || !boot.networkConnected,
-            let journal = try? readGuestSetupJournal(), journal.provesCompletion, journal.coldBootID == boot.id
+            boot.hasVerifiedGuestSetup(try? readGuestSetupJournal())
         else {
             try await VMGuestSetupCoordinator.stopOwnedRunner(runner)
             throw AgentVMError("Guest setup finished, but the verified VM could not be opened. Start it again.")
+        }
+        if expectsInstallers {
+            boot = try await waitForInstallerShare(boot: boot, runner: runner)
         }
         if showConsole {
             do {
                 try request(.console, boot: boot)
             } catch {
-                boot.startupWarning = "The VM is running. Open its console to continue."
+                boot.startupWarning = boot.startupWarning ?? "The VM is running. Open its console to continue."
             }
         }
         return VMStartup(boot: boot, setupRunner: runner)
+    }
+
+    @MainActor
+    private func waitForInstallerShare(boot: VMBoot, runner: Process) async throws -> VMBoot {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while runner.isRunning, ContinuousClock.now < deadline {
+            if let current = status(), current.id == boot.id, current.installerShare != nil { return current }
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        guard runner.isRunning else { throw AgentVMError("The VM stopped before the installer share was available.") }
+        var warning = boot
+        warning.startupWarning = "AgentVM could not confirm the installer share. \(VMStartup.installerRetryHint)"
+        return warning
     }
 }

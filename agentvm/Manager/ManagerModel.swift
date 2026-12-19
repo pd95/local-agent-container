@@ -171,7 +171,7 @@ final class ManagerModel {
             let record = try await operation.run(attempt)
             restore = nil
             reload()
-            return await start(record, password: password)
+            return await start(record, password: password, installers: options.installers)
         } catch {
             reload()
             if attempts.first(where: { $0.id == selection })?.message == nil {
@@ -197,7 +197,7 @@ final class ManagerModel {
     }
 
     @discardableResult
-    func start(_ record: VMRecord, password: String? = nil) async -> Process? {
+    func start(_ record: VMRecord, password: String? = nil, installers: VMInstallerSelection? = nil) async -> Process? {
         guard starting.insert(record.id).inserted else { return nil }
         startupFailures[record.id] = nil
         defer {
@@ -205,16 +205,24 @@ final class ManagerModel {
             guestSetupProgress[record.id] = nil
             reload()
         }
+        let runtime = VMRuntime(library: library, record: record)
         do {
-            let started = try await VMRuntime(library: library, record: record).startWithGuestSetup(
-                showConsole: true, password: password
+            let started = try await runtime.startWithGuestSetup(
+                showConsole: true, password: password, installers: installers
             ) { phase in
                 self.guestSetupProgress[record.id] = phase
             }
             if started.setupRunner != nil, let warning = started.boot.startupWarning { notice = warning }
             return started.setupRunner
         } catch {
-            startupFailures[record.id] = error.localizedDescription
+            var message = error.localizedDescription
+            if installers != nil {
+                if (try? runtime.startRequirement()) == .verifyGuestSetup {
+                    message += " Choose Finish Verification first."
+                }
+                message += " \(VMStartup.installerRetryHint)"
+            }
+            startupFailures[record.id] = message
             return nil
         }
     }

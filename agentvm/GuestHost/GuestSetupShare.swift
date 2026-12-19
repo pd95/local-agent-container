@@ -34,6 +34,20 @@ enum GuestSetupShare {
         configuration.socketDevices = [VZVirtioSocketDeviceConfiguration()]
     }
 
+    static func addInstallers(_ directory: URL, to machine: VZVirtualMachine) throws {
+        let name = GuestDeveloperToolsJob.shareName
+        guard let device = machine.directorySharingDevices.compactMap({ $0 as? VZVirtioFileSystemDevice }).first,
+            let share = device.share as? VZMultipleDirectoryShare,
+            share.directories[VMSharedFolder.setupName] != nil, share.directories[name] == nil
+        else { throw AgentVMError("Could not add the AgentVM Installers share.") }
+        var directories = share.directories
+        directories[name] = VZSharedDirectory(url: directory, readOnly: true)
+        device.share = VZMultipleDirectoryShare(directories: directories)
+        guard let attached = (device.share as? VZMultipleDirectoryShare)?.directories[name],
+            attached.isReadOnly, attached.url.standardizedFileURL.path == directory.standardizedFileURL.path
+        else { throw AgentVMError("Could not confirm the read-only AgentVM Installers share.") }
+    }
+
     static func removeDeveloperTools(from machine: VZVirtualMachine) {
         for device in machine.directorySharingDevices {
             guard let virtio = device as? VZVirtioFileSystemDevice,

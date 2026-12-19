@@ -12,6 +12,7 @@ struct CreateVMSheet: View {
     @State private var sharedFolders: [VMSharedFolder]
     @State private var pickerPresented = false
     @State private var restoreImagesPresented = false
+    @State private var installersPresented = false
     @State private var cachedImages: [VMRestoreImageCache.Entry] = []
     @State private var latestImage: VMRestoreImageOffer?
     @State private var versionCatalog = VMRestoreImageReleaseService.cached()
@@ -64,9 +65,9 @@ struct CreateVMSheet: View {
                         .keyboardShortcut(.defaultAction)
                         .disabled(imageDownload != nil)
                 } else {
-                    Button("Create VM", action: create)
+                    Button(createTitle, action: create)
                         .keyboardShortcut(.defaultAction)
-                        .disabled(!resourcesAreValid || !foldersAreValid || (configuresGuest && !offersGuestAccount))
+                        .disabled(!canCreate)
                 }
             }
         }
@@ -84,9 +85,22 @@ struct CreateVMSheet: View {
                 cache: VMRestoreImageCache(library: library), images: cachedImages, catalogError: catalogError,
                 refreshCatalog: loadCatalog, latest: $latestImage, versionCatalog: $versionCatalog)
         }
+        .sheet(isPresented: $installersPresented) {
+            if let guest = installerGuest {
+                VMDeveloperToolsSheet(
+                    name: options.name, guest: guest, selection: options.installers, configuresCreation: true
+                ) { selection in
+                    options.installers = selection.isEmpty ? nil : selection
+                }
+            }
+        }
         .fileImporter(
             isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data],
             onCompletion: chooseLocalImage)
+    }
+
+    private var createTitle: String {
+        options.installers?.tools.isEmpty == false ? "Create VM and Install" : "Create VM"
     }
 
     private var configuration: some View {
@@ -109,6 +123,11 @@ struct CreateVMSheet: View {
                     networkOnStart: networkOnStart)
             }
             .formStyle(.columns)
+            if let guest = installerGuest,
+                guest.major >= VMSharedFolder.minimumGuestMajor || options.installers != nil
+            {
+                installerOptions(guest)
+            }
             Divider()
             VMSharedFoldersEditor(supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
             if configuresGuest, installGuestAutomatically, !sharedFolders.isEmpty {
@@ -122,6 +141,32 @@ struct CreateVMSheet: View {
                 Text(pickerError).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private func installerOptions(_ guest: GuestMacOSVersion) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button("Developer Tools & Files…") { installersPresented = true }
+                .disabled(guest.major < VMSharedFolder.minimumGuestMajor)
+            if let installers = options.installers {
+                let tools = GuestDeveloperTool.allCases.filter { installers.tools[$0] != nil }.map(\.title)
+                let count = installers.additionalFiles.count
+                let extras = count > 0 ? [count == 1 ? "1 additional file" : "\(count) additional files"] : []
+                Text((tools + extras).joined(separator: ", "))
+                if let installerSupportProblem {
+                    Text(installerSupportProblem).foregroundStyle(.red)
+                    Button("Clear Installer Selections") { options.installers = nil }
+                } else if !installers.tools.isEmpty {
+                    Text(
+                        configuresGuest && installGuestAutomatically
+                            ? "Installation starts after automatic Guest setup."
+                            : "After signing in, open AgentVM-Guest from My Shared Files → AgentVM Setup."
+                    )
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var restoreImageRow: some View {
@@ -292,6 +337,26 @@ struct CreateVMSheet: View {
         return imageInfo.version.majorVersion >= VMSharedFolder.minimumGuestMajor
     }
 
+    private var installerGuest: GuestMacOSVersion? {
+        guard imageSelection.pending == nil, inspectedImage == options.image, let imageInfo else { return nil }
+        return GuestMacOSVersion(imageInfo.version)
+    }
+
+    private var installerSupportProblem: String? {
+        guard let guest = installerGuest, let installers = options.installers else { return nil }
+        do {
+            try VMInstallerSelection.checkGuestSupport(guest.major, automated: !installers.tools.isEmpty)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private var canCreate: Bool {
+        resourcesAreValid && foldersAreValid && (!configuresGuest || offersGuestAccount)
+            && installerSupportProblem == nil
+    }
+
     private var foldersAreValid: Bool {
         sharedFolders.isEmpty || (supportsSharedFolders == true && VMSharedFolder.nameError(in: sharedFolders) == nil)
     }
@@ -378,6 +443,9 @@ struct CreateVMSheet: View {
         guard let resourceBounds else { throw AgentVMError("Wait for the restore image check to finish.") }
         try resourceBounds.validate(cpu: settings.cpuCount, memory: settings.memoryGiB)
         settings.sharedFolders = try VMSharedFolder.validated(sharedFolders, supported: supportsSharedFolders == true)
+        if let installers = settings.installers, let guest = installerGuest {
+            try installers.validate(guestMajor: guest.major, sharedFolders: settings.sharedFolders ?? [])
+        }
         settings.guestAccount = nil
         if configuresGuest {
             guard offersGuestAccount else { throw AgentVMError("Choose a supported macOS 27 or later restore image.") }

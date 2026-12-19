@@ -153,6 +153,16 @@ Use **Add Files…** to make other files available for manual use. Find them und
 **My Shared Files → AgentVM Installers → Additional Files** until the VM shuts
 down. Choose **Start VM** when you only want to share files.
 
+In **Create VM**, use **Developer Tools & Files…** to select the same installers
+and files ahead of time. AgentVM mounts them on the first ordinary boot. If you
+enable automatic Guest setup, the share becomes available after temporary SSH
+has been turned off and verified. Otherwise, sign in and open AgentVM-Guest
+from **My Shared Files → AgentVM Setup** to start the selected tool installation.
+Additional files are available in Finder as soon as the share is mounted.
+
+You can drop files and folders from Finder on the corresponding picker controls.
+Drop each Apple installer on its tool row and put manual files in **Additional Files**.
+
 In the installed **AgentVM-Guest** window, use **Developer Tools** to choose a
 local Xcode `.xip` or `.aea`, or a Command Line Tools `.dmg` or `.pkg`. macOS
 opens the selected file. Finish in Archive Utility or Installer as directed,

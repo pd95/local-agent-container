@@ -162,8 +162,10 @@ struct ManagerView: View {
                     validate: VMBaseStore.validatedName
                 ) { try await model.rename(base, to: $0) }
             case .developerTools(let record):
-                VMDeveloperToolsSheet(record: record) { installers in
-                    try await model.startDeveloperTools(record, installers: installers)
+                if let guest = GuestMacOSVersion(record.release) {
+                    VMDeveloperToolsSheet(name: record.name, guest: guest) { installers in
+                        try await model.startDeveloperTools(record, installers: installers)
+                    }
                 }
             }
         }
@@ -557,9 +559,10 @@ struct ManagerView: View {
             Button("Clone…") { sheet = .cloneVM(record) }
                 .disabled(!state.canSave || state.needsAutomaticSetup || cloning || model.trashing.contains(record.id))
                 .help("Shut down this VM normally before cloning it.")
-            if (GuestMacOSVersion(record.release)?.major ?? 0) >= 15 {
+            let macOS = GuestMacOSVersion(record.release)?.major ?? 0
+            if macOS >= VMSharedFolder.minimumGuestMajor {
                 let canInstall = canEditSettings(record, state: state) && state.requirement == .normal
-                Button("Developer Tools…") { sheet = .developerTools(record) }
+                Button(macOS >= 15 ? "Developer Tools…" : "Installer Files…") { sheet = .developerTools(record) }
                     .disabled(!canInstall || shareDrafts[record.id] != nil)
             }
         }

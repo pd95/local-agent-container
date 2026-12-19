@@ -68,6 +68,21 @@ struct GuestAccountTests {
         }
     }
 
+    @Test func allowsInstallersOnTheExplicitFirstAccountBoot() throws {
+        let account = VMGuestAccount(fullName: "Proof User", username: "proofuser")
+        try withRuntime(account: account) { runtime in
+            #expect(throws: AgentVMError.self) {
+                try runtime.checkInstallerStartup(automated: true, requirement: .normal)
+            }
+            try runtime.checkInstallerStartup(automated: true, requirement: .guestPassword)
+            try runtime.recordFirstStartup(bootID: UUID())
+            try runtime.checkInstallerStartup(automated: true, requirement: .normal)
+            #expect(throws: AgentVMError.self) {
+                try runtime.checkInstallerStartup(automated: true, requirement: .guestPassword)
+            }
+        }
+    }
+
     @Test func rejectsANonregularFirstStartupRecordWithoutReadingIt() throws {
         try withRuntime(account: VMGuestAccount(fullName: "Proof User", username: "proofuser")) { runtime in
             let receipt = runtime.directory.appending(path: "first-startup.json")

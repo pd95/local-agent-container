@@ -7,14 +7,22 @@ import Observation
 final class GuestDeveloperToolsController {
     private(set) var report: GuestDeveloperToolsReport?
     @ObservationIgnored private var work: Task<Void, Never>?
+    @ObservationIgnored private var waitingForManifest: (id: UUID, deadline: ContinuousClock.Instant)?
 
     func receive(_ id: UUID) -> Bool {
         guard report?.jobID != id, work == nil, GuestInstall.isInstalled else { return false }
+        let share = GuestDeveloperToolsJob.guestVolume.appending(path: GuestDeveloperToolsJob.shareName)
+        if !FileManager.default.fileExists(atPath: share.appending(path: GuestDeveloperToolsJob.filename).path) {
+            if waitingForManifest?.id != id {
+                waitingForManifest = (id, ContinuousClock.now + .seconds(6))
+            }
+            if let deadline = waitingForManifest?.deadline, ContinuousClock.now < deadline { return false }
+        }
+        waitingForManifest = nil
         let result = GuestDeveloperToolsWorker.resultFile(id)
         var process: Process?
         do {
-            _ = try GuestDeveloperToolsJob.read(
-                from: GuestDeveloperToolsJob.guestVolume.appending(path: GuestDeveloperToolsJob.shareName), id: id)
+            _ = try GuestDeveloperToolsJob.read(from: share, id: id)
             let folder = result.deletingLastPathComponent()
             try FileManager.default.createDirectory(
                 at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
