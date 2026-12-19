@@ -57,7 +57,7 @@ struct VMSettingsTests {
             var other = try makeFolder("Other", in: library)
             let invalid = [
                 "projects", "AgentVM Setup", GuestSSHBootstrapRequest.shareName,
-                VMSharedFolder.developerToolsName, "Bad/Name", "..", "",
+                GuestDeveloperToolsJob.shareName, "Bad/Name", "..", "",
             ]
             for name in invalid {
                 other.name = name

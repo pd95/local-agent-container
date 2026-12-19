@@ -83,6 +83,38 @@ struct VMDeveloperToolsProofTests {
         #expect(result.needsFirstLaunch == true)
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
+    func verifiesSharedInstallersInRegularLibrary() async throws {
+        let library = VMLibrary.configured(environment: [:])
+        let matches = try library.records().filter {
+            $0.name == "AgentVM Proof — Installers" && $0.guestAccount?.username == "installerproof"
+        }
+        try #require(matches.count == 1)
+        let runtime = VMRuntime(library: library, record: try #require(matches.first))
+        let deadline = ContinuousClock.now + .seconds(210)
+        while ContinuousClock.now < deadline {
+            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
+                boot.id == report.jobID, report.phase.isFinished
+            {
+                guard report.phase == .complete else {
+                    let failure = report.results.compactMap(\.failure).joined(separator: " ")
+                    throw AgentVMError(report.message ?? "Installer ended in \(report.phase). \(failure)")
+                }
+                #expect(!boot.networkConnected && boot.additionalInstallerFiles == true)
+                let clt = report.results.first { $0.tool == .commandLineTools }
+                let xcode = report.results.first { $0.tool == .xcode }
+                #expect(clt?.version == "27.3.0.0.1796019205")
+                #expect(xcode?.version == "27.3" && xcode?.build == "27C47")
+                let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
+                let files = run.directory.appending(path: GuestDeveloperToolsJob.additionalFilesName)
+                #expect(try FileManager.default.contentsOfDirectory(atPath: files.path) == ["README.md"])
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The regular-library VM did not report a completed installation within this proof window.")
+    }
+
     private func run(_ tool: GuestDeveloperTool, installer: String) async throws -> GuestDeveloperToolsReport.Result {
         let deadline = ContinuousClock.now + .seconds(230)
         let seed = try AssistedRestoreCheckpoint()

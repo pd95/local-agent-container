@@ -460,8 +460,13 @@ struct ManagerView: View {
                 }
                 .id(record.id)
             }
-            if let report = model.developerToolsReports[record.id] {
+            if let report = model.developerToolsReports[record.id],
+                boot?.additionalInstallerFiles != true || report.jobID == boot?.id
+            {
                 VMDeveloperToolsStatus(report: report, hasGuestConnection: boot?.guestIsConnected() == true)
+            }
+            if boot?.additionalInstallerFiles == true {
+                LabeledContent("Additional Files", value: "My Shared Files → AgentVM Installers → Additional Files")
             }
             if pendingRefresh {
                 VStack(alignment: .leading, spacing: 8) {

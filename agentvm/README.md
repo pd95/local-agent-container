@@ -140,13 +140,18 @@ the Finder Trash. AgentVM blocks removal while a restore is using the image.
 The **on disk** value describes file allocation. Shared APFS blocks can affect
 the space reclaimed when the trash is emptied.
 
-On a stopped VM running macOS 15 or later with AgentVM-Guest installed, choose
-**Developer Tools…** from **More Actions**. Select local Apple installers for
-Xcode, Command Line Tools, or both, then choose **Start VM and Install**. Manager
-shares the selected files read-only for that boot. The VM can stay offline.
+On a stopped VM running macOS 15 or later, choose **Developer Tools…** from
+**More Actions**. Select local Apple installers for Xcode, Command Line Tools,
+or both, then choose **Start VM and Install**. AgentVM-Guest reads the archives
+directly from the read-only **AgentVM Installers** share. The VM can stay offline.
 Approve installation in the guest's macOS administrator prompt, then follow
 progress in Manager. If Xcode needs first-launch setup, open it in the guest
-and follow its prompts.
+and follow its prompts. To update AgentVM-Guest, open it from **My Shared Files →
+AgentVM Setup** in Finder.
+
+Use **Add Files…** to make other files available for manual use. Find them under
+**My Shared Files → AgentVM Installers → Additional Files** until the VM shuts
+down. Choose **Start VM** when you only want to share files.
 
 In the installed **AgentVM-Guest** window, use **Developer Tools** to choose a
 local Xcode `.xip` or `.aea`, or a Command Line Tools `.dmg` or `.pkg`. macOS

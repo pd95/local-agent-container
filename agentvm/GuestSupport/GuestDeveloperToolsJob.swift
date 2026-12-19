@@ -16,16 +16,19 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
         }
     }
 
-    static let shareName = "AgentVM Developer Tools"
-    static let filename = "request.json"
+    static let shareName = "AgentVM Installers"
+    static let additionalFilesName = "Additional Files"
+    static let filename = ".request.json"
     static let maximumRequestBytes = 2048
     static let guestVolume = URL(filePath: "/Volumes/My Shared Files", directoryHint: .isDirectory)
 
     let id: UUID
     let media: [Media]
+    var hasAdditionalFiles: Bool?
 
     var isValid: Bool {
-        !media.isEmpty && Set(media.map(\.tool)).count == media.count && media.allSatisfy(\.isValid)
+        (!media.isEmpty || hasAdditionalFiles == true) && Set(media.map(\.tool)).count == media.count
+            && media.allSatisfy(\.isValid)
     }
 
     static func read(from directory: URL, id: UUID) throws -> (job: Self, digest: String) {
@@ -50,16 +53,13 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
         return (FileHandle(fileDescriptor: descriptor, closeOnDealloc: true), info.st_size)
     }
 
-    static func digest(
-        of file: FileHandle, bytes expected: Int64, copyingTo output: FileHandle? = nil
-    ) throws -> String {
+    static func digest(of file: FileHandle, bytes expected: Int64) throws -> String {
         var digest = SHA256()
         var remaining = expected
         while let data = try file.read(upToCount: 4 * 1024 * 1024), !data.isEmpty {
             try Task.checkCancellation()
             remaining -= Int64(data.count)
             guard remaining >= 0 else { throw GuestDeveloperToolsError("The installer size changed.") }
-            if let output { try output.write(contentsOf: data) }
             digest.update(data: data)
         }
         guard remaining == 0 else { throw GuestDeveloperToolsError("The installer size changed.") }

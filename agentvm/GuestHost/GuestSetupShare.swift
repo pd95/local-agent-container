@@ -21,7 +21,8 @@ enum GuestSetupShare {
         if let privateResult {
             directories[GuestSSHBootstrapRequest.shareName] = VZSharedDirectory(url: privateResult, readOnly: false)
         } else {
-            for (folder, url) in try VMSharedFolder.resolveAll(sharedFolders) {
+            let folders = try VMSharedFolder.resolveAll(sharedFolders, reserveInstallers: developerTools != nil)
+            for (folder, url) in folders {
                 directories[folder.name] = VZSharedDirectory(url: url, readOnly: folder.readOnly)
             }
             if let developerTools {

@@ -1,6 +1,25 @@
 import Darwin
 import Foundation
 
+struct VMInstallerSelection: Sendable {
+    let tools: [GuestDeveloperTool: URL]
+    let additionalFiles: [URL]
+
+    static func validateAdditionalFiles(_ files: [URL]) throws {
+        var names: Set<String> = []
+        for url in files {
+            let name = url.lastPathComponent
+            guard url.isFileURL, !name.isEmpty, name != ".", name != "..", !name.contains("/"),
+                !name.contains(":"), name.rangeOfCharacter(from: .controlCharacters) == nil
+            else { throw AgentVMError("Choose files with valid Finder names.") }
+            let key = name.precomposedStringWithCanonicalMapping
+                .folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+            guard names.insert(key).inserted else { throw AgentVMError("Choose only one file named “\(name)”.") }
+            _ = try VMFileIdentity(of: url)
+        }
+    }
+}
+
 struct VMDeveloperToolsRun: Sendable {
     struct MediaIdentity: Equatable, Sendable {
         let device: dev_t
@@ -16,8 +35,9 @@ struct VMDeveloperToolsRun: Sendable {
         self.id = id
     }
 
-    func prepare(_ selections: [GuestDeveloperTool: URL]) throws -> MediaIdentity {
+    func prepare(_ selections: [GuestDeveloperTool: URL], additionalFiles: [URL] = []) throws -> MediaIdentity {
         let files = FileManager.default
+        try VMInstallerSelection.validateAdditionalFiles(additionalFiles)
         try files.createDirectory(
             at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let identity = try mediaIdentity()
@@ -36,15 +56,33 @@ struct VMDeveloperToolsRun: Sendable {
                 let digest = try GuestDeveloperToolsJob.digest(of: file, bytes: size)
                 media.append(.init(tool: tool, format: installer.format, bytes: size, digest: digest))
             }
-            let job = GuestDeveloperToolsJob(id: id, media: media)
-            guard job.isValid else { throw AgentVMError("Choose at least one developer tools installer.") }
+            if !additionalFiles.isEmpty { try stageAdditionalFiles(additionalFiles) }
+            let job = GuestDeveloperToolsJob(
+                id: id, media: media, hasAdditionalFiles: additionalFiles.isEmpty ? nil : true)
+            guard job.isValid else { throw AgentVMError("Choose an installer or add a file.") }
             let request = directory.appending(path: GuestDeveloperToolsJob.filename)
             try JSONEncoder().encode(job).write(to: request, options: .atomic)
-            try write(.init(jobID: id, phase: .waitingForGuest))
+            if !job.media.isEmpty { try write(.init(jobID: id, phase: .waitingForGuest)) }
             return identity
         } catch {
             try? removeMedia(matching: identity)
             throw error
+        }
+    }
+
+    private func stageAdditionalFiles(_ files: [URL]) throws {
+        let folder = directory.appending(path: GuestDeveloperToolsJob.additionalFilesName, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        for url in files {
+            try Task.checkCancellation()
+            let original = try VMFileIdentity(of: url)
+            let destination = folder.appending(path: url.lastPathComponent)
+            try VMBaseStore.copyFile(at: url, to: destination, mode: 0o400)
+            _ = try VMFileIdentity(of: destination)
+            guard try VMFileIdentity(of: url) == original else {
+                throw AgentVMError("“\(url.lastPathComponent)” changed while it was being shared.")
+            }
         }
     }
 

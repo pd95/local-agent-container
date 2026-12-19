@@ -22,7 +22,8 @@ enum GuestStatusWire {
         case acknowledgement
         case detailsRequest
         case detailsResponse
-        case developerToolsRequest
+        // Guests using the previous media name can still complete the normal heartbeat.
+        case developerToolsRequest = 8
         case developerToolsResponse
     }
 

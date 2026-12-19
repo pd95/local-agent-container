@@ -47,7 +47,9 @@ enum GuestDeveloperToolsWorker {
         guard uid != 0, consoleUser(matches: uid), GuestInstall.isInstalled else {
             throw GuestDeveloperToolsError("Open the installed AgentVM-Guest in the signed-in macOS desktop.")
         }
+        try verifyInstallerMount()
         let request = try GuestDeveloperToolsJob.read(from: installerShare, id: id)
+        guard !request.job.media.isEmpty else { throw GuestDeveloperToolsError("No tools were selected to install.") }
         let boot = try kernelBootID()
         let executable = try pinnedExecutable()
         var stage: (directory: URL, device: dev_t, inode: ino_t)?
@@ -72,7 +74,7 @@ enum GuestDeveloperToolsWorker {
                     info.st_uid == uid, info.st_mode & S_IFMT == S_IFDIR
                 else { throw GuestDeveloperToolsError("Could not create a private Xcode expansion folder.") }
                 stage = (folder, info.st_dev, info.st_ino)
-                let archive = try copyVerified(media, into: folder)
+                let archive = try GuestInstallerFile(media, in: installerShare)
                 let installer = GuestAppleToolInstallers(commands: .init(work: folder))
                 xcode = try installer.prepareXcode(archive, format: media.format)
             } catch {
@@ -141,7 +143,7 @@ enum GuestDeveloperToolsWorker {
         else { throw GuestDeveloperToolsError("The approved guest administrator or installer workspace changed.") }
         try verifyInstallerMount()
         let request = try GuestDeveloperToolsJob.read(from: installerShare, id: id)
-        guard request.digest == planDigest else {
+        guard request.digest == planDigest, !request.job.media.isEmpty else {
             throw GuestDeveloperToolsError("The approved installer request changed.")
         }
         let lease = try claimJob(id, boot: boot)
@@ -158,7 +160,7 @@ enum GuestDeveloperToolsWorker {
                 let result: GuestDeveloperToolsReport.Result
                 switch media.tool {
                 case .commandLineTools:
-                    let archive = try copyVerified(media, into: work)
+                    let archive = try GuestInstallerFile(media, in: installerShare)
                     result = try installer.installCLT(archive, format: media.format)
                 case .xcode:
                     guard arguments[4].hasPrefix("/"), arguments[5] != "-" else {
@@ -167,31 +169,19 @@ enum GuestDeveloperToolsWorker {
                     result = try installer.installXcode(URL(filePath: arguments[4]), codeHash: arguments[5], owner: uid)
                 }
                 report.results.append(result)
+            } catch let error as GuestInstallerMountUncertain {
+                report.results.append(.init(tool: media.tool, failure: describe(error)))
+                report.phase = .interrupted
+                break
             } catch {
                 report.results.append(.init(tool: media.tool, failure: describe(error)))
             }
         }
         report.currentTool = nil
-        report.phase = report.results.contains(where: { $0.failure != nil }) ? .failed : .complete
+        if report.phase == .installing {
+            report.phase = report.results.contains(where: { $0.failure != nil }) ? .failed : .complete
+        }
         return report
-    }
-
-    private static func copyVerified(_ media: GuestDeveloperToolsJob.Media, into work: URL) throws -> URL {
-        let (file, size) = try GuestDeveloperToolsJob.openFile(installerShare.appending(path: media.fileName))
-        defer { try? file.close() }
-        guard size == media.bytes else { throw GuestDeveloperToolsError("The selected installer size changed.") }
-        let destination = work.appending(path: media.fileName)
-        let descriptor = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else {
-            throw GuestDeveloperToolsError("Could not stage the Apple installer inside the guest.")
-        }
-        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { try? output.close() }
-        guard try GuestDeveloperToolsJob.digest(of: file, bytes: size, copyingTo: output) == media.digest else {
-            throw GuestDeveloperToolsError("The selected installer changed before installation.")
-        }
-        try output.close()
-        return destination
     }
 
     private static func verifyInstallerMount() throws {
@@ -214,7 +204,9 @@ enum GuestDeveloperToolsWorker {
     }
 
     private static func verifyAsGuestUser(_ installed: GuestDeveloperToolsReport) -> GuestDeveloperToolsReport {
-        guard installed.results.contains(where: { $0.version != nil && $0.failure == nil }) else { return installed }
+        guard installed.phase != .interrupted,
+            installed.results.contains(where: { $0.version != nil && $0.failure == nil })
+        else { return installed }
         let work = FileManager.default.temporaryDirectory.appending(path: "avm-verify-\(UUID().uuidString)")
         var report = installed
         do {

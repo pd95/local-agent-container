@@ -15,6 +15,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var lastGuestContact: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSetupCompleted: Bool?
+    var additionalInstallerFiles: Bool?
     var startupWarning: String?
     var privateSetupEndpoint: VMPrivateSetupEndpoint?
     var privateSetupEnded: Bool?
@@ -164,14 +165,14 @@ struct VMRuntime {
     @discardableResult
     func start(
         showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
-        developerTools selections: [GuestDeveloperTool: URL]? = nil
+        installers: VMInstallerSelection? = nil
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
         try requireCurrentRecord()
         try checkPrivateSetupBoot(nil, bootID: bootID, provisioning: nil)
         if let running = status() {
-            guard password == nil, selections == nil else { throw AgentVMError("This VM is already running.") }
+            guard password == nil, installers == nil else { throw AgentVMError("This VM is already running.") }
             guard offline != true || !running.networkConnected else {
                 throw AgentVMError("Shut down the running VM before starting it without networking.")
             }
@@ -184,10 +185,12 @@ struct VMRuntime {
         let provisioning = password.map { VMGuestProvisioning(password: $0) }
         try checkGuestAccountInput(provisioning)
         let toolsRun: (run: VMDeveloperToolsRun, identity: VMDeveloperToolsRun.MediaIdentity)?
-        if let selections {
-            try checkDeveloperToolsStartup()
+        if let installers {
+            try checkInstallerStartup(automated: !installers.tools.isEmpty)
             let run = VMDeveloperToolsRun(runtime: self, id: bootID)
-            let preparation = Task.detached(priority: .userInitiated) { try run.prepare(selections) }
+            let preparation = Task.detached(priority: .userInitiated) {
+                try run.prepare(installers.tools, additionalFiles: installers.additionalFiles)
+            }
             let identity = try await withTaskCancellationHandler {
                 try await preparation.value
             } onCancel: {
@@ -213,11 +216,12 @@ struct VMRuntime {
         }
     }
 
-    func checkDeveloperToolsStartup() throws {
+    func checkInstallerStartup(automated: Bool) throws {
         guard record.isCloneSource, (GuestMacOSVersion(record.release)?.major ?? 0) >= 15,
             try startRequirement() == .normal
         else { throw AgentVMError("Developer Tools needs a stopped macOS 15 or later VM with guest setup complete.") }
-        try requireGuestSetupComplete()
+        try VMSharedFolder.requireInstallerShareNameAvailable(in: record.sharedFolders ?? [])
+        if automated { try requireGuestSetupComplete() }
     }
 
     @MainActor
@@ -394,12 +398,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func run() async throws {
         try acquireRuntime()
         if startsDeveloperTools {
-            try runtime.checkDeveloperToolsStartup()
             let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
             try runtime.library.requireOwnedDirectory(run.directory)
             developerToolsIdentity = try run.mediaIdentity()
             developerToolsRun = run
-            developerToolsJob = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id).job
+            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id).job
+            try runtime.checkInstallerStartup(automated: !job.media.isEmpty)
+            if !job.media.isEmpty { developerToolsJob = job }
+            boot.additionalInstallerFiles = job.hasAdditionalFiles
         }
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
@@ -705,7 +711,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         do {
             try run.write(report)
             developerToolsReport = report
-            if report.phase.isFinished, report.phase != .interrupted {
+            if report.phase.isFinished, report.phase != .interrupted, boot.additionalInstallerFiles != true {
                 GuestSetupShare.removeDeveloperTools(from: machine)
                 retireDeveloperToolsMedia()
             }

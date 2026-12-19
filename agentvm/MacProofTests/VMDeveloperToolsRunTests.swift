@@ -29,11 +29,96 @@ struct VMDeveloperToolsRunTests {
             let first = configuration.directorySharingDevices.first
             let device = try #require(first as? VZVirtioFileSystemDeviceConfiguration)
             let share = try #require(device.share as? VZMultipleDirectoryShare)
-            let installer = try #require(share.directories[GuestDeveloperToolsJob.shareName])
+            let installer = try #require(share.directories["AgentVM Installers"])
             #expect(installer.isReadOnly && installer.url == run.directory)
             try run.removeMedia(matching: identity)
             #expect(!FileManager.default.fileExists(atPath: run.directory.path))
             #expect(try Data(contentsOf: location) == contents)
+        }
+    }
+
+    @Test func sharesAdditionalFilesWithoutCreatingAnInstallJob() throws {
+        try withRuntime { runtime in
+            let source = runtime.library.root.appending(path: "Manual.pkg")
+            let data = Data("manual file fixture".utf8)
+            try data.write(to: source)
+            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
+            let identity = try run.prepare([:], additionalFiles: [source])
+            let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
+            let additional = run.directory.appending(path: "Additional Files")
+            #expect(manifest.media.isEmpty && manifest.hasAdditionalFiles == true)
+            #expect(!FileManager.default.fileExists(atPath: run.statusFile.path))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: additional.path) == ["Manual.pkg"])
+            #expect(try Data(contentsOf: additional.appending(path: "Manual.pkg")) == data)
+            try run.removeMedia(matching: identity)
+            #expect(!FileManager.default.fileExists(atPath: run.directory.path))
+            #expect(try Data(contentsOf: source) == data)
+        }
+    }
+
+    @Test func doesNotTreatAdditionalFilesAsAutomatedMedia() throws {
+        try withRuntime { runtime in
+            let automatic = runtime.library.root.appending(path: "CLT.dmg")
+            let manual = runtime.library.root.appending(path: "commandLineTools.dmg")
+            try Data("automatic fixture".utf8).write(to: automatic)
+            try Data("manual fixture".utf8).write(to: manual)
+            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
+            _ = try run.prepare([.commandLineTools: automatic], additionalFiles: [manual])
+            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
+            #expect(job.media.map(\.tool) == [.commandLineTools] && job.hasAdditionalFiles == true)
+            #expect(VMDeveloperToolsRun.readStatus(in: runtime)?.jobID == run.id)
+            let staged = try #require(job.media.first)
+            let source = try GuestInstallerFile(staged, in: run.directory)
+            #expect(try Data(contentsOf: source.checkedURL()) == Data("automatic fixture".utf8))
+        }
+    }
+
+    @Test func rejectsAReplacedInstallerPathAfterDigestVerification() throws {
+        try withRuntime { runtime in
+            let original = runtime.library.root.appending(path: "CLT.dmg")
+            let bytes = Data("original installer".utf8)
+            try bytes.write(to: original)
+            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
+            _ = try run.prepare([.commandLineTools: original])
+            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
+            let media = try #require(job.media.first)
+            let verified = try GuestInstallerFile(media, in: run.directory)
+            let staged = try verified.checkedURL()
+            try bytes.write(to: staged, options: .atomic)
+            #expect(throws: GuestDeveloperToolsError.self) { try verified.checkedURL() }
+        }
+    }
+
+    @Test func rejectsAdditionalFileAliasesAndConflictingNames() throws {
+        try withRuntime { runtime in
+            let first = runtime.library.root.appending(path: "notes.txt")
+            let secondFolder = runtime.directory
+            let second = secondFolder.appending(path: "Notes.txt")
+            let alias = runtime.library.root.appending(path: "alias.txt")
+            try Data().write(to: first)
+            try Data().write(to: second)
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: first)
+            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
+            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [first, second]) }
+            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [alias]) }
+            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [secondFolder]) }
+            #expect(!FileManager.default.fileExists(atPath: run.directory.path))
+        }
+    }
+
+    @Test func preservesAnExistingInstallersShareOnAnOrdinaryBoot() throws {
+        try withRuntime { runtime in
+            let userShare = try VMSharedFolder(directory: runtime.library.root, name: "agentvm installers")
+            let configuration = VZVirtualMachineConfiguration()
+            try GuestSetupShare.attach(to: configuration, sharedFolders: [userShare])
+            let first = configuration.directorySharingDevices.first
+            let device = try #require(first as? VZVirtioFileSystemDeviceConfiguration)
+            let share = try #require(device.share as? VZMultipleDirectoryShare)
+            #expect(share.directories[userShare.name]?.url.path == userShare.path)
+            #expect(throws: AgentVMError.self) {
+                try GuestSetupShare.attach(
+                    to: configuration, sharedFolders: [userShare], developerTools: runtime.directory)
+            }
         }
     }
 

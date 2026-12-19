@@ -116,6 +116,24 @@ struct GuestStatusTests {
         #expect(result.1?.developerToolsID == report.jobID)
     }
 
+    @Test func preservesTheHeartbeatForAGuestWithoutTheRenamedInstallerShare() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: UUID()) }
+        async let legacyGuest = GuestStatusWire.withSocketIO {
+            defer { _ = shutdown(sockets[1], SHUT_RDWR) }
+            let deadline = ContinuousClock.now + .seconds(1)
+            guard GuestStatusWire.respond(on: sockets[1], deadline: deadline),
+                let request = GuestSocketIO.read(count: 20, on: sockets[1], deadline: deadline)
+            else { return false }
+            // The old Guest handles installer opcode 6 and ignores the new opcode.
+            return request[3] == 8
+        }
+        let result = await (host, legacyGuest)
+        #expect(result.0 == GuestStatusWire.Contact(details: nil))
+        #expect(result.1)
+    }
+
     enum InvalidDetails: CaseIterable {
         case oversized, wrongNonce, invalidJSON, invalidFields
     }

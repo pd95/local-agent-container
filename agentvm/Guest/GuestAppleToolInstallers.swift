@@ -1,48 +1,89 @@
 import Darwin
 import Foundation
 
+struct GuestInstallerMountUncertain: LocalizedError {
+    var cause: (any Error)?
+
+    var errorDescription: String? {
+        "Shut down the VM to release the installer disk image."
+            + (cause.map { " \($0.localizedDescription)" } ?? " macOS could not confirm detachment.")
+    }
+}
+
 struct GuestAppleToolInstallers {
     let commands: GuestDeveloperToolsCommand
 
     private static let receipt = "com.apple.pkg.CLTools_Executables"
     private static let executables = "CLTools_Executables.pkg"
 
-    func installCLT(_ archive: URL, format: String) throws -> GuestDeveloperToolsReport.Result {
+    func installCLT(_ archive: GuestInstallerFile, format: String) throws -> GuestDeveloperToolsReport.Result {
         guard format == "dmg" else { return try .init(tool: .commandLineTools, version: installCLTPackage(archive)) }
         let mount = URL(filePath: "/private/var/tmp", directoryHint: .isDirectory)
             .appending(path: "agentvm-clt-mount-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(
             at: mount, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { _ = rmdir(mount.path) }
+        let image = try archive.checkedURL()
         do {
             _ = try commands.run(
-                "/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount.path, archive.path],
+                "/usr/bin/hdiutil",
+                ["attach", "-readonly", "-nobrowse", "-mountpoint", mount.path, image.path],
                 timeout: nil)
+        } catch {
+            guard (try? isCLTImageMounted(at: mount)) == true else {
+                throw GuestInstallerMountUncertain(cause: error)
+            }
+            try detachCLTImage(at: mount)
+            throw error
+        }
+        guard try isCLTImageMounted(at: mount) else { throw GuestInstallerMountUncertain() }
+        let version: String
+        do {
             let packages = try FileManager.default.contentsOfDirectory(at: mount, includingPropertiesForKeys: nil)
                 .filter { $0.pathExtension == "pkg" }
             guard packages.count == 1, let package = packages.first else {
                 throw GuestDeveloperToolsError("Choose Apple’s standalone Command Line Tools installer.")
             }
-            let version = try installCLTPackage(package)
-            _ = try commands.run("/usr/bin/hdiutil", ["detach", mount.path])
-            return .init(tool: .commandLineTools, version: version)
+            version = try installCLTPackage(GuestInstallerFile(package))
         } catch {
-            _ = try? commands.run("/usr/bin/hdiutil", ["detach", mount.path])
+            try detachCLTImage(at: mount)
             throw error
         }
+        try detachCLTImage(at: mount)
+        return .init(tool: .commandLineTools, version: version)
     }
 
-    private func installCLTPackage(_ package: URL) throws -> String {
-        let (file, _) = try GuestDeveloperToolsJob.openFile(package)
-        try file.close()
-        let signature = try commands.run("/usr/sbin/pkgutil", ["--check-signature", package.path]).output
+    private func detachCLTImage(at mount: URL) throws {
+        guard try isCLTImageMounted(at: mount) else { throw GuestInstallerMountUncertain() }
+        do {
+            _ = try commands.run("/usr/bin/hdiutil", ["detach", mount.path])
+        } catch {
+            throw GuestInstallerMountUncertain(cause: error)
+        }
+        guard try !isCLTImageMounted(at: mount) else { throw GuestInstallerMountUncertain() }
+    }
+
+    private func isCLTImageMounted(at mount: URL) throws -> Bool {
+        var entry = statfs()
+        var parent = statfs()
+        guard statfs(mount.path, &entry) == 0, statfs(mount.deletingLastPathComponent().path, &parent) == 0 else {
+            throw GuestInstallerMountUncertain()
+        }
+        if memcmp(&entry.f_fsid, &parent.f_fsid, MemoryLayout<fsid_t>.size) == 0 { return false }
+        let location = withUnsafeBytes(of: entry.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        guard location == mount.path else { throw GuestInstallerMountUncertain() }
+        return true
+    }
+
+    private func installCLTPackage(_ package: GuestInstallerFile) throws -> String {
+        let signature = try commands.run("/usr/sbin/pkgutil", ["--check-signature", package.checkedURL().path]).output
         guard GuestApplePackageTrust.isSoftwareUpdateSignature(signature) else {
             let status = signature.split(whereSeparator: \.isNewline).first { $0.contains("Status:") }
             let detail = status.map { $0.trimmingCharacters(in: .whitespaces) } ?? "No trust status."
             throw GuestDeveloperToolsError("Could not verify Apple’s Software Update signature. \(detail)")
         }
         let expectedVersion = try verifyCLTMetadata(package)
-        _ = try commands.run("/usr/sbin/installer", ["-pkg", package.path, "-target", "/"], timeout: nil)
+        _ = try commands.run("/usr/sbin/installer", ["-pkg", package.checkedURL().path, "-target", "/"], timeout: nil)
         let receipt = try commands.run("/usr/sbin/pkgutil", ["--pkg-info-plist", Self.receipt]).output
         let version = GuestToolInstallation.cltVersion(from: Data(receipt.utf8))
         guard version == expectedVersion else {
@@ -51,10 +92,11 @@ struct GuestAppleToolInstallers {
         return expectedVersion
     }
 
-    private func verifyCLTMetadata(_ package: URL) throws -> String {
+    private func verifyCLTMetadata(_ package: GuestInstallerFile) throws -> String {
         let metadata = commands.work.appending(path: "CLTMetadata", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: false)
-        _ = try commands.run("/usr/bin/xar", ["-x", "-f", package.path, "-C", metadata.path, "^Distribution$"])
+        _ = try commands.run(
+            "/usr/bin/xar", ["-x", "-f", package.checkedURL().path, "-C", metadata.path, "^Distribution$"])
         let distribution = try readXML(metadata.appending(path: "Distribution"))
         let references = try distribution.nodes(
             forXPath: "/installer-gui-script//pkg-ref[normalize-space(text()) != '']")
@@ -70,7 +112,7 @@ struct GuestAppleToolInstallers {
         }
         guard components[Self.executables] == Self.receipt else { throw invalidCLT }
         let patterns = components.keys.sorted().map { "^\(NSRegularExpression.escapedPattern(for: $0))/PackageInfo$" }
-        _ = try commands.run("/usr/bin/xar", ["-x", "-f", package.path, "-C", metadata.path] + patterns)
+        _ = try commands.run("/usr/bin/xar", ["-x", "-f", package.checkedURL().path, "-C", metadata.path] + patterns)
         var executableVersion: String?
         for (component, id) in components {
             let xml = try readXML(metadata.appending(path: component).appending(path: "PackageInfo"))
@@ -97,19 +139,19 @@ struct GuestAppleToolInstallers {
         return try XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever])
     }
 
-    func prepareXcode(_ archive: URL, format: String) throws -> (path: URL, codeHash: String) {
+    func prepareXcode(_ archive: GuestInstallerFile, format: String) throws -> (path: URL, codeHash: String) {
         guard geteuid() != 0 else { throw GuestDeveloperToolsError("Xcode extraction must use the guest account.") }
         let expansion = commands.work.appending(path: "XcodeExpansion", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: expansion, withIntermediateDirectories: false)
         let extractor = GuestDeveloperToolsCommand(work: expansion)
         if format == "xip" {
-            _ = try extractor.run("/usr/bin/xip", ["--expand", archive.path], timeout: .seconds(1800))
+            _ = try extractor.run("/usr/bin/xip", ["--expand", archive.checkedURL().path], timeout: .seconds(1800))
         } else {
             let archiveutil = "/usr/bin/archiveutil"
             guard FileManager.default.isExecutableFile(atPath: archiveutil) else {
                 throw GuestDeveloperToolsError("This macOS version cannot extract Xcode AEA archives.")
             }
-            _ = try extractor.run(archiveutil, ["extractXcodeAEA", archive.path], timeout: .seconds(1800))
+            _ = try extractor.run(archiveutil, ["extractXcodeAEA", archive.checkedURL().path], timeout: .seconds(1800))
         }
         let applications = try FileManager.default.contentsOfDirectory(at: expansion, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "app" }

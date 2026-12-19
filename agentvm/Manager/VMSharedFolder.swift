@@ -4,7 +4,6 @@ import Virtualization
 
 struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     static let setupName = "AgentVM Setup"
-    static let developerToolsName = GuestDeveloperToolsJob.shareName
     static let minimumGuestMajor = 13
 
     static func supported(in release: String) -> Bool {
@@ -39,8 +38,9 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
         return saved
     }
 
-    static func validateNames(_ folders: [Self]) throws {
-        var names = Set([setupName, GuestSSHBootstrapRequest.shareName, developerToolsName].map(nameKey))
+    static func validateNames(_ folders: [Self], reserveInstallers: Bool = true) throws {
+        if reserveInstallers { try requireInstallerShareNameAvailable(in: folders) }
+        var names = Set([setupName, GuestSSHBootstrapRequest.shareName].map(nameKey))
         var paths: Set<String> = []
         var ids: Set<UUID> = []
         for folder in folders {
@@ -59,8 +59,15 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    static func resolveAll(_ folders: [Self]) throws -> [(folder: Self, url: URL)] {
-        try validateNames(folders)
+    static func requireInstallerShareNameAvailable(in folders: [Self]) throws {
+        let reserved = nameKey(GuestDeveloperToolsJob.shareName)
+        if let conflict = folders.first(where: { nameKey($0.name) == reserved }) {
+            throw AgentVMError("Choose another guest name for “\(conflict.name)”. AgentVM Installers is reserved.")
+        }
+    }
+
+    static func resolveAll(_ folders: [Self], reserveInstallers: Bool = true) throws -> [(folder: Self, url: URL)] {
+        try validateNames(folders, reserveInstallers: reserveInstallers)
         return try folders.map { ($0, try $0.resolve()) }
     }
 

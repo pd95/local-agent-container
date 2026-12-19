@@ -2,13 +2,26 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct VMDeveloperToolsSheet: View {
+    private enum Picker: Equatable {
+        case installer(GuestDeveloperTool)
+        case additionalFiles
+
+        var contentTypes: [UTType] {
+            switch self {
+            case .installer(let tool): tool.extensions.compactMap { UTType(filenameExtension: $0) }
+            case .additionalFiles: [.item]
+            }
+        }
+    }
+
     let record: VMRecord
-    let start: ([GuestDeveloperTool: URL]) async throws -> Void
+    let start: (VMInstallerSelection) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<GuestDeveloperTool> = []
     @State private var installers: [GuestDeveloperTool: URL] = [:]
-    @State private var choosing: GuestDeveloperTool?
+    @State private var additionalFiles: [URL] = []
+    @State private var choosing: Picker?
     @State private var importer = false
     @State private var browsing: GuestDeveloperTool?
     @State private var preparing = false
@@ -26,12 +39,8 @@ struct VMDeveloperToolsSheet: View {
         .frame(width: 510)
         .interactiveDismissDisabled(preparing)
         .fileImporter(
-            isPresented: $importer, allowedContentTypes: installerTypes,
-            onCompletion: chooseInstaller)
-    }
-
-    private var installerTypes: [UTType] {
-        (choosing?.extensions ?? []).compactMap { UTType(filenameExtension: $0) }
+            isPresented: $importer, allowedContentTypes: choosing?.contentTypes ?? [.item],
+            allowsMultipleSelection: choosing == .additionalFiles, onCompletion: chooseFiles)
     }
 
     private var form: some View {
@@ -47,7 +56,7 @@ struct VMDeveloperToolsSheet: View {
                         }
                         HStack {
                             Button("Choose Installer…") {
-                                choosing = tool
+                                choosing = .installer(tool)
                                 importer = true
                             }
                             Button("Browse Apple Downloads…") { browsing = tool }
@@ -56,20 +65,63 @@ struct VMDeveloperToolsSheet: View {
                     .padding(.leading, 21)
                 }
             }
-            Text("Approve the macOS administrator prompt inside the VM to install the selected tools.")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            additionalFilesSection
+            if !selected.isEmpty {
+                Text("Approve the macOS administrator prompt inside the VM to install the selected tools.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if preparing { ProgressView("Preparing installers…") }
             if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Start VM and Install") { Task { await startInstallation() } }
+                Button(selected.isEmpty ? "Start VM" : "Start VM and Install") { Task { await startInstallation() } }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(selected.isEmpty || !selected.allSatisfy { installers[$0] != nil })
+                    .disabled(!canStart)
             }
         }
         .disabled(preparing)
+    }
+
+    private var canStart: Bool {
+        (!selected.isEmpty || !additionalFiles.isEmpty) && selected.allSatisfy { installers[$0] != nil }
+    }
+
+    private var additionalFilesSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Additional Files").font(.headline)
+                Spacer()
+                Button("Add Files…") {
+                    choosing = .additionalFiles
+                    importer = true
+                }
+            }
+            if !additionalFiles.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(additionalFiles, id: \.self) { url in
+                            HStack {
+                                Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
+                                Spacer()
+                                Button("Remove \(url.lastPathComponent)", systemImage: "minus.circle") {
+                                    additionalFiles.removeAll { $0 == url }
+                                    problem = nil
+                                }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                            }
+                            .frame(minHeight: 22)
+                        }
+                    }
+                }
+                .frame(height: min(CGFloat(additionalFiles.count) * 26, 112))
+                Text("Available read-only in My Shared Files → AgentVM Installers → Additional Files for this boot.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     private func selection(for tool: GuestDeveloperTool) -> Binding<Bool> {
@@ -80,11 +132,19 @@ struct VMDeveloperToolsSheet: View {
             })
     }
 
-    private func chooseInstaller(_ result: Result<URL, any Error>) {
+    private func chooseFiles(_ result: Result<[URL], any Error>) {
         guard let choosing else { return }
         defer { self.choosing = nil }
         do {
-            installers[choosing] = try choosing.installer(at: result.get()).url
+            let urls = try result.get()
+            switch choosing {
+            case .installer(let tool):
+                if let url = urls.first { installers[tool] = try tool.installer(at: url).url }
+            case .additionalFiles:
+                let selection = additionalFiles + urls.filter { !additionalFiles.contains($0) }
+                try VMInstallerSelection.validateAdditionalFiles(selection)
+                additionalFiles = selection
+            }
             problem = nil
         } catch CocoaError.userCancelled {
             return
@@ -99,7 +159,8 @@ struct VMDeveloperToolsSheet: View {
         problem = nil
         defer { preparing = false }
         do {
-            try await start(installers.filter { selected.contains($0.key) })
+            let chosen = installers.filter { selected.contains($0.key) }
+            try await start(.init(tools: chosen, additionalFiles: additionalFiles))
             dismiss()
         } catch {
             problem = error.localizedDescription
