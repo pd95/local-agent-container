@@ -6,6 +6,7 @@ import Virtualization
 @Observable
 final class VMConsoleStatus {
     var shutdownHint: String?
+    var networkHint: String?
 }
 
 struct VMConsoleContent: View {
@@ -15,15 +16,22 @@ struct VMConsoleContent: View {
     var body: some View {
         VStack(spacing: 0) {
             if let hint = status.shutdownHint {
-                Label(hint, systemImage: "power")
-                    .font(.callout)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(.regularMaterial)
+                notice(hint, image: "power")
+            }
+            if let hint = status.networkHint {
+                notice(hint, image: "network.slash")
             }
             VMConsole(machine: machine)
         }
+    }
+
+    private func notice(_ text: String, image: String) -> some View {
+        Label(text, systemImage: image)
+            .font(.callout)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(.regularMaterial)
     }
 }
 
@@ -48,22 +56,25 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private static let clipboard = NSToolbarItem.Identifier("SendMacClipboard")
     private static let copyClipboard = NSToolbarItem.Identifier("CopyVMClipboard")
     private let stop: () -> Void
-    private let changeNetwork: (Bool) -> Bool
+    private let changeNetwork: (Bool) -> Void
     private let sendClipboard: () -> Void
     private let receiveClipboard: () -> Void
     private var networkAvailable: Bool
     private var networkConnected: Bool
+    private let networkCanConnectLive: Bool
+    private var networkBusy = false
     private weak var networkItem: NSToolbarItem?
     private weak var clipboardItem: NSToolbarItem?
     private weak var copyClipboardItem: NSToolbarItem?
 
     init(
-        networkConnected: Bool, networkAvailable: Bool, stop: @escaping () -> Void,
-        changeNetwork: @escaping (Bool) -> Bool, sendClipboard: @escaping () -> Void,
+        networkConnected: Bool, networkAvailable: Bool, networkCanConnectLive: Bool, stop: @escaping () -> Void,
+        changeNetwork: @escaping (Bool) -> Void, sendClipboard: @escaping () -> Void,
         receiveClipboard: @escaping () -> Void
     ) {
         self.networkConnected = networkConnected
         self.networkAvailable = networkAvailable
+        self.networkCanConnectLive = networkCanConnectLive
         self.stop = stop
         self.changeNetwork = changeNetwork
         self.sendClipboard = sendClipboard
@@ -99,6 +110,12 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         copyClipboardItem?.isEnabled = !busy
     }
 
+    func setNetwork(connected: Bool, busy: Bool) {
+        networkConnected = connected
+        networkBusy = busy
+        if let networkItem { updateNetwork(networkItem) }
+    }
+
     func toolbar(
         _ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
@@ -110,7 +127,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         case Self.network:
             let button = NSButton()
             button.bezelStyle = .toolbar
-            button.setButtonType(.pushOnPushOff)
+            button.setButtonType(networkCanConnectLive ? .pushOnPushOff : .momentaryPushIn)
             button.imagePosition = .imageOnly
             button.target = self
             button.action = #selector(toggleNetwork)
@@ -143,7 +160,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     }
 
     @objc private func toggleNetwork() {
-        networkConnected = changeNetwork(!networkConnected)
+        changeNetwork(!networkConnected)
         if let networkItem { updateNetwork(networkItem) }
     }
 
@@ -155,7 +172,12 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
 
     private func updateNetwork(_ item: NSToolbarItem) {
         let state = networkConnected ? "Network connected" : "Network disconnected"
-        item.label = networkConnected ? "Disconnect VM Network" : "Connect VM Network"
+        if !networkCanConnectLive {
+            item.label = "Connect VM Network After Restart"
+        } else {
+            item.label = networkConnected ? "Disconnect VM Network" : "Connect VM Network"
+        }
+        item.isEnabled = !networkBusy
         item.toolTip = item.label
         item.image =
             NSImage(systemSymbolName: networkConnected ? "network" : "network.slash", accessibilityDescription: state)
@@ -163,6 +185,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         if let button = item.view as? NSButton {
             button.image = item.image
             button.state = networkConnected ? .on : .off
+            button.isEnabled = !networkBusy
             button.toolTip = item.toolTip
             button.setAccessibilityLabel(item.label)
         }

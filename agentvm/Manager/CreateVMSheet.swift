@@ -77,6 +77,10 @@ struct CreateVMSheet: View {
                     VMResourceField(title: "Disk Size (GiB)", bounds: VMResourceBounds.diskGiB, text: $diskSize)
                     VMResourceField(title: "CPU Cores", bounds: resourceBounds?.cpuCount, text: $cpuCount)
                     VMResourceField(title: "Memory (GiB)", bounds: resourceBounds?.memoryGiB, text: $memory)
+                    Picker("Network on Startup", selection: networkOnStart) {
+                        Text("Connected").tag(true)
+                        Text("Disconnected").tag(false)
+                    }
                 }
                 guestSetup
             }
@@ -120,6 +124,10 @@ struct CreateVMSheet: View {
 
     private var imageSelection: Binding<URL?> {
         Binding(get: { options.image }, set: { if let image = $0 { selectImage(image) } })
+    }
+
+    private var networkOnStart: Binding<Bool> {
+        Binding(get: { options.networkOnStart != false }, set: { options.networkOnStart = $0 })
     }
 
     private func selectImage(_ url: URL) {

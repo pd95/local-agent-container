@@ -14,6 +14,8 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var guestAccount: VMGuestAccount?
     var temporaryTest: Bool?
 
+    var connectsNetworkOnStart: Bool { networkOnStart != false }
+
     var supportsGuestAccount: Bool {
         guard let major = Int(release.split(separator: ".").first ?? "") else { return false }
         return major >= 27
@@ -32,6 +34,7 @@ struct VMCreation: Codable, Equatable, Sendable {
     var cpuCount = 4
     var memoryGiB = 8
     var guestAccount: VMGuestAccount?
+    var networkOnStart: Bool?
 
     func validatedImage() throws -> URL {
         guard let image, image.isFileURL, image.pathExtension.lowercased() == "ipsw",

@@ -65,7 +65,7 @@ enum VMRestoreWorker {
             id: id, name: attempt.options.name.trimmingCharacters(in: .whitespacesAndNewlines),
             release: release, build: image.buildVersion, diskGiB: attempt.options.diskGiB,
             cpuCount: attempt.options.cpuCount, memoryGiB: attempt.options.memoryGiB, minimumResources: minimum,
-            guestAccount: attempt.options.guestAccount)
+            networkOnStart: attempt.options.networkOnStart, guestAccount: attempt.options.guestAccount)
         try library.write(record, to: exchange.appending(path: "restored.json"))
     }
 }

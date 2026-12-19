@@ -174,9 +174,6 @@ enum VMCommand {
             return
         }
 
-        guard options.networkOnStart == nil else {
-            throw AgentVMError("Use --network when creating a VM from a base.")
-        }
         if options.installGuest, options.enableSSH {
             throw AgentVMError("Choose automatic guest installation or permanent Remote Login.")
         }
@@ -189,6 +186,7 @@ enum VMCommand {
         settings.diskGiB = options.diskGiB ?? settings.diskGiB
         settings.cpuCount = options.cpuCount ?? settings.cpuCount
         settings.memoryGiB = options.memoryGiB ?? settings.memoryGiB
+        settings.networkOnStart = options.networkOnStart
         let image = try settings.validatedImage()
         var password: String?
         if options.hasGuestOptions {

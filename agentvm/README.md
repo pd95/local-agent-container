@@ -15,8 +15,11 @@ For macOS 27 or later, **Guest Setup** can create the initial administrator on
 the first startup. Choose **Install AgentVM-Guest automatically** to turn on
 automatic sign-in and have AgentVM-Guest open at login. AgentVM uses temporary
 SSH on a private network, verifies that SSH is off after a restart, and opens
-the console with networking disconnected. You can then connect networking
-from the console. **Enable Remote Login (SSH)** is available as a separate
+the console with networking disconnected. To connect, shut down, set **Network
+on Startup** to **Connected** in Manager, then start the VM. While a VM is
+stopped, its startup preference is editable in Manager. A VM that starts
+connected can disconnect and reconnect from the console during that boot.
+**Enable Remote Login (SSH)** is available as a separate
 choice for ongoing SSH access. Sign in with the new account, or
 use macOS Setup Assistant when creating the administrator manually. Closing a console
 keeps the VM running. Use **Shut Down** or shut down inside macOS when done.
@@ -44,7 +47,8 @@ library stopped. Its disk writes are private to that VM. Use
 `agentctl vm create --base BASE --name NAME` for the same operation from the CLI.
 Networking is disconnected by default and can be enabled when creating the
 VM. Each start uses the saved setting. `agentctl vm start --name NAME --no-network`
-forces a disconnected start for that boot.
+forces a disconnected start for that boot. Both `create --ipsw` and `create --base`
+accept `--network connected` or `--network disconnected` to set the preference.
 Clones inherit guest settings, including any enabled Remote Login service.
 
 On a saved base, choose **Test Run…** to check that macOS starts and

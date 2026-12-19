@@ -264,8 +264,21 @@ struct ManagerView: View {
                         metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
                     }
                     metadata("AgentVM-Guest", guestStatusLabel(for: boot))
-                } else if let setting = record.networkOnStart {
-                    metadata("Network on Startup", setting ? "Connected" : "Disconnected")
+                } else {
+                    GridRow {
+                        Text("Network on Startup").foregroundStyle(.secondary)
+                        Picker(
+                            "Network on Startup",
+                            selection: Binding(
+                                get: { record.connectsNetworkOnStart },
+                                set: { model.setNetworkOnStart($0, for: record) })
+                        ) {
+                            Text("Connected").tag(true)
+                            Text("Disconnected").tag(false)
+                        }
+                        .labelsHidden()
+                        .disabled(starting || setupActive || saving || model.trashing.contains(record.id))
+                    }
                 }
             }
             if setupActive {

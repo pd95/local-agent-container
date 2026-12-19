@@ -269,6 +269,15 @@ final class ManagerModel {
         }
     }
 
+    func setNetworkOnStart(_ connected: Bool, for record: VMRecord) {
+        do {
+            try VMRuntime(library: library, record: record).setNetworkOnStart(connected)
+        } catch {
+            notice = error.localizedDescription
+        }
+        reload()
+    }
+
     func moveToTrash(_ item: VMLibraryTrash.Candidate) async {
         guard trashing.insert(item.id).inserted else { return }
         defer {

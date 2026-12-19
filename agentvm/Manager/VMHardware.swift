@@ -23,7 +23,9 @@ enum VMHardware {
         _ = try DiskImage(
             creating: .asif(
                 url: directory.appending(path: "disk.asif"), blockCount: options.diskGiB << 21, blockSize: .bytes512))
-        let vm = try machine(directory: directory, cpuCount: options.cpuCount, memoryGiB: options.memoryGiB)
+        let vm = try machine(
+            directory: directory, cpuCount: options.cpuCount, memoryGiB: options.memoryGiB,
+            networkConnected: options.networkOnStart != false)
         return (vm, minimum)
     }
 

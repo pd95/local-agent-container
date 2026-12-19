@@ -48,6 +48,7 @@ struct RestoreTests {
         options.image = image
         options.name = "Automatic Guest Setup Proof"
         options.diskGiB = 80
+        options.networkOnStart = false
         options.guestAccount = VMGuestAccount(
             fullName: "Guest Setup Proof", username: "createguest", installGuestAutomatically: true)
 
@@ -62,6 +63,7 @@ struct RestoreTests {
             let journal = try #require(try runtime.readGuestSetupJournal())
             #expect(model.selection == record.id)
             #expect(model.attempts.isEmpty)
+            #expect(record.networkOnStart == false)
             #expect(journal.provesCompletion && journal.coldBootID == boot.id)
             #expect(boot.guestIsConnected())
             #expect(boot.networkConnected == false && boot.privateSetupEnded == true)

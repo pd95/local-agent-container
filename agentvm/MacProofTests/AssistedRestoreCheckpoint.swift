@@ -33,6 +33,7 @@ struct AssistedRestoreCheckpoint {
         case sshNetwork = "ssh-network-work"
         case sshBootstrap = "ssh-bootstrap-work"
         case automaticGuest = "automatic-guest-work"
+        case startupNetwork = "startup-network-work"
     }
 
     let library: VMLibrary

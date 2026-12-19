@@ -66,6 +66,32 @@ struct VMRuntime {
         try Data().write(to: session(boot.id).appending(path: request.rawValue), options: .atomic)
     }
 
+    func setNetworkOnStart(_ connected: Bool) throws {
+        guard record.temporaryTest != true else {
+            throw AgentVMError("Base Test Runs always start with networking disconnected.")
+        }
+        try library.requireOwnedDirectory(directory)
+        let setup = try VMFileLock(at: privateSetupLock)
+        defer { setup.release() }
+        let launch = try VMFileLock(at: directory.appending(path: "launch.lock"))
+        defer { launch.release() }
+        guard !VMFileLock.isHeld(at: lock) else {
+            throw AgentVMError("Shut down this VM before changing its startup network.")
+        }
+        let runner = try VMFileLock(at: lock)
+        defer { runner.release() }
+        try requireCurrentRecord()
+        var updated = record
+        updated.networkOnStart = connected
+        try library.write(updated, to: directory.appending(path: "vm.json"))
+    }
+
+    private func requireCurrentRecord() throws {
+        guard try library.read(VMRecord.self, from: directory.appending(path: "vm.json")) == record else {
+            throw AgentVMError("This VM’s settings changed. Select it again to continue.")
+        }
+    }
+
     @MainActor
     @discardableResult
     func start(
@@ -73,6 +99,7 @@ struct VMRuntime {
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
+        try requireCurrentRecord()
         try checkPrivateSetupBoot(nil, bootID: bootID, provisioning: nil)
         if let running = status() {
             guard password == nil else { throw AgentVMError("This VM is already running.") }
@@ -103,7 +130,7 @@ struct VMRuntime {
         process.executableURL = executable
         let startsOffline =
             privateNetworkProof != nil || record.temporaryTest == true
-            || (offline ?? (record.networkOnStart == false))
+            || (offline ?? !record.connectsNetworkOnStart)
         process.arguments = [
             "--run-vm", library.root.path, record.id.uuidString, bootID.uuidString,
             showConsole ? "console" : "hidden", startsOffline ? "offline" : "online",
@@ -180,6 +207,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var guestStatus: GuestStatusListener?
     private var work: Task<Void, Never>?
     private var clipboardWork: Task<Void, Never>?
+    private var networkChange: Task<Void, Never>?
+    private var bootNetworkAttachment: VZNATNetworkDeviceAttachment?
     private var finishing = false
     private var privateSetupNetwork: VMPrivateSetupNetwork?
     private var privateSetupCandidate: VZVirtualMachine?
@@ -233,6 +262,23 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
+    nonisolated func virtualMachine(
+        _ virtualMachine: VZVirtualMachine, networkDevice: VZNetworkDevice,
+        attachmentWasDisconnectedWithError error: any Error
+    ) {
+        let vmID = ObjectIdentifier(virtualMachine)
+        let deviceID = ObjectIdentifier(networkDevice)
+        let message = error.localizedDescription
+        Task { @MainActor in
+            guard machine.map(ObjectIdentifier.init) == vmID, let device = machine?.networkDevices.first,
+                ObjectIdentifier(device) == deviceID, ordinaryNetworkingAvailable,
+                bootNetworkAttachment != nil, device.attachment == nil, !finishing
+            else { return }
+            consoleStatus.networkHint = "The VM network disconnected. \(message)"
+            updateNetworkState(device, busy: networkChange != nil)
+        }
+    }
+
     private func run() async throws {
         try acquireRuntime()
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
@@ -246,6 +292,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
         machine = vm
         vm.delegate = self
+        if privateNetworkProof == nil {
+            bootNetworkAttachment = vm.networkDevices.first?.attachment as? VZNATNetworkDeviceAttachment
+            boot.networkConnected = bootNetworkAttachment != nil
+        }
         let firstStartup = provisioning != nil && runtime.record.guestAccount != nil
         if firstStartup {
             do {
@@ -546,8 +596,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let toolbar = VMConsoleToolbar(
                 networkConnected: boot.networkConnected,
                 networkAvailable: ordinaryNetworkingAvailable,
+                networkCanConnectLive: bootNetworkAttachment != nil,
                 stop: { [weak self] in self?.requestStop() },
-                changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false },
+                changeNetwork: { [weak self] connected in self?.changeNetwork(connected) },
                 sendClipboard: { [weak self] in self?.sendClipboard() },
                 receiveClipboard: { [weak self] in self?.copyClipboard() })
             let content = VMConsoleContent(machine: machine, status: consoleStatus)
@@ -653,18 +704,43 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     #endif
 
-    private func changeNetwork(_ connected: Bool) -> Bool {
-        guard ordinaryNetworkingAvailable else { return false }
-        if connected, privateNetworkProof != nil, !hasVerifiedSetupForCurrentBoot { return boot.networkConnected }
-        guard let device = machine?.networkDevices.first else { return boot.networkConnected }
-        device.attachment = connected ? VZNATNetworkDeviceAttachment() : nil
-        boot.networkConnected = device.attachment != nil
+    private func changeNetwork(_ connected: Bool) {
+        guard ordinaryNetworkingAvailable, networkChange == nil, machine?.state == .running else { return }
+        guard let bootNetworkAttachment, let device = machine?.networkDevices.first else {
+            consoleStatus.networkHint =
+                "To connect networking, shut down this VM, choose Connected under Network on Startup in Manager, "
+                + "then start the VM again."
+            return
+        }
+        consoleStatus.networkHint = nil
+        consoleToolbar?.setNetwork(connected: boot.networkConnected, busy: true)
+        device.attachment = connected ? bootNetworkAttachment : nil
+        if !connected {
+            updateNetworkState(device, busy: false)
+            return
+        }
+        networkChange = Task {
+            defer { networkChange = nil }
+            do {
+                // A new attachment can be visible before Virtualization confirms the change.
+                try await Task.sleep(for: .seconds(1))
+            } catch { return }
+            guard !finishing else { return }
+            if device.attachment == nil, consoleStatus.networkHint == nil {
+                consoleStatus.networkHint = "Could not connect the VM network. Restart the VM to try again."
+            }
+            updateNetworkState(device, busy: false)
+        }
+    }
+
+    private func updateNetworkState(_ device: VZNetworkDevice, busy: Bool) {
+        boot.networkConnected = device.attachment is VZNATNetworkDeviceAttachment
+        consoleToolbar?.setNetwork(connected: boot.networkConnected, busy: busy)
         do {
             try publish()
         } catch {
             present(error)
         }
-        return boot.networkConnected
     }
 
     private func present(_ error: any Error) {
@@ -677,6 +753,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         finishing = true
         self.exitCode = exitCode
         work?.cancel()
+        networkChange?.cancel()
         clipboardWork?.cancel()
         Task {
             await work?.value
