@@ -163,14 +163,15 @@ struct VMRuntime {
     @MainActor
     @discardableResult
     func start(
-        showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID()
+        showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
+        developerTools selections: [GuestDeveloperTool: URL]? = nil
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
         try requireCurrentRecord()
         try checkPrivateSetupBoot(nil, bootID: bootID, provisioning: nil)
         if let running = status() {
-            guard password == nil else { throw AgentVMError("This VM is already running.") }
+            guard password == nil, selections == nil else { throw AgentVMError("This VM is already running.") }
             guard offline != true || !running.networkConnected else {
                 throw AgentVMError("Shut down the running VM before starting it without networking.")
             }
@@ -182,14 +183,47 @@ struct VMRuntime {
         }
         let provisioning = password.map { VMGuestProvisioning(password: $0) }
         try checkGuestAccountInput(provisioning)
-        let process = try spawn(bootID: bootID, showConsole: showConsole, offline: offline, provisioning: provisioning)
-        return try await waitForBoot(process, id: bootID)
+        let toolsRun: (run: VMDeveloperToolsRun, identity: VMDeveloperToolsRun.MediaIdentity)?
+        if let selections {
+            try checkDeveloperToolsStartup()
+            let run = VMDeveloperToolsRun(runtime: self, id: bootID)
+            let preparation = Task.detached(priority: .userInitiated) { try run.prepare(selections) }
+            let identity = try await withTaskCancellationHandler {
+                try await preparation.value
+            } onCancel: {
+                preparation.cancel()
+            }
+            toolsRun = (run, identity)
+        } else {
+            toolsRun = nil
+        }
+        var process: Process?
+        do {
+            try Task.checkCancellation()
+            let runner = try spawn(
+                bootID: bootID, showConsole: showConsole, offline: offline, provisioning: provisioning,
+                developerTools: toolsRun != nil)
+            process = runner
+            return try await waitForBoot(runner, id: bootID)
+        } catch {
+            if process?.isRunning != true, let toolsRun {
+                try? toolsRun.run.removeMedia(matching: toolsRun.identity)
+            }
+            throw error
+        }
+    }
+
+    func checkDeveloperToolsStartup() throws {
+        guard record.isCloneSource, (GuestMacOSVersion(record.release)?.major ?? 0) >= 15,
+            try startRequirement() == .normal
+        else { throw AgentVMError("Developer Tools needs a stopped macOS 15 or later VM with guest setup complete.") }
+        try requireGuestSetupComplete()
     }
 
     @MainActor
     func spawn(
         bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil,
-        privateNetworkProof: VMPrivateSetupProof? = nil
+        privateNetworkProof: VMPrivateSetupProof? = nil, developerTools: Bool = false
     ) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw AgentVMError("Could not locate the AgentVM executable.")
@@ -204,6 +238,7 @@ struct VMRuntime {
             showConsole ? "console" : "hidden", startsOffline ? "offline" : "online",
         ]
         if let privateNetworkProof { process.arguments?.append(privateNetworkProof.rawValue) }
+        if developerTools { process.arguments?.append("developer-tools") }
         try Data().write(to: logFile, options: .atomic)
         let log = try FileHandle(forWritingTo: logFile)
         defer { try? log.close() }
@@ -273,6 +308,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var lock: VMFileLock?
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
+    private let startsDeveloperTools: Bool
+    private var developerToolsRun: VMDeveloperToolsRun?
+    private var developerToolsIdentity: VMDeveloperToolsRun.MediaIdentity?
+    private var developerToolsJob: GuestDeveloperToolsJob?
+    private var developerToolsReport: GuestDeveloperToolsReport?
     private var work: Task<Void, Never>?
     private var clipboardWork: Task<Void, Never>?
     private var networkChange: Task<Void, Never>?
@@ -290,13 +330,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     init(
         runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?,
-        privateNetworkProof: VMPrivateSetupProof?
+        privateNetworkProof: VMPrivateSetupProof?, developerTools: Bool = false
     ) {
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
         self.showOnStart = showOnStart
         self.provisioning = provisioning
         self.privateNetworkProof = privateNetworkProof
+        startsDeveloperTools = developerTools
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -352,6 +393,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func run() async throws {
         try acquireRuntime()
+        if startsDeveloperTools {
+            try runtime.checkDeveloperToolsStartup()
+            let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
+            try runtime.library.requireOwnedDirectory(run.directory)
+            developerToolsIdentity = try run.mediaIdentity()
+            developerToolsRun = run
+            developerToolsJob = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id).job
+        }
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
         if let proof = privateNetworkProof { try preparePrivateNetworkProof(proof) }
@@ -379,7 +428,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         provisioning = nil
         boot.guestSetupCompleted = FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path)
         if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
-            guestStatus = GuestStatusListener(device: device, requestsDetails: runtime.record.temporaryTest == true) {
+            guestStatus = GuestStatusListener(
+                device: device, requestsDetails: runtime.record.temporaryTest == true,
+                developerToolsID: developerToolsJob?.id
+            ) {
                 [weak self] contact in self?.recordGuestContact(contact)
             }
         }
@@ -557,7 +609,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
             privateNetwork: privateNetwork, privateResult: result,
-            sharedFolders: runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil))
+            sharedFolders: runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil),
+            developerTools: developerToolsRun?.directory)
         if privateNetworkProof != nil { privateSetupCandidate = candidate }
         let options: VZMacOSVirtualMachineStartOptions
         if let provisioning, let account = runtime.record.guestAccount ?? provisioning.proofAccount {
@@ -624,6 +677,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard !finishing, machine?.state == .running else { return }
         boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
         if let details = contact.details { boot.guestDetails = details }
+        if let report = contact.developerTools { recordDeveloperTools(report) }
         if boot.guestSetupCompleted != true {
             do {
                 try Data().write(to: runtime.guestSetupReceipt, options: .atomic)
@@ -636,6 +690,37 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             try publish()
         } catch {
             NSLog("Could not publish AgentVM-Guest status: %@", error.localizedDescription)
+        }
+    }
+
+    private func recordDeveloperTools(_ report: GuestDeveloperToolsReport) {
+        guard let job = developerToolsJob, let run = developerToolsRun, let machine,
+            report.jobID == job.id, developerToolsReport?.phase.isFinished != true, report != developerToolsReport
+        else { return }
+        let selected = Set(job.media.map(\.tool))
+        let reported = Set(report.results.map(\.tool))
+        guard reported.isSubset(of: selected), report.phase != .complete || reported == selected,
+            report.currentTool.map(selected.contains) ?? true
+        else { return }
+        do {
+            try run.write(report)
+            developerToolsReport = report
+            if report.phase.isFinished, report.phase != .interrupted {
+                GuestSetupShare.removeDeveloperTools(from: machine)
+                retireDeveloperToolsMedia()
+            }
+        } catch {
+            NSLog("Could not save Developer Tools status: %@", error.localizedDescription)
+        }
+    }
+
+    private func retireDeveloperToolsMedia() {
+        guard let run = developerToolsRun, let identity = developerToolsIdentity else { return }
+        do {
+            try run.removeMedia(matching: identity)
+            developerToolsIdentity = nil
+        } catch {
+            NSLog("Could not remove the staged Developer Tools media: %@", error.localizedDescription)
         }
     }
 
@@ -962,6 +1047,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             guestStatus = nil
             machine?.delegate = nil
             machine = nil
+            retireDeveloperToolsMedia()
             if lock != nil {
                 if cleanShutdown, !forceStopAttempted {
                     do {

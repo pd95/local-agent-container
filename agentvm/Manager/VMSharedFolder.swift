@@ -4,7 +4,7 @@ import Virtualization
 
 struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     static let setupName = "AgentVM Setup"
-    static let developerToolsName = "AgentVM Developer Tools"
+    static let developerToolsName = GuestDeveloperToolsJob.shareName
     static let minimumGuestMajor = 13
 
     static func supported(in release: String) -> Bool {

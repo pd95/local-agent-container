@@ -9,7 +9,16 @@ struct GuestDeveloperDownloadsView: View {
     @State private var problem: String?
     @State private var reload = 0
 
-    private let guest = GuestMacOSVersion(ProcessInfo.processInfo.operatingSystemVersion)
+    let guest: GuestMacOSVersion
+
+    init(
+        tool: GuestDeveloperTool, guest: GuestMacOSVersion = .init(ProcessInfo.processInfo.operatingSystemVersion),
+        goBack: @escaping () -> Void
+    ) {
+        self.tool = tool
+        self.guest = guest
+        self.goBack = goBack
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -19,7 +28,9 @@ struct GuestDeveloperDownloadsView: View {
             if loading {
                 ProgressView("Loading compatible releases…")
             } else if let problem {
-                Text(problem).foregroundStyle(.secondary)
+                Text(problem)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button("Check Again") { reload += 1 }
             } else if choices.isEmpty {
                 Text("No compatible releases were found in the list.").foregroundStyle(.secondary)
@@ -30,6 +41,7 @@ struct GuestDeveloperDownloadsView: View {
                 Text("Check the package requirements on Apple Downloads before installing.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -43,6 +55,7 @@ struct GuestDeveloperDownloadsView: View {
             Text("The release list comes from Xcode Releases. Downloads open on Apple’s website.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button("Back to Installer", action: goBack)

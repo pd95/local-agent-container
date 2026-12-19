@@ -37,8 +37,10 @@ enum AgentVMEntry {
             let proofs = options.compactMap(VMPrivateSetupProof.init(rawValue:))
             let privateNetworkProof = proofs.first
             let provisionsGuest = options.contains("provision")
+            let developerTools = options.contains("developer-tools")
             guard arguments.count >= 6, proofs.count <= 1, Set(options).count == options.count,
-                proofs.count + (provisionsGuest ? 1 : 0) == options.count,
+                proofs.count + (provisionsGuest ? 1 : 0) + (developerTools ? 1 : 0) == options.count,
+                !developerTools || (privateNetworkProof == nil && !provisionsGuest),
                 privateNetworkProof == nil || provisionsGuest == (privateNetworkProof == .install),
                 let id = UUID(uuidString: arguments[2]), let boot = UUID(uuidString: arguments[3])
             else {
@@ -59,7 +61,7 @@ enum AgentVMEntry {
             let runner = VMRunner(
                 runtime: VMRuntime(library: library, record: record), bootID: boot,
                 showOnStart: arguments[4] == "console", connected: arguments[5] == "online",
-                provisioning: provisioning, privateNetworkProof: privateNetworkProof)
+                provisioning: provisioning, privateNetworkProof: privateNetworkProof, developerTools: developerTools)
             let application = NSApplication.shared
             application.setActivationPolicy(.accessory)
             application.delegate = runner

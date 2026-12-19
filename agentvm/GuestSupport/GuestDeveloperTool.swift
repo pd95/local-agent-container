@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-enum GuestDeveloperTool: String, CaseIterable, Identifiable, Sendable {
+enum GuestDeveloperTool: String, Codable, CaseIterable, Identifiable, Sendable {
     case xcode, commandLineTools
 
     var id: Self { self }

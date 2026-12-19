@@ -12,6 +12,11 @@ enum AgentVMGuestEntry {
             Task { await GuestSSHBootstrap.run(Array(arguments.dropFirst())) }
             dispatchMain()
         }
+        if let mode = arguments.first,
+            [GuestDeveloperToolsWorker.authorizeArgument, GuestDeveloperToolsWorker.installArgument].contains(mode)
+        {
+            GuestDeveloperToolsWorker.run(arguments)
+        }
         AgentVMGuestApp.main()
     }
 }
@@ -34,7 +39,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if state.isInstalled {
-            state.startStatusUpdates()
+            state.startStatusUpdates { [weak self] in self?.showSetup() }
             clipboardService = GuestClipboardService()
             if CommandLine.arguments.contains("--open-at-login") {
                 state.enableOpenAtLogin()
@@ -87,6 +92,7 @@ final class GuestAppState {
     private(set) var installing = false
     private(set) var loginStatus = SMAppService.mainApp.status
     private(set) var problem: String?
+    let developerTools = GuestDeveloperToolsController()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
 
@@ -97,15 +103,18 @@ final class GuestAppState {
         setupPresentation.windowDidAppear()
     }
 
-    func startStatusUpdates() {
+    func startStatusUpdates(showJob: @escaping @MainActor () -> Void) {
         guard statusTask == nil else { return }
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
-                let reachedHost = await GuestStatusWire.withSocketIO {
-                    GuestStatusWire.probeHost(details: GuestDetailsReporter.collect)
+                let report = self?.developerTools.report
+                let contact = await GuestSocketIO.perform {
+                    GuestStatusWire.probeHost(details: GuestDetailsReporter.collect, developerTools: report)
                 }
                 guard let self else { return }
+                let reachedHost = contact != nil
                 connected = reachedHost
+                if let job = contact?.developerToolsID, developerTools.receive(job) { showJob() }
                 setupPresentation.updateConnection(reachedHost)
                 loginStatus = SMAppService.mainApp.status
                 do {
@@ -123,7 +132,7 @@ final class GuestAppState {
         problem = nil
         defer { installing = false }
         do {
-            try await GuestInstall.installAndOpen(openAtLogin: openAtLogin)
+            try await GuestInstall.installAndOpen(openAtLogin: openAtLogin, replaceExisting: GuestInstall.mayUpdate)
             NSApp.terminate(nil)
         } catch {
             problem = error.localizedDescription

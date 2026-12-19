@@ -140,6 +140,14 @@ the Finder Trash. AgentVM blocks removal while a restore is using the image.
 The **on disk** value describes file allocation. Shared APFS blocks can affect
 the space reclaimed when the trash is emptied.
 
+On a stopped VM running macOS 15 or later with AgentVM-Guest installed, choose
+**Developer Tools…** from **More Actions**. Select local Apple installers for
+Xcode, Command Line Tools, or both, then choose **Start VM and Install**. Manager
+shares the selected files read-only for that boot. The VM can stay offline.
+Approve installation in the guest's macOS administrator prompt, then follow
+progress in Manager. If Xcode needs first-launch setup, open it in the guest
+and follow its prompts.
+
 In the installed **AgentVM-Guest** window, use **Developer Tools** to choose a
 local Xcode `.xip` or `.aea`, or a Command Line Tools `.dmg` or `.pkg`. macOS
 opens the selected file. Finish in Archive Utility or Installer as directed,
@@ -251,6 +259,18 @@ In the same scheme, run `RestoreTests/createsAndStartsWithAutomaticGuestSetupFro
 to verify restore and automatic setup through the Manager startup path in a
 fresh disposable library. It uses the configured or cached installer and
 requires no guest interaction.
+
+Run the named `VMDeveloperToolsProofTests` individually under the same scheme.
+For Xcode, run `preparesGuestForXcodeInstallation()` and then
+`installsAndVerifiesXcodeThroughManagerInAnOfflineGuest()`. The first test
+prepares a disposable copy of the saved seed and retires temporary SSH. The
+second boots that copy offline and removes it when the proof ends. For Command
+Line Tools, run `installsAndCompilesWithCLTThroughManagerInAnOfflineGuest()`.
+In **AgentVM Installer Proof**, start the installation from **Developer Tools…**
+using the named local Xcode 27.3 or Command Line Tools 27.3 artifact. Approve
+the native prompt with the disposable guest account. The CLT proof requires a
+matching package receipt and a successful compile, link, and execution. The
+Xcode proof checks the installed version, build, and first-launch status.
 
 Use **AgentVM Account Proof** to run
 `RestoreTests/provisionsGuestAccountWithAndWithoutRemoteLogin()`. The test uses

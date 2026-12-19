@@ -1,0 +1,241 @@
+import AppKit
+import Darwin
+import SwiftUI
+import Testing
+
+@testable import AgentVM
+
+@MainActor
+struct VMDeveloperToolsProofTests {
+    private struct Cue: Encodable {
+        let managerPID: Int32
+        let installer: String
+        let tool: GuestDeveloperTool
+    }
+
+    private let cue = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appending(path: ".build/developer-tools-proof.json")
+    private let account = VMGuestAccount(
+        fullName: "Developer Tools Proof", username: "toolsproof", installGuestAutomatically: true)
+
+    private var credential: URL { cue.deletingPathExtension().appendingPathExtension("credential") }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
+    func installsAndCompilesWithCLTThroughManagerInAnOfflineGuest() async throws {
+        let result = try await run(.commandLineTools, installer: "Command_Line_Tools_for_Xcode_27.3.dmg")
+        #expect(result.version == "27.3.0.0.1796019205")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
+    func preparesGuestForXcodeInstallation() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let (work, leases) = try await seed.workingCopy(for: .developerToolsXcode, guestAccount: account)
+        defer { for lease in leases.reversed() { lease.release() } }
+        let checkpoint = try #require(try work.reservation())
+        let source = try #require(try work.preparedVM(matching: checkpoint))
+        let runtime = VMRuntime(library: work.library, record: source)
+        do {
+            let location = xcodeCredential(for: runtime)
+            let password: String
+            if let saved = try readCredential(at: location) {
+                password = saved
+            } else {
+                try #require(try runtime.readGuestSetupJournal() == nil)
+                try #require(try runtime.recordedFirstStartup() == nil)
+                password = newPassword()
+                try writeCredential(password, to: location)
+            }
+            try await prepareGuest(runtime, password: password)
+            try requireCleanRetirement(runtime)
+        } catch {
+            try work.removeVerifiedLibrary(matching: checkpoint)
+            throw error
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
+    func installsAndVerifiesXcodeThroughManagerInAnOfflineGuest() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let (work, leases) = try await seed.workingCopy(
+            for: .developerToolsXcode, guestAccount: account, requireExisting: true)
+        defer { for lease in leases.reversed() { lease.release() } }
+        let checkpoint = try #require(try work.reservation())
+        let source = try #require(try work.preparedVM(matching: checkpoint))
+        let runtime = VMRuntime(library: work.library, record: source)
+        try clearInteractionFiles()
+        defer { removeInteractionFiles() }
+        let result: GuestDeveloperToolsReport.Result
+        do {
+            let password = try #require(try readCredential(at: xcodeCredential(for: runtime)))
+            let record = try ordinaryRecord(runtime)
+            try writeCredential(password, to: credential)
+            result = try await inspectManager(
+                record, library: work.library, tool: .xcode, installer: "Xcode_27.3.xip",
+                deadline: ContinuousClock.now + .seconds(230))
+        } catch {
+            try work.removeVerifiedLibrary(matching: checkpoint)
+            throw error
+        }
+        try work.removeVerifiedLibrary(matching: checkpoint)
+        #expect(result.version == "27.3" && result.build == "27C47")
+        #expect(result.needsFirstLaunch == true)
+    }
+
+    private func run(_ tool: GuestDeveloperTool, installer: String) async throws -> GuestDeveloperToolsReport.Result {
+        let deadline = ContinuousClock.now + .seconds(230)
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        try clearInteractionFiles()
+        defer { removeInteractionFiles() }
+        let password = newPassword()
+        let (work, leases) = try await seed.workingCopy(for: .developerTools, guestAccount: account)
+        defer { for lease in leases.reversed() { lease.release() } }
+        let checkpoint = try #require(try work.reservation())
+        let source = try #require(try work.preparedVM(matching: checkpoint))
+        let runtime = VMRuntime(library: work.library, record: source)
+        let result: GuestDeveloperToolsReport.Result
+        do {
+            try await prepareGuest(runtime, password: password)
+            let record = try ordinaryRecord(runtime)
+            try writeCredential(password, to: credential)
+            result = try await inspectManager(
+                record, library: work.library, tool: tool, installer: installer, deadline: deadline)
+        } catch {
+            try work.removeVerifiedLibrary(matching: checkpoint)
+            throw error
+        }
+        try work.removeVerifiedLibrary(matching: checkpoint)
+        return result
+    }
+
+    private func prepareGuest(_ runtime: VMRuntime, password: String) async throws {
+        let progress = RestoreProofProgress()
+        progress.title = "Preparing a disposable Developer Tools VM…"
+        progress.show()
+        defer { progress.close() }
+        _ = try await VMGuestSetupCoordinator(runtime: runtime).runAutomaticSetup(
+            password: password, until: .retired
+        ) { progress.title = $0.rawValue }
+    }
+
+    private func clearInteractionFiles() throws {
+        for url in [cue, credential] {
+            guard unlink(url.path) == 0 || errno == ENOENT else {
+                throw AgentVMError("Could not clear the previous Developer Tools proof interaction files.")
+            }
+        }
+    }
+
+    private func removeInteractionFiles() {
+        _ = unlink(cue.path)
+        _ = unlink(credential.path)
+    }
+
+    private func xcodeCredential(for runtime: VMRuntime) -> URL {
+        runtime.directory.appending(path: ".xcode-proof-credential")
+    }
+
+    private func newPassword() -> String {
+        UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+    }
+
+    private func writeCredential(_ password: String, to location: URL) throws {
+        let descriptor = open(location.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw AgentVMError("Could not publish the disposable proof credential.") }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        try file.write(contentsOf: Data(password.utf8))
+    }
+
+    private func readCredential(at location: URL) throws -> String? {
+        let descriptor = open(location.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        if descriptor < 0, errno == ENOENT { return nil }
+        guard descriptor >= 0 else { throw AgentVMError("Could not read the disposable proof credential.") }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+            info.st_mode & 0o777 == 0o600, info.st_nlink == 1, info.st_size == 32,
+            let data = try file.read(upToCount: 33), data.count == 32,
+            data.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { throw AgentVMError("The disposable proof credential is invalid.") }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func requireCleanRetirement(_ runtime: VMRuntime) throws {
+        let journal = try #require(try runtime.readGuestSetupJournal())
+        try #require(journal.provesRetirement && runtime.hasCleanShutdown(bootID: journal.request.bootID))
+    }
+
+    private func ordinaryRecord(_ runtime: VMRuntime) throws -> VMRecord {
+        let locks = try runtime.lockStoppedRecord(busy: "The disposable proof VM is still running.")
+        defer { for lock in locks.reversed() { lock.release() } }
+        try requireCleanRetirement(runtime)
+        var record = runtime.record
+        record.name = "Developer Tools Proof"
+        record.guestAccount = nil
+        record.networkOnStart = false
+        try runtime.library.write(record, to: runtime.directory.appending(path: "vm.json"))
+        return record
+    }
+
+    private func inspectManager(
+        _ record: VMRecord, library: VMLibrary, tool: GuestDeveloperTool, installer: String,
+        deadline: ContinuousClock.Instant
+    ) async throws -> GuestDeveloperToolsReport.Result {
+        let root = (0..<5).reduce(URL(filePath: #filePath)) { directory, _ in directory.deletingLastPathComponent() }
+        let source = root.appending(path: "agentvm/.agentvm/installers").appending(path: installer)
+        _ = try tool.installer(at: source)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: ManagerView(library: library)))
+        window.title = "AgentVM Installer Proof"
+        window.setContentSize(NSSize(width: 940, height: 680))
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        defer { window.close() }
+        try library.write(Cue(managerPID: getpid(), installer: source.path, tool: tool), to: cue)
+        let runtime = VMRuntime(library: library, record: record)
+        do {
+            let result = try await waitForInstallation(runtime, tool: tool, deadline: deadline)
+            try await stop(runtime)
+            return result
+        } catch {
+            try await stop(runtime)
+            throw error
+        }
+    }
+
+    private func waitForInstallation(
+        _ runtime: VMRuntime, tool: GuestDeveloperTool, deadline: ContinuousClock.Instant
+    ) async throws -> GuestDeveloperToolsReport.Result {
+        while ContinuousClock.now < deadline {
+            if let status = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime) {
+                try #require(!status.networkConnected)
+                if report.phase.isFinished {
+                    let result = report.results.first { $0.tool == tool }
+                    guard report.phase == .complete else {
+                        throw AgentVMError(result?.failure ?? report.message ?? "Installer ended in \(report.phase).")
+                    }
+                    let media = VMDeveloperToolsRun(runtime: runtime, id: report.jobID).directory
+                    if !FileManager.default.fileExists(atPath: media.path) { return try #require(result) }
+                }
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The native installer has not reported a verified result within this proof window.")
+    }
+
+    private func stop(_ runtime: VMRuntime) async throws {
+        guard let boot = runtime.status() else { return }
+        try runtime.request(.stop, boot: boot)
+        let deadline = ContinuousClock.now + .seconds(32)
+        while VMFileLock.isHeld(at: runtime.lock), ContinuousClock.now < deadline {
+            if let current = runtime.status(), current.id == boot.id, current.shutdown == .forceAvailable {
+                try runtime.request(.forceStop, boot: current)
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        try #require(!VMFileLock.isHeld(at: runtime.lock))
+    }
+}

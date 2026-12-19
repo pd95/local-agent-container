@@ -51,6 +51,8 @@ struct AssistedRestoreCheckpoint {
         case unattendedSmoke = "unattended-smoke-work"
         case directClone = "direct-clone-work"
         case settings = "settings-work"
+        case developerTools = "developer-tools-work"
+        case developerToolsXcode = "developer-tools-xcode-work"
     }
 
     let library: VMLibrary
@@ -83,7 +85,7 @@ struct AssistedRestoreCheckpoint {
 
     @MainActor
     func workingCopy(
-        for workspace: Workspace, guestAccount: VMGuestAccount? = nil
+        for workspace: Workspace, guestAccount: VMGuestAccount? = nil, requireExisting: Bool = false
     ) async throws -> (store: Self, seedLeases: [VMFileLock]) {
         guard let reserved = try reservation(), let identity = reserved.machineIdentifier,
             let seed = try preparedVM(matching: reserved)
@@ -122,6 +124,7 @@ struct AssistedRestoreCheckpoint {
             }
         }
         let root = parent.appending(path: workspace.rawValue)
+        if requireExisting { _ = try Self.ownedDirectoryIdentity(root, owner: owner) }
         let work = try Self(root: root, owner: owner, operationLock: operationLock)
         var expected = seed
         expected.guestAccount = guestAccount
@@ -132,6 +135,7 @@ struct AssistedRestoreCheckpoint {
             }
             if records.contains(expected), try work.machineIdentifier(of: seed.id) == identity { return (work, leases) }
         }
+        guard !requireExisting else { throw AgentVMError("Run the preparation proof before continuing.") }
         guard records.isEmpty, try work.library.attempts().isEmpty,
             try VMBaseStore(library: work.library).revisions().isEmpty
         else {

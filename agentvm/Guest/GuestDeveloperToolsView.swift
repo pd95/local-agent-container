@@ -69,6 +69,7 @@ struct GuestDeveloperToolSheet: View {
             Text(tool.title).font(.title2.bold())
             Text("Use an Apple installer already in this VM or available on a shared folder.")
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("Choose Installer…") { choosingInstaller = true }
                 Button("Browse Apple Downloads…") { browsing = true }
@@ -82,9 +83,17 @@ struct GuestDeveloperToolSheet: View {
                     Spacer()
                     Button(installer.action) { Task { await open(installer) } }
                 }
-                if opened { Text(installer.nextStep).foregroundStyle(.secondary) }
+                if opened {
+                    Text(installer.nextStep)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            if let problem { Text(problem).foregroundStyle(.red) }
+            if let problem {
+                Text(problem)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Divider()
             HStack {
                 Text(checkingInstallation ? "Checking…" : (status?.summary ?? "Checking…"))

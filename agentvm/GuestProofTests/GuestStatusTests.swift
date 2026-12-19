@@ -73,6 +73,49 @@ struct GuestStatusTests {
         #expect(result.1)
     }
 
+    @Test func handsOffOnlyTheJobRequestedOnTheCurrentConnection() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let requested = UUID()
+        let otherReport = GuestDeveloperToolsReport(jobID: UUID(), phase: .complete)
+        async let host = GuestSocketIO.perform {
+            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: requested)
+        }
+        let unexpectedDetails: @Sendable () -> GuestDetails = {
+            Issue.record("A Developer Tools request must not collect Guest Details.")
+            return GuestDetails(
+                macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
+                xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+        }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1), details: unexpectedDetails, developerTools: otherReport)
+        }
+        let result = await (host, guest)
+        #expect(result.0 == GuestStatusWire.Contact(details: nil))
+        #expect(result.1?.developerToolsID == requested)
+    }
+
+    @Test func returnsTheMatchingDeveloperToolsReport() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let report = GuestDeveloperToolsReport(
+            jobID: UUID(), phase: .complete, results: [.init(tool: .commandLineTools, version: "27.3.0.0.1796019205")])
+        async let host = GuestSocketIO.perform {
+            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: report.jobID)
+        }
+        let details = GuestDetails(
+            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
+            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: report)
+        }
+        let result = await (host, guest)
+        #expect(result.0?.developerTools == report)
+        #expect(result.1?.developerToolsID == report.jobID)
+    }
+
     enum InvalidDetails: CaseIterable {
         case oversized, wrongNonce, invalidJSON, invalidFields
     }

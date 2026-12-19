@@ -23,6 +23,7 @@ final class ManagerModel {
     private(set) var starting: Set<UUID> = []
     private(set) var trashing: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
+    private(set) var developerToolsReports: [UUID: GuestDeveloperToolsReport] = [:]
     private(set) var progress: Double?
     private(set) var cancelling = false
     private(set) var activeAttempt: UUID?
@@ -69,6 +70,11 @@ final class ManagerModel {
             boots = Dictionary(
                 uniqueKeysWithValues: records.compactMap { record in
                     VMRuntime(library: library, record: record).status().map { (record.id, $0) }
+                })
+            developerToolsReports = Dictionary(
+                uniqueKeysWithValues: records.compactMap { record in
+                    let runtime = VMRuntime(library: library, record: record)
+                    return VMDeveloperToolsRun.readStatus(in: runtime).map { (record.id, $0) }
                 })
             cleanVMs = Set(
                 records.compactMap { record in
@@ -211,6 +217,16 @@ final class ManagerModel {
             startupFailures[record.id] = error.localizedDescription
             return nil
         }
+    }
+
+    func startDeveloperTools(_ record: VMRecord, installers: [GuestDeveloperTool: URL]) async throws {
+        guard starting.insert(record.id).inserted else { throw AgentVMError("This VM is already starting.") }
+        defer {
+            starting.remove(record.id)
+            reload()
+        }
+        _ = try await VMRuntime(library: library, record: record).start(showConsole: true, developerTools: installers)
+        selection = record.id
     }
 
     func saveBase(from source: VMRecord, name: String) async throws {

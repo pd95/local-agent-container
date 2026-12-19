@@ -4,11 +4,17 @@ import Foundation
 enum GuestStatusWire {
     struct Contact: Equatable, Sendable {
         let details: GuestDetails?
+        var developerTools: GuestDeveloperToolsReport?
+    }
+
+    struct HostContact: Sendable {
+        var developerToolsID: UUID?
     }
 
     static let port: UInt32 = 51793
     static let leaseDuration: TimeInterval = 5
     private static let detailsMaximumBytes = 1024
+    private static let jobReportMaximumBytes = 2048
 
     private enum Message: UInt8 {
         case challenge = 1
@@ -16,22 +22,28 @@ enum GuestStatusWire {
         case acknowledgement
         case detailsRequest
         case detailsResponse
+        case developerToolsRequest
+        case developerToolsResponse
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
         await GuestSocketIO.perform(operation)
     }
 
-    static func probeHost(details: @escaping () -> GuestDetails) -> Bool {
+    static func probeHost(
+        details: @escaping () -> GuestDetails, developerTools: GuestDeveloperToolsReport?
+    ) -> HostContact? {
         let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
-        guard descriptor >= 0 else { return false }
+        guard descriptor >= 0 else { return nil }
         defer { close(descriptor) }
         let deadline = ContinuousClock.now + .seconds(1)
-        guard GuestSocketIO.prepare(descriptor), connectToHost(descriptor, deadline: deadline) else { return false }
-        return respond(on: descriptor, deadline: deadline, details: details)
+        guard GuestSocketIO.prepare(descriptor), connectToHost(descriptor, deadline: deadline) else { return nil }
+        return respondToHost(on: descriptor, deadline: deadline, details: details, developerTools: developerTools)
     }
 
-    static func checkGuest(on descriptor: Int32, requestDetails: Bool = false, nonce: UUID = UUID()) -> Contact? {
+    static func checkGuest(
+        on descriptor: Int32, requestDetails: Bool = false, developerToolsID: UUID? = nil, nonce: UUID = UUID()
+    ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
         let bytes = withUnsafeBytes(of: &uuid) { Array($0) }
@@ -40,22 +52,81 @@ enum GuestStatusWire {
             GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.reply, bytes),
             GuestSocketIO.write(message(.acknowledgement, bytes), on: descriptor, deadline: deadline)
         else { return nil }
-        return Contact(details: requestDetails ? readDetails(on: descriptor, nonce: bytes) : nil)
+        var contact = Contact(details: requestDetails ? readDetails(on: descriptor, nonce: bytes) : nil)
+        if let developerToolsID, !requestDetails {
+            contact.developerTools = readDeveloperTools(on: descriptor, nonce: bytes, id: developerToolsID)
+        }
+        return contact
     }
 
     static func respond(
         on descriptor: Int32, deadline: ContinuousClock.Instant, details: (() -> GuestDetails)? = nil
     ) -> Bool {
+        guard let nonce = handshake(on: descriptor, deadline: deadline) else { return false }
+        if let details {
+            let deadline = ContinuousClock.now + .seconds(1)
+            if GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.detailsRequest, nonce) {
+                sendDetails(on: descriptor, nonce: nonce, collect: details)
+            }
+        }
+        return true
+    }
+
+    static func respondToHost(
+        on descriptor: Int32, deadline: ContinuousClock.Instant, details: () -> GuestDetails,
+        developerTools: GuestDeveloperToolsReport?
+    ) -> HostContact? {
+        guard let nonce = handshake(on: descriptor, deadline: deadline) else { return nil }
+        let responseDeadline = ContinuousClock.now + .seconds(1)
+        let next = GuestSocketIO.read(count: 20, on: descriptor, deadline: responseDeadline)
+        if next == message(.detailsRequest, nonce) {
+            sendDetails(on: descriptor, nonce: nonce, collect: details)
+        } else if next == message(.developerToolsRequest, nonce),
+            let encodedID = GuestSocketIO.read(count: 36, on: descriptor, deadline: responseDeadline),
+            let id = UUID(uuidString: String(decoding: encodedID, as: UTF8.self))
+        {
+            let body = developerTools.flatMap { report in
+                report.jobID == id && report.isValid ? try? JSONEncoder().encode(report) : nil
+            }
+            let payload = (body?.count ?? 0) <= jobReportMaximumBytes ? body ?? Data() : Data()
+            let length = [UInt8(payload.count >> 8), UInt8(truncatingIfNeeded: payload.count)]
+            let response = message(.developerToolsResponse, nonce) + length + Array(payload)
+            guard GuestSocketIO.write(response, on: descriptor, deadline: responseDeadline) else {
+                return HostContact()
+            }
+            return HostContact(developerToolsID: id)
+        }
+        return HostContact()
+    }
+
+    private static func handshake(on descriptor: Int32, deadline: ContinuousClock.Instant) -> [UInt8]? {
         guard GuestSocketIO.prepare(descriptor),
             let challenge = GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline)
-        else { return false }
+        else { return nil }
         let nonce = Array(challenge.dropFirst(4))
         guard challenge == message(.challenge, nonce),
             GuestSocketIO.write(message(.reply, nonce), on: descriptor, deadline: deadline),
             GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.acknowledgement, nonce)
-        else { return false }
-        if let details { sendDetails(on: descriptor, nonce: nonce, collect: details) }
-        return true
+        else { return nil }
+        return nonce
+    }
+
+    private static func readDeveloperTools(
+        on descriptor: Int32, nonce: [UInt8], id: UUID
+    ) -> GuestDeveloperToolsReport? {
+        let deadline = ContinuousClock.now + .seconds(1)
+        let request = message(.developerToolsRequest, nonce) + Array(id.uuidString.utf8)
+        guard GuestSocketIO.write(request, on: descriptor, deadline: deadline),
+            let header = GuestSocketIO.read(count: 22, on: descriptor, deadline: deadline),
+            Array(header.prefix(20)) == message(.developerToolsResponse, nonce)
+        else { return nil }
+        let length = Int(header[20]) << 8 | Int(header[21])
+        guard (1...jobReportMaximumBytes).contains(length),
+            let body = GuestSocketIO.read(count: length, on: descriptor, deadline: deadline),
+            let report = try? JSONDecoder().decode(GuestDeveloperToolsReport.self, from: Data(body)),
+            report.jobID == id, report.isValid
+        else { return nil }
+        return report
     }
 
     private static func readDetails(on descriptor: Int32, nonce: [UInt8]) -> GuestDetails? {
@@ -74,8 +145,6 @@ enum GuestStatusWire {
 
     private static func sendDetails(on descriptor: Int32, nonce: [UInt8], collect: () -> GuestDetails) {
         let deadline = ContinuousClock.now + .seconds(1)
-        let request = message(.detailsRequest, nonce)
-        guard GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == request else { return }
         let report = collect()
         guard report.isValid, let body = try? JSONEncoder().encode(report), body.count <= detailsMaximumBytes else {
             return

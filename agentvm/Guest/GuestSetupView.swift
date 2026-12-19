@@ -12,11 +12,16 @@ struct GuestSetupView: View {
             if state.isInstalled {
                 Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
                 Divider()
+                if let report = state.developerTools.report {
+                    VMDeveloperToolsStatus(report: report, hasGuestConnection: state.connected)
+                    if report.results.contains(where: { $0.tool == .xcode && $0.needsFirstLaunch == true }) {
+                        Button("Open Xcode") { NSWorkspace.shared.open(URL(filePath: "/Applications/Xcode.app")) }
+                    }
+                    Divider()
+                }
                 GuestDeveloperToolsSection()
             } else {
-                Text(
-                    "Install AgentVM-Guest for this macOS user. It runs in the menu bar and connects to AgentVM Manager."
-                )
+                Text(setupMessage)
                 Toggle("Open at login", isOn: $openAtLogin)
             }
             if let problem = state.problem {
@@ -30,7 +35,7 @@ struct GuestSetupView: View {
                     Spacer()
                     Button("Cancel", role: .cancel) { NSApp.terminate(nil) }
                         .keyboardShortcut(.cancelAction)
-                    Button("Install & Connect") {
+                    Button(GuestInstall.mayUpdate ? "Update & Connect" : "Install & Connect") {
                         Task { await state.install(openAtLogin: openAtLogin) }
                     }
                     .keyboardShortcut(.defaultAction)
@@ -40,6 +45,11 @@ struct GuestSetupView: View {
         }
         .padding(24)
         .frame(width: 400)
+    }
+
+    private var setupMessage: String {
+        if GuestInstall.mayUpdate { return "Update AgentVM-Guest using the copy supplied by Manager." }
+        return "Install AgentVM-Guest for this macOS user. It runs in the menu bar and connects to AgentVM Manager."
     }
 }
 

@@ -32,6 +32,7 @@ struct ManagerView: View {
         case firstStartup(VMRecord)
         case renameVM(VMRecord)
         case renameBase(VMBaseRevision)
+        case developerTools(VMRecord)
 
         var id: String {
             switch self {
@@ -43,6 +44,7 @@ struct ManagerView: View {
             case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
             case .renameVM(let record): "rename-vm-\(record.id.uuidString)"
             case .renameBase(let base): "rename-base-\(base.id.uuidString)"
+            case .developerTools(let record): "developer-tools-\(record.id.uuidString)"
             }
         }
     }
@@ -159,6 +161,10 @@ struct ManagerView: View {
                     title: "Rename Base", name: base.name, message: "Applies to all revisions of this base.",
                     validate: VMBaseStore.validatedName
                 ) { try await model.rename(base, to: $0) }
+            case .developerTools(let record):
+                VMDeveloperToolsSheet(record: record) { installers in
+                    try await model.startDeveloperTools(record, installers: installers)
+                }
             }
         }
         .confirmationDialog(
@@ -454,6 +460,9 @@ struct ManagerView: View {
                 }
                 .id(record.id)
             }
+            if let report = model.developerToolsReports[record.id] {
+                VMDeveloperToolsStatus(report: report, hasGuestConnection: boot?.guestIsConnected() == true)
+            }
             if pendingRefresh {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Refresh in progress").font(.headline)
@@ -535,6 +544,11 @@ struct ManagerView: View {
             Button("Clone…") { sheet = .cloneVM(record) }
                 .disabled(!state.canSave || state.needsAutomaticSetup || cloning || model.trashing.contains(record.id))
                 .help("Shut down this VM normally before cloning it.")
+            if (GuestMacOSVersion(record.release)?.major ?? 0) >= 15 {
+                let canInstall = canEditSettings(record, state: state) && state.requirement == .normal
+                Button("Developer Tools…") { sheet = .developerTools(record) }
+                    .disabled(!canInstall || shareDrafts[record.id] != nil)
+            }
         }
         if state.showsMoreActions, state.canSaveBase, !state.needsAutomaticSetup {
             Button("Save as New Base…") { sheet = .saveBase(record) }
