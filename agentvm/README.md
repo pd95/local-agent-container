@@ -143,6 +143,14 @@ warnings-as-errors apply to the project.
 Use **AgentVM Mac Proofs** on **My Mac** for the unattended fixture tests.
 For a real restore and restart, use these focused tests in Xcode.
 
+Use **AgentVM Sonoma Restore Proof** to run `SonomaRestoreProofTests/downloadsSonoma()`
+and then `restoresAndBootsSonoma()`. These download and boot macOS 14.6.1 build
+23G93 in a disposable library. Once Setup Assistant is visible, save the
+console evidence and write `14.6.1 23G93` followed by a newline to
+`setup-assistant-<boot ID>` in the active `agentvm/.build/sonoma-proof-*`
+directory. Its `proof-status` file gives the boot ID. The test stops the
+runner and removes the proof library on success.
+
 To check installer discovery against Apple, run
 `VMRestoreImageCacheTests/findsLatestCompatibleImageAndDownloadsSmallAppleFile()`
 in **AgentVM Prepare Proof**. It fetches restore image metadata and checks the
