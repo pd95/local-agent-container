@@ -27,6 +27,7 @@ struct ManagerView: View {
         case create(VMCreationAttempt?)
         case saveBase(VMRecord)
         case clone(VMBaseRevision)
+        case cloneVM(VMRecord)
         case refresh(VMBaseRevision)
         case firstStartup(VMRecord)
         case renameVM(VMRecord)
@@ -37,6 +38,7 @@ struct ManagerView: View {
             case .create(let attempt): "create-\(attempt?.id.uuidString ?? "new")"
             case .saveBase(let record): "save-\(record.id.uuidString)"
             case .clone(let base): "clone-\(base.id.uuidString)"
+            case .cloneVM(let record): "clone-vm-\(record.id.uuidString)"
             case .refresh(let base): "refresh-\(base.id.uuidString)"
             case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
             case .renameVM(let record): "rename-vm-\(record.id.uuidString)"
@@ -130,7 +132,12 @@ struct ManagerView: View {
             case .saveBase(let vm):
                 SaveVMBaseSheet(source: vm) { try await model.saveBase(from: vm, name: $0) }
             case .clone(let base):
-                CloneVMFromBaseSheet(base: base) { try await model.createClone(from: base, options: $0) }
+                CloneVMSheet(base: base) { try await model.createClone(from: base, options: $0) }
+            case .cloneVM(let source):
+                CloneVMSheet(vm: source, name: model.suggestedCloneName(for: source)) { options, start in
+                    let copy = try await model.createClone(from: source, options: options)
+                    if start { Task { await model.start(copy) } }
+                }
             case .refresh(let base):
                 RefreshBaseSheet(base: base) { try await model.refresh(base, networkOnStart: $0) }
             case .firstStartup(let record):
@@ -496,7 +503,7 @@ struct ManagerView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(state.starting || state.saving)
+            .disabled(state.starting || state.saving || model.cloningVMs.contains(record.id))
         }
     }
 
@@ -507,12 +514,18 @@ struct ManagerView: View {
                 forceStopTarget = ForceStopTarget(record: record, bootID: boot.id)
             }
         }
+        let cloning = model.cloningVMs.contains(record.id)
+        if record.isCloneSource {
+            Button("Clone…") { sheet = .cloneVM(record) }
+                .disabled(!state.canSave || state.needsAutomaticSetup || cloning || model.trashing.contains(record.id))
+                .help("Shut down this VM normally before cloning it.")
+        }
         if state.showsMoreActions, state.canSaveBase, !state.needsAutomaticSetup {
             Button("Save as New Base…") { sheet = .saveBase(record) }
-                .disabled(!state.canSave)
+                .disabled(!state.canSave || cloning)
                 .help("Shut down this VM normally before saving it as a base.")
         }
-        let busy = state.starting || state.saving || state.setupActive || model.trashing.contains(record.id)
+        let busy = state.starting || state.saving || state.setupActive || cloning || model.trashing.contains(record.id)
         Button("Rename…") { sheet = .renameVM(record) }
             .disabled(state.boot != nil || busy || model.activeAttempt == record.id)
             .help(state.boot == nil ? "Change this VM’s name." : "Shut down this VM before renaming it.")
@@ -571,7 +584,7 @@ struct ManagerView: View {
             .disabled(
                 model.boots[record.id] != nil || model.starting.contains(record.id)
                     || model.activeGuestSetups.contains(record.id) || model.savingBases.contains(record.id)
-                    || model.trashing.contains(record.id))
+                    || model.cloningVMs.contains(record.id) || model.trashing.contains(record.id))
     }
 
     private func deleteBaseButton(_ base: VMBaseRevision) -> some View {

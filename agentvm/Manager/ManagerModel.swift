@@ -13,6 +13,7 @@ final class ManagerModel {
     private(set) var guestSetupProgress: [UUID: VMGuestSetupCoordinator.Phase] = [:]
     private(set) var savingBases: Set<UUID> = []
     private(set) var cloningBases: Set<UUID> = []
+    private(set) var cloningVMs: Set<UUID> = []
     private(set) var baseTests: [UUID: VMBaseTest] = [:]
     private(set) var activeTests: Set<UUID> = []
     private(set) var baseTestLeases: Set<UUID> = []
@@ -32,7 +33,7 @@ final class ManagerModel {
 
     var hasOwnedOperations: Bool {
         activeAttempt != nil || !starting.isEmpty || !savingBases.isEmpty || !cloningBases.isEmpty
-            || !activeTests.isEmpty || !trashing.isEmpty
+            || !cloningVMs.isEmpty || !activeTests.isEmpty || !trashing.isEmpty
     }
 
     var currentBases: [VMBaseRevision] { VMBaseStore.currentRevisions(in: bases) }
@@ -251,6 +252,32 @@ final class ManagerModel {
 
     func createClone(from base: VMBaseRevision, options: VMCloneOptions) async throws {
         try await createFromBase(base) { try await $0.createVM(from: base, options: options) }
+    }
+
+    func suggestedCloneName(for source: VMRecord) -> String {
+        let used = Set(records.map { library.canonicalName($0.name) })
+        let label = "\(source.name) Copy"
+        let stem = label.utf8.count <= 68 ? label : "VM Copy"
+        var candidate = stem
+        var number = 2
+        while used.contains(library.canonicalName(candidate)) {
+            candidate = "\(stem) \(number)"
+            number += 1
+        }
+        return candidate
+    }
+
+    func createClone(from source: VMRecord, options: VMCloneOptions) async throws -> VMRecord {
+        guard cloningVMs.insert(source.id).inserted else {
+            throw AgentVMError("AgentVM is already cloning this VM.")
+        }
+        defer {
+            cloningVMs.remove(source.id)
+            reload()
+        }
+        let record = try await VMCloneStore(library: library).createVM(from: source, options: options)
+        selection = record.id
+        return record
     }
 
     @discardableResult

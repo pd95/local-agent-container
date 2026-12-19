@@ -101,18 +101,21 @@ struct VMRuntime {
     }
 
     private func updateStoppedRecord(busy: String, update: () throws -> Void) throws {
+        let leases = try lockStoppedRecord(busy: busy)
+        defer { for lease in leases.reversed() { lease.release() } }
+        try update()
+    }
+
+    func lockStoppedRecord(busy: String) throws -> [VMFileLock] {
         try library.requireOwnedDirectory(directory)
         let setup = try VMFileLock(at: privateSetupLock)
-        defer { setup.release() }
         let launch = try VMFileLock(at: directory.appending(path: "launch.lock"))
-        defer { launch.release() }
         guard !VMFileLock.isHeld(at: lock) else {
             throw AgentVMError(busy)
         }
         let runner = try VMFileLock(at: lock)
-        defer { runner.release() }
         try requireCurrentRecord()
-        try update()
+        return [setup, launch, runner]
     }
 
     private func requireCurrentRecord() throws {

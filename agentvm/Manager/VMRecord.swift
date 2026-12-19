@@ -17,6 +17,16 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
 
     var connectsNetworkOnStart: Bool { networkOnStart != false }
 
+    var isCloneSource: Bool { temporaryTest != true && refreshSourceRevisionID == nil }
+
+    func resourceMinimum() throws -> VMResourceMinimum {
+        if let minimumResources { return minimumResources }
+        guard let memory = UInt64(exactly: memoryGiB), memory <= UInt64.max / VMResourceBounds.gibibyte else {
+            throw AgentVMError("The selected VM has invalid memory settings.")
+        }
+        return VMResourceMinimum(cpuCount: cpuCount, memoryBytes: memory * VMResourceBounds.gibibyte)
+    }
+
     var supportsGuestAccount: Bool {
         guard let major = Int(release.split(separator: ".").first ?? "") else { return false }
         return major >= 27

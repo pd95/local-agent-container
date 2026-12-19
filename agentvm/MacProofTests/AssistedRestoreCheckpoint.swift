@@ -48,6 +48,7 @@ struct AssistedRestoreCheckpoint {
         case automaticGuest = "automatic-guest-work"
         case startupNetwork = "startup-network-work"
         case forceStop = "force-stop-work"
+        case directClone = "direct-clone-work"
     }
 
     let library: VMLibrary
@@ -166,6 +167,19 @@ struct AssistedRestoreCheckpoint {
 
     func save(_ record: Record) throws {
         try library.write(record, to: recordFile)
+    }
+
+    func removeDirectCloneWorkspace(
+        matching checkpoint: Record, records: [VMRecord], revisions: [VMBaseRevision]
+    ) throws {
+        guard library.root.lastPathComponent == Workspace.directClone.rawValue,
+            let identity = checkpoint.machineIdentifier, records.contains(where: { $0.id == checkpoint.vmID })
+        else { throw AgentVMError("The direct clone workspace could not be identified for cleanup.") }
+        try retire(records: records, revisions: revisions) {
+            guard try machineIdentifier(of: checkpoint.vmID) == identity else {
+                throw AgentVMError("The prepared VM identity changed before direct clone cleanup.")
+            }
+        }
     }
 
     func machineIdentifier(of vmID: UUID) throws -> Data {

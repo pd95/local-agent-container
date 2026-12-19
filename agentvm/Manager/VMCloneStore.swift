@@ -12,6 +12,11 @@ struct VMCloneOptions: Sendable {
         cpuCount = base.cpuCount
         memoryGiB = base.memoryGiB
     }
+
+    init(vm: VMRecord) {
+        cpuCount = vm.cpuCount
+        memoryGiB = vm.memoryGiB
+    }
 }
 
 struct VMCloneStore: Sendable {
@@ -30,6 +35,50 @@ struct VMCloneStore: Sendable {
         var options = VMCloneOptions(base: base)
         options.networkOnStart = networkOnStart
         return try await create(from: base, options: options, refreshing: true)
+    }
+
+    @MainActor
+    func createVM(from source: VMRecord, options: VMCloneOptions) async throws -> VMRecord {
+        guard source.isCloneSource else { throw AgentVMError("Only ordinary VMs can be cloned.") }
+        let name = try VMCreation.validatedName(options.name, requiresName: true)
+        let runtime = VMRuntime(library: library, record: source)
+        try library.prepare()
+        let busy = "Shut down this VM normally before cloning it."
+        let leases = try runtime.lockStoppedRecord(busy: busy)
+        defer { for lease in leases.reversed() { lease.release() } }
+        guard runtime.hasCleanShutdown() else { throw AgentVMError(busy) }
+        guard !VMFileLock.isHeld(at: library.attemptLock(source.id)) else {
+            throw AgentVMError("Wait for the restore to finish before cloning this VM.")
+        }
+        try runtime.requireGuestSetupComplete()
+        try library.checkNameAvailability(name)
+
+        let minimum = try source.resourceMinimum()
+        try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
+        let bases = VMBaseStore(library: library)
+        let baseDisk = try source.baseRevisionID.map { id in
+            _ = try bases.snapshot(id)
+            return bases.directory(id).appending(path: "disk.asif")
+        }
+        let id = UUID()
+        let stage = library.root.appending(path: ".cloning-\(id.uuidString)", directoryHint: .isDirectory)
+        try registerStage(at: stage)
+        defer { removeStage(at: stage) }
+        let identity = VMHardware.newIdentity()
+        let sourceDirectory = runtime.directory
+        try await Task.detached(priority: .userInitiated) {
+            try copyPlatform(from: sourceDirectory, to: stage, identity: identity)
+            try Self.copyDisk(from: sourceDirectory, to: stage, baseDisk: baseDisk, capacity: source.diskGiB)
+        }.value
+        try Task.checkCancellation()
+        guard runtime.hasCleanShutdown() else { throw AgentVMError("The source VM changed during cloning.") }
+        try validateConfiguration(in: stage, options: options, baseDisk: baseDisk)
+
+        let record = VMRecord(
+            id: id, name: name, release: source.release, build: source.build, diskGiB: source.diskGiB,
+            cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
+            baseRevisionID: source.baseRevisionID, networkOnStart: options.networkOnStart)
+        return try library.publish(record, from: stage)
     }
 
     @MainActor
@@ -66,15 +115,7 @@ struct VMCloneStore: Sendable {
         try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
         let stage = library.root.appending(path: ".cloning-\(id.uuidString)", directoryHint: .isDirectory)
         try registerStage(at: stage)
-        defer {
-            if FileManager.default.fileExists(atPath: stage.path) {
-                do {
-                    try FileManager.default.removeItem(at: stage)
-                } catch {
-                    NSLog("Could not remove a partial clone at %@: %@", stage.path, error.localizedDescription)
-                }
-            }
-        }
+        defer { removeStage(at: stage) }
         try didStage?(stage)
 
         let source = bases.directory(base.id)
@@ -85,11 +126,9 @@ struct VMCloneStore: Sendable {
                 from: source, into: stage, identity: identity, capacity: base.diskGiB, refreshing: refreshing)
         }.value
         try Task.checkCancellation()
-        try autoreleasepool {
-            _ = try VMHardware.configuration(
-                directory: stage, cpuCount: options.cpuCount, memoryGiB: options.memoryGiB,
-                networkConnected: networkOnStart, offersGuestSetup: true, baseDisk: refreshing ? nil : baseDisk)
-        }
+        var configurationOptions = options
+        configurationOptions.networkOnStart = networkOnStart
+        try validateConfiguration(in: stage, options: configurationOptions, baseDisk: refreshing ? nil : baseDisk)
 
         let record = VMRecord(
             id: id, name: name, release: base.release, build: base.build, diskGiB: base.diskGiB,
@@ -145,14 +184,60 @@ struct VMCloneStore: Sendable {
             at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     }
 
+    private func removeStage(at stage: URL) {
+        do {
+            try FileManager.default.removeItem(at: stage)
+        } catch CocoaError.fileNoSuchFile {
+            // Publishing moves the stage into the library.
+        } catch {
+            NSLog("Could not remove a partial clone at %@: %@", stage.path, error.localizedDescription)
+        }
+    }
+
+    @MainActor private func validateConfiguration(in stage: URL, options: VMCloneOptions, baseDisk: URL?) throws {
+        try autoreleasepool {
+            _ = try VMHardware.configuration(
+                directory: stage, cpuCount: options.cpuCount, memoryGiB: options.memoryGiB,
+                networkConnected: options.networkOnStart, offersGuestSetup: true, baseDisk: baseDisk)
+        }
+    }
+
+    static func copyDisk(from source: URL, to destination: URL, baseDisk: URL?, capacity: Int) throws {
+        let original = source.appending(path: "disk.asif")
+        let copy = destination.appending(path: "disk.asif")
+        try validateCopiedDisk(at: original, baseDisk: baseDisk, capacity: capacity)
+        try VMBaseStore.copyFile(at: original, to: copy, mode: 0o600)
+        try validateCopiedDisk(at: copy, baseDisk: baseDisk, capacity: capacity)
+    }
+
+    private static func validateCopiedDisk(at disk: URL, baseDisk: URL?, capacity: Int) throws {
+        let size: Int
+        if let baseDisk {
+            size = try openStack(at: disk, baseDisk: baseDisk).size
+        } else {
+            _ = try VMFileIdentity(of: disk)
+            let image = try DiskImage(opening: .open(url: disk, mode: .readOnly))
+            guard image.format == .asif, image.parentUUID == nil, image.layerType == nil else {
+                throw AgentVMError("The source VM does not have a standalone ASIF disk.")
+            }
+            size = image.size
+        }
+        guard VMResourceBounds.diskGiB.contains(capacity), size == capacity << 30 else {
+            throw AgentVMError("The VM disk capacity does not match its saved settings.")
+        }
+    }
+
+    private func copyPlatform(from source: URL, to stage: URL, identity: VMHardware.Identity) throws {
+        for name in ["hardware", "auxiliary"] {
+            try VMBaseStore.copyFile(at: source.appending(path: name), to: stage.appending(path: name), mode: 0o600)
+        }
+        try identity.write(to: stage)
+    }
+
     private func stageClone(
         from source: URL, into stage: URL, identity: VMHardware.Identity, capacity: Int, refreshing: Bool
     ) throws {
-        for name in ["hardware", "auxiliary"] {
-            try VMBaseStore.copyFile(
-                at: source.appending(path: name), to: stage.appending(path: name), mode: 0o600)
-        }
-        try identity.write(to: stage)
+        try copyPlatform(from: source, to: stage, identity: identity)
         let disk = stage.appending(path: "disk.asif")
         let baseDisk = source.appending(path: "disk.asif")
         if refreshing {
