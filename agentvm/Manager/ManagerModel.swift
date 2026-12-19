@@ -256,6 +256,14 @@ final class ManagerModel {
         }
     }
 
+    func openTestConsole(_ test: VMBaseTest) {
+        do {
+            try VMBaseTestStore(library: library).openConsole(for: test)
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
     func request(_ request: VMRuntime.Request, for record: VMRecord) {
         let runtime = VMRuntime(library: library, record: record)
         do {

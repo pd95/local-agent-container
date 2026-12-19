@@ -20,9 +20,36 @@ struct BaseTestRunTests {
             let retained = try store.library.records()
             #expect(retained == [record])
             try runtime.recordCleanShutdown(bootID: test.bootID)
+            let beforeCompletion = Date()
             try await store.checkAgain(test.baseID)
             #expect(try store.library.records().isEmpty)
-            #expect(try store.journal(test.baseID)?.phase == .passed)
+            let journal = try store.journal(test.baseID)
+            let passed = try #require(journal)
+            #expect(passed.phase == .passed)
+            let timestamp = try #require(passed.completedAt)
+            #expect(timestamp >= beforeCompletion && timestamp <= Date())
+        }
+    }
+
+    @Test func opensOnlyTheDisplayedTestConsoleWhileTheOperationIsLocked() async throws {
+        try await withFixture { store, test, record in
+            let runtime = VMRuntime(library: store.library, record: record)
+            let session = runtime.session(test.bootID)
+            try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
+            let runner = try VMFileLock(at: runtime.lock)
+            let sessionLease = try VMFileLock(at: session.appending(path: "session.lock"))
+            let operation = try store.lockOperation(test.baseID)
+            defer {
+                operation.release()
+                sessionLease.release()
+                runner.release()
+            }
+            try store.library.write(VMBoot(id: test.bootID, networkConnected: false), to: runtime.statusFile)
+            let stale = VMBaseTest(baseID: test.baseID, vmID: test.vmID, bootID: UUID())
+            #expect(throws: AgentVMError.self) { try store.openConsole(for: stale) }
+            #expect(throws: AgentVMError.self) { try store.request(.stop, for: test.baseID) }
+            try store.openConsole(for: test)
+            #expect(FileManager.default.fileExists(atPath: session.appending(path: "console").path))
         }
     }
 

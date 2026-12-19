@@ -173,6 +173,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var window: NSWindow?
     private var consoleToolbar: VMConsoleToolbar?
     private var consolePlacement: VMConsolePlacement?
+    private let consoleStatus = VMConsoleStatus()
     private var machine: VZVirtualMachine?
     private var lock: VMFileLock?
     private var sessionLock: VMFileLock?
@@ -526,6 +527,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         do {
             try machine.requestStop()
+            if runtime.record.temporaryTest == true {
+                consoleStatus.shutdownHint =
+                    "To finish the test, confirm Shut Down in macOS. If no prompt appears, choose Apple menu → Shut Down."
+            } else {
+                consoleStatus.shutdownHint =
+                    "Shutdown requested. Confirm Shut Down in macOS if prompted."
+            }
         } catch {
             showConsole()
             present(error)
@@ -542,7 +550,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) ?? false },
                 sendClipboard: { [weak self] in self?.sendClipboard() },
                 receiveClipboard: { [weak self] in self?.copyClipboard() })
-            let newWindow = NSWindow(contentViewController: NSHostingController(rootView: VMConsole(machine: machine)))
+            let content = VMConsoleContent(machine: machine, status: consoleStatus)
+            let newWindow = NSWindow(contentViewController: NSHostingController(rootView: content))
             newWindow.title = "AgentVM — \(runtime.record.name)"
             toolbar.attach(to: newWindow)
             newWindow.setContentSize(NSSize(width: 1000, height: 650))

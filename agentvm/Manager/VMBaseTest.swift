@@ -43,6 +43,7 @@ struct VMBaseTest: Codable, Equatable {
     var directory: Directory?
     var message: String?
     var passedBeforeRetirement: Bool?
+    var completedAt: Date?
 }
 
 struct VMBaseTestStore: Sendable {
@@ -184,7 +185,21 @@ struct VMBaseTestStore: Sendable {
     func request(_ request: VMRuntime.Request, for baseID: UUID) throws {
         let lease = try lockOperation(baseID)
         defer { lease.release() }
-        guard let test = try journal(baseID), let runtime = try runtime(for: test), let boot = runtime.status() else {
+        guard let test = try journal(baseID) else {
+            throw AgentVMError("The test VM is no longer running.")
+        }
+        try requestLive(request, for: test)
+    }
+
+    func openConsole(for expected: VMBaseTest) throws {
+        guard let current = try journal(expected.baseID),
+            current.vmID == expected.vmID, current.bootID == expected.bootID
+        else { throw AgentVMError("This test run has ended.") }
+        try requestLive(.console, for: current)
+    }
+
+    private func requestLive(_ request: VMRuntime.Request, for test: VMBaseTest) throws {
+        guard let runtime = try runtime(for: test), let boot = runtime.status() else {
             throw AgentVMError("The test VM is no longer running.")
         }
         try validate(boot, for: test)
@@ -311,6 +326,7 @@ struct VMBaseTestStore: Sendable {
             }
         }.value
         if test.passedBeforeRetirement == true {
+            test.completedAt = Date()
             try advance(&test, to: .passed, onPhase: onPhase)
         } else {
             try FileManager.default.removeItem(at: journalURL(test.baseID))

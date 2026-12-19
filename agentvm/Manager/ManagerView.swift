@@ -43,7 +43,7 @@ struct ManagerView: View {
                         }
                     }
                 }
-                Section {
+                Section("Virtual Machines") {
                     ForEach(model.records) { record in
                         Label(record.name, systemImage: "macwindow")
                             .tag(record.id)
@@ -52,18 +52,18 @@ struct ManagerView: View {
                         Label(attemptName(attempt), systemImage: "arrow.down.circle")
                             .tag(attempt.id)
                     }
-                } header: {
-                    HStack {
-                        Text("Virtual Machines")
-                        Spacer()
-                        Button("Create VM…", systemImage: "plus") { sheet = .create(nil) }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
-                            .disabled(model.activeAttempt != nil)
-                    }
                 }
             }
             .navigationSplitViewColumnWidth(min: 185, ideal: 244, max: 360)
+            .safeAreaInset(edge: .top) {
+                Button("Create VM…", systemImage: "plus") { sheet = .create(nil) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(model.activeAttempt != nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+            }
             .safeAreaInset(edge: .bottom) {
                 Label(model.library.root.path, systemImage: "folder")
                     .lineLimit(1)
@@ -305,7 +305,7 @@ struct ManagerView: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(model.cloningBases.contains(base.id))
                 if model.baseTests[base.id] == nil || model.baseTests[base.id]?.phase == .passed {
-                    Button(model.baseTests[base.id] == nil ? "Test Run…" : "Run Again…") { baseToTest = base }
+                    Button("Test Run…") { baseToTest = base }
                         .disabled(model.activeTests.contains(base.id))
                 }
             }
@@ -319,10 +319,17 @@ struct ManagerView: View {
             if test.phase == .stopping {
                 Text("macOS may ask you to confirm in the test console.")
                     .foregroundStyle(.secondary)
+                if model.testBoots[base.id] != nil {
+                    Button("Open Console") { model.openTestConsole(test) }
+                }
             }
         } else if test.phase == .passed {
-            Label("Test passed", systemImage: "checkmark.circle")
+            Label("Last test passed", systemImage: "checkmark.circle")
                 .font(.headline)
+            if let completedAt = test.completedAt {
+                Text(completedAt, format: .dateTime.year().month().day().hour().minute())
+                    .foregroundStyle(.secondary)
+            }
             Text("macOS started, AgentVM-Guest connected offline, and the test VM shut down cleanly and was removed.")
                 .foregroundStyle(.secondary)
         } else {
@@ -332,7 +339,7 @@ struct ManagerView: View {
                 .foregroundStyle(.secondary)
             HStack {
                 if model.testBoots[base.id] != nil {
-                    Button("Open Console") { model.request(.console, forTestOf: base) }
+                    Button("Open Console") { model.openTestConsole(test) }
                     Button("Shut Down Test VM") { model.request(.stop, forTestOf: base) }
                 }
                 if [.starting, .connecting, .needsGuest, .stopping, .retiring].contains(test.phase) {

@@ -2,6 +2,31 @@ import AppKit
 import SwiftUI
 import Virtualization
 
+@MainActor
+@Observable
+final class VMConsoleStatus {
+    var shutdownHint: String?
+}
+
+struct VMConsoleContent: View {
+    let machine: VZVirtualMachine
+    let status: VMConsoleStatus
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let hint = status.shutdownHint {
+                Label(hint, systemImage: "power")
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial)
+            }
+            VMConsole(machine: machine)
+        }
+    }
+}
+
 struct VMConsole: NSViewRepresentable {
     let machine: VZVirtualMachine
 
@@ -61,7 +86,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         networkAvailable
-            ? [.flexibleSpace, Self.clipboard, Self.copyClipboard, Self.network, Self.shutdown]
+            ? [.flexibleSpace, Self.copyClipboard, Self.clipboard, .space, Self.network, .space, Self.shutdown]
             : [.flexibleSpace, Self.shutdown]
     }
 
@@ -102,17 +127,13 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         case Self.clipboard:
             item.label = "Send Mac Clipboard to VM"
             item.toolTip = "Send plain text to the VM clipboard, then paste in the guest."
-            item.image =
-                NSImage(systemSymbolName: "document.badge.arrow.up", accessibilityDescription: item.label)
-                ?? NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: item.label)
+            item.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: item.label)
             item.action = #selector(sendMacClipboard)
             if flag { clipboardItem = item }
         case Self.copyClipboard:
             item.label = "Copy VM Clipboard to Mac"
             item.toolTip = "Copy plain text from the VM clipboard to the Mac."
-            item.image =
-                NSImage(systemSymbolName: "document.badge.arrow.down", accessibilityDescription: item.label)
-                ?? NSImage(systemSymbolName: "clipboard", accessibilityDescription: item.label)
+            item.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: item.label)
             item.action = #selector(copyGuestClipboard)
             if flag { copyClipboardItem = item }
         default:
