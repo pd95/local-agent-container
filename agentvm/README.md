@@ -51,8 +51,10 @@ forces a disconnected start for that boot. Both `create --ipsw` and `create --ba
 accept `--network connected` or `--network disconnected` to set the preference.
 Clones inherit guest settings, including any enabled Remote Login service.
 
-Use **Refresh Base…** on a current base revision to open a writable refresh VM.
-Make your changes inside macOS and shut down normally. In Manager, choose
+Use **Refresh…** on a current base revision to open a writable refresh VM.
+**Network on Startup** defaults to **Connected** so the VM can download updates.
+Choose **Disconnected** for an offline refresh. Make your changes inside macOS
+and shut down normally. In Manager, choose
 **Save as New Revision…**. The working VM stays in your library. **Clone…** and
 `agentctl vm create --base NAME` now use the new current revision, and existing
 VMs keep their exact original disk dependency. Use **Previous Revisions** to
@@ -97,10 +99,10 @@ Set `AGENTVM_STATE_DIR` to use a specific library for a separate run. This
 setting takes precedence over the saved location. `agentctl vm --help`
 lists the available operations.
 
-Use **Move VM to Trash…** for a stopped VM or **Move Base to Trash…** for a
-base. Manager asks for confirmation and moves the entire item to the Mac’s
-Trash. Finish any active operations and remove dependent clones before
-moving their base to Trash.
+Use **Delete** for a stopped VM or a base revision. Manager asks for
+confirmation and moves the item to Finder Trash. Its files still use disk
+space until the Trash is emptied. Finish any active operations and remove
+dependent clones before moving their base to Trash.
 
 ## Installer discovery
 

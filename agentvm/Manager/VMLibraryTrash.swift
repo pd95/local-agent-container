@@ -11,13 +11,6 @@ struct VMLibraryTrash: Sendable {
             case .base(let base): base.id
             }
         }
-
-        var name: String {
-            switch self {
-            case .vm(let vm): vm.name
-            case .base(let base): base.name
-            }
-        }
     }
 
     struct Candidate: Identifiable, Sendable {
@@ -25,7 +18,12 @@ struct VMLibraryTrash: Sendable {
         let directory: VMBaseTest.Directory
 
         var id: UUID { item.id }
-        var name: String { item.name }
+        var displayName: String {
+            switch item {
+            case .vm(let record): "“\(record.name)”"
+            case .base(let base): "“\(base.name)” \(base.revisionTitle)"
+            }
+        }
     }
 
     let library: VMLibrary

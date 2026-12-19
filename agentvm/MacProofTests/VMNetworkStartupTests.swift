@@ -53,19 +53,83 @@ struct VMNetworkStartupTests {
         try store.removeVerifiedLibrary(matching: checkpoint)
     }
 
+    @Test(.enabled(if: MacOSRestoreProof.isEnabled("ssh-network")))
+    func bootsRefreshVMsWithTheirChosenStartupNetwork() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let checkpoint = try #require(try seed.reservation())
+        let source = try #require(try seed.preparedVM(matching: checkpoint))
+        let root = FileManager.default.temporaryDirectory.appending(path: "avm-refresh-network-\(UUID())")
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let library = VMLibrary(root: root, mustExist: true)
+        defer { removeStoppedFixture(library) }
+        try library.prepare()
+        try copyBaseSource(source, from: seed, to: library, matching: checkpoint)
+
+        let bases = VMBaseStore(library: library)
+        for connected in [false, true] {
+            let base = try bases.save(source: source, name: connected ? "Connected Base" : "Disconnected Base")
+            let draft = try await VMCloneStore(library: library).createRefresh(from: base, networkOnStart: connected)
+            let saved = try #require(try library.records().first { $0.id == draft.id })
+            try #require(saved.refreshSourceRevisionID == base.id && saved.networkOnStart == connected)
+            try await checkStartup(VMRuntime(library: library, record: saved), connected: connected, showConsole: false)
+        }
+    }
+
+    private func copyBaseSource(
+        _ source: VMRecord, from seed: AssistedRestoreCheckpoint, to library: VMLibrary,
+        matching checkpoint: AssistedRestoreCheckpoint.Record
+    ) throws {
+        let runtime = VMRuntime(library: seed.library, record: source)
+        let launch = try VMFileLock(at: runtime.directory.appending(path: "launch.lock"))
+        defer { launch.release() }
+        let running = try VMFileLock(at: runtime.lock)
+        defer { running.release() }
+        try #require(try seed.preparedVM(matching: checkpoint, alreadyLocked: true) == source)
+        let stage = library.root.appending(path: "base-source", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        for file in ["disk.asif", "hardware", "auxiliary", "identity", "mac-address"] {
+            try VMBaseStore.copyFile(
+                at: runtime.directory.appending(path: file), to: stage.appending(path: file), mode: 0o600)
+        }
+        let copied = try library.publish(source, from: stage)
+        // The installer left the seed stopped. This test supplies the receipt for the synthetic source VM.
+        try VMRuntime(library: library, record: copied).recordCleanShutdown(bootID: UUID())
+    }
+
+    private func removeStoppedFixture(_ library: VMLibrary) {
+        do {
+            try library.requireOwnedDirectory(library.root)
+            let records = try library.records()
+            var leases: [VMFileLock] = []
+            defer { for lease in leases.reversed() { lease.release() } }
+            for record in records {
+                let runtime = VMRuntime(library: library, record: record)
+                leases.append(try VMFileLock(at: runtime.directory.appending(path: "launch.lock")))
+                leases.append(try VMFileLock(at: runtime.lock))
+            }
+            try FileManager.default.removeItem(at: library.root)
+        } catch {
+            Issue.record("Could not clean up disposable refresh proof at \(library.root.path): \(error)")
+        }
+    }
+
     private func currentRecord(in library: VMLibrary) throws -> VMRecord {
         let records = try library.records()
         return try #require(records.first)
     }
 
-    private func checkStartup(_ runtime: VMRuntime, connected: Bool) async throws {
+    private func checkStartup(_ runtime: VMRuntime, connected: Bool, showConsole: Bool = true) async throws {
         let bootID = UUID()
-        let runner = try runtime.spawn(bootID: bootID, showConsole: true)
+        let runner = try runtime.spawn(bootID: bootID, showConsole: showConsole)
         do {
             let boot = try await runtime.waitForBoot(runner, id: bootID)
             try #require(boot.networkConnected == connected)
-            // Keep the console available for targeted accessibility inspection.
-            try await Task.sleep(for: .seconds(12))
+            if showConsole {
+                // Keep the console available for targeted accessibility inspection.
+                try await Task.sleep(for: .seconds(12))
+            }
         } catch {
             try await VMGuestSetupCoordinator.stopOwnedRunner(runner)
             throw error

@@ -7,6 +7,7 @@ struct ManagerView: View {
         case create(VMCreationAttempt?)
         case saveBase(VMRecord)
         case clone(VMBaseRevision)
+        case refresh(VMBaseRevision)
         case firstStartup(VMRecord)
 
         var id: String {
@@ -14,6 +15,7 @@ struct ManagerView: View {
             case .create(let attempt): "create-\(attempt?.id.uuidString ?? "new")"
             case .saveBase(let record): "save-\(record.id.uuidString)"
             case .clone(let base): "clone-\(base.id.uuidString)"
+            case .refresh(let base): "refresh-\(base.id.uuidString)"
             case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
             }
         }
@@ -23,7 +25,6 @@ struct ManagerView: View {
     @State private var sheet: ManagerSheet?
     @State private var discardedAttempt: VMCreationAttempt?
     @State private var baseToTest: VMBaseRevision?
-    @State private var baseToRefresh: VMBaseRevision?
     @State private var revisionToSave: VMRecord?
     @State private var testToDiscard: VMBaseTest?
     @State private var choosingLibrary = false
@@ -48,7 +49,7 @@ struct ManagerView: View {
                         ForEach(model.currentBases) { base in
                             Label(base.name, systemImage: "externaldrive")
                                 .tag(base.id)
-                                .contextMenu { trashBaseButton(base) }
+                                .contextMenu { deleteBaseButton(base) }
                         }
                     }
                 }
@@ -56,7 +57,7 @@ struct ManagerView: View {
                     ForEach(model.records) { record in
                         Label(record.name, systemImage: "macwindow")
                             .tag(record.id)
-                            .contextMenu { trashVMButton(record) }
+                            .contextMenu { deleteVMButton(record) }
                     }
                     ForEach(model.attempts) { attempt in
                         Label(attemptName(attempt), systemImage: "arrow.down.circle")
@@ -108,6 +109,8 @@ struct ManagerView: View {
                 SaveVMBaseSheet(source: vm) { try await model.saveBase(from: vm, name: $0) }
             case .clone(let base):
                 CloneVMFromBaseSheet(base: base) { try await model.createClone(from: base, options: $0) }
+            case .refresh(let base):
+                RefreshBaseSheet(base: base) { try await model.refresh(base, networkOnStart: $0) }
             case .firstStartup(let record):
                 GuestPasswordSheet(
                     name: record.name, account: record.guestAccount?.username ?? "",
@@ -137,15 +140,6 @@ struct ManagerView: View {
             Text("AgentVM checks the guest connection in a temporary VM with networking disconnected.")
         }
         .confirmationDialog(
-            "Refresh “\(baseToRefresh?.name ?? "")”?",
-            isPresented: Binding(get: { baseToRefresh != nil }, set: { if !$0 { baseToRefresh = nil } }),
-            titleVisibility: .visible, presenting: baseToRefresh
-        ) { base in
-            Button("Open Refresh VM") { Task { await refresh(base) } }
-        } message: { _ in
-            Text("AgentVM opens a writable VM for your changes. Future clones will use the revision you save from it.")
-        }
-        .confirmationDialog(
             "Save as New Revision?",
             isPresented: Binding(get: { revisionToSave != nil }, set: { if !$0 { revisionToSave = nil } }),
             titleVisibility: .visible, presenting: revisionToSave
@@ -172,13 +166,13 @@ struct ManagerView: View {
             Text("Changes made during this test will be deleted.")
         }
         .confirmationDialog(
-            "Move “\(itemToTrash?.name ?? "")” to Trash?",
+            "Delete \(itemToTrash?.displayName ?? "")?",
             isPresented: Binding(get: { itemToTrash != nil }, set: { if !$0 { itemToTrash = nil } }),
             titleVisibility: .visible, presenting: itemToTrash
         ) { item in
             Button("Move to Trash", role: .destructive) { Task { await model.moveToTrash(item) } }
         } message: { _ in
-            Text("This removes the item from the AgentVM library.")
+            Text("You can recover it from Finder Trash until the Trash is emptied.")
         }
         .safeAreaInset(edge: .bottom) {
             if let notice = model.notice {
@@ -382,7 +376,7 @@ struct ManagerView: View {
                 }
             }
             if boot == nil, !setupActive {
-                trashVMButton(record)
+                deleteVMButton(record)
             }
         }
     }
@@ -399,10 +393,6 @@ struct ManagerView: View {
         return "Start this VM and shut down macOS normally before saving a revision."
     }
 
-    private func refresh(_ base: VMBaseRevision) async {
-        do { try await model.refresh(base) } catch { model.notice = error.localizedDescription }
-    }
-
     private func saveRevision(from record: VMRecord, replacing base: VMBaseRevision) async {
         do {
             try await model.saveRevision(from: record, replacing: base)
@@ -411,19 +401,29 @@ struct ManagerView: View {
         }
     }
 
-    private func trashVMButton(_ record: VMRecord) -> some View {
-        Button("Move VM to Trash…", role: .destructive) { confirmTrash(.vm(record)) }
+    private func deleteVMButton(_ record: VMRecord) -> some View {
+        deleteButton(.vm(record))
+            .accessibilityLabel("Delete VM")
             .disabled(
                 model.boots[record.id] != nil || model.starting.contains(record.id)
                     || model.activeGuestSetups.contains(record.id) || model.savingBases.contains(record.id)
                     || model.trashing.contains(record.id))
     }
 
-    private func trashBaseButton(_ base: VMBaseRevision) -> some View {
-        Button("Move Base to Trash…", role: .destructive) { confirmTrash(.base(base)) }
+    private func deleteBaseButton(_ base: VMBaseRevision) -> some View {
+        deleteButton(.base(base))
+            .accessibilityLabel("Delete Base Revision")
             .disabled(
                 model.cloningBases.contains(base.id) || model.activeTests.contains(base.id)
                     || model.baseTestLeases.contains(base.id) || model.trashing.contains(base.id))
+    }
+
+    private func deleteButton(_ item: VMLibraryTrash.Item) -> some View {
+        Button(role: .destructive) {
+            confirmTrash(item)
+        } label: {
+            Text("Delete").foregroundStyle(.red)
+        }
     }
 
     private func confirmTrash(_ item: VMLibraryTrash.Item) {
@@ -486,7 +486,7 @@ struct ManagerView: View {
                             if model.boots[draft.id] != nil { model.request(.console, for: draft) }
                         }
                     } else {
-                        Button("Refresh Base…") { baseToRefresh = base }
+                        Button("Refresh…") { sheet = .refresh(base) }
                             .disabled(model.cloningBases.contains(base.id))
                     }
                     if model.baseTests[base.id] == nil || model.baseTests[base.id]?.phase == .passed {
@@ -505,6 +505,7 @@ struct ManagerView: View {
                                     Text(count == 1 ? "1 VM" : "\(count) VMs").foregroundStyle(.secondary)
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
@@ -513,7 +514,7 @@ struct ManagerView: View {
                     .buttonStyle(.link)
             }
             if let test = model.baseTests[base.id] { baseTestDetail(test, base: base) }
-            trashBaseButton(base)
+            deleteBaseButton(base)
         }
     }
 

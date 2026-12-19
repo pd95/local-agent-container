@@ -114,7 +114,7 @@ struct BaseRefreshProofTests {
             if let saved = model.refreshDraft(for: base) {
                 draft = saved
             } else {
-                draft = try await VMCloneStore(library: library).createRefresh(from: base)
+                draft = try await VMCloneStore(library: library).createRefresh(from: base, networkOnStart: false)
             }
             model.reload()
             model.selection = draft.id

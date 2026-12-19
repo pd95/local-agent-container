@@ -26,8 +26,10 @@ struct VMCloneStore: Sendable {
     }
 
     @MainActor
-    func createRefresh(from base: VMBaseRevision) async throws -> VMRecord {
-        try await create(from: base, options: .init(base: base), refreshing: true)
+    func createRefresh(from base: VMBaseRevision, networkOnStart: Bool) async throws -> VMRecord {
+        var options = VMCloneOptions(base: base)
+        options.networkOnStart = networkOnStart
+        return try await create(from: base, options: options, refreshing: true)
     }
 
     @MainActor

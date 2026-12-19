@@ -240,8 +240,10 @@ final class ManagerModel {
     }
 
     @discardableResult
-    func refresh(_ base: VMBaseRevision) async throws -> VMRecord {
-        let record = try await createFromBase(base) { try await $0.createRefresh(from: base) }
+    func refresh(_ base: VMBaseRevision, networkOnStart: Bool) async throws -> VMRecord {
+        let record = try await createFromBase(base) {
+            try await $0.createRefresh(from: base, networkOnStart: networkOnStart)
+        }
         await start(record)
         return record
     }
@@ -328,6 +330,7 @@ final class ManagerModel {
         let trash = VMLibraryTrash(library: library)
         do {
             try await Task.detached { try trash.move(item) }.value
+            notice = "Moved \(item.displayName) to Finder Trash. Its files use disk space until the Trash is emptied."
         } catch {
             notice = error.localizedDescription
         }
