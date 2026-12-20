@@ -159,12 +159,20 @@ existing Homebrew installation. Codex CLI sign-in happens after installation.
 · [Homebrew installation](https://docs.brew.sh/Installation)
 · [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)
 
-For offline setup, select **Local Installer** for Command Line Tools or
-**Local Package** for an official Homebrew `.pkg` (7.0.4 or later). Guest installs
+For offline setup, select **Local File** for Command Line Tools or for an
+official Homebrew `.pkg` (7.0.4 or later). Guest installs
 it from **AgentVM Installers** after native administrator approval and verifies
-the package version. The local Homebrew package runs on a disconnected boot.
+the package version. For offline setup, start with networking disconnected.
 If the saved plan also includes online tools, finish those first and then start
 the VM again to install the local Homebrew package.
+
+For offline Codex CLI setup, choose **Local File** and select
+`codex-aarch64-apple-darwin.tar.gz` from the [official Codex releases](https://github.com/openai/codex/releases/latest).
+Guest verifies the OpenAI-signed Apple silicon executable and installs it for
+the signed-in guest user. In guest Terminal, run `~/.local/bin/codex --version`
+even if `~/.local/bin` is missing from your PATH. Use the same picker with a
+newer archive to update. The release archive contains the standalone CLI.
+Sign-in and use of online services require a connection.
 
 Enable **Additional Files** and choose **Add Files or Folders…** to share items
 for manual use. Find them under
@@ -180,7 +188,7 @@ from **My Shared Files → AgentVM Setup** to start the selected tool installati
 Additional files are available in Finder as soon as the share is mounted.
 
 You can drop files and folders from Finder on the corresponding picker controls.
-Drop each Apple installer on its tool row and put manual files in **Additional Files**.
+Drop each installer on its tool row and put manual files in **Additional Files**.
 
 In the installed **AgentVM-Guest** window, use **Developer Tools** to choose a
 local Xcode `.xip` or `.aea`, or a Command Line Tools `.dmg` or `.pkg`. macOS
@@ -188,7 +196,8 @@ opens the selected file. Finish in Archive Utility or Installer as directed,
 then choose **Check Installation**. Copy Xcode archives from read-only shares
 to guest Downloads before expanding them. AgentVM-Guest requires macOS 15 or later.
 
-**Browse Apple Downloads…** uses the [public release list](https://xcodereleases.com/api/1/released.json)
+Manager’s **Browse Apple Downloads** opens the relevant Apple download search
+in your browser. AgentVM-Guest uses the [public release list](https://xcodereleases.com/api/1/released.json)
 to find releases that match the guest's macOS version and Apple's published
 support ranges. Xcode archive links go to Apple. For Command Line Tools, the
 sheet opens Apple's filtered download list, where you can check package requirements.

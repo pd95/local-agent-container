@@ -37,11 +37,13 @@ final class GuestDeveloperToolsController {
                 at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let job = try GuestDeveloperToolsJob.read(from: share, id: id).job
             if job.needsNetwork { timeout = .seconds(6700) }
-            let firstOnline = GuestDeveloperTool.installationOrder.first(where: job.requestedOnlineTools.contains)
+            let needsApproval = !job.administratorMedia.isEmpty
+            let firstUserTool = GuestDeveloperTool.installationOrder.first(where: job.userTools.contains)
             let initial = GuestDeveloperToolsReport(
-                jobID: id, phase: job.media.isEmpty ? .installing : .approval,
-                currentTool: job.media.isEmpty ? firstOnline : nil,
-                currentToolIsOnline: job.media.isEmpty && firstOnline != nil ? true : nil)
+                jobID: id, phase: needsApproval ? .approval : .installing,
+                currentTool: needsApproval ? nil : firstUserTool,
+                currentToolIsOnline: !needsApproval && firstUserTool.map(job.requestedOnlineTools.contains) == true
+                    ? true : nil)
             try JSONEncoder().encode(initial).write(to: result, options: .withoutOverwriting)
             report = initial
             process = try launchAuthorization(id)

@@ -29,7 +29,12 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     var onlineTools: Set<GuestDeveloperTool>?
 
     var includesHomebrew: Bool { media.contains { $0.tool == .homebrew } }
+    var codexArchive: Media? { media.first { $0.tool == .codex } }
+    var administratorMedia: [Media] { media.filter { $0.tool != .codex } }
     var requestedOnlineTools: Set<GuestDeveloperTool> { onlineTools ?? [] }
+    var userTools: Set<GuestDeveloperTool> {
+        codexArchive == nil ? requestedOnlineTools : requestedOnlineTools.union([.codex])
+    }
     var selectedTools: Set<GuestDeveloperTool> { Set(media.map(\.tool)).union(requestedOnlineTools) }
     var needsNetwork: Bool { !requestedOnlineTools.isEmpty }
 

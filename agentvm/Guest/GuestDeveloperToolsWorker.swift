@@ -68,35 +68,36 @@ enum GuestDeveloperToolsWorker {
     private static func performRequest(
         _ id: UUID, request: (job: GuestDeveloperToolsJob, digest: String), uid: uid_t
     ) throws -> GuestDeveloperToolsReport {
-        if request.job.media.isEmpty {
+        if request.job.administratorMedia.isEmpty {
             _ = try pinnedExecutable()
-            return installOnline(request.job, owner: uid, completed: [])
+            return installUserTools(request.job, owner: uid, completed: [])
         }
         let local = try installLocal(id, request: request, uid: uid)
-        guard request.job.needsNetwork, local.phase != .cancelled, local.phase != .interrupted, local.message == nil
+        guard !request.job.userTools.isEmpty,
+            local.phase != .cancelled, local.phase != .interrupted, local.message == nil
         else { return local }
-        return installOnline(request.job, owner: uid, completed: local.results)
+        return installUserTools(request.job, owner: uid, completed: local.results)
     }
 
-    private static func installOnline(
+    private static func installUserTools(
         _ job: GuestDeveloperToolsJob, owner: uid_t, completed: [GuestDeveloperToolsReport.Result]
     ) -> GuestDeveloperToolsReport {
-        let work = FileManager.default.temporaryDirectory.appending(path: "avm-online-tools-\(UUID().uuidString)")
-        let onlineTools = GuestDeveloperTool.installationOrder.filter(job.requestedOnlineTools.contains)
+        let work = FileManager.default.temporaryDirectory.appending(path: "avm-user-tools-\(UUID().uuidString)")
+        let tools = GuestDeveloperTool.installationOrder.filter(job.userTools.contains)
         do {
             try FileManager.default.createDirectory(
                 at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         } catch {
-            let failed = onlineTools.map { GuestDeveloperToolsReport.Result(tool: $0, failure: describe(error)) }
+            let failed = tools.map { GuestDeveloperToolsReport.Result(tool: $0, failure: describe(error)) }
             return .init(jobID: job.id, phase: .failed, results: completed + failed)
         }
         var retainWork = false
         defer { if !retainWork { try? FileManager.default.removeItem(at: work) } }
         let installer = GuestOnlineToolInstaller(commands: .init(work: work))
         var report = GuestDeveloperToolsReport(jobID: job.id, phase: .installing, results: completed)
-        for tool in onlineTools {
+        for tool in tools {
             report.currentTool = tool
-            report.currentToolIsOnline = true
+            report.currentToolIsOnline = job.requestedOnlineTools.contains(tool) ? true : nil
             do {
                 try publish(report, savingToGuest: true)
                 guard consoleUser(matches: owner) else {
@@ -107,7 +108,12 @@ enum GuestDeveloperToolsWorker {
                 {
                     throw GuestDeveloperToolsError("Finish Command Line Tools before installing Homebrew.")
                 }
-                report.results.append(try installer.install(tool))
+                if tool == .codex, let media = job.codexArchive {
+                    let archive = try GuestInstallerFile(media, in: installerShare)
+                    report.results.append(try GuestCodexArchiveInstaller(commands: installer.commands).install(archive))
+                } else {
+                    report.results.append(try installer.install(tool))
+                }
             } catch let error as GuestOnlineInstallUncertain {
                 retainWork = true
                 let failed = GuestDeveloperToolsReport.Result(tool: tool, failure: error.localizedDescription)
@@ -241,7 +247,7 @@ enum GuestDeveloperToolsWorker {
         else { throw GuestDeveloperToolsError("The approved guest administrator or installer workspace changed.") }
         try GuestDeveloperToolsJob.verifyInstallerMount(at: installerShare)
         let request = try GuestDeveloperToolsJob.read(from: installerShare, id: id)
-        guard request.digest == planDigest, !request.job.media.isEmpty else {
+        guard request.digest == planDigest, !request.job.administratorMedia.isEmpty else {
             throw GuestDeveloperToolsError("The approved installer request changed.")
         }
         let lease = try claimJob(id, boot: boot)
@@ -252,7 +258,7 @@ enum GuestDeveloperToolsWorker {
         let commands = GuestDeveloperToolsCommand(work: work)
         let installer = GuestAppleToolInstallers(commands: commands)
         var report = GuestDeveloperToolsReport(jobID: id, phase: .installing)
-        for media in request.job.media {
+        for media in request.job.administratorMedia {
             report.currentTool = media.tool
             try JSONEncoder().encode(report).write(to: progressFile(id), options: .atomic)
             do {
@@ -270,7 +276,7 @@ enum GuestDeveloperToolsWorker {
                     let archive = try GuestInstallerFile(media, in: installerShare)
                     result = try GuestHomebrewInstaller(commands: commands).install(archive, owner: uid)
                 case .codex:
-                    throw GuestDeveloperToolsError("Choose the official online installer for Codex CLI.")
+                    throw GuestDeveloperToolsError("Install Codex CLI from the signed-in guest account.")
                 }
                 report.results.append(result)
             } catch let error as GuestInstallerMountUncertain {

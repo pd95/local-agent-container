@@ -155,7 +155,8 @@ struct GuestStatusTests {
         #expect(received?.setupPlan == plan)
     }
 
-    @Test func carriesAnOnlinePlanAndReportWithoutAPackage() async throws {
+    @Test(arguments: [false, true])
+    func carriesCodexReportsForBothInstallerSources(_ localArchive: Bool) async throws {
         let sockets = try makeSocketPair()
         defer { for socket in sockets { close(socket) } }
         let job = UUID()
@@ -165,7 +166,8 @@ struct GuestStatusTests {
             macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
             xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
         async let host = GuestSocketIO.perform {
-            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: job, onlineJob: true)
+            GuestStatusWire.checkGuest(
+                on: sockets[0], developerToolsID: job, onlineJob: !localArchive, codexArchiveJob: localArchive)
         }
         async let guest = GuestSocketIO.perform {
             GuestStatusWire.respondToHost(

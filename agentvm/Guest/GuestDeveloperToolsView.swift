@@ -25,7 +25,7 @@ struct GuestDeveloperToolsSection: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if tool.supportsLocalInstaller && tool != .homebrew,
+                    if tool == .xcode || tool == .commandLineTools,
                         offersManualInstall, let status = statuses[tool], !status.isInstalled
                     {
                         Button("Install…") { selectedTool = tool }

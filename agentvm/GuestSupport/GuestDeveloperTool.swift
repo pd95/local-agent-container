@@ -9,8 +9,6 @@ enum GuestDeveloperTool: String, Codable, CaseIterable, Identifiable, Sendable {
     var id: Self { self }
 
     var supportsOnlineInstallation: Bool { self != .xcode }
-    var supportsLocalInstaller: Bool { self != .codex }
-
     var title: String {
         switch self {
         case .xcode: "Xcode"
@@ -25,7 +23,7 @@ enum GuestDeveloperTool: String, Codable, CaseIterable, Identifiable, Sendable {
         case .xcode: ["xip", "aea"]
         case .commandLineTools: ["dmg", "pkg"]
         case .homebrew: ["pkg"]
-        case .codex: []
+        case .codex: ["tar.gz"]
         }
     }
 
@@ -61,10 +59,8 @@ enum GuestDeveloperTool: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 
     func installer(at url: URL) throws -> Installer {
-        guard supportsLocalInstaller else {
-            throw GuestDeveloperToolsError("Choose the online installer for \(title).")
-        }
-        let format = url.pathExtension.lowercased()
+        let name = url.lastPathComponent.lowercased()
+        let format = self == .codex && name.hasSuffix(".tar.gz") ? "tar.gz" : url.pathExtension.lowercased()
         guard url.isFileURL, extensions.contains(format) else {
             let formats = extensions.map { ".\($0)" }.joined(separator: " or ")
             throw GuestDeveloperToolsError("Choose a \(formats) file for \(title).")

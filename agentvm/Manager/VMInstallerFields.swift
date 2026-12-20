@@ -27,7 +27,7 @@ struct VMInstallerFields: View {
     private func toolRow(_ tool: GuestDeveloperTool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             let selected = draft.selectedTools.contains(tool)
-            if selected && tool.supportsOnlineInstallation && tool.supportsLocalInstaller {
+            if selected && tool.supportsOnlineInstallation {
                 ViewThatFits(in: .horizontal) {
                     HStack {
                         toolToggle(tool).fixedSize(horizontal: true, vertical: false)
@@ -44,15 +44,10 @@ struct VMInstallerFields: View {
             }
             if selected && draft.usesLocalInstaller(tool) {
                 localInstaller(for: tool).padding(.leading, 21)
-            } else if selected && !tool.supportsLocalInstaller {
-                Text("Official online installer. Internet required.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 21)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .fileDropTarget(enabled: tool.supportsLocalInstaller && choosing == nil && !choosingItems) {
+        .fileDropTarget(enabled: choosing == nil && !choosingItems) {
             acceptInstaller($0, for: tool)
         }
     }
@@ -82,13 +77,9 @@ struct VMInstallerFields: View {
                 if tool == .xcode || tool == .commandLineTools {
                     Link("Browse Apple Downloads", destination: GuestXcodeReleases.appleSearch(for: tool))
                         .accessibilityLabel("Browse Apple Downloads for \(tool.title)")
+                } else if tool == .codex {
+                    Link("Browse Codex Releases", destination: GuestCodexReleaseArchive.releases)
                 }
-            }
-            if tool == .homebrew {
-                Text("Installs on a disconnected boot.")
-                    .foregroundStyle(.secondary)
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -176,13 +167,19 @@ struct VMInstallerFields: View {
     private func chooseInstaller(for tool: GuestDeveloperTool) {
         guard choosing == nil, !choosingItems, let window = NSApp.keyWindow else { return }
         let panel = NSOpenPanel()
-        let title = tool == .homebrew ? "Choose Homebrew Package" : "Choose \(tool.title) Installer"
+        let title =
+            switch tool {
+            case .homebrew: "Choose Homebrew Package"
+            case .codex: "Choose Codex CLI Archive"
+            default: "Choose \(tool.title) Installer"
+            }
         panel.title = title
-        panel.message = title
+        panel.message = tool == .codex ? "Choose \(GuestCodexReleaseArchive.filename) from an OpenAI release." : title
         panel.prompt = "Choose"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowedContentTypes = tool.extensions.compactMap { UTType(filenameExtension: $0) }
+        let suffixes = tool == .codex ? ["gz"] : tool.extensions
+        panel.allowedContentTypes = suffixes.compactMap { UTType(filenameExtension: $0) }
         choosing = tool
         panel.beginSheetModal(for: window) { response in
             defer { choosing = nil }

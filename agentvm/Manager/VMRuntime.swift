@@ -476,6 +476,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 setupPlan: { [weak self] in self?.guestSetupSnapshot },
                 homebrewJob: developerToolsJob?.includesHomebrew == true,
                 onlineJob: developerToolsJob?.needsNetwork == true,
+                codexArchiveJob: developerToolsJob?.codexArchive != nil,
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
         }
         var statusWarning: String?

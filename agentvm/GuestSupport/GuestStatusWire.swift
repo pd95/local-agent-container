@@ -44,6 +44,7 @@ enum GuestStatusWire {
         case homebrewDeveloperToolsRequest
         case onlineSetupRequest
         case onlineDeveloperToolsRequest
+        case codexArchiveDeveloperToolsRequest
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -66,7 +67,8 @@ enum GuestStatusWire {
 
     static func checkGuest(
         on descriptor: Int32, requestDetails: Bool = false, developerToolsID: UUID? = nil,
-        setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false, nonce: UUID = UUID()
+        setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false,
+        codexArchiveJob: Bool = false, nonce: UUID = UUID()
     ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
@@ -81,7 +83,7 @@ enum GuestStatusWire {
         if let setupPlan, let bootID = setupPlan.bootID {
             let deadline = ContinuousClock.now + .seconds(1)
             let kind: Message
-            if setupPlan.onlineTools?.isEmpty == false {
+            if setupPlan.onlineTools?.isEmpty == false || setupPlan[.codex] != nil {
                 kind = .onlineSetupRequest
             } else {
                 kind = setupPlan[.homebrew] == nil ? .setupRequest : .homebrewSetupRequest
@@ -96,7 +98,9 @@ enum GuestStatusWire {
             }
         } else if let developerToolsID {
             let kind: Message
-            if onlineJob {
+            if codexArchiveJob {
+                kind = .codexArchiveDeveloperToolsRequest
+            } else if onlineJob {
                 kind = .onlineDeveloperToolsRequest
             } else {
                 kind = homebrewJob ? .homebrewDeveloperToolsRequest : .developerToolsRequest
@@ -142,8 +146,10 @@ enum GuestStatusWire {
             }
             _ = sendSetup(response, kind: .setupResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
             return HostContact(setupPlan: setup)
-        } else if [.developerToolsRequest, .homebrewDeveloperToolsRequest, .onlineDeveloperToolsRequest].contains(
-            where: { next == message($0, nonce) }),
+        } else if [
+            .developerToolsRequest, .homebrewDeveloperToolsRequest, .onlineDeveloperToolsRequest,
+            .codexArchiveDeveloperToolsRequest,
+        ].contains(where: { next == message($0, nonce) }),
             let encodedID = GuestSocketIO.read(count: 36, on: descriptor, deadline: responseDeadline),
             let id = UUID(uuidString: String(decoding: encodedID, as: UTF8.self))
         {

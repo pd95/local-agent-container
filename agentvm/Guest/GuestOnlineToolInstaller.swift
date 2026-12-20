@@ -119,32 +119,18 @@ struct GuestOnlineToolInstaller {
     }
 
     private func installCodex() throws -> GuestDeveloperToolsReport.Result {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let binary = GuestToolInstallation.codexExecutable
-        let standalone = home.appending(path: ".codex/packages/standalone", directoryHint: .isDirectory)
-        var binaryInfo = stat()
-        let installed = lstat(binary.path, &binaryInfo) == 0
-        guard installed || errno == ENOENT else {
-            throw GuestDeveloperToolsError("Could not inspect the Codex CLI path.")
-        }
-        let managedPath = standalone.resolvingSymlinksInPath().path + "/"
-        let managed = binary.resolvingSymlinksInPath().path.hasPrefix(managedPath)
-        let packageManagers = ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
-        guard installed ? managed : !packageManagers.contains(where: FileManager.default.isExecutableFile) else {
-            throw GuestDeveloperToolsError("Update the existing Codex CLI through its original installer.")
-        }
+        let command = GuestCodexCommand()
+        _ = try command.selection()
         let script = try download("https://chatgpt.com/codex/install.sh", for: .codex)
         let shellPath = getpwuid(geteuid())?.pointee.pw_shell
         let shell = shellPath.map { String(cString: $0) } ?? "/bin/zsh"
         let arguments = ["CODEX_NON_INTERACTIVE=true", "SHELL=\(shell)", "/bin/sh", script.path]
         _ = try commands.run("/usr/bin/env", arguments, timeout: .seconds(600))
-        guard binary.resolvingSymlinksInPath().path.hasPrefix(managedPath) else {
+        try command.selectOnlineIfNeeded(using: commands)
+        guard try command.selection() != nil else {
             throw GuestDeveloperToolsError("The Codex installer did not publish its standalone executable.")
         }
-        let output = try commands.run(binary.path, ["--version"], timeout: .seconds(20)).output
-        guard let version = GuestToolInstallation.reportedVersion(output, prefix: "codex-cli ") else {
-            throw GuestDeveloperToolsError("Could not verify the installed Codex CLI version.")
-        }
+        let version = try command.version(of: command.executable, using: commands)
         return .init(tool: .codex, version: version)
     }
 

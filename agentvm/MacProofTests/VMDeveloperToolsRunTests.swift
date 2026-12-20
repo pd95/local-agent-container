@@ -109,6 +109,35 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
+    @Test func localCodexArchiveDoesNotNeedNetworkingOrAdministratorMedia() throws {
+        try withRuntime { runtime in
+            let folder = runtime.library.root
+            let archive = folder.appending(path: GuestCodexReleaseArchive.filename)
+            let wrongFormat = folder.appending(path: "codex.gz")
+            for file in [archive, wrongFormat] { try Data([1]).write(to: file) }
+            #expect(throws: GuestDeveloperToolsError.self) { try GuestDeveloperTool.codex.installer(at: wrongFormat) }
+            let selection = VMInstallerSelection(tools: [.codex: archive], additionalFiles: [])
+            try selection.validate(guestMajor: 27, sharedFolders: [])
+            #expect(selection.needsNetwork == false)
+            #expect(selection.needsOfflineBoot == false)
+
+            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
+            let identity = try run.prepare(selection.tools)
+            defer { try? run.removeMedia(matching: identity) }
+            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
+            #expect(job.codexArchive?.fileName == "codex.tar.gz")
+            #expect(job.administratorMedia.isEmpty)
+            #expect(job.userTools == [.codex])
+        }
+    }
+
+    @Test func codexArchiveListingRequiresOnlyTheExpectedExecutable() {
+        let entry = GuestCodexReleaseArchive.executable
+        #expect(GuestCodexReleaseArchive.matchesListing(Data("\(entry)\n".utf8)))
+        #expect(GuestCodexReleaseArchive.matchesListing(Data("\(entry)\nadditional-file\n".utf8)) == false)
+        #expect(GuestCodexReleaseArchive.matchesListing(Data("../\(entry)\n".utf8)) == false)
+    }
+
     @Test func sharesAdditionalFilesWithoutCreatingAnInstallJob() throws {
         try withRuntime { runtime in
             let source = runtime.library.root.appending(path: "Manual.pkg")

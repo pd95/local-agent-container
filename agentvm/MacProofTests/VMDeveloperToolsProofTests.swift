@@ -143,6 +143,32 @@ struct VMDeveloperToolsProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
+    func verifiesCodexArchiveInTheSavedOfflineDemo() async throws {
+        let library = VMLibrary.configured(environment: [:])
+        let matches = try library.records().filter { $0.name == "AgentVM Demo — Setup Checklist" }
+        try #require(matches.count == 1)
+        let runtime = VMRuntime(library: library, record: try #require(matches.first))
+        let deadline = ContinuousClock.now + .seconds(100)
+        while ContinuousClock.now < deadline {
+            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
+                report.jobID == boot.id, report.phase.isFinished
+            {
+                try #require(boot.networkConnected == false && boot.privateSetupEndpoint == nil)
+                try #require(boot.installerShare == .attached)
+                let result = try #require(report.results.first { $0.tool == .codex })
+                guard report.phase == .complete else {
+                    throw AgentVMError(result.failure ?? report.message ?? "The local Codex install did not complete.")
+                }
+                #expect(result.version != nil && result.failure == nil)
+                let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
+                if !FileManager.default.fileExists(atPath: run.directory.path) { return }
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The saved demo did not verify and retire the local Codex archive within the proof window.")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
     func verifiesSharedInstallersInRegularLibrary() async throws {
         let library = VMLibrary.configured(environment: [:])
         let matches = try library.records().filter {
