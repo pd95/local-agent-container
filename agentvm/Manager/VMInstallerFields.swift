@@ -9,9 +9,7 @@ struct VMInstallerFields: View {
     var replacement: VMInstallerSelection?
 
     @State private var choosing: GuestDeveloperTool?
-    @State private var importer = false
     @State private var choosingItems = false
-    @State private var browsing: GuestDeveloperTool?
     @State private var problem: String?
 
     var body: some View {
@@ -24,63 +22,74 @@ struct VMInstallerFields: View {
             if replacement?.additionalFiles.isEmpty != true { additionalFiles }
             if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
         }
-        .fileImporter(
-            isPresented: $importer,
-            allowedContentTypes: (choosing?.extensions ?? []).compactMap { UTType(filenameExtension: $0) }
-        ) { result in
-            guard let tool = choosing else { return }
-            defer { choosing = nil }
-            acceptInstaller(result, for: tool)
-        }
-        .sheet(item: $browsing) { tool in
-            GuestDeveloperDownloadsView(tool: tool, guest: guest) { browsing = nil }
-                .padding(24)
-                .frame(width: 510)
-        }
     }
 
     private func toolRow(_ tool: GuestDeveloperTool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Toggle(tool.title, isOn: selection(for: tool)).disabled(replacement != nil)
-            if draft.selectedTools.contains(tool) {
-                VStack(alignment: .leading, spacing: 4) {
-                    if tool.supportsOnlineInstallation && tool.supportsLocalInstaller {
-                        Picker("Source", selection: source(for: tool)) {
-                            Text(tool.onlineInstallerTitle).tag(false)
-                            Text(tool == .homebrew ? "Local Package" : "Local Installer").tag(true)
-                        }
-                    } else if tool.supportsOnlineInstallation {
-                        Text("Official online installer. Internet required.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+            let selected = draft.selectedTools.contains(tool)
+            if selected && tool.supportsOnlineInstallation && tool.supportsLocalInstaller {
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        toolToggle(tool).fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 12)
+                        sourcePicker(for: tool)
                     }
-                    if draft.usesLocalInstaller(tool) {
-                        if let url = draft.installers[tool] {
-                            Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
-                        }
-                        HStack {
-                            Button(tool == .homebrew ? "Choose Homebrew Package…" : "Choose Installer…") {
-                                choosing = tool
-                                importer = true
-                            }
-                            if tool != .homebrew {
-                                Button("Browse Apple Downloads…") { browsing = tool }
-                            }
-                        }
-                        if tool == .homebrew {
-                            Text("This package installs on a disconnected boot.")
-                                .foregroundStyle(.secondary)
-                                .font(.callout)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        toolToggle(tool)
+                        sourcePicker(for: tool).padding(.leading, 21)
                     }
                 }
-                .padding(.leading, 21)
+            } else {
+                toolToggle(tool)
+            }
+            if selected && draft.usesLocalInstaller(tool) {
+                localInstaller(for: tool).padding(.leading, 21)
+            } else if selected && !tool.supportsLocalInstaller {
+                Text("Official online installer. Internet required.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 21)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .fileDropTarget(enabled: tool.supportsLocalInstaller && !importer && !choosingItems) {
+        .fileDropTarget(enabled: tool.supportsLocalInstaller && choosing == nil && !choosingItems) {
             acceptInstaller($0, for: tool)
+        }
+    }
+
+    private func toolToggle(_ tool: GuestDeveloperTool) -> some View {
+        Toggle(tool.title, isOn: selection(for: tool)).disabled(replacement != nil)
+    }
+
+    private func sourcePicker(for tool: GuestDeveloperTool) -> some View {
+        Picker("\(tool.title) source", selection: source(for: tool)) {
+            Text("Online").tag(false)
+            Text("Local File").tag(true)
+        }
+        .labelsHidden()
+        .frame(width: 150, alignment: .trailing)
+    }
+
+    private func localInstaller(for tool: GuestDeveloperTool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let url = draft.installers[tool] {
+                Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
+            }
+            HStack {
+                Button("Choose File…") { chooseInstaller(for: tool) }
+                    .accessibilityLabel("Choose file for \(tool.title)")
+                    .disabled(choosing != nil || choosingItems)
+                if tool == .xcode || tool == .commandLineTools {
+                    Link("Browse Apple Downloads", destination: GuestXcodeReleases.appleSearch(for: tool))
+                        .accessibilityLabel("Browse Apple Downloads for \(tool.title)")
+                }
+            }
+            if tool == .homebrew {
+                Text("Installs on a disconnected boot.")
+                    .foregroundStyle(.secondary)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -102,7 +111,7 @@ struct VMInstallerFields: View {
                 Spacer()
                 if draft.includesAdditionalFiles {
                     Button("Add Files or Folders…", action: chooseAdditionalFiles)
-                        .disabled(choosingItems)
+                        .disabled(choosingItems || choosing != nil)
                 }
             }
             if draft.includesAdditionalFiles, !draft.additionalFiles.isEmpty {
@@ -117,7 +126,7 @@ struct VMInstallerFields: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .filesDropTarget(enabled: !importer && !choosingItems, accept: acceptAdditionalFiles)
+        .filesDropTarget(enabled: choosing == nil && !choosingItems, accept: acceptAdditionalFiles)
     }
 
     private var additionalRows: some View {
@@ -164,6 +173,26 @@ struct VMInstallerFields: View {
         }
     }
 
+    private func chooseInstaller(for tool: GuestDeveloperTool) {
+        guard choosing == nil, !choosingItems, let window = NSApp.keyWindow else { return }
+        let panel = NSOpenPanel()
+        let title = tool == .homebrew ? "Choose Homebrew Package" : "Choose \(tool.title) Installer"
+        panel.title = title
+        panel.message = title
+        panel.prompt = "Choose"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = tool.extensions.compactMap { UTType(filenameExtension: $0) }
+        choosing = tool
+        panel.beginSheetModal(for: window) { response in
+            defer { choosing = nil }
+            guard response == .OK, choosing == tool, window.isVisible, draft.selectedTools.contains(tool),
+                draft.usesLocalInstaller(tool), let url = panel.url
+            else { return }
+            acceptInstaller(.success(url), for: tool)
+        }
+    }
+
     private func acceptAdditionalFiles(_ result: Result<[URL], any Error>) {
         do {
             let urls = try result.get()
@@ -178,7 +207,7 @@ struct VMInstallerFields: View {
     }
 
     private func chooseAdditionalFiles() {
-        guard !choosingItems, let window = NSApp.keyWindow else { return }
+        guard choosing == nil, !choosingItems, let window = NSApp.keyWindow else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true

@@ -11,10 +11,6 @@ enum GuestDeveloperTool: String, Codable, CaseIterable, Identifiable, Sendable {
     var supportsOnlineInstallation: Bool { self != .xcode }
     var supportsLocalInstaller: Bool { self != .codex }
 
-    var onlineInstallerTitle: String {
-        self == .commandLineTools ? "macOS Installer (Online)" : "Official Online Installer"
-    }
-
     var title: String {
         switch self {
         case .xcode: "Xcode"
