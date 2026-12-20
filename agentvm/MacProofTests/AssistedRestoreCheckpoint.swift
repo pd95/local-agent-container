@@ -54,6 +54,7 @@ struct AssistedRestoreCheckpoint {
         case developerTools = "developer-tools-work"
         case developerToolsXcode = "developer-tools-xcode-work"
         case developerToolsKeychain = "developer-tools-keychain-work"
+        case passwordCopy = "guest-password-copy-work"
     }
 
     let library: VMLibrary
@@ -82,6 +83,12 @@ struct AssistedRestoreCheckpoint {
         self.owner = owner
         self.operationLock = operationLock
         library = VMLibrary(root: root)
+    }
+
+    func openOwnedWorkspace(_ workspace: Workspace) throws -> Self {
+        let root = library.root.deletingLastPathComponent().appending(path: workspace.rawValue)
+        _ = try Self.ownedDirectoryIdentity(root, owner: owner)
+        return try Self(root: root, owner: owner, operationLock: operationLock)
     }
 
     @MainActor
@@ -234,7 +241,8 @@ struct AssistedRestoreCheckpoint {
     }
 
     func removeVerifiedLibrary(
-        matching checkpoint: Record, base: VMBaseRevision? = nil, clone: VMRecord? = nil
+        matching checkpoint: Record, base: VMBaseRevision? = nil, clone: VMRecord? = nil,
+        beforeRetiring: () throws -> Void = {}
     ) throws {
         guard library.root.lastPathComponent != "library" else {
             throw AgentVMError("The prepared seed is kept for future proof runs.")
@@ -262,6 +270,8 @@ struct AssistedRestoreCheckpoint {
                     }
                 }
             }
+        } beforeRenaming: {
+            try beforeRetiring()
         }
     }
 
@@ -283,7 +293,10 @@ struct AssistedRestoreCheckpoint {
         }
     }
 
-    private func retire(records: [VMRecord], revisions: [VMBaseRevision], verify: () throws -> Void) throws {
+    private func retire(
+        records: [VMRecord], revisions: [VMBaseRevision], verify: () throws -> Void,
+        beforeRenaming: () throws -> Void = {}
+    ) throws {
         var locks: [VMFileLock] = []
         defer {
             for lock in locks.reversed() { lock.release() }
@@ -315,6 +328,7 @@ struct AssistedRestoreCheckpoint {
             throw AgentVMError("The proof library contains a clone workspace at \(library.root.path).")
         }
         let retired = library.root.deletingLastPathComponent().appending(path: ".completed-\(UUID().uuidString)")
+        try beforeRenaming()
         guard renamex_np(library.root.path, retired.path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not retire the completed proof library: \(String(cString: strerror(errno)))")
         }

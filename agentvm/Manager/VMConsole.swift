@@ -9,12 +9,16 @@ final class VMConsoleStatus {
     var canForceStop = false
     var networkHint: String?
     var capturesSystemShortcuts = false
+    var passwordRequest: GuestPasswordRequestWire.Identity?
+    var authenticatingPasswordRequest = false
 }
 
 struct VMConsoleContent: View {
     let machine: VZVirtualMachine
     let status: VMConsoleStatus
     let name: String
+    var approvePasswordRequest: (GuestPasswordRequestWire.Identity) -> Void = { _ in }
+    var denyPasswordRequest: (GuestPasswordRequestWire.Identity) -> Void = { _ in }
     let forceStop: () -> Void
     @State private var confirmingForceStop = false
 
@@ -35,6 +39,19 @@ struct VMConsoleContent: View {
             }
             if let hint = status.networkHint {
                 notice(hint, image: "network.slash")
+            }
+            if let request = status.passwordRequest {
+                HStack(spacing: 12) {
+                    Label("Share the saved password for \(request.username) with \(name)?", systemImage: "key")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Don’t Allow") { denyPasswordRequest(request) }
+                    Button("Authenticate and Allow") { approvePasswordRequest(request) }
+                        .disabled(status.authenticatingPasswordRequest)
+                }
+                .font(.callout)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(.regularMaterial)
             }
             VMConsole(machine: machine, capturesSystemShortcuts: status.capturesSystemShortcuts)
         }

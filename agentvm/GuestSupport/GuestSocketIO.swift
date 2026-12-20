@@ -72,6 +72,26 @@ enum GuestSocketIO {
         return offset == bytes.count
     }
 
+    static func readMessage<Value: Decodable>(
+        _ type: Value.Type, on descriptor: Int32, deadline: ContinuousClock.Instant, limit: Int = 2048
+    ) -> Value? {
+        guard let header = read(count: 2, on: descriptor, deadline: deadline) else { return nil }
+        let count = Int(header[0]) * 256 + Int(header[1])
+        guard (1...limit).contains(count), let body = read(count: count, on: descriptor, deadline: deadline) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(type, from: Data(body))
+    }
+
+    static func writeMessage<Value: Encodable>(
+        _ value: Value, on descriptor: Int32, deadline: ContinuousClock.Instant, limit: Int = 2048
+    ) -> Bool {
+        guard let body = try? JSONEncoder().encode(value), (1...min(limit, Int(UInt16.max))).contains(body.count)
+        else { return false }
+        let header = [UInt8(body.count / 256), UInt8(body.count % 256)]
+        return write(header + body, on: descriptor, deadline: deadline)
+    }
+
     private static var tryAgain: Bool { errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK }
 
     static func ready(_ descriptor: Int32, for events: Int32, deadline: ContinuousClock.Instant) -> Bool {

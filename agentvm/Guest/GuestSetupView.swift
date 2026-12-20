@@ -221,6 +221,7 @@ struct GuestSetupView: View {
             ) { pane in
                 openSystemSettings(pane)
             }
+            GuestPasswordRequestView(controller: state.passwordRequest, connected: state.connected)
         }
     }
 

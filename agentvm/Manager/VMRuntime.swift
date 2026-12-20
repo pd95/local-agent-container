@@ -370,6 +370,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var lock: VMFileLock?
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
+    private var passwordRequests: GuestPasswordRequestListener?
     private var runningAdministratorTarget: VMAdministratorKeychain.Target?
     private var cltGrant: GuestCLTAuthorization.Grant?
     private var cltAuthorization: GuestCLTAuthorizationListener?
@@ -515,6 +516,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         provisioning = nil
         boot.guestSetupCompleted = FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path)
         if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
+            listenForPasswordRequests(on: device)
             if let grant = cltGrant, isOrdinarySession, activeDeveloperToolsID == grant.request.job,
                 runningAdministratorTarget == .vm(runtime.record.id, machineIdentifier: grant.machineIdentifier)
             {
@@ -1027,6 +1029,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func updateShutdown(_ state: VMBoot.Shutdown, hint: String) {
+        passwordRequests?.consoleClosed()
         boot.shutdown = state
         consoleStatus.shutdownHint = hint
         consoleStatus.canForceStop = state == .forceAvailable
@@ -1071,15 +1074,22 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) },
                 sendClipboard: { [weak self] in self?.sendClipboard() },
                 receiveClipboard: { [weak self] in self?.copyClipboard() })
-            let content = VMConsoleContent(machine: machine, status: consoleStatus, name: runtime.record.name) {
-                [weak self] in self?.forceStop()
-            }
+            let content = VMConsoleContent(
+                machine: machine, status: consoleStatus, name: runtime.record.name,
+                approvePasswordRequest: { [weak self] identity in
+                    guard let self, window?.isKeyWindow == true else { return }
+                    Task { await self.passwordRequests?.approve(identity) }
+                },
+                denyPasswordRequest: { [weak self] identity in self?.passwordRequests?.deny(identity) },
+                forceStop: { [weak self] in self?.forceStop() })
             let newWindow = NSWindow(contentViewController: NSHostingController(rootView: content))
             newWindow.title = "AgentVM — \(runtime.record.name)"
             toolbar.attach(to: newWindow)
             newWindow.setContentSize(NSSize(width: 1000, height: 650))
             newWindow.isReleasedWhenClosed = false
-            let placement = VMConsolePlacement(runtime: runtime)
+            let placement = VMConsolePlacement(runtime: runtime) { [weak self] in
+                self?.passwordRequests?.consoleClosed()
+            }
             placement.restore(on: newWindow)
             window = newWindow
             consoleToolbar = toolbar
@@ -1088,6 +1098,27 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
+    }
+
+    private func listenForPasswordRequests(on device: VZVirtioSocketDevice) {
+        guard runtime.record.temporaryTest != true, privateNetworkProof == nil,
+            let target = runningAdministratorTarget, VMAdministratorKeychain.accessGroup != nil
+        else { return }
+        let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
+        passwordRequests = GuestPasswordRequestListener(
+            device: device, subject: subject, target: target, library: runtime.library,
+            bootIsCurrent: { [weak self] in
+                guard let self else { return false }
+                return !finishing && boot.shutdown == nil && boot.guestIsConnected() && machine?.state == .running
+            },
+            consoleIsVisible: { [weak self] in
+                guard let window = self?.window else { return false }
+                return window.isVisible && !window.isMiniaturized
+            },
+            onUpdate: { [weak self] request, authenticating in
+                self?.consoleStatus.passwordRequest = request
+                self?.consoleStatus.authenticatingPasswordRequest = authenticating
+            })
     }
 
     private func sendClipboard() {
@@ -1281,6 +1312,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func finish(exitCode: Int32, cleanShutdown: Bool = false) {
         guard !finishing else { return }
         finishing = true
+        passwordRequests?.stop()
+        passwordRequests = nil
         cltAuthorization?.invalidate()
         cltAuthorization = nil
         cltGrant = nil

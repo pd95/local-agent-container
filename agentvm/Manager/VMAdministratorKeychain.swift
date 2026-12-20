@@ -236,11 +236,12 @@ struct VMAdministratorKeychain {
     }
 
     @MainActor
-    static func approveDisclosure(for name: String) async throws -> Bool {
-        let context = LAContext()
+    static func approveDisclosure(
+        for name: String, reason: String? = nil, context: LAContext = LAContext()
+    ) async throws -> Bool {
         do {
             return try await context.evaluatePolicy(
-                .deviceOwnerAuthentication, localizedReason: "Show the saved guest password for \(name).")
+                .deviceOwnerAuthentication, localizedReason: reason ?? "Show the saved guest password for \(name).")
         } catch let error as LAError {
             switch error.code {
             case .userCancel, .appCancel, .systemCancel: return false

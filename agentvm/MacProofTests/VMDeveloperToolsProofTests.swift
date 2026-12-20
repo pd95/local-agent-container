@@ -28,19 +28,32 @@ struct VMDeveloperToolsProofTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
     func preparesGuestForSavedAdministratorCLT() async throws {
+        try await prepareSavedAdministratorGuest(in: .developerToolsKeychain)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func preparesSourceForGuestPasswordCopy() async throws {
+        try await prepareSavedAdministratorGuest(in: .passwordCopy)
+    }
+
+    static let savedAdministratorProofPassword = "AgentVM-proof-!$'\"\\-CLT"
+
+    private func prepareSavedAdministratorGuest(in workspace: AssistedRestoreCheckpoint.Workspace) async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
-        let (work, leases) = try await seed.workingCopy(for: .developerToolsKeychain, guestAccount: account)
+        let (work, leases) = try await seed.workingCopy(for: workspace, guestAccount: account)
         defer { for lease in leases.reversed() { lease.release() } }
         let checkpoint = try #require(try work.reservation())
         let source = try #require(try work.preparedVM(matching: checkpoint))
         let runtime = VMRuntime(library: work.library, record: source)
-        let password = "AgentVM-proof-!$'\"\\-CLT"
+        let password = Self.savedAdministratorProofPassword
         do {
             try await prepareGuest(runtime, password: password)
             try requireCleanRetirement(runtime)
-            let target = try VMAdministratorKeychain.Subject(vm: source).target(in: work.library)
-            try VMAdministratorKeychain(target: target).save(.init(username: account.username, password: password))
+            if workspace == .developerToolsKeychain {
+                let target = try VMAdministratorKeychain.Subject(vm: source).target(in: work.library)
+                try VMAdministratorKeychain(target: target).save(.init(username: account.username, password: password))
+            }
         } catch {
             try work.removeVerifiedLibrary(matching: checkpoint)
             throw error

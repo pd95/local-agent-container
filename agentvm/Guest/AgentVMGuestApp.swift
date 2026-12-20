@@ -36,6 +36,10 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let arguments = CommandLine.arguments
         var showInstalledWindow = false
         if state.isInstalled {
+            let pasteboard = NSPasteboard.general
+            if let ownership = GuestPasswordClipboard.ownership(of: pasteboard) {
+                GuestPasswordClipboard.clear(pasteboard, matching: ownership)
+            }
             statusMenu = GuestStatusMenu(state: state) { [weak self] in self?.showSetup() }
             state.startStatusUpdates { [weak self] in self?.showSetup() }
             clipboardService = GuestClipboardService()
@@ -53,6 +57,10 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        state.passwordRequest.clearClipboard()
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         state.installing ? .terminateCancel : .terminateNow
@@ -101,6 +109,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
         state.clearUpdateConfirmation()
+        state.passwordRequest.cancel()
         if !state.isInstalled {
             NSApp.terminate(nil)
             return
@@ -147,6 +156,7 @@ final class GuestAppState {
     private(set) var refreshAction: GuestRefreshPlan.Action?
     private(set) var requestingRestart = false
     let developerTools = GuestDeveloperToolsController()
+    let passwordRequest = GuestPasswordRequestController()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
     @ObservationIgnored private var presentedSetup = false

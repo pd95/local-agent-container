@@ -3,14 +3,16 @@ import AppKit
 @MainActor
 final class VMConsolePlacement: NSObject, NSWindowDelegate {
     private let runtime: VMRuntime
+    private let onClose: () -> Void
     private weak var window: NSWindow?
     private var lastWindowedFrame: CGRect?
     private var pendingFrame: CGRect?
     private var pendingWrite: Task<Void, Never>?
     private var transitioning = false
 
-    init(runtime: VMRuntime) {
+    init(runtime: VMRuntime, onClose: @escaping () -> Void = {}) {
         self.runtime = runtime
+        self.onClose = onClose
     }
 
     private var storage: URL { runtime.directory.appending(path: "console-window.json") }
@@ -69,6 +71,7 @@ final class VMConsolePlacement: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }
         flush()
+        onClose()
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {

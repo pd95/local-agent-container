@@ -111,7 +111,7 @@ final class GuestClipboardService {
 
     private func readClipboard(until deadline: ContinuousClock.Instant) -> String? {
         guard isConsoleUser else { return nil }
-        let text = NSPasteboard.general.string(forType: .string)
+        let text = GuestPasswordClipboard.transferableText(from: .general)
         guard ContinuousClock.now < deadline, isConsoleUser else { return nil }
         return text
     }
