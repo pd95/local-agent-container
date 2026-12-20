@@ -30,6 +30,7 @@ final class ManagerModel {
     private(set) var progress: Double?
     private(set) var cancelling = false
     private(set) var activeAttempt: UUID?
+    private(set) var administratorRevision = 0
     var selection: UUID?
     var notice: String?
 
@@ -163,9 +164,10 @@ final class ManagerModel {
     }
 
     @discardableResult
-    func create(_ options: VMCreation, replacing previous: VMCreationAttempt?, password: String? = nil) async
-        -> Process?
-    {
+    func create(
+        _ options: VMCreation, replacing previous: VMCreationAttempt?, password: String? = nil,
+        rememberAdministrator: Bool = false
+    ) async -> Process? {
         guard activeAttempt == nil else { return nil }
         do {
             _ = try options.validatedImage()
@@ -191,6 +193,7 @@ final class ManagerModel {
             }
             let record = try await operation.run(attempt)
             restore = nil
+            if rememberAdministrator, let password { saveAdministrator(for: record, password: password) }
             reload()
             let legacyInstallers = record.setupPlan == nil ? options.installers : nil
             return await start(record, password: password, installers: legacyInstallers)
@@ -220,7 +223,8 @@ final class ManagerModel {
 
     @discardableResult
     func start(
-        _ record: VMRecord, password: String? = nil, installers: VMInstallerSelection? = nil, offline: Bool? = nil
+        _ record: VMRecord, password: String? = nil, installers: VMInstallerSelection? = nil, offline: Bool? = nil,
+        rememberAdministrator: Bool = false
     ) async -> Process? {
         guard starting.insert(record.id).inserted else { return nil }
         startupFailures[record.id] = nil
@@ -237,6 +241,7 @@ final class ManagerModel {
                 self.guestSetupProgress[record.id] = phase
             }
             if started.setupRunner != nil, let warning = started.boot.startupWarning { notice = warning }
+            if rememberAdministrator, let password { saveAdministrator(for: record, password: password) }
             return started.setupRunner
         } catch {
             var message = error.localizedDescription
@@ -248,6 +253,17 @@ final class ManagerModel {
             }
             startupFailures[record.id] = message
             return nil
+        }
+    }
+
+    private func saveAdministrator(for record: VMRecord, password: String) {
+        guard let username = record.guestAccount?.username else { return }
+        do {
+            let target = try VMAdministratorKeychain.Subject(vm: record).target(in: library)
+            try VMAdministratorKeychain(target: target).save(.init(username: username, password: password))
+            administratorRevision += 1
+        } catch {
+            notice = "Could not remember the guest password. \(error.localizedDescription)"
         }
     }
 

@@ -7,5 +7,6 @@ defaults.local/**
 tmp/
 /.host-artifacts/
 /agentvm/.build/
+/agentvm/Signing.local.xcconfig
 /agentvm/AgentVM.xcodeproj/**/xcuserdata/
 /agentvm/AgentVM.xcodeproj/project.xcworkspace/contents.xcworkspacedata

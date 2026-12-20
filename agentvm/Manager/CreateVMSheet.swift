@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 struct CreateVMSheet: View {
     let library: VMLibrary
-    let submit: (VMCreation, String?) throws -> Void
+    let submit: (VMCreation, String?, Bool) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var options: VMCreation
     @State private var diskSize: String
@@ -31,8 +31,9 @@ struct CreateVMSheet: View {
     @State private var installGuestAutomatically: Bool
     @State private var password = ""
     @State private var confirmation = ""
+    @State private var rememberAdministrator = false
 
-    init(library: VMLibrary, options: VMCreation, submit: @escaping (VMCreation, String?) throws -> Void) {
+    init(library: VMLibrary, options: VMCreation, submit: @escaping (VMCreation, String?, Bool) throws -> Void) {
         self.library = library
         _options = State(initialValue: options)
         _diskSize = State(initialValue: String(options.diskGiB))
@@ -359,7 +360,9 @@ struct CreateVMSheet: View {
     private func create() {
         do {
             let settings = try validatedOptions()
-            try submit(settings, settings.guestAccount == nil ? nil : password)
+            let hasAdministrator = settings.guestAccount != nil
+            let remember = hasAdministrator && rememberAdministrator && VMAdministratorKeychain.accessGroup != nil
+            try submit(settings, hasAdministrator ? password : nil, remember)
             clearPassword()
             dismiss()
         } catch {
@@ -453,9 +456,9 @@ struct CreateVMSheet: View {
                 SecureField("Verify Password", text: $confirmation)
             }
             .formStyle(.columns)
-            Text("AgentVM uses this password for guest setup and does not save it.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            if VMAdministratorKeychain.accessGroup != nil {
+                Toggle("Remember guest administrator in Mac Keychain", isOn: $rememberAdministrator)
+            }
             Toggle("Enable Remote Login (SSH)", isOn: $remoteLogin)
                 .disabled(installGuestAutomatically)
                 .help("An SSH client needs network access to the VM.")
@@ -511,6 +514,7 @@ struct CreateVMSheet: View {
     private func clearPassword() {
         password = ""
         confirmation = ""
+        rememberAdministrator = false
     }
 
     private func inspectImage(_ selection: URL?, revision: UUID) async {

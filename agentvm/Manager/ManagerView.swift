@@ -135,9 +135,14 @@ struct ManagerView: View {
         .sheet(item: $sheet) { item in
             switch item {
             case .create(let attempt):
-                CreateVMSheet(library: model.library, options: attempt?.options ?? VMCreation()) { options, password in
+                CreateVMSheet(library: model.library, options: attempt?.options ?? VMCreation()) {
+                    options, password, rememberAdministrator in
                     try model.library.checkNameAvailability(options.name)
-                    Task { await model.create(options, replacing: attempt, password: password) }
+                    Task {
+                        await model.create(
+                            options, replacing: attempt, password: password,
+                            rememberAdministrator: rememberAdministrator)
+                    }
                 }
             case .saveBase(let vm):
                 SaveVMBaseSheet(source: vm) { try await model.saveBase(from: vm, name: $0) }
@@ -161,8 +166,12 @@ struct ManagerView: View {
                 GuestPasswordSheet(
                     name: record.name, account: record.guestAccount?.username ?? "",
                     automaticSetup: record.guestAccount?.installGuestAutomatically == true
-                ) { password in
-                    Task { await model.start(record, password: password, offline: setupBootOverride(for: record)) }
+                ) { password, rememberAdministrator in
+                    Task {
+                        await model.start(
+                            record, password: password, offline: setupBootOverride(for: record),
+                            rememberAdministrator: rememberAdministrator)
+                    }
                 }
             case .renameVM(let record):
                 RenameSheet(title: "Rename VM", name: record.name) {
@@ -463,6 +472,7 @@ struct ManagerView: View {
                     }
                 }
             }
+            if record.temporaryTest != true { administrator(for: .init(vm: record)) }
             if state.setupActive {
                 ProgressView(model.guestSetupProgress[record.id]?.rawValue ?? "Starting private guest setup…")
             } else {
@@ -961,6 +971,7 @@ struct ManagerView: View {
                     baseMoreActions(base, isCurrent: isCurrent, hasDraft: draft != nil)
                 }
             }
+            administrator(for: .init(base: base))
             if isCurrent, let draft {
                 HStack {
                     Text(model.readyRefreshVMs.contains(draft.id) ? "Ready to Save" : "Refresh in progress")
@@ -985,6 +996,12 @@ struct ManagerView: View {
                 }
             }
         }
+    }
+
+    private func administrator(for subject: VMAdministratorKeychain.Subject) -> some View {
+        VMAdministratorSection(subject: subject, library: model.library, revision: model.administratorRevision)
+            .id(subject.item)
+            .id(model.library.root)
     }
 
     private func cloneBaseButton(_ base: VMBaseRevision) -> some View {

@@ -4,10 +4,11 @@ struct GuestPasswordSheet: View {
     let name: String
     let account: String
     let automaticSetup: Bool
-    let submit: (String) -> Void
+    let submit: (String, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var password = ""
+    @State private var rememberAdministrator = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -19,12 +20,15 @@ struct GuestPasswordSheet: View {
             )
             .foregroundStyle(.secondary)
             SecureField("Guest Password", text: $password)
+            if VMAdministratorKeychain.accessGroup != nil {
+                Toggle("Remember guest administrator in Mac Keychain", isOn: $rememberAdministrator)
+            }
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(automaticSetup ? "Resume Setup" : "Start VM") {
-                    submit(password)
+                    submit(password, rememberAdministrator && VMAdministratorKeychain.accessGroup != nil)
                     password = ""
                     dismiss()
                 }

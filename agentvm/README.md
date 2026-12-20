@@ -115,6 +115,25 @@ Once automatic setup has turned off SSH, **Finish Verification** or
 `agentctl vm start --name NAME` resumes without the password. If AgentVM cannot
 verify SSH retirement, the guest stays isolated.
 
+In a Keychain-enabled build, **Remember guest administrator in Mac Keychain**
+can save the credentials entered for Create VM or a successful setup retry.
+Use **Guest Administrator** in a VM or base revision to remember credentials
+manually, update them, or forget the saved entry. **Show Password…** requires
+authentication on the Mac. Recording an existing password does not change or
+verify it in the guest. Entries belong to individual VMs and exact base revisions.
+Renaming and restoring an item from Finder Trash keep its saved entry.
+
+To enable Keychain access in a local build, provision `local.agentctl.AgentVM.Manager`
+for Mac development in Xcode and add these settings to the ignored
+`agentvm/Signing.local.xcconfig`:
+
+```text
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+CODE_SIGN_ENTITLEMENTS = AgentVM-Keychain.entitlements
+CODE_SIGN_IDENTITY = Apple Development
+CODE_SIGN_STYLE = Automatic
+```
+
 In Finder in the VM, open **My Shared Files → AgentVM Setup → AgentVM-Guest**.
 Choose **Install & Connect** to install the menu bar app for the guest user.
 The installed app opens its window until initial setup reaches AgentVM.
@@ -247,6 +266,15 @@ warnings-as-errors apply to the project.
 
 Use **AgentVM Mac Proofs** on **My Mac** for the unattended fixture tests.
 For a real restore and restart, use these focused tests in Xcode.
+
+With a Keychain-enabled build and the Mac unlocked, run these tests individually
+in **AgentVM Keychain Proof**. They use synthetic entries for one VM and two
+base revisions in an owned proof library.
+
+1. Run `VMAdministratorKeychainTests/savesVMAndBaseRevisionPasswordsBeforeRebuild()`.
+2. Choose **Product → Clean Build Folder** and rebuild with the same signing team.
+3. Run `readsRenamedVMAndExactBaseRevisionPasswordsAfterRebuild()`.
+4. Run `removesTheIsolatedKeychainProof()` to remove all proof entries and files.
 
 To verify an image already on disk, select **AgentVM Cached Restore Proof**
 and run `CachedRestoreProofTests/preparesNextCachedImage()` individually. It
