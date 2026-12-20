@@ -913,6 +913,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard let machine else { return }
         if window == nil {
             let toolbar = VMConsoleToolbar(
+                status: consoleStatus,
                 networkConnected: boot.networkConnected,
                 networkAvailable: canChangeNetwork,
                 networkCanConnectLive: bootNetworkAttachment != nil,

@@ -25,6 +25,9 @@ use macOS Setup Assistant when creating the administrator manually. Closing a co
 keeps the VM running. Use **Shut Down** or shut down inside macOS when done.
 Each VM remembers its console’s windowed position and size between boots.
 If a display is disconnected, AgentVM opens the console on an available screen.
+System shortcuts stay on the Mac by default. Click the keyboard icon in the
+console toolbar to send supported shortcuts to the VM. Click it again to
+return them to the Mac. The setting lasts for the current VM run.
 
 Use **Send Mac Clipboard to VM** in the console to copy plain text from the
 Mac, then paste normally inside the guest. Use **Copy VM Clipboard to Mac**

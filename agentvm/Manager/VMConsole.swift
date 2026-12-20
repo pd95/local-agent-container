@@ -8,6 +8,7 @@ final class VMConsoleStatus {
     var shutdownHint: String?
     var canForceStop = false
     var networkHint: String?
+    var capturesSystemShortcuts = false
 }
 
 struct VMConsoleContent: View {
@@ -35,7 +36,7 @@ struct VMConsoleContent: View {
             if let hint = status.networkHint {
                 notice(hint, image: "network.slash")
             }
-            VMConsole(machine: machine)
+            VMConsole(machine: machine, capturesSystemShortcuts: status.capturesSystemShortcuts)
         }
         .alert("Force Stop “\(name)”?", isPresented: $confirmingForceStop) {
             Button("Cancel", role: .cancel) {}
@@ -57,16 +58,25 @@ struct VMConsoleContent: View {
 
 struct VMConsole: NSViewRepresentable {
     let machine: VZVirtualMachine
+    let capturesSystemShortcuts: Bool
 
     func makeNSView(context: Context) -> VZVirtualMachineView {
         let view = VZVirtualMachineView()
         view.virtualMachine = machine
-        view.capturesSystemKeys = true
         view.automaticallyReconfiguresDisplay = true
+        Self.applyShortcutCapture(capturesSystemShortcuts, to: view)
         return view
     }
 
-    func updateNSView(_ view: VZVirtualMachineView, context: Context) {}
+    func updateNSView(_ view: VZVirtualMachineView, context: Context) {
+        Self.applyShortcutCapture(capturesSystemShortcuts, to: view)
+    }
+
+    static func applyShortcutCapture(_ captures: Bool, to view: VZVirtualMachineView) {
+        guard view.capturesSystemKeys != captures else { return }
+        view.capturesSystemKeys = captures
+        if let window = view.window, window.isKeyWindow { window.makeFirstResponder(view) }
+    }
 }
 
 @MainActor
@@ -75,6 +85,8 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private static let shutdown = NSToolbarItem.Identifier("ShutDownGuest")
     private static let clipboard = NSToolbarItem.Identifier("SendMacClipboard")
     private static let copyClipboard = NSToolbarItem.Identifier("CopyVMClipboard")
+    private static let shortcutCapture = NSToolbarItem.Identifier("CaptureSystemShortcuts")
+    private let status: VMConsoleStatus
     private let stop: () -> Void
     private let changeNetwork: (Bool) -> Void
     private let sendClipboard: () -> Void
@@ -86,12 +98,14 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private weak var networkItem: NSToolbarItem?
     private weak var clipboardItem: NSToolbarItem?
     private weak var copyClipboardItem: NSToolbarItem?
+    private weak var shortcutCaptureItem: NSToolbarItem?
 
     init(
-        networkConnected: Bool, networkAvailable: Bool, networkCanConnectLive: Bool, stop: @escaping () -> Void,
-        changeNetwork: @escaping (Bool) -> Void, sendClipboard: @escaping () -> Void,
+        status: VMConsoleStatus, networkConnected: Bool, networkAvailable: Bool, networkCanConnectLive: Bool,
+        stop: @escaping () -> Void, changeNetwork: @escaping (Bool) -> Void, sendClipboard: @escaping () -> Void,
         receiveClipboard: @escaping () -> Void
     ) {
+        self.status = status
         self.networkConnected = networkConnected
         self.networkAvailable = networkAvailable
         self.networkCanConnectLive = networkCanConnectLive
@@ -116,9 +130,11 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        networkAvailable
-            ? [.flexibleSpace, Self.copyClipboard, Self.clipboard, .space, Self.network, .space, Self.shutdown]
-            : [.flexibleSpace, Self.shutdown]
+        var items: [NSToolbarItem.Identifier] = [.flexibleSpace]
+        if networkAvailable { items += [Self.copyClipboard, Self.clipboard, .space] }
+        items.append(Self.shortcutCapture)
+        if networkAvailable { items += [.space, Self.network] }
+        return items + [.space, Self.shutdown]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -144,6 +160,24 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         item.target = self
         item.autovalidates = false
         switch identifier {
+        case Self.shortcutCapture:
+            item.label = "Capture System Shortcuts"
+            item.paletteLabel = item.label
+            item.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: item.label)
+            let button = NSButton()
+            button.bezelStyle = .toolbar
+            button.setButtonType(.pushOnPushOff)
+            button.imagePosition = .imageOnly
+            button.image = item.image
+            button.target = self
+            button.action = #selector(toggleShortcutCapture)
+            button.setAccessibilityLabel(item.label)
+            item.view = button
+            let menuItem = NSMenuItem(title: item.label, action: #selector(toggleShortcutCapture), keyEquivalent: "")
+            menuItem.target = self
+            item.menuFormRepresentation = menuItem
+            if flag { shortcutCaptureItem = item }
+            updateShortcutCapture(item)
         case Self.network:
             let button = NSButton()
             button.bezelStyle = .toolbar
@@ -184,11 +218,33 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         if let networkItem { updateNetwork(networkItem) }
     }
 
+    @objc private func toggleShortcutCapture() {
+        status.capturesSystemShortcuts.toggle()
+        if let shortcutCaptureItem { updateShortcutCapture(shortcutCaptureItem) }
+    }
+
     @objc private func shutDown() { stop() }
 
     @objc private func sendMacClipboard() { sendClipboard() }
 
     @objc private func copyGuestClipboard() { receiveClipboard() }
+
+    private func updateShortcutCapture(_ item: NSToolbarItem) {
+        let captures = status.capturesSystemShortcuts
+        let help =
+            captures
+            ? "Supported system shortcuts go to the VM. Click to return them to this Mac."
+            : "Supported system shortcuts stay on this Mac. Click to send them to the VM."
+        item.toolTip = help
+        let state: NSControl.StateValue = captures ? .on : .off
+        item.menuFormRepresentation?.state = state
+        if let button = item.view as? NSButton {
+            button.state = state
+            button.contentTintColor = captures ? .controlAccentColor : nil
+            button.toolTip = help
+            button.setAccessibilityHelp(help)
+        }
+    }
 
     private func updateNetwork(_ item: NSToolbarItem) {
         let state = networkConnected ? "Network connected" : "Network disconnected"
