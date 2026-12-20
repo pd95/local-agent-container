@@ -328,9 +328,16 @@ final class ManagerModel {
     }
 
     func suggestedCloneName(for source: VMRecord) -> String {
+        suggestedVMName("\(source.name) Copy", fallback: "VM Copy")
+    }
+
+    func suggestedUpgradeName(for source: VMRecord) -> String {
+        suggestedVMName("\(source.name) Replacement", fallback: "VM Replacement")
+    }
+
+    private func suggestedVMName(_ label: String, fallback: String) -> String {
         let used = Set(records.map { library.canonicalName($0.name) })
-        let label = "\(source.name) Copy"
-        let stem = label.utf8.count <= 68 ? label : "VM Copy"
+        let stem = label.utf8.count <= 68 ? label : fallback
         var candidate = stem
         var number = 2
         while used.contains(library.canonicalName(candidate)) {
@@ -351,6 +358,19 @@ final class ManagerModel {
         let record = try await VMCloneStore(library: library).createVM(from: source, options: options)
         selection = record.id
         return record
+    }
+
+    func prepareUpgrade(from source: VMRecord, to target: VMBaseRevision, options: VMCloneOptions) async throws {
+        guard cloningVMs.insert(source.id).inserted else {
+            throw AgentVMError("An operation is already preparing a VM from this one.")
+        }
+        defer {
+            cloningVMs.remove(source.id)
+            reload()
+        }
+        let store = VMCloneStore(library: library)
+        let replacement = try await store.prepareUpgrade(from: source, to: target, options: options)
+        selection = replacement.id
     }
 
     @discardableResult

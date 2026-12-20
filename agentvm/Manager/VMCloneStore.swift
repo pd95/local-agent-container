@@ -18,6 +18,12 @@ struct VMCloneOptions: Sendable {
         cpuCount = vm.cpuCount
         memoryGiB = vm.memoryGiB
     }
+
+    init(upgrading vm: VMRecord) {
+        self.init(vm: vm)
+        networkOnStart = vm.connectsNetworkOnStart
+        sharedFolders = vm.sharedFolders ?? []
+    }
 }
 
 struct VMCloneStore: Sendable {
@@ -36,6 +42,16 @@ struct VMCloneStore: Sendable {
         var options = VMCloneOptions(base: base)
         options.networkOnStart = networkOnStart
         return try await create(from: base, options: options, refreshing: true)
+    }
+
+    @MainActor
+    func prepareUpgrade(
+        from source: VMRecord, to target: VMBaseRevision, options: VMCloneOptions
+    ) async throws -> VMRecord {
+        guard source.isCloneSource, source.baseRevisionID != nil else {
+            throw AgentVMError("Choose a VM with a saved base to upgrade.")
+        }
+        return try await create(from: target, options: options, upgradeSource: source)
     }
 
     @MainActor
@@ -86,7 +102,7 @@ struct VMCloneStore: Sendable {
     @MainActor
     private func create(
         from selected: VMBaseRevision, options: VMCloneOptions, testRunID: UUID? = nil,
-        refreshing: Bool = false, didStage: ((URL) throws -> Void)? = nil
+        refreshing: Bool = false, upgradeSource: VMRecord? = nil, didStage: ((URL) throws -> Void)? = nil
     ) async throws -> VMRecord {
         let bases = VMBaseStore(library: library)
         try library.prepare()
@@ -96,6 +112,9 @@ struct VMCloneStore: Sendable {
         guard try bases.currentRevisions().contains(selected) else {
             throw AgentVMError("Select the current base revision and try again.")
         }
+        let originalLeases: [VMFileLock] =
+            if let upgradeSource { try lockUpgradeSource(upgradeSource, for: base, in: bases) } else { [] }
+        defer { for lease in originalLeases.reversed() { lease.release() } }
         let id = testRunID ?? UUID()
         var requestedName = testRunID == nil ? options.name : "Test VM \(id.uuidString)"
         if refreshing {
@@ -110,7 +129,7 @@ struct VMCloneStore: Sendable {
                 requestedName = label
             }
         }
-        let name = try VMCreation.validatedName(requestedName)
+        let name = try VMCreation.validatedName(requestedName, requiresName: upgradeSource != nil)
         let networkOnStart = testRunID == nil && options.networkOnStart
         guard (testRunID == nil && !refreshing) || options.sharedFolders.isEmpty else {
             throw AgentVMError("Base refresh and Test Run do not use Mac shared folders.")
@@ -142,8 +161,22 @@ struct VMCloneStore: Sendable {
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
             baseRevisionID: refreshing ? nil : base.id, networkOnStart: networkOnStart,
             temporaryTest: testRunID == nil ? nil : true, refreshSourceRevisionID: refreshing ? base.id : nil,
-            sharedFolders: shares)
+            sharedFolders: shares, upgradeSourceVMID: upgradeSource?.id)
         return try library.publish(record, from: stage)
+    }
+
+    private func lockUpgradeSource(
+        _ source: VMRecord, for target: VMBaseRevision, in bases: VMBaseStore
+    ) throws -> [VMFileLock] {
+        let runtime = VMRuntime(library: library, record: source)
+        let leases = try runtime.lockStoppedRecord(busy: "Shut down this VM before preparing its replacement.")
+        try runtime.requireGuestSetupComplete()
+        guard let originalID = source.baseRevisionID,
+            try VMBaseUpgrade.permits(target, insteadOf: bases.snapshot(originalID))
+        else {
+            throw AgentVMError("Choose a newer revision or a different base for the replacement.")
+        }
+        return leases
     }
 
     static func openBaseDisk(at url: URL) throws -> DiskImage {

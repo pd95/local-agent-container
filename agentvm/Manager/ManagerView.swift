@@ -28,6 +28,7 @@ struct ManagerView: View {
         case saveBase(VMRecord)
         case clone(VMBaseRevision)
         case cloneVM(VMRecord)
+        case upgrade(VMRecord)
         case refresh(VMBaseRevision)
         case firstStartup(VMRecord)
         case renameVM(VMRecord)
@@ -41,6 +42,7 @@ struct ManagerView: View {
             case .saveBase(let record): "save-\(record.id.uuidString)"
             case .clone(let base): "clone-\(base.id.uuidString)"
             case .cloneVM(let record): "clone-vm-\(record.id.uuidString)"
+            case .upgrade(let record): "upgrade-\(record.id.uuidString)"
             case .refresh(let base): "refresh-\(base.id.uuidString)"
             case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
             case .renameVM(let record): "rename-vm-\(record.id.uuidString)"
@@ -144,6 +146,13 @@ struct ManagerView: View {
                 CloneVMSheet(vm: source, name: model.suggestedCloneName(for: source)) { options, start in
                     let copy = try await model.createClone(from: source, options: options)
                     if start { Task { await model.start(copy) } }
+                }
+            case .upgrade(let source):
+                if let upgrade = VMBaseUpgrade(source: source, revisions: model.bases) {
+                    UpgradeBaseSheet(source: source, upgrade: upgrade, name: model.suggestedUpgradeName(for: source)) {
+                        target, options in
+                        try await model.prepareUpgrade(from: source, to: target, options: options)
+                    }
                 }
             case .refresh(let base):
                 RefreshBaseSheet(base: base) { try await model.refresh(base, networkOnStart: $0) }
@@ -472,6 +481,7 @@ struct ManagerView: View {
                     }
                 }
             }
+            upgradeVMRelationships(for: record)
             if record.setupPlan != nil, plan?.isComplete != true {
                 setupPlanDetail(for: record, plan: plan, state: state, canRetry: editable)
             }
@@ -514,6 +524,28 @@ struct ManagerView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func upgradeVMRelationships(for record: VMRecord) -> some View {
+        let original = model.records.first { $0.id == record.upgradeSourceVMID }
+        let replacements = model.records.filter { $0.upgradeSourceVMID == record.id }
+        if original != nil || !replacements.isEmpty {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                if let original { upgradeVMLink("Original VM", vm: original) }
+                ForEach(replacements) { upgradeVMLink("Replacement VM", vm: $0) }
+            }
+        }
+    }
+
+    private func upgradeVMLink(_ title: String, vm: VMRecord) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(.secondary)
+            Button(vm.name) { model.selection = vm.id }
+                .buttonStyle(.link)
+                .lineLimit(1)
+                .help(vm.name)
         }
     }
 
@@ -676,6 +708,13 @@ struct ManagerView: View {
             Button("Clone…") { sheet = .cloneVM(record) }
                 .disabled(!state.canSave || state.needsAutomaticSetup || cloning || model.trashing.contains(record.id))
                 .help("Shut down this VM normally before cloning it.")
+            if record.baseRevisionID != nil {
+                let upgrade = VMBaseUpgrade(source: record, revisions: model.bases)
+                Button("Upgrade Base…") { sheet = .upgrade(record) }
+                    .disabled(
+                        upgrade?.targets.isEmpty != false || !canEditSettings(record, state: state)
+                            || state.requirement != .normal || shareDrafts[record.id] != nil)
+            }
         }
         if record.allowsInstallerMedia {
             let macOS = GuestMacOSVersion(record.release)?.major ?? 0

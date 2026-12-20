@@ -70,6 +70,14 @@ draft with its saved network setting, or **Open Refresh VM** to bring up a
 running draft's console. Select the draft in the sidebar to review its settings
 while stopped.
 
+On a stopped VM with a saved base, choose **Upgrade Base…** in **More Actions**.
+Select a newer revision or a different base, review the carried-over CPU,
+memory, startup networking, and shared folders, then choose **Create Replacement**.
+The replacement starts from the selected base and waits in Manager for you to
+start it. Guest-local files and settings stay with the original VM. To go back,
+shut down the replacement, follow **Original VM**, and start it. Shared Mac
+folders keep their contents across both VMs.
+
 On a saved base, choose **Test Run…** in **More Actions** to check that macOS
 starts and AgentVM-Guest connects while networking is disconnected. AgentVM
 requests a clean shutdown and removes the temporary VM after a pass. If Guest
