@@ -1,52 +1,38 @@
 import SwiftUI
 
 struct VMDeveloperToolsStatus: View {
-    enum Presentation {
+    enum Audience: Equatable {
         case guest
-        case manager(currentBoot: UUID?, isExpanded: Binding<Bool>)
+        case manager
     }
 
     static let updateGuestHint = "To update AgentVM-Guest, open it from My Shared Files → AgentVM Setup."
 
     let report: GuestDeveloperToolsReport
     let hasGuestConnection: Bool
-    var presentation: Presentation = .guest
+    let isCurrent: Bool
+    let audience: Audience
+    var isExpanded: Binding<Bool>?
 
     var body: some View {
-        switch presentation {
-        case .guest:
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Developer Tools Setup").font(.headline).accessibilityAddTraits(.isHeader)
-                Text(phaseLabel).foregroundStyle(.secondary)
-                if let message = report.message { Text(message).foregroundStyle(.secondary) }
-                ForEach(report.results, id: \.tool) { result in
-                    LabeledContent(result.tool.title, value: summary(result))
-                }
-            }
-        case .manager(let currentBoot, let isExpanded):
-            managerSection(isCurrent: currentBoot == report.jobID, isExpanded: isExpanded)
-        }
-    }
-
-    private func managerSection(isCurrent: Bool, isExpanded: Binding<Bool>) -> some View {
         let canCollapse =
             report.phase == .complete && report.message == nil && !report.results.isEmpty
             && report.results.allSatisfy { $0.version != nil && $0.failure == nil && $0.needsFirstLaunch != true }
-        return VMStatusSection(
-            title: "Developer Tools Setup", status: managerStatus(isCurrent: isCurrent),
-            marker: phaseMarker(isCurrent: isCurrent), isExpanded: canCollapse ? isExpanded : nil
+        VMStatusSection(
+            title: "Developer Tools Setup", status: status,
+            marker: phaseMarker, isExpanded: canCollapse ? isExpanded : nil
         ) {
-            if let detail = managerPhaseDetail(isCurrent: isCurrent) {
+            if let detail = phaseDetail {
                 Text(detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let message = report.message { Text(message).foregroundStyle(.secondary) }
             ForEach(report.results, id: \.tool) { result in
-                managerRow(result, isCurrent: isCurrent)
+                resultRow(result)
             }
         }
     }
 
-    private func managerStatus(isCurrent: Bool) -> String {
+    private var status: String {
         if !report.phase.isFinished, !isCurrent { return "Unverified" }
         switch report.phase {
         case .waitingForGuest: return "Waiting for Guest"
@@ -60,17 +46,26 @@ struct VMDeveloperToolsStatus: View {
         }
     }
 
-    private func managerPhaseDetail(isCurrent: Bool) -> String? {
+    private var phaseDetail: String? {
         if !report.phase.isFinished, !isCurrent {
             return "The last installation ended before AgentVM verified all tools."
         }
         switch report.phase {
-        case .waitingForGuest where hasGuestConnection: return Self.updateGuestHint
-        case .approval, .interrupted: return phaseLabel
+        case .waitingForGuest where hasGuestConnection && audience == .manager: return Self.updateGuestHint
+        case .approval:
+            return audience == .guest
+                ? "Approve the macOS administrator prompt when it appears."
+                : "Approve the administrator prompt in the guest to continue."
+        case .interrupted:
+            return audience == .guest
+                ? "Check the installed tools before trying again."
+                : "Check the installed tools in the guest before trying again."
         case .installing where report.currentToolIsOnline == true:
             switch report.currentTool {
-            case .commandLineTools: return "Follow the macOS installer in the VM."
-            case .homebrew: return "Follow any prompts in guest Terminal."
+            case .commandLineTools:
+                return audience == .guest ? "Follow the macOS installer." : "Follow the macOS installer in the VM."
+            case .homebrew:
+                return audience == .guest ? "Follow any prompts in Terminal." : "Follow any prompts in guest Terminal."
             default: return nil
             }
         default: return nil
@@ -81,7 +76,7 @@ struct VMDeveloperToolsStatus: View {
         report.phase == .complete && report.results.contains { $0.tool == .xcode && $0.needsFirstLaunch == true }
     }
 
-    private func phaseMarker(isCurrent: Bool) -> SetupStatusMarker {
+    private var phaseMarker: SetupStatusMarker {
         switch report.phase {
         case .complete where needsXcodeFirstLaunch: .attention
         case .complete: .complete
@@ -92,7 +87,7 @@ struct VMDeveloperToolsStatus: View {
         }
     }
 
-    private func managerRow(_ result: GuestDeveloperToolsReport.Result, isCurrent: Bool) -> some View {
+    private func resultRow(_ result: GuestDeveloperToolsReport.Result) -> some View {
         let awaitingVerification = !report.phase.isFinished && isCurrent && result.failure == nil
         let verificationLost =
             !report.phase.isFinished && !isCurrent
@@ -113,34 +108,6 @@ struct VMDeveloperToolsStatus: View {
         let spokenValue = result.failure == nil ? "\(status), \(value)" : nil
         return SetupStatusRow(
             marker: marker, title: result.tool.title, value: value, spokenValue: spokenValue, detail: detail)
-    }
-
-    private var phaseLabel: String {
-        switch report.phase {
-        case .waitingForGuest:
-            hasGuestConnection
-                ? "Waiting for AgentVM-Guest. \(Self.updateGuestHint)"
-                : "Waiting for AgentVM-Guest…"
-        case .approval: "Approve the administrator prompt in the guest to continue."
-        case .installing:
-            if report.currentToolIsOnline == true, report.currentTool == .commandLineTools {
-                "Follow the macOS Command Line Tools installer in the VM."
-            } else if report.currentToolIsOnline == true, report.currentTool == .homebrew {
-                "Installing or updating Homebrew. Follow any prompts in guest Terminal."
-            } else {
-                report.currentTool.map { "Installing \($0.title)…" } ?? "Installing…"
-            }
-        case .complete: "Installation finished."
-        case .cancelled: "Administrator approval was cancelled."
-        case .failed: "Setup needs attention."
-        case .interrupted: "Setup was interrupted. Check the installed tools in the guest before trying again."
-        }
-    }
-
-    private func summary(_ result: GuestDeveloperToolsReport.Result) -> String {
-        if let failure = result.failure { return failure }
-        let version = release(result)
-        return result.needsFirstLaunch == true ? "\(version) · Open Xcode to finish setup" : version
     }
 
     private func release(_ result: GuestDeveloperToolsReport.Result) -> String {

@@ -530,8 +530,8 @@ struct ManagerView: View {
             {
                 VMDeveloperToolsStatus(
                     report: report, hasGuestConnection: boot?.guestIsConnected() == true,
-                    presentation: .manager(
-                        currentBoot: boot?.id, isExpanded: toolResultsExpansion(for: record, resultID: report.jobID)))
+                    isCurrent: boot?.id == report.jobID, audience: .manager,
+                    isExpanded: toolResultsExpansion(for: record, resultID: report.jobID))
             } else if let plan, plan.isComplete {
                 VMSetupToolResults(plan: plan, isExpanded: toolResultsExpansion(for: record, resultID: plan.id))
             }

@@ -6,16 +6,17 @@ struct SetupStatusRow: View {
     let value: String
     var spokenValue: String?
     var detail: String?
+    var valueIsPrimary = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 marker
-                Text(title)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text(value)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.trailing)
+                StatusValueLayout {
+                    Text(title)
+                } value: {
+                    Text(value).foregroundStyle(valueIsPrimary ? .primary : .secondary)
+                }
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)

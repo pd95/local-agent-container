@@ -2,8 +2,8 @@ import SwiftUI
 
 struct VMStatusSection<Content: View>: View {
     let title: String
-    let status: String
-    let marker: SetupStatusMarker
+    var status: String?
+    var marker: SetupStatusMarker?
     var isExpanded: Binding<Bool>?
     @ViewBuilder let content: () -> Content
 
@@ -23,17 +23,20 @@ struct VMStatusSection<Content: View>: View {
         }
     }
 
+    @ViewBuilder
     private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(title)
-                .font(.headline)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            marker
-            Text(status)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing)
+        if let status {
+            StatusValueLayout {
+                Text(title).font(.headline)
+            } value: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if let marker { marker }
+                    Text(status).foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+        } else {
+            Text(title).font(.headline)
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityElement(children: .combine)
     }
 }

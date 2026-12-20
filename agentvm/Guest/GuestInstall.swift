@@ -4,6 +4,9 @@ import Security
 
 @MainActor
 enum GuestInstall {
+    static let updateCompletedArgument = "--guest-update-completed"
+    static let showSetupArgument = "--guest-show-setup"
+
     private static let applications = FileManager.default.homeDirectoryForCurrentUser
         .appending(path: "Applications", directoryHint: .isDirectory)
     private static let destination = applications.appending(path: "AgentVM-Guest.app", directoryHint: .isDirectory)
@@ -53,17 +56,25 @@ enum GuestInstall {
                 swapped = true
             }
         }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.allowsRunningApplicationSubstitution = false
         if !runningCopies.isEmpty, !swapped {
-            if openAtLogin {
+            if replaceExisting {
+                _ = try await NSWorkspace.shared.openApplication(at: destination, configuration: configuration)
+            } else if openAtLogin {
                 throw GuestInstallError(
                     "AgentVM-Guest is already running. Choose Open at Login from its menu bar item.")
             }
             return
         }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.allowsRunningApplicationSubstitution = false
         configuration.createsNewApplicationInstance = true
-        if openAtLogin { configuration.arguments = ["--open-at-login"] }
+        if swapped {
+            configuration.arguments = [updateCompletedArgument]
+        } else if replaceExisting {
+            configuration.arguments = [showSetupArgument]
+        } else if openAtLogin {
+            configuration.arguments = ["--open-at-login"]
+        }
         do {
             _ = try await NSWorkspace.shared.openApplication(at: destination, configuration: configuration)
         } catch {

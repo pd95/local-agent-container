@@ -14,22 +14,18 @@ struct GuestDeveloperToolsSection: View {
     @State private var statuses: [GuestDeveloperTool: GuestToolInstallation] = [:]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Developer Tools").font(.headline)
-            ForEach(GuestDeveloperTool.allCases) { tool in
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(tool.title)
-                        Text(statuses[tool]?.summary ?? "Checking…")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
+        VMStatusSection(title: "Developer Tools") {
+            ForEach(GuestDeveloperTool.installationOrder) { tool in
+                let status = statuses[tool]
+                VStack(alignment: .leading, spacing: 4) {
+                    SetupStatusRow(
+                        marker: marker(for: status), title: tool.title, value: status?.summary ?? "Checking…")
                     if tool == .xcode || tool == .commandLineTools,
-                        offersManualInstall, let status = statuses[tool], !status.isInstalled
+                        offersManualInstall, let status, !status.isInstalled
                     {
                         Button("Install…") { selectedTool = tool }
                             .accessibilityLabel("Install \(tool.title)")
+                            .padding(.leading, 24)
                     }
                 }
                 .task(id: refresh(for: tool)) {
@@ -43,6 +39,15 @@ struct GuestDeveloperToolsSection: View {
         }
         .onChange(of: offersManualInstall) { _, allowed in
             if !allowed { selectedTool = nil }
+        }
+    }
+
+    private func marker(for status: GuestToolInstallation?) -> SetupStatusMarker {
+        switch status {
+        case .installed(_, _, true): .complete
+        case .installed(_, _, false), .unavailable: .attention
+        case .notDetected: .pending
+        case nil: .working
         }
     }
 

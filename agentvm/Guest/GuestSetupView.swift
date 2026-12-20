@@ -9,9 +9,15 @@ struct GuestSetupView: View {
     @State private var sessionSettings = GuestSessionSettings()
     @State private var settingsRefresh = 0
     @State private var contentHeight: CGFloat = 440
+    @State private var headerHeight: CGFloat = 64
+    @State private var collapsedToolJob: UUID?
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                    if height > 0 { headerHeight = height }
+                }
             if state.isInstalled {
                 ScrollView {
                     content
@@ -21,12 +27,13 @@ struct GuestSetupView: View {
                         }
                 }
                 .scrollBounceBehavior(.basedOnSize)
-                .frame(height: min(contentHeight, max(280, (NSScreen.main?.visibleFrame.height ?? 560) - 44)))
+                .frame(height: min(contentHeight, maximumContentHeight))
             } else {
                 content
             }
         }
         .frame(width: 400)
+        .ignoresSafeArea(.container, edges: .top)
         .task(id: settingsRefresh) {
             guard state.isInstalled else { return }
             let settings = await GuestSessionSettingsReader.read()
@@ -37,22 +44,57 @@ struct GuestSetupView: View {
         }
     }
 
+    private var maximumContentHeight: CGFloat {
+        max(180, (NSScreen.main?.visibleFrame.height ?? 560) - headerHeight - 44)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(windowHeading)
+                .font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+            if state.isInstalled {
+                Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
+                    .foregroundStyle(.secondary)
+            }
+            if state.updateConfirmed {
+                HStack(spacing: 5) {
+                    SetupStatusMarker.complete
+                    Text("AgentVM-Guest updated")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
+        .padding(.vertical, 7)
+        .padding(.trailing, 24)
+        .contentShape(Rectangle())
+        .gesture(WindowDragGesture())
+        .allowsWindowActivationEvents(true)
+        .padding(.leading, 76)
+    }
+
+    private var windowHeading: String {
+        if state.isInstalled { return "AgentVM-Guest" }
+        return GuestInstall.mayUpdate ? "Update AgentVM-Guest" : "Set Up AgentVM-Guest"
+    }
+
     private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("AgentVM-Guest").font(.title2.bold())
             if state.isInstalled {
                 installedSetup
             } else {
                 Text(setupMessage)
                     .fixedSize(horizontal: false, vertical: true)
-                Toggle("Open at login", isOn: $openAtLogin)
+                if !GuestInstall.mayUpdate {
+                    Toggle("Open at Login", isOn: $openAtLogin)
+                }
             }
             if let problem = state.problem {
                 Text(problem).foregroundStyle(.red)
             }
             if !state.isInstalled {
                 if state.installing {
-                    ProgressView("Installing AgentVM-Guest…")
+                    ProgressView(GuestInstall.mayUpdate ? "Updating AgentVM-Guest…" : "Installing AgentVM-Guest…")
                 }
                 HStack {
                     Spacer()
@@ -66,7 +108,9 @@ struct GuestSetupView: View {
                 .disabled(state.installing)
             }
         }
-        .padding(24)
+        .padding(.horizontal, 24)
+        .padding(.top, 10)
+        .padding(.bottom, 24)
     }
 
     private var installedSetup: some View {
@@ -78,8 +122,6 @@ struct GuestSetupView: View {
             adHocInstallInProgress: adHocJob?.phase.isFinished == false,
             guestBoot: state.guestBoot, consoleUser: state.consoleUser)
         return Group {
-            Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
-            Divider()
             if nextAction == .restart {
                 GuestUnattendedUseView(settings: sessionSettings, openSystemSettings: openSystemSettings)
                 Divider()
@@ -93,7 +135,11 @@ struct GuestSetupView: View {
                 Divider()
             }
             if let adHocJob {
-                VMDeveloperToolsStatus(report: adHocJob, hasGuestConnection: state.connected)
+                VMDeveloperToolsStatus(
+                    report: adHocJob, hasGuestConnection: state.connected, isCurrent: true, audience: .guest,
+                    isExpanded: Binding(
+                        get: { collapsedToolJob != adHocJob.jobID },
+                        set: { collapsedToolJob = $0 ? nil : adHocJob.jobID }))
                 if nextAction != .openXcode,
                     adHocJob.results.contains(where: { $0.tool == .xcode && $0.needsFirstLaunch == true })
                 {
@@ -153,7 +199,9 @@ struct GuestSetupView: View {
     }
 
     private var setupMessage: String {
-        if GuestInstall.mayUpdate { return "Update the installed copy and reconnect to AgentVM Manager." }
+        if GuestInstall.mayUpdate {
+            return "Update the installed copy. Your Open at Login preference is preserved."
+        }
         return "Install AgentVM-Guest for this macOS user. It runs in the menu bar and connects to AgentVM Manager."
     }
 }

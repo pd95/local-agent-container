@@ -2,6 +2,7 @@ import SwiftUI
 
 enum SetupStatusMarker: View {
     case complete, attention, pending, working, next
+    case information(String)
 
     var body: some View {
         Group {
@@ -16,6 +17,8 @@ enum SetupStatusMarker: View {
                 ProgressView().progressViewStyle(.circular).controlSize(.small)
             case .next:
                 Image(systemName: "arrow.right.circle.fill").foregroundStyle(Color.accentColor)
+            case .information(let systemImage):
+                Image(systemName: systemImage).foregroundStyle(.secondary)
             }
         }
         .frame(width: 16)

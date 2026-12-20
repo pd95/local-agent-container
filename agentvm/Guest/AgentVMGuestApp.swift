@@ -38,14 +38,22 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var clipboardService: GuestClipboardService?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let arguments = CommandLine.arguments
+        var showInstalledWindow = false
         if state.isInstalled {
             state.startStatusUpdates { [weak self] in self?.showSetup() }
             clipboardService = GuestClipboardService()
-            if CommandLine.arguments.contains("--open-at-login") {
+            if arguments.contains("--open-at-login") {
                 state.enableOpenAtLogin()
             }
+            if arguments.contains(GuestInstall.updateCompletedArgument) {
+                state.confirmUpdate()
+                showInstalledWindow = true
+            } else if arguments.contains(GuestInstall.showSetupArgument) {
+                showInstalledWindow = true
+            }
         }
-        if state.opensSetupOnLaunch { state.presentSetupOnce(showSetup) }
+        if showInstalledWindow || state.opensSetupOnLaunch { state.presentSetupOnce(showSetup) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -63,7 +71,10 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             let controller = NSHostingController(rootView: view)
             let window = NSWindow(contentViewController: controller)
             window.title = state.isInstalled ? "AgentVM-Guest" : "Set Up AgentVM-Guest"
-            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
             window.isReleasedWhenClosed = false
             window.isRestorable = false
             window.delegate = self
@@ -71,8 +82,21 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             setupWindow = window
         }
         NSApp.activate()
-        setupWindow?.makeKeyAndOrderFront(nil)
-        setupWindow?.orderFrontRegardless()
+        if let setupWindow {
+            setupWindow.makeKeyAndOrderFront(nil)
+            setupWindow.orderFrontRegardless()
+            keepSetupWindowVisible(setupWindow)
+        }
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === setupWindow else { return }
+        keepSetupWindowVisible(window)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === setupWindow else { return }
+        state.clearUpdateConfirmation()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -86,6 +110,15 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         else { return }
         state.setupWindowDidAppear()
     }
+
+    private func keepSetupWindowVisible(_ window: NSWindow) {
+        guard window.isVisible, !window.isMiniaturized,
+            let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+        else { return }
+        let frame = window.frame
+        let y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        if y != frame.minY { window.setFrameOrigin(NSPoint(x: frame.minX, y: y)) }
+    }
 }
 
 @MainActor
@@ -93,6 +126,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 final class GuestAppState {
     private(set) var connected = false
     private(set) var installing = false
+    private(set) var updateConfirmed = false
     private(set) var loginStatus = SMAppService.mainApp.status
     private(set) var problem: String?
     private(set) var additionalFilesAvailable = false
@@ -123,6 +157,14 @@ final class GuestAppState {
         guard !presentedSetup else { return }
         presentedSetup = true
         show()
+    }
+
+    func confirmUpdate() {
+        updateConfirmed = true
+    }
+
+    func clearUpdateConfirmation() {
+        updateConfirmed = false
     }
 
     func startStatusUpdates(showJob: @escaping @MainActor () -> Void) {

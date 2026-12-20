@@ -5,8 +5,7 @@ struct GuestUnattendedUseView: View {
     let openSystemSettings: (GuestSessionSettings.SettingsPane?) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Unattended Use").font(.headline)
+        VMStatusSection(title: "Unattended Use") {
             check(
                 "Automatic macOS Login", status: settings.automaticLogin.text,
                 ready: settings.automaticLogin == .thisUser,
@@ -28,14 +27,7 @@ struct GuestUnattendedUseView: View {
     }
 
     private func check(_ title: String, status: String, ready: Bool, guidance: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: ready ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(ready ? Color.green : Color.secondary)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                LabeledContent(title, value: status)
-                if !ready { Text(guidance).font(.callout).foregroundStyle(.secondary) }
-            }
-        }
+        SetupStatusRow(
+            marker: ready ? .complete : .pending, title: title, value: status, detail: ready ? nil : guidance)
     }
 }

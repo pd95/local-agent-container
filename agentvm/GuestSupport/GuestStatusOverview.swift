@@ -7,8 +7,7 @@ struct GuestStatusOverview: View {
     let openSystemSettings: (GuestSessionSettings.SettingsPane) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Status Overview").font(.headline).accessibilityAddTraits(.isHeader)
+        VMStatusSection(title: "Status Overview") {
             VStack(spacing: 0) {
                 if showUnattendedUse {
                     row(
@@ -48,29 +47,7 @@ struct GuestStatusOverview: View {
     }
 
     private func row(_ title: String, symbol: String, value: String, available: Bool) -> some View {
-        let valueText = Text(value).foregroundStyle(available ? .primary : .secondary)
-        return HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol)
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
-                .accessibilityHidden(true)
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    Text(title).fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 12)
-                    valueText.fixedSize(horizontal: true, vertical: false)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                    valueText
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(.vertical, 6)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(value)
+        SetupStatusRow(marker: .information(symbol), title: title, value: value, valueIsPrimary: available)
+            .padding(.vertical, 6)
     }
 }
