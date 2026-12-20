@@ -37,16 +37,21 @@ extension VMRuntime {
         progress: (VMGuestSetupCoordinator.Phase) -> Void = { _ in }
     ) async throws -> VMStartup {
         let requirement = try startRequirement()
+        let resumeSetupPlan = installers == nil && record.setupPlan != nil
         switch requirement {
         case .normal, .guestPassword:
             let boot = try await start(
-                showConsole: showConsole, offline: offline, password: password, installers: installers)
+                showConsole: showConsole, offline: offline, password: password, installers: installers,
+                resumeSetupPlan: resumeSetupPlan)
             return VMStartup(boot: boot)
         case .automaticPassword, .verifyGuestSetup:
             let runner = try await VMGuestSetupCoordinator(runtime: self).runAutomaticSetup(
-                password: requirement.needsPassword ? password : nil, installers: installers, progress: progress)
+                password: requirement.needsPassword ? password : nil, installers: installers,
+                resumeSetupPlan: resumeSetupPlan, progress: progress)
             guard let runner else {
-                let boot = try await start(showConsole: showConsole, offline: offline, installers: installers)
+                let boot = try await start(
+                    showConsole: showConsole, offline: offline, installers: installers,
+                    resumeSetupPlan: resumeSetupPlan)
                 return VMStartup(boot: boot)
             }
             return try await finishAutomaticStart(
@@ -66,7 +71,7 @@ extension VMRuntime {
             try await VMGuestSetupCoordinator.stopOwnedRunner(runner)
             throw AgentVMError("Guest setup finished, but the verified VM could not be opened. Start it again.")
         }
-        if expectsInstallers {
+        if expectsInstallers || boot.installerShare != nil {
             boot = try await waitForInstallerShare(boot: boot, runner: runner)
         }
         if showConsole {
@@ -83,7 +88,11 @@ extension VMRuntime {
     private func waitForInstallerShare(boot: VMBoot, runner: Process) async throws -> VMBoot {
         let deadline = ContinuousClock.now + .seconds(8)
         while runner.isRunning, ContinuousClock.now < deadline {
-            if let current = status(), current.id == boot.id, current.installerShare != nil { return current }
+            if let current = status(), current.id == boot.id,
+                current.installerShare == .attached || current.installerShare == .unavailable
+            {
+                return current
+            }
             try await Task.sleep(for: .milliseconds(150))
         }
         guard runner.isRunning else { throw AgentVMError("The VM stopped before the installer share was available.") }

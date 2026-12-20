@@ -131,10 +131,24 @@ struct CreateVMSheet: View {
                 installerOptions(guest)
             }
             if imageSelection.pending == nil { guestSetup }
+            if let guest = installerGuest { setupPlanSummary(guest) }
             if let pickerError {
                 Text(pickerError).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private func setupPlanSummary(_ guest: GuestMacOSVersion) -> some View {
+        let tools = [GuestDeveloperTool.commandLineTools, .xcode].filter(installerDraft.selectedTools.contains)
+        let steps =
+            ["Restore macOS", configuresGuest ? "Create administrator" : "Finish Setup Assistant"]
+            + (guest.major >= 15 ? ["Connect AgentVM-Guest"] : [])
+            + tools.map(\.title) + (installerDraft.includesAdditionalFiles ? ["Additional Files"] : [])
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("Setup Plan").font(.headline)
+            Text(steps.joined(separator: " · ")).foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func installerOptions(_ guest: GuestMacOSVersion) -> some View {
@@ -440,6 +454,7 @@ struct CreateVMSheet: View {
         settings.sharedFolders = try VMSharedFolder.validated(sharedFolders, supported: supportsSharedFolders == true)
         let selection = installerDraft.selection
         settings.installers = selection.isEmpty ? nil : selection
+        settings.savesSetupPlan = true
         if let installers = settings.installers, let guest = installerGuest {
             try installers.validate(guestMajor: guest.major, sharedFolders: settings.sharedFolders ?? [])
         }

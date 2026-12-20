@@ -15,12 +15,15 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var temporaryTest: Bool?
     var refreshSourceRevisionID: UUID?
     var sharedFolders: [VMSharedFolder]?
+    var setupPlan: VMSetupPlan?
 
     var connectsNetworkOnStart: Bool { networkOnStart != false }
 
     var isCloneSource: Bool { temporaryTest != true && refreshSourceRevisionID == nil }
 
     var supportsSharedFolders: Bool { VMSharedFolder.supported(in: release) }
+
+    var supportsAgentVMGuest: Bool { (GuestMacOSVersion(release)?.major ?? 0) >= 15 }
 
     func resourceMinimum() throws -> VMResourceMinimum {
         if let minimumResources { return minimumResources }
@@ -51,6 +54,7 @@ struct VMCreation: Codable, Equatable, Sendable {
     var networkOnStart: Bool?
     var sharedFolders: [VMSharedFolder]?
     var installers: VMInstallerSelection?
+    var savesSetupPlan: Bool?
 
     func validatedImage() throws -> URL {
         guard let image, image.isFileURL, image.pathExtension.lowercased() == "ipsw",

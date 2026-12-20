@@ -134,6 +134,44 @@ struct GuestStatusTests {
         #expect(result.1)
     }
 
+    @Test(arguments: [false, true])
+    func setupAcknowledgementRequiresTheCurrentBoot(_ stale: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let bootID = UUID()
+        let plan = GuestSetupPlan(
+            id: UUID(), bootID: bootID, steps: [.init(id: .additionalFiles, status: .pending)],
+            additionalFilesMounted: true)
+        let action = GuestSetupPlan.Action(
+            planID: plan.id, bootID: stale ? UUID() : bootID, kind: .additionalFilesDone)
+        let details = GuestDetails(
+            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
+            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil,
+                setupAction: action)
+        }
+        let result = await (host, guest)
+        #expect(result.0?.setupAction == (stale ? nil : action))
+        #expect(result.1?.setupPlan == plan)
+    }
+
+    @Test func aLegacyGuestCanIgnoreTheSetupPlan() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let plan = GuestSetupPlan(id: UUID(), bootID: UUID(), steps: [.init(id: .guest, status: .pending)])
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
+        async let guest = GuestStatusWire.withSocketIO {
+            defer { _ = shutdown(sockets[1], SHUT_RDWR) }
+            return GuestStatusWire.respond(on: sockets[1], deadline: .now + .seconds(1))
+        }
+        let result = await (host, guest)
+        #expect(result.0 == GuestStatusWire.Contact(details: nil))
+        #expect(result.1)
+    }
+
     enum InvalidDetails: CaseIterable {
         case oversized, wrongNonce, invalidJSON, invalidFields
     }

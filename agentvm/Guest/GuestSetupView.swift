@@ -12,7 +12,19 @@ struct GuestSetupView: View {
             if state.isInstalled {
                 Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
                 Divider()
-                if let report = state.developerTools.report {
+                if let plan = state.setupPlan {
+                    GuestSetupChecklist(plan: plan)
+                    if plan[.xcode]?.status == .firstLaunch {
+                        Button("Open Xcode") { NSWorkspace.shared.open(GuestSetupXcode.application) }
+                    }
+                    if plan.steps.contains(where: { $0.status == .paused }) {
+                        Text("Open this VM in Manager to review or retry setup.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Divider()
+                }
+                if let report = state.developerTools.report, state.setupPlan?.toolJobID != report.jobID {
                     VMDeveloperToolsStatus(report: report, hasGuestConnection: state.connected)
                     if report.results.contains(where: { $0.tool == .xcode && $0.needsFirstLaunch == true }) {
                         Button("Open Xcode") { NSWorkspace.shared.open(URL(filePath: "/Applications/Xcode.app")) }
@@ -21,9 +33,18 @@ struct GuestSetupView: View {
                 }
                 GuestDeveloperToolsSection(
                     report: state.developerTools.report,
-                    offersManualInstall: !state.developerTools.hasManagedJob && !state.additionalFilesAvailable)
+                    offersManualInstall: !state.developerTools.hasManagedJob && !state.additionalFilesAvailable
+                        && state.setupPlan?.isComplete != false)
                 if state.additionalFilesAvailable {
-                    Button("Open Additional Files", systemImage: "folder", action: state.openAdditionalFiles)
+                    HStack {
+                        Button("Open Additional Files", systemImage: "folder", action: state.openAdditionalFiles)
+                        if let plan = state.setupPlan, plan.additionalFilesMounted,
+                            plan[.additionalFiles]?.status == .pending
+                        {
+                            Button("Mark Done", action: state.markAdditionalFilesDone)
+                                .disabled(!state.connected || state.setupAction != nil)
+                        }
+                    }
                 }
             } else {
                 Text(setupMessage)

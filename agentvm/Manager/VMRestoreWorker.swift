@@ -43,6 +43,10 @@ enum VMRestoreWorker {
             supported: image.operatingSystemVersion.majorVersion >= VMSharedFolder.minimumGuestMajor)
         try attempt.options.installers?.validate(
             guestMajor: image.operatingSystemVersion.majorVersion, sharedFolders: shares ?? [])
+        let setupPlan =
+            if attempt.options.savesSetupPlan == true {
+                try VMSetupPlan(id: id, installers: attempt.options.installers)
+            } else { nil as VMSetupPlan? }
         guard !FileManager.default.fileExists(atPath: cancellation.path) else { throw CancellationError() }
         try FileManager.default.createDirectory(
             at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -73,7 +77,7 @@ enum VMRestoreWorker {
             release: release, build: image.buildVersion, diskGiB: attempt.options.diskGiB,
             cpuCount: attempt.options.cpuCount, memoryGiB: attempt.options.memoryGiB, minimumResources: minimum,
             networkOnStart: attempt.options.networkOnStart, guestAccount: attempt.options.guestAccount,
-            sharedFolders: shares)
+            sharedFolders: shares, setupPlan: setupPlan)
         try library.write(record, to: exchange.appending(path: "restored.json"))
     }
 }

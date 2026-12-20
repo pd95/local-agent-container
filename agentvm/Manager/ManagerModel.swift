@@ -24,6 +24,7 @@ final class ManagerModel {
     private(set) var trashing: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
     private(set) var developerToolsReports: [UUID: GuestDeveloperToolsReport] = [:]
+    private(set) var setupPlans: [UUID: GuestSetupPlan] = [:]
     private(set) var progress: Double?
     private(set) var cancelling = false
     private(set) var activeAttempt: UUID?
@@ -70,6 +71,12 @@ final class ManagerModel {
             boots = Dictionary(
                 uniqueKeysWithValues: records.compactMap { record in
                     VMRuntime(library: library, record: record).status().map { (record.id, $0) }
+                })
+            setupPlans = Dictionary(
+                uniqueKeysWithValues: records.compactMap { record in
+                    guard record.setupPlan != nil else { return nil }
+                    let runtime = VMRuntime(library: library, record: record)
+                    return (try? runtime.setupSnapshot(boot: boots[record.id])).map { (record.id, $0) }
                 })
             developerToolsReports = Dictionary(
                 uniqueKeysWithValues: records.compactMap { record in
@@ -171,7 +178,8 @@ final class ManagerModel {
             let record = try await operation.run(attempt)
             restore = nil
             reload()
-            return await start(record, password: password, installers: options.installers)
+            let legacyInstallers = record.setupPlan == nil ? options.installers : nil
+            return await start(record, password: password, installers: legacyInstallers)
         } catch {
             reload()
             if attempts.first(where: { $0.id == selection })?.message == nil {
@@ -235,6 +243,24 @@ final class ManagerModel {
         }
         _ = try await VMRuntime(library: library, record: record).start(showConsole: true, installers: installers)
         selection = record.id
+    }
+
+    func completeManualSetupStep(_ step: GuestSetupPlan.Step, for record: VMRecord, bootID: UUID? = nil) {
+        do {
+            try VMRuntime(library: library, record: record).completeManualSetupStep(step, bootID: bootID)
+            reload()
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    func pausedSetupMedia(for record: VMRecord) throws -> VMInstallerSelection? {
+        try VMRuntime(library: library, record: record).pausedSetupMedia()
+    }
+
+    func retrySavedSetup(_ record: VMRecord, replacing selected: VMInstallerSelection) throws {
+        try VMRuntime(library: library, record: record).retrySavedSetup(replacing: selected)
+        reload()
     }
 
     func saveBase(from source: VMRecord, name: String) async throws {

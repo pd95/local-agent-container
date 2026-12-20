@@ -220,6 +220,9 @@ enum GuestDeveloperToolsWorker {
         } catch {
             report.phase = .failed
             report.message = "The installed tools could not be verified from the guest account."
+            for index in report.results.indices where report.results[index].failure == nil {
+                report.results[index].failure = report.message
+            }
         }
         return report
     }

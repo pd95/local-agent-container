@@ -174,14 +174,19 @@ struct GuestAppleToolInstallers {
 
     func installXcode(_ candidate: URL, codeHash: String, owner: uid_t) throws -> GuestDeveloperToolsReport.Result {
         let destination = URL(filePath: "/Applications/Xcode.app", directoryHint: .isDirectory)
-        var existing = stat()
-        guard lstat(destination.path, &existing) == -1, errno == ENOENT else {
-            throw GuestDeveloperToolsError("Move the existing Xcode.app aside before installing another version.")
-        }
         var source = stat()
         guard Self.validCodeHash(codeHash), lstat(candidate.path, &source) == 0,
             source.st_uid == owner, source.st_mode & S_IFMT == S_IFDIR, candidate.pathExtension == "app"
         else { throw GuestDeveloperToolsError("The prepared Xcode application changed.") }
+        var existing = stat()
+        if lstat(destination.path, &existing) == 0 || errno != ENOENT {
+            guard existing.st_mode & S_IFMT == S_IFDIR,
+                let (version, build) = try? verifyXcode(destination, codeHash: codeHash)
+            else {
+                throw GuestDeveloperToolsError("Move the existing Xcode.app aside before installing another version.")
+            }
+            return .init(tool: .xcode, version: version, build: build)
+        }
         let protected = commands.work.appending(path: "Verified-Xcode.app", directoryHint: .isDirectory)
         _ = try commands.run("/bin/cp", ["-cRP", candidate.path, protected.path], timeout: nil)
         let (version, build) = try verifyXcode(protected, codeHash: codeHash)
@@ -191,7 +196,7 @@ struct GuestAppleToolInstallers {
         return .init(tool: .xcode, version: version, build: build)
     }
 
-    private func verifyXcode(_ app: URL, codeHash: String? = nil) throws -> (version: String, build: String?) {
+    func verifyXcode(_ app: URL, codeHash: String? = nil) throws -> (version: String, build: String?) {
         var requirement = "-R=anchor apple and identifier \"com.apple.dt.Xcode\""
         if let codeHash { requirement += " and cdhash H\"\(codeHash)\"" }
         _ = try commands.run("/usr/bin/codesign", ["--verify", "--strict", requirement, app.path])

@@ -3,18 +3,31 @@ import SwiftUI
 struct VMDeveloperToolsSheet: View {
     let name: String
     let guest: GuestMacOSVersion
+    let replacement: VMInstallerSelection?
     let submit: (VMInstallerSelection) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var draft = VMInstallerDraft()
+    @State private var draft: VMInstallerDraft
     @State private var preparing = false
     @State private var problem: String?
 
+    init(
+        name: String, guest: GuestMacOSVersion, replacement: VMInstallerSelection? = nil,
+        submit: @escaping (VMInstallerSelection) async throws -> Void
+    ) {
+        self.name = name
+        self.guest = guest
+        self.replacement = replacement
+        self.submit = submit
+        _draft = State(initialValue: VMInstallerDraft(replacement))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(guest.major >= 15 ? "Developer Tools" : "Installer Files").font(.title2.bold())
+            Text(replacement != nil ? "Retry Setup" : (guest.major >= 15 ? "Developer Tools" : "Installer Files"))
+                .font(.title2.bold())
             Text(name).foregroundStyle(.secondary)
-            VMInstallerFields(guest: guest, draft: $draft)
+            VMInstallerFields(guest: guest, draft: $draft, replacement: replacement)
             if !draft.selectedTools.isEmpty {
                 Text("Approve the macOS administrator prompt inside the VM to install the selected tools.")
                     .foregroundStyle(.secondary)
@@ -25,7 +38,7 @@ struct VMDeveloperToolsSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(draft.selectedTools.isEmpty ? "Start VM" : "Start VM and Install") {
+                Button(submitTitle) {
                     Task { await submitSelection() }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -36,6 +49,11 @@ struct VMDeveloperToolsSheet: View {
         .frame(width: 510)
         .disabled(preparing)
         .interactiveDismissDisabled(preparing)
+    }
+
+    private var submitTitle: String {
+        if replacement != nil { return "Retry on Next Start" }
+        return draft.selectedTools.isEmpty ? "Start VM" : "Start VM and Install"
     }
 
     private func submitSelection() async {

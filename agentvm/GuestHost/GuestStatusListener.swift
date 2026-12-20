@@ -7,17 +7,21 @@ import Virtualization
 final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListenerDelegate {
     private let listener = VZVirtioSocketListener()
     private let onContact: (GuestStatusWire.Contact) -> Void
+    private let setupPlan: () -> GuestSetupPlan?
     private var requestsDetails: Bool
+    private var prefersSetupPlan = true
     var developerToolsID: UUID?
     private var activeConnection: VZVirtioSocketConnection?
 
     init(
         device: VZVirtioSocketDevice, requestsDetails: Bool, developerToolsID: UUID? = nil,
+        setupPlan: @escaping () -> GuestSetupPlan? = { nil },
         onContact: @escaping (GuestStatusWire.Contact) -> Void
     ) {
         self.onContact = onContact
         self.requestsDetails = requestsDetails
         self.developerToolsID = developerToolsID
+        self.setupPlan = setupPlan
         super.init()
         listener.delegate = self
         device.setSocketListener(listener, forPort: GuestStatusWire.port)
@@ -34,6 +38,8 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         activeConnection = connection
         let request = requestsDetails
         let jobID = developerToolsID
+        let plan = jobID == nil || prefersSetupPlan ? setupPlan() : nil
+        if jobID != nil, !request { prefersSetupPlan.toggle() }
         Task {
             defer {
                 activeConnection?.close()
@@ -41,7 +47,8 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
             }
             let verified = await GuestSocketIO.perform {
                 defer { close(descriptor) }
-                return GuestStatusWire.checkGuest(on: descriptor, requestDetails: request, developerToolsID: jobID)
+                return GuestStatusWire.checkGuest(
+                    on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan)
             }
             if let verified {
                 requestsDetails = false

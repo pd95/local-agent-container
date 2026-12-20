@@ -45,6 +45,7 @@ struct VMGuestSetupCoordinator {
 
     func runAutomaticSetup(
         password: String?, until milestone: Milestone = .verified, installers: VMInstallerSelection? = nil,
+        resumeSetupPlan: Bool = false,
         progress: (Phase) -> Void
     ) async throws -> Process? {
         try runtime.library.requireOwnedDirectory(runtime.directory)
@@ -83,7 +84,8 @@ struct VMGuestSetupCoordinator {
             journal = claimed
         }
         guard milestone == .verified, let retirement = journal.retirement else { return nil }
-        return try await verify(retirement, journal: journal, installers: installers, progress: progress)
+        return try await verify(
+            retirement, journal: journal, installers: installers, resumeSetupPlan: resumeSetupPlan, progress: progress)
     }
 
     private func recoverRetirement(_ saved: VMGuestSetupJournal) throws -> VMGuestSetupJournal {
@@ -139,11 +141,13 @@ struct VMGuestSetupCoordinator {
 
     private func verify(
         _ retirement: GuestSSHBootstrapReceipt, journal: VMGuestSetupJournal?, installers: VMInstallerSelection? = nil,
+        resumeSetupPlan: Bool = false,
         progress: (Phase) -> Void
     ) async throws -> Process? {
         progress(.verifying)
         let verify = VMPrivateSetupTicket(bootID: UUID(), proof: .verify, priorRetirement: retirement)
-        return try await withPrivateBoot(verify, installers: installers) { process, endpoint in
+        return try await withPrivateBoot(verify, installers: installers, resumeSetupPlan: resumeSetupPlan) {
+            process, endpoint in
             let client = VMSetupSSHClient(
                 runtime: runtime, bootID: verify.bootID, endpoint: endpoint, username: retirement.request.username,
                 pinDirectory: pins(for: journal))
@@ -165,7 +169,7 @@ struct VMGuestSetupCoordinator {
 
     private func withPrivateBoot<T>(
         _ ticket: VMPrivateSetupTicket, installation: Installation? = nil,
-        installers: VMInstallerSelection? = nil,
+        installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false,
         body: (Process, VMPrivateSetupEndpoint) async throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
@@ -181,6 +185,8 @@ struct VMGuestSetupCoordinator {
         let staged: VMDeveloperToolsRun.Staged? =
             if let installers {
                 try await runtime.stageInstallers(installers, bootID: ticket.bootID, requirement: .verifyGuestSetup)
+            } else if resumeSetupPlan {
+                try await runtime.stageSavedSetup(bootID: ticket.bootID, requirement: .verifyGuestSetup)
             } else { nil }
         let process: Process
         do {

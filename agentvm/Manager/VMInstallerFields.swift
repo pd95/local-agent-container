@@ -6,6 +6,7 @@ struct VMInstallerFields: View {
     let guest: GuestMacOSVersion
     @Binding var draft: VMInstallerDraft
     var limitListHeight = true
+    var replacement: VMInstallerSelection?
 
     @State private var choosing: GuestDeveloperTool?
     @State private var importer = false
@@ -16,9 +17,11 @@ struct VMInstallerFields: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if guest.major >= 15 {
-                ForEach(GuestDeveloperTool.allCases, content: toolRow)
+                ForEach(GuestDeveloperTool.allCases.filter { replacement == nil || replacement?.tools[$0] != nil }) {
+                    toolRow($0)
+                }
             }
-            additionalFiles
+            if replacement?.additionalFiles.isEmpty != true { additionalFiles }
             if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
         }
         .fileImporter(
@@ -38,7 +41,7 @@ struct VMInstallerFields: View {
 
     private func toolRow(_ tool: GuestDeveloperTool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Toggle(tool.title, isOn: selection(for: tool))
+            Toggle(tool.title, isOn: selection(for: tool)).disabled(replacement != nil)
             if draft.selectedTools.contains(tool) {
                 VStack(alignment: .leading, spacing: 4) {
                     if let url = draft.installers[tool] {
@@ -63,6 +66,7 @@ struct VMInstallerFields: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Toggle("Additional Files", isOn: $draft.includesAdditionalFiles)
+                    .disabled(replacement != nil)
                     .onChange(of: draft.includesAdditionalFiles) { _, _ in problem = nil }
                 Spacer()
                 if draft.includesAdditionalFiles {

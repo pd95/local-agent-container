@@ -45,7 +45,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 state.enableOpenAtLogin()
             }
         }
-        if state.opensSetupOnLaunch { showSetup() }
+        if state.opensSetupOnLaunch { state.presentSetupOnce(showSetup) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -93,15 +93,27 @@ final class GuestAppState {
     private(set) var loginStatus = SMAppService.mainApp.status
     private(set) var problem: String?
     private(set) var additionalFilesAvailable = false
+    private(set) var setupPlan: GuestSetupPlan?
+    private(set) var setupAction: GuestSetupPlan.Action?
     let developerTools = GuestDeveloperToolsController()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
+    @ObservationIgnored private var presentedSetup = false
+    @ObservationIgnored private var nextXcodeCheck = ContinuousClock.now
+    @ObservationIgnored private var xcodeCheck: Task<Void, Never>?
 
     var isInstalled: Bool { GuestInstall.isInstalled }
     var opensSetupOnLaunch: Bool { setupPresentation.opensOnLaunch }
 
     func setupWindowDidAppear() {
+        presentedSetup = true
         setupPresentation.windowDidAppear()
+    }
+
+    func presentSetupOnce(_ show: () -> Void) {
+        guard !presentedSetup else { return }
+        presentedSetup = true
+        show()
     }
 
     func startStatusUpdates(showJob: @escaping @MainActor () -> Void) {
@@ -109,16 +121,23 @@ final class GuestAppState {
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
                 let report = self?.developerTools.report
+                let action = self?.setupAction
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     let contact = GuestStatusWire.probeHost(
-                        details: GuestDetailsReporter.collect, developerTools: report)
+                        details: GuestDetailsReporter.collect, developerTools: report, setupAction: action)
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
                 connected = reachedHost
                 additionalFilesAvailable = additionalFiles
-                if let job = contact?.developerToolsID, developerTools.receive(job) { showJob() }
+                if let plan = contact?.setupPlan {
+                    updateSetupPlan(plan)
+                    if !plan.isComplete { presentSetupOnce(showJob) }
+                }
+                if let job = contact?.developerToolsID, developerTools.receive(job) {
+                    presentSetupOnce(showJob)
+                }
                 setupPresentation.updateConnection(reachedHost)
                 loginStatus = SMAppService.mainApp.status
                 do {
@@ -127,6 +146,36 @@ final class GuestAppState {
                     return
                 }
             }
+        }
+    }
+
+    func markAdditionalFilesDone() {
+        guard let setupPlan, setupPlan.additionalFilesMounted, additionalFilesAvailable,
+            let bootID = setupPlan.bootID, setupPlan[.additionalFiles]?.status == .pending, setupAction == nil
+        else { return }
+        setupAction = .init(planID: setupPlan.id, bootID: bootID, kind: .additionalFilesDone)
+    }
+
+    private func updateSetupPlan(_ plan: GuestSetupPlan) {
+        setupPlan = plan
+        if let action = setupAction {
+            let step: GuestSetupPlan.Step = action.kind == .additionalFilesDone ? .additionalFiles : .xcode
+            if action.planID != plan.id || action.bootID != plan.bootID || plan[step]?.status == .complete {
+                setupAction = nil
+            }
+        }
+        guard let step = plan[.xcode], step.status == .firstLaunch, let bootID = plan.bootID,
+            setupAction == nil, xcodeCheck == nil, ContinuousClock.now >= nextXcodeCheck
+        else { return }
+        nextXcodeCheck = .now + .seconds(15)
+        xcodeCheck = Task { [weak self] in
+            let ready = await GuestSetupXcode.isReady(step)
+            guard let self else { return }
+            xcodeCheck = nil
+            guard ready, setupAction == nil, setupPlan?.id == plan.id, setupPlan?.bootID == bootID,
+                setupPlan?[.xcode] == step
+            else { return }
+            setupAction = .init(planID: plan.id, bootID: bootID, kind: .xcodeReady)
         }
     }
 

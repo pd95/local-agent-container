@@ -10,7 +10,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     }
 
     enum InstallerShare: String, Codable, Sendable {
-        case attached, unavailable
+        case pending, attached, unavailable
     }
 
     let id: UUID
@@ -174,7 +174,7 @@ struct VMRuntime {
     @discardableResult
     func start(
         showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
-        installers: VMInstallerSelection? = nil
+        installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
@@ -197,6 +197,9 @@ struct VMRuntime {
         if let installers {
             toolsRun = try await stageInstallers(
                 installers, bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
+        } else if resumeSetupPlan {
+            toolsRun = try await stageSavedSetup(
+                bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
         } else {
             toolsRun = nil
         }
@@ -441,6 +444,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             if let job = developerToolsJob { didAttachInstallers(job) }
             bootNetworkAttachment = vm.networkDevices.first?.attachment as? VZNATNetworkDeviceAttachment
             boot.networkConnected = bootNetworkAttachment != nil
+        } else if developerToolsJob != nil {
+            boot.installerShare = .pending
         }
         let firstStartup = provisioning != nil && runtime.record.guestAccount != nil
         if firstStartup {
@@ -456,10 +461,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
             guestStatus = GuestStatusListener(
                 device: device, requestsDetails: runtime.record.temporaryTest == true,
-                developerToolsID: activeDeveloperToolsID
-            ) {
-                [weak self] contact in self?.recordGuestContact(contact)
-            }
+                developerToolsID: activeDeveloperToolsID,
+                setupPlan: { [weak self] in self?.guestSetupSnapshot },
+                onContact: { [weak self] contact in self?.recordGuestContact(contact) })
         }
         var statusWarning: String?
         do {
@@ -523,6 +527,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         return job.id
     }
 
+    private var guestSetupSnapshot: GuestSetupPlan? {
+        guard isOrdinarySession, runtime.record.setupPlan != nil else { return nil }
+        return try? runtime.setupSnapshot(boot: boot)
+    }
+
     private func didAttachInstallers(_ job: GuestDeveloperToolsJob) {
         boot.installerShare = .attached
         boot.additionalInstallerFiles = job.hasAdditionalFiles
@@ -542,8 +551,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.installerShare = .unavailable
             boot.additionalInstallerFiles = nil
             boot.startupWarning = "\(error.localizedDescription) \(VMStartup.installerRetryHint)"
+            if job.hasAdditionalFiles == true { try? runtime.saveSetupShareFailure(bootID: boot.id) }
             if !job.media.isEmpty {
-                try? run.write(.init(jobID: job.id, phase: .failed, message: "Could not attach AgentVM Installers."))
+                let report = GuestDeveloperToolsReport(
+                    jobID: job.id, phase: .failed, message: "Could not attach AgentVM Installers.")
+                try? runtime.saveSetupToolProgress(report)
+                try? run.write(report)
             }
             try? publish()
         }
@@ -732,6 +745,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
         if let details = contact.details { boot.guestDetails = details }
         if let report = contact.developerTools { recordDeveloperTools(report) }
+        if isOrdinarySession, runtime.record.setupPlan != nil {
+            do {
+                try runtime.recordSetupGuestContact(contact.setupAction, boot: boot)
+            } catch {
+                NSLog("Could not save setup plan progress: %@", error.localizedDescription)
+            }
+        }
         if boot.guestSetupCompleted != true {
             do {
                 try Data().write(to: runtime.guestSetupReceipt, options: .atomic)
@@ -759,6 +779,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         else { return }
         do {
             try run.write(report)
+            do {
+                try runtime.saveSetupToolProgress(report)
+            } catch {
+                NSLog("Could not save setup tool progress: %@", error.localizedDescription)
+            }
             developerToolsReport = report
             if report.phase.isFinished, report.phase != .interrupted, boot.additionalInstallerFiles != true {
                 GuestSetupShare.removeDeveloperTools(from: machine)

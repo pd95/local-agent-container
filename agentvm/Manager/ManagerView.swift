@@ -33,6 +33,7 @@ struct ManagerView: View {
         case renameVM(VMRecord)
         case renameBase(VMBaseRevision)
         case developerTools(VMRecord)
+        case retrySetup(VMRecord, VMInstallerSelection)
 
         var id: String {
             switch self {
@@ -45,6 +46,7 @@ struct ManagerView: View {
             case .renameVM(let record): "rename-vm-\(record.id.uuidString)"
             case .renameBase(let base): "rename-base-\(base.id.uuidString)"
             case .developerTools(let record): "developer-tools-\(record.id.uuidString)"
+            case .retrySetup(let record, _): "retry-setup-\(record.id.uuidString)"
             }
         }
     }
@@ -165,6 +167,12 @@ struct ManagerView: View {
                 if let guest = GuestMacOSVersion(record.release) {
                     VMDeveloperToolsSheet(name: record.name, guest: guest) { installers in
                         try await model.startDeveloperTools(record, installers: installers)
+                    }
+                }
+            case .retrySetup(let record, let replacement):
+                if let guest = GuestMacOSVersion(record.release) {
+                    VMDeveloperToolsSheet(name: record.name, guest: guest, replacement: replacement) { installers in
+                        try model.retrySavedSetup(record, replacing: installers)
                     }
                 }
             }
@@ -447,7 +455,7 @@ struct ManagerView: View {
                         if state.automatic {
                             Text("Guest setup complete. Temporary SSH is off.")
                                 .foregroundStyle(.secondary)
-                        } else if boot.guestSetupCompleted != true, !pendingRefresh {
+                        } else if record.setupPlan == nil, boot.guestSetupCompleted != true, !pendingRefresh {
                             Text(
                                 """
                                 After signing in to macOS, open AgentVM-Guest from \
@@ -461,6 +469,9 @@ struct ManagerView: View {
                     }
                 }
             }
+            if record.setupPlan != nil {
+                setupPlanDetail(for: record, boot: boot, canRetry: editable)
+            }
             if record.isCloneSource {
                 VMSharedFoldersOverview(
                     record: record, editable: editable,
@@ -471,11 +482,14 @@ struct ManagerView: View {
                 .id(record.id)
             }
             if let report = model.developerToolsReports[record.id],
+                model.setupPlans[record.id]?.toolJobID != report.jobID,
                 boot?.additionalInstallerFiles != true || report.jobID == boot?.id
             {
                 VMDeveloperToolsStatus(report: report, hasGuestConnection: boot?.guestIsConnected() == true)
             }
-            if boot?.additionalInstallerFiles == true {
+            if boot?.additionalInstallerFiles == true,
+                model.setupPlans[record.id]?[.additionalFiles]?.status != .pending
+            {
                 LabeledContent("Additional Files", value: "My Shared Files → AgentVM Installers → Additional Files")
             }
             if pendingRefresh {
@@ -497,6 +511,56 @@ struct ManagerView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func setupPlanDetail(for record: VMRecord, boot: VMBoot?, canRetry: Bool) -> some View {
+        if let plan = model.setupPlans[record.id] {
+            VStack(alignment: .leading, spacing: 8) {
+                GuestSetupChecklist(plan: plan)
+                if record.guestAccount == nil, plan[.administrator]?.status == .pending {
+                    Text("Finish macOS Setup Assistant to create an administrator.")
+                        .foregroundStyle(.secondary)
+                    if !record.supportsAgentVMGuest {
+                        Button("Mark Administrator Done") {
+                            model.completeManualSetupStep(.administrator, for: record)
+                        }
+                    }
+                }
+                if plan[.guest]?.status == .pending, record.guestAccount?.installGuestAutomatically != true {
+                    Text(
+                        "In Finder, open AgentVM-Guest from My Shared Files → AgentVM Setup. "
+                            + "Choose Install & Connect with Open at login enabled."
+                    )
+                    .foregroundStyle(.secondary)
+                }
+                if plan[.additionalFiles]?.status == .pending, let boot, plan.additionalFilesMounted {
+                    Text("In Finder, open My Shared Files → AgentVM Installers → Additional Files.")
+                        .foregroundStyle(.secondary)
+                    Button("Mark Additional Files Done") {
+                        model.completeManualSetupStep(.additionalFiles, for: record, bootID: boot.id)
+                    }
+                }
+                if plan.steps.contains(where: { $0.status == .paused }) {
+                    if canRetry {
+                        Button("Retry Setup…") {
+                            do {
+                                if let media = try model.pausedSetupMedia(for: record) {
+                                    sheet = .retrySetup(record, media)
+                                }
+                            } catch {
+                                model.notice = error.localizedDescription
+                            }
+                        }
+                    } else {
+                        Text("Shut down the VM to retry setup.").foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } else {
+            Text("Saved setup progress is unavailable. Review installations in the guest before retrying them.")
+                .foregroundStyle(.secondary)
         }
     }
 
