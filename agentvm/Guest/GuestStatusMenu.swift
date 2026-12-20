@@ -39,20 +39,71 @@ final class GuestStatusMenu: NSObject, NSMenuDelegate {
         }
         add("Open AgentVM-Guest…", to: menu, action: #selector(openGuest))
         menu.addItem(.separator())
+        addPasswordActions(to: menu)
+        menu.addItem(.separator())
         menu.addItem(
             withTitle: "Quit AgentVM-Guest", action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         ).target = NSApp
     }
 
-    private func add(_ title: String, to menu: NSMenu, action: Selector) {
-        menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+    private func addPasswordActions(to menu: NSMenu) {
+        switch state.passwordRequest.phase {
+        case .waiting:
+            add("Show Password Request…", to: menu, action: #selector(showPasswordRequest))
+            add(
+                "Cancel Password Request", to: menu, action: #selector(cancelPasswordRequest(_:)),
+                requestID: state.passwordRequest.requestID)
+        case .approved:
+            add(
+                "Copy Password", to: menu, action: #selector(copyPassword(_:)), enabled: state.connected,
+                requestID: state.passwordRequest.requestID)
+            add(
+                "Cancel Password Request", to: menu, action: #selector(cancelPasswordRequest(_:)),
+                requestID: state.passwordRequest.requestID)
+        case .copying:
+            add("Copying Password…", to: menu, action: #selector(showPasswordRequest), enabled: false)
+        default:
+            add(
+                "Request Saved Administrator Password…", to: menu, action: #selector(requestPassword),
+                enabled: state.connected)
+        }
+    }
+
+    private func add(
+        _ title: String, to menu: NSMenu, action: Selector, enabled: Bool = true, requestID: UUID? = nil
+    ) {
+        let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+        entry.target = self
+        entry.isEnabled = enabled
+        entry.representedObject = requestID
     }
 
     @objc private func openGuest() { showSetup() }
     @objc private func openAtLogin() { state.enableOpenAtLogin() }
     @objc private func stopOpeningAtLogin() { state.disableOpenAtLogin() }
     @objc private func openLoginItemsSettings() { SMAppService.openSystemSettingsLoginItems() }
+
+    @objc private func requestPassword() {
+        guard state.connected else { return }
+        state.passwordRequest.begin()
+        showPasswordRequest()
+    }
+
+    @objc private func showPasswordRequest() {
+        showSetup()
+        state.passwordRequestPresentation += 1
+    }
+
+    @objc private func copyPassword(_ entry: NSMenuItem) {
+        guard state.connected, let id = entry.representedObject as? UUID else { return }
+        state.passwordRequest.copy(requestID: id)
+    }
+
+    @objc private func cancelPasswordRequest(_ entry: NSMenuItem) {
+        guard let id = entry.representedObject as? UUID else { return }
+        state.passwordRequest.cancel(requestID: id)
+    }
 
     static func installApplicationMenus() {
         let main = NSMenu()

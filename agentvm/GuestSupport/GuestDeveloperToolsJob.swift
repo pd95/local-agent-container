@@ -55,6 +55,14 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
         return request
     }
 
+    static func mountedJob() throws -> Self? {
+        let request = guestShare.appending(path: filename)
+        var info = stat()
+        if lstat(request.path, &info) == -1, errno == ENOENT { return nil }
+        try verifyInstallerMount(at: guestShare)
+        return try readManifest(from: guestShare).job
+    }
+
     static func additionalFilesDirectory(in share: URL) -> URL? {
         guard (try? readManifest(from: share).job.hasAdditionalFiles) == true else { return nil }
         let directory = share.appending(path: additionalFilesName, directoryHint: .isDirectory)

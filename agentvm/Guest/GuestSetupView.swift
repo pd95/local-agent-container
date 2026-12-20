@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 
 struct GuestSetupView: View {
+    private enum Section { case passwordRequest }
+
     let state: GuestAppState
     let close: () -> Void
     @State private var openAtLogin = false
@@ -11,6 +13,7 @@ struct GuestSetupView: View {
     @State private var headerHeight: CGFloat = 64
     @State private var collapsedToolJob: UUID?
     @State private var showsAdministratorEnrollment = false
+    @State private var confirmingUninstall = false
     @AppStorage("guestSetup.administratorEnrollmentDeferred") private var deferredAdministratorPlan = ""
 
     var body: some View {
@@ -20,15 +23,22 @@ struct GuestSetupView: View {
                     if height > 0 { headerHeight = height }
                 }
             if state.isInstalled {
-                ScrollView {
-                    content
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
-                            if height > 0 { contentHeight = height }
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        content
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                                if height > 0 { contentHeight = height }
+                            }
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: min(contentHeight, maximumContentHeight))
+                    .task(id: state.passwordRequestPresentation) {
+                        if state.passwordRequestPresentation != 0 {
+                            scroll.scrollTo(Section.passwordRequest, anchor: .bottom)
                         }
+                    }
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: min(contentHeight, maximumContentHeight))
             } else {
                 content
             }
@@ -47,6 +57,14 @@ struct GuestSetupView: View {
             if let plan = state.setupPlan {
                 GuestAdministratorEnrollmentSheet(enrollment: state.administratorEnrollment, plan: plan)
             }
+        }
+        .alert("Uninstall AgentVM-Guest?", isPresented: $confirmingUninstall) {
+            Button("Cancel", role: .cancel) {}
+            Button("Move to Trash", role: .destructive) {
+                if state.uninstall() { NSApp.terminate(nil) }
+            }
+        } message: {
+            Text("This moves the installed app to Trash and turns off Open at Login. Reinstall from AgentVM Setup.")
         }
     }
 
@@ -243,9 +261,12 @@ struct GuestSetupView: View {
                 openSystemSettings(pane)
             }
             GuestPasswordRequestView(controller: state.passwordRequest, connected: state.connected)
+                .id(Section.passwordRequest)
             if showEnrollment, !showOptionalStep {
                 Button("Save Administrator Password on Mac…") { showsAdministratorEnrollment = true }
             }
+            Divider()
+            Button("Uninstall AgentVM-Guest…") { confirmingUninstall = true }
         }
     }
 

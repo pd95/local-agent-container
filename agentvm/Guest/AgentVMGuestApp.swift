@@ -59,6 +59,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        state.passwordRequest.cancel()
         state.passwordRequest.clearClipboard()
     }
 
@@ -109,7 +110,6 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
         state.clearUpdateConfirmation()
-        state.passwordRequest.cancel()
         state.administratorEnrollment.cancel()
         if !state.isInstalled {
             NSApp.terminate(nil)
@@ -156,9 +156,11 @@ final class GuestAppState {
     private(set) var setupAction: GuestSetupPlan.Action?
     private(set) var refreshAction: GuestRefreshPlan.Action?
     private(set) var requestingRestart = false
+    var passwordRequestPresentation = 0
     let developerTools = GuestDeveloperToolsController()
     let passwordRequest = GuestPasswordRequestController()
     let administratorEnrollment = GuestAdministratorEnrollment()
+    @ObservationIgnored private let runningInstallation = GuestInstall.runningInstallation()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
     @ObservationIgnored private var presentedSetup = false
@@ -375,6 +377,29 @@ final class GuestAppState {
             problem = error.localizedDescription
         }
         loginStatus = SMAppService.mainApp.status
+    }
+
+    func uninstall() -> Bool {
+        guard let runningInstallation else {
+            problem = "Could not verify the running installation. Reopen AgentVM-Guest and try again."
+            return false
+        }
+        guard !requestingRestart, codexMigration == nil, refreshAction == nil, developerTools.canUninstall() else {
+            problem = "Wait for the current setup operation to finish before uninstalling AgentVM-Guest."
+            return false
+        }
+        passwordRequest.cancel()
+        passwordRequest.clearClipboard()
+        administratorEnrollment.cancel()
+        problem = nil
+        do {
+            try GuestInstall.moveToTrash(runningInstallation)
+            return true
+        } catch {
+            loginStatus = SMAppService.mainApp.status
+            problem = error.localizedDescription
+            return false
+        }
     }
 
     func disableOpenAtLogin() {

@@ -1,9 +1,16 @@
 import AppKit
 import Darwin
 import Security
+import ServiceManagement
 
 @MainActor
 enum GuestInstall {
+    struct Installation: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let signingIdentity: Data
+    }
+
     static let updateCompletedArgument = "--guest-update-completed"
     static let showSetupArgument = "--guest-show-setup"
 
@@ -43,6 +50,55 @@ enum GuestInstall {
             configuration.createsNewApplicationInstance = true
         }
         _ = try await NSWorkspace.shared.openApplication(at: destination, configuration: configuration)
+    }
+
+    static func runningInstallation() -> Installation? {
+        guard isInstalled, let installation = try? installedBundle(), installation.signingIdentity.count == 20 else {
+            return nil
+        }
+        let hash = installation.signingIdentity.map { String(format: "%02x", $0) }.joined()
+        let expression = "identifier \"local.agentctl.AgentVM.Guest\" and cdhash H\"\(hash)\""
+        var code: SecCode?
+        var requirement: SecRequirement?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+            SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
+            let requirement, SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+        else { return nil }
+        return installation
+    }
+
+    static func moveToTrash(_ expected: Installation) throws {
+        guard isInstalled else { throw GuestInstallError("Open the installed AgentVM-Guest to uninstall it.") }
+        try requireOwnedDirectory(applications)
+        let lock = try installLock()
+        defer { close(lock) }
+        guard try installedBundle() == expected else {
+            throw GuestInstallError("The installed app changed. Reopen AgentVM-Guest and try again.")
+        }
+        let loginItem = SMAppService.mainApp
+        let wasRegistered = [.enabled, .requiresApproval].contains(loginItem.status)
+        if wasRegistered { try loginItem.unregister() }
+        do {
+            guard try installedBundle() == expected else {
+                throw GuestInstallError("The installed app changed before it could be moved to Trash.")
+            }
+            try FileManager.default.trashItem(at: destination, resultingItemURL: nil)
+        } catch {
+            if wasRegistered {
+                throw GuestInstallError("Open at Login was turned off, but the app is still installed. Try again.")
+            }
+            throw error
+        }
+    }
+
+    private static func installedBundle() throws -> Installation {
+        let info = try ownedDirectoryInfo(destination)
+        let identity = try signingIdentity(at: destination)
+        let current = try ownedDirectoryInfo(destination)
+        guard current.st_dev == info.st_dev, current.st_ino == info.st_ino else {
+            throw GuestInstallError("The installed app changed during verification.")
+        }
+        return .init(device: info.st_dev, inode: info.st_ino, signingIdentity: identity)
     }
 
     static func installAndOpen(openAtLogin: Bool, replacing expected: GuestBuild? = nil) async throws {
@@ -152,12 +208,17 @@ enum GuestInstall {
     }
 
     private static func requireOwnedDirectory(_ url: URL) throws {
+        _ = try ownedDirectoryInfo(url)
+    }
+
+    private static func ownedDirectoryInfo(_ url: URL) throws -> stat {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
             info.st_uid == geteuid(), info.st_mode & 0o022 == 0
         else {
             throw GuestInstallError("AgentVM-Guest needs an Applications folder owned by this macOS user.")
         }
+        return info
     }
 
     private static func signingIdentity(at url: URL) throws -> Data {

@@ -10,6 +10,17 @@ final class GuestDeveloperToolsController {
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var waitingForManifest: (id: UUID, deadline: ContinuousClock.Instant)?
 
+    func canUninstall() -> Bool {
+        guard work == nil, waitingForManifest == nil else { return false }
+        do {
+            guard let job = try GuestDeveloperToolsJob.mountedJob(), !job.selectedTools.isEmpty else { return true }
+            let saved = Self.readReport(GuestDeveloperToolsWorker.resultFile(job.id), id: job.id, owner: geteuid())
+            return saved?.phase.isFinished == true && saved?.phase != .interrupted
+        } catch {
+            return false
+        }
+    }
+
     func receive(_ id: UUID) -> Bool {
         guard report?.jobID != id, work == nil, GuestInstall.isInstalled else { return false }
         hasManagedJob = true

@@ -16,11 +16,16 @@ final class GuestPasswordRequestController {
     @ObservationIgnored private var clipboardExpiry: Task<Void, Never>?
     @ObservationIgnored private var clipboardOwnership: GuestPasswordClipboard.Ownership?
 
+    var requestID: UUID? { identity?.id }
+
     func begin() {
-        guard work == nil, GuestInstall.isInstalled, let identity = Self.consoleIdentity(UUID()) else {
+        guard work == nil, phase != .approved else { return }
+        guard GuestInstall.isInstalled, let identity = Self.consoleIdentity(UUID()) else {
             phase = .unavailable
             return
         }
+        approvalExpiry?.cancel()
+        approvalExpiry = nil
         self.identity = identity
         phase = .waiting
         work = Task { [weak self] in
@@ -44,7 +49,13 @@ final class GuestPasswordRequestController {
     }
 
     func copy() {
-        guard work == nil, phase == .approved, let identity, Self.consoleIdentity(identity.id) == identity else {
+        copy(requestID: requestID)
+    }
+
+    func copy(requestID: UUID?) {
+        guard work == nil, phase == .approved, let identity, identity.id == requestID,
+            Self.consoleIdentity(identity.id) == identity
+        else {
             return
         }
         phase = .copying
@@ -74,6 +85,11 @@ final class GuestPasswordRequestController {
             }
             phase = .complete
         }
+    }
+
+    func cancel(requestID: UUID) {
+        guard identity?.id == requestID, phase == .waiting || phase == .approved else { return }
+        cancel()
     }
 
     func cancel() {
