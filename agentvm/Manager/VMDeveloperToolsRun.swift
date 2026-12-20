@@ -11,6 +11,9 @@ struct VMInstallerSelection: Codable, Equatable, Sendable {
     var isEmpty: Bool { selectedTools.isEmpty && additionalFiles.isEmpty }
     var needsNetwork: Bool { !requestedOnlineTools.isEmpty }
     var needsOfflineBoot: Bool { tools[.homebrew] != nil }
+    var isLocalCLTOnly: Bool {
+        tools[.commandLineTools] != nil && requestedOnlineTools.isEmpty && tools.count == 1 && additionalFiles.isEmpty
+    }
 
     func validate(guestMajor: Int, sharedFolders: [VMSharedFolder]) throws {
         guard !isEmpty else { throw AgentVMError("Choose an installer or add a file or folder.") }
@@ -70,7 +73,7 @@ struct VMDeveloperToolsRun: Sendable {
 
     func prepare(
         _ selections: [GuestDeveloperTool: URL], additionalFiles: [URL] = [],
-        onlineTools: Set<GuestDeveloperTool> = []
+        onlineTools: Set<GuestDeveloperTool> = [], usesSavedAdministrator: Bool = false
     ) throws -> MediaIdentity {
         let files = FileManager.default
         try VMInstallerSelection.validateAdditionalFiles(additionalFiles)
@@ -94,7 +97,8 @@ struct VMDeveloperToolsRun: Sendable {
             if !additionalFiles.isEmpty { try stageAdditionalFiles(additionalFiles) }
             let job = GuestDeveloperToolsJob(
                 id: id, media: media, hasAdditionalFiles: additionalFiles.isEmpty ? nil : true,
-                onlineTools: onlineTools.isEmpty ? nil : onlineTools)
+                onlineTools: onlineTools.isEmpty ? nil : onlineTools,
+                usesSavedAdministrator: usesSavedAdministrator ? true : nil)
             guard job.isValid else { throw AgentVMError("Choose an installer or add a file or folder.") }
             let request = directory.appending(path: GuestDeveloperToolsJob.filename)
             try JSONEncoder().encode(job).write(to: request, options: .atomic)

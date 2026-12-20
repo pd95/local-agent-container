@@ -752,9 +752,13 @@ struct RestoreTests {
     }
 
     nonisolated private static var proofImage: URL? {
-        let cached = provisioningImages[0]
-        let image = ProcessInfo.processInfo.environment["AGENTVM_PROOF_IPSW"].map { URL(filePath: $0) } ?? cached
-        return FileManager.default.isReadableFile(atPath: image.path) ? image : nil
+        let environment = ProcessInfo.processInfo.environment
+        if let path = environment["AGENTVM_PROOF_IPSW"] {
+            return FileManager.default.isReadableFile(atPath: path) ? URL(filePath: path) : nil
+        }
+        let library = VMLibrary.configured(environment: environment)
+        let cached = library.root.appending(path: "installers/macOS-26C62.ipsw")
+        return [cached, provisioningImages[0]].first { FileManager.default.isReadableFile(atPath: $0.path) }
     }
 
     nonisolated private static var provisioningImages: [URL] {

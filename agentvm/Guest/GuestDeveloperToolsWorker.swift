@@ -202,19 +202,47 @@ enum GuestDeveloperToolsWorker {
             [ "${actual%% *}" = '\(executable.digest)' ]
             "$worker" \(installArgument) \(requestArguments) "$work" \(candidate) \(xcodeHash)
             """
-        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
-        let source = """
-            with timeout of 3800 seconds
-                do shell script "\(escaped)" with administrator privileges without altering line endings
-            end timeout
-            """
-        guard let script = NSAppleScript(source: source) else {
-            throw GuestDeveloperToolsError("Could not start the macOS administrator prompt.")
+        var usedSavedAdministrator = false
+        var rejectedSavedAdministrator = false
+        var cltWasAbsent = false
+        var nativeResult: NSAppleEventDescriptor?
+        if request.job.usesSavedAdministrator == true, request.job.isLocalCLTOnly,
+            let username = consoleUsername(uid)
+        {
+            let authorization = GuestCLTAuthorization.Request(
+                job: id, manifestDigest: request.digest, username: username)
+            if let password = GuestCLTAuthorization.requestPassword(authorization),
+                consoleUsername(uid) == username, try kernelBootID() == boot
+            {
+                var compiler = stat()
+                cltWasAbsent = lstat(GuestToolInstallation.cltCompiler, &compiler) == -1 && errno == ENOENT
+                switch GuestCLTNativeAuthorization.run(command: command, username: username, password: password) {
+                case .executed(let result):
+                    nativeResult = result
+                    usedSavedAdministrator = true
+                case .rejected:
+                    rejectedSavedAdministrator = true
+                case .unavailable:
+                    break
+                case .uncertain:
+                    retainStage = true
+                    return .init(
+                        jobID: id, phase: .interrupted,
+                        message: "macOS could not confirm the saved administrator installation.")
+                }
+            }
         }
-        var scriptError: NSDictionary?
-        let result = script.executeAndReturnError(&scriptError)
+        if request.job.usesSavedAdministrator == true, nativeResult == nil {
+            let message =
+                rejectedSavedAdministrator
+                ? "The guest rejected the saved password. Approve the administrator prompt."
+                : "Approve the administrator prompt in the guest."
+            try publish(
+                .init(jobID: id, phase: .approval, message: message),
+                savingToGuest: true)
+        }
+        let (result, scriptError) =
+            try nativeResult.map { ($0, nil as NSDictionary?) } ?? promptForLocalInstall(command)
         if (scriptError?[NSAppleScript.errorNumber] as? NSNumber)?.intValue == -128 {
             return .init(jobID: id, phase: .cancelled)
         }
@@ -227,12 +255,36 @@ enum GuestDeveloperToolsWorker {
             var report = try? JSONDecoder().decode(GuestDeveloperToolsReport.self, from: Data(string.utf8)),
             report.jobID == id, report.isValid, report.phase.isFinished
         else {
+            if usedSavedAdministrator {
+                return .init(jobID: id, phase: .interrupted, message: "macOS could not verify the installation result.")
+            }
             throw GuestDeveloperToolsError("Administrator authorization could not finish. Check this guest’s console.")
         }
         if let xcodeFailure, let index = report.results.firstIndex(where: { $0.tool == .xcode && $0.failure != nil }) {
             report.results[index].failure = xcodeFailure
         }
+        if usedSavedAdministrator, report.results.map(\.tool) == [.commandLineTools] {
+            report.usedSavedAdministrator = true
+            report.cltWasAbsent = cltWasAbsent
+        }
         return verifyAsGuestUser(report)
+    }
+
+    private static func promptForLocalInstall(_ command: String) throws -> (NSAppleEventDescriptor, NSDictionary?) {
+        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+        let source = """
+            with timeout of 3800 seconds
+                do shell script "\(escaped)" with administrator privileges without altering line endings
+            end timeout
+            """
+        guard let script = NSAppleScript(source: source) else {
+            throw GuestDeveloperToolsError("Could not start the macOS administrator prompt.")
+        }
+        var error: NSDictionary?
+        let result = script.executeAndReturnError(&error)
+        return (result, error)
     }
 
     private static func install(_ id: UUID, arguments: [String]) throws -> GuestDeveloperToolsReport {
@@ -407,6 +459,11 @@ enum GuestDeveloperToolsWorker {
     nonisolated static func consoleUser(matches uid: uid_t) -> Bool {
         var info = stat()
         return stat("/dev/console", &info) == 0 && info.st_uid == uid
+    }
+
+    private static func consoleUsername(_ uid: uid_t) -> String? {
+        guard uid != 0, geteuid() == uid, consoleUser(matches: uid), let user = getpwuid(uid) else { return nil }
+        return String(validatingCString: user.pointee.pw_name)
     }
 
     private static func kernelBootID() throws -> UUID {

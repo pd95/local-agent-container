@@ -26,6 +26,98 @@ struct VMDeveloperToolsProofTests {
         #expect(result.version == "27.3.0.0.1796019205")
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func preparesGuestForSavedAdministratorCLT() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let (work, leases) = try await seed.workingCopy(for: .developerToolsKeychain, guestAccount: account)
+        defer { for lease in leases.reversed() { lease.release() } }
+        let checkpoint = try #require(try work.reservation())
+        let source = try #require(try work.preparedVM(matching: checkpoint))
+        let runtime = VMRuntime(library: work.library, record: source)
+        let password = "AgentVM-proof-!$'\"\\-CLT"
+        do {
+            try await prepareGuest(runtime, password: password)
+            try requireCleanRetirement(runtime)
+            let target = try VMAdministratorKeychain.Subject(vm: source).target(in: work.library)
+            try VMAdministratorKeychain(target: target).save(.init(username: account.username, password: password))
+        } catch {
+            try work.removeVerifiedLibrary(matching: checkpoint)
+            throw error
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func installsAndCompilesCLTWithTheSavedAdministrator() async throws {
+        try await runSavedAdministratorCLT(usesWrongPassword: false)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func rejectsTheWrongSavedAdministratorBeforeInstallingCLT() async throws {
+        try await runSavedAdministratorCLT(usesWrongPassword: true)
+    }
+
+    private func runSavedAdministratorCLT(usesWrongPassword: Bool) async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let (work, leases) = try await seed.workingCopy(
+            for: .developerToolsKeychain, guestAccount: account, requireExisting: true)
+        defer { for lease in leases.reversed() { lease.release() } }
+        let checkpoint = try #require(try work.reservation())
+        let source = try #require(try work.preparedVM(matching: checkpoint))
+        let record = try ordinaryRecord(.init(library: work.library, record: source))
+        let runtime = VMRuntime(library: work.library, record: record)
+        let target = try VMAdministratorKeychain.Subject(vm: record).target(in: work.library)
+        let store = VMAdministratorKeychain(target: target)
+        let root = (0..<5).reduce(URL(filePath: #filePath)) { directory, _ in directory.deletingLastPathComponent() }
+        let installer = root.appending(path: "agentvm/.agentvm/installers/Command_Line_Tools_for_Xcode_27.3.dmg")
+        do {
+            if usesWrongPassword {
+                try store.save(.init(username: account.username, password: "Wrong-AgentVM-proof-password!"))
+            }
+            let model = ManagerModel(library: work.library)
+            try await model.startDeveloperTools(
+                record, installers: .init(tools: [.commandLineTools: installer], additionalFiles: []),
+                savedAdministrator: target, expectedUsername: account.username)
+            if usesWrongPassword {
+                try await waitForSavedPasswordRejection(in: runtime)
+            } else {
+                let result = try await waitForInstallation(
+                    runtime, tool: .commandLineTools, deadline: .now + .seconds(160), requiresSavedAdministrator: true)
+                #expect(result.version == "27.3.0.0.1796019205")
+            }
+        } catch {
+            try await stop(runtime)
+            try store.forget()
+            try work.removeVerifiedLibrary(matching: checkpoint)
+            throw error
+        }
+        try await stop(runtime)
+        try store.forget()
+        try work.removeVerifiedLibrary(matching: checkpoint)
+    }
+
+    private func waitForSavedPasswordRejection(in runtime: VMRuntime) async throws {
+        let deadline = ContinuousClock.now + .seconds(50)
+        while .now < deadline {
+            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
+                report.jobID == boot.id
+            {
+                try #require(!boot.networkConnected)
+                try #require(report.results.isEmpty, "The wrong password reached the CLT installer.")
+                let rejected = report.message?.hasPrefix("The guest rejected the saved password.") == true
+                if report.phase == .approval, rejected {
+                    return
+                }
+                if report.phase.isFinished {
+                    throw AgentVMError(report.message ?? "The wrong-password check did not reach the native prompt.")
+                }
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("macOS did not report what happened to the wrong saved password.")
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
     func preparesGuestForXcodeInstallation() async throws {
         let seed = try AssistedRestoreCheckpoint()
@@ -324,7 +416,8 @@ struct VMDeveloperToolsProofTests {
     }
 
     private func waitForInstallation(
-        _ runtime: VMRuntime, tool: GuestDeveloperTool, deadline: ContinuousClock.Instant
+        _ runtime: VMRuntime, tool: GuestDeveloperTool, deadline: ContinuousClock.Instant,
+        requiresSavedAdministrator: Bool = false
     ) async throws -> GuestDeveloperToolsReport.Result {
         while ContinuousClock.now < deadline {
             if let status = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime) {
@@ -333,6 +426,10 @@ struct VMDeveloperToolsProofTests {
                     let result = report.results.first { $0.tool == tool }
                     guard report.phase == .complete else {
                         throw AgentVMError(result?.failure ?? report.message ?? "Installer ended in \(report.phase).")
+                    }
+                    if requiresSavedAdministrator {
+                        try #require(report.usedSavedAdministrator == true)
+                        try #require(report.cltWasAbsent == true)
                     }
                     let media = VMDeveloperToolsRun(runtime: runtime, id: report.jobID).directory
                     if !FileManager.default.fileExists(atPath: media.path) { return try #require(result) }

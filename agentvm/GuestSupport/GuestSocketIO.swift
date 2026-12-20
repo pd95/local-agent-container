@@ -19,6 +19,26 @@ enum GuestSocketIO {
                 descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0
     }
 
+    static func connectToHost(_ descriptor: Int32, port: UInt32, deadline: ContinuousClock.Instant) -> Bool {
+        var address = sockaddr_vm()
+        address.svm_len = UInt8(MemoryLayout<sockaddr_vm>.size)
+        address.svm_family = sa_family_t(AF_VSOCK)
+        address.svm_cid = 2
+        address.svm_port = port
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_vm>.size))
+            }
+        }
+        if result == 0 { return true }
+        guard errno == EINPROGRESS || errno == EINTR, ready(descriptor, for: POLLOUT, deadline: deadline) else {
+            return false
+        }
+        var status: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &status, &length) == 0 && status == 0
+    }
+
     static func read(count: Int, on descriptor: Int32, deadline: ContinuousClock.Instant) -> [UInt8]? {
         var bytes = [UInt8](repeating: 0, count: count)
         var offset = 0

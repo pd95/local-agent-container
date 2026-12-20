@@ -195,6 +195,11 @@ progress in Manager. If Xcode needs first-launch setup, open it in the guest
 and follow its prompts. To update AgentVM-Guest, open it from **My Shared Files →
 AgentVM Setup** in Finder.
 
+For a standalone local Command Line Tools installation, enable **Use saved
+administrator for Command Line Tools** to use this VM’s saved guest password
+once. If AgentVM cannot use it, approve the installation in the guest. Online
+Command Line Tools uses macOS’s normal installer prompt.
+
 Homebrew, Codex CLI, and Command Line Tools default to online installation from
 **Developer Tools & Files** in Create VM or **Developer Tools…** on a stopped
 VM. Use a connected startup. Apple’s Command Line Tools installer presents its
@@ -275,6 +280,12 @@ base revisions in an owned proof library.
 2. Choose **Product → Clean Build Folder** and rebuild with the same signing team.
 3. Run `readsRenamedVMAndExactBaseRevisionPasswordsAfterRebuild()`.
 4. Run `removesTheIsolatedKeychainProof()` to remove all proof entries and files.
+
+In the same scheme, run `VMDeveloperToolsProofTests/preparesGuestForSavedAdministratorCLT()`
+and then `installsAndCompilesCLTWithTheSavedAdministrator()`. The first test
+prepares a copy of the reusable restore seed. The second verifies offline
+installation and compiles and runs a program in the guest without typing the
+synthetic guest password. The cached Apple installer stays on the Mac.
 
 To verify an image already on disk, select **AgentVM Cached Restore Proof**
 and run `CachedRestoreProofTests/preparesNextCachedImage()` individually. It

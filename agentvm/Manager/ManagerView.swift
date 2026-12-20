@@ -186,13 +186,18 @@ struct ManagerView: View {
                 ) { try await model.rename(base, to: $0) }
             case .developerTools(let record):
                 if let guest = GuestMacOSVersion(record.release) {
-                    VMDeveloperToolsSheet(name: record.name, guest: guest) { installers in
-                        try await model.startDeveloperTools(record, installers: installers)
+                    let target = try? VMAdministratorKeychain.Subject(vm: record).target(in: model.library)
+                    let username = target.flatMap { try? VMAdministratorKeychain(target: $0).savedUsername() }
+                    VMDeveloperToolsSheet(name: record.name, guest: guest, savedAdministrator: username) {
+                        installers, usesSavedAdministrator in
+                        try await model.startDeveloperTools(
+                            record, installers: installers, savedAdministrator: usesSavedAdministrator ? target : nil,
+                            expectedUsername: username)
                     }
                 }
             case .retrySetup(let record, let replacement):
                 if let guest = GuestMacOSVersion(record.release) {
-                    VMDeveloperToolsSheet(name: record.name, guest: guest, replacement: replacement) { installers in
+                    VMDeveloperToolsSheet(name: record.name, guest: guest, replacement: replacement) { installers, _ in
                         try model.retrySavedSetup(record, replacing: installers)
                     }
                 }

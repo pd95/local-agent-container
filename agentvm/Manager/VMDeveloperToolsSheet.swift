@@ -4,20 +4,23 @@ struct VMDeveloperToolsSheet: View {
     let name: String
     let guest: GuestMacOSVersion
     let replacement: VMInstallerSelection?
-    let submit: (VMInstallerSelection) async throws -> Void
+    let savedAdministrator: String?
+    let submit: (VMInstallerSelection, Bool) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var draft: VMInstallerDraft
     @State private var preparing = false
     @State private var problem: String?
+    @State private var useSavedAdministrator = false
 
     init(
         name: String, guest: GuestMacOSVersion, replacement: VMInstallerSelection? = nil,
-        submit: @escaping (VMInstallerSelection) async throws -> Void
+        savedAdministrator: String? = nil, submit: @escaping (VMInstallerSelection, Bool) async throws -> Void
     ) {
         self.name = name
         self.guest = guest
         self.replacement = replacement
+        self.savedAdministrator = savedAdministrator
         self.submit = submit
         _draft = State(initialValue: VMInstallerDraft(replacement))
     }
@@ -33,9 +36,15 @@ struct VMDeveloperToolsSheet: View {
                     .foregroundStyle(.red)
             }
             if !draft.selection.tools.isEmpty {
-                Text("If macOS asks, approve the administrator prompt inside the VM.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let savedAdministrator, draft.selection.isLocalCLTOnly {
+                    Toggle("Use saved administrator for Command Line Tools", isOn: $useSavedAdministrator)
+                        .help("Use the saved guest password for \(savedAdministrator) for this installation.")
+                }
+                if !useSavedAdministrator {
+                    Text("If macOS asks, approve the administrator prompt inside the VM.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if preparing { ProgressView("Preparing installers…") }
             if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
@@ -53,6 +62,7 @@ struct VMDeveloperToolsSheet: View {
         .frame(width: 510)
         .disabled(preparing)
         .interactiveDismissDisabled(preparing)
+        .onChange(of: draft.selection) { useSavedAdministrator = false }
     }
 
     private var submitTitle: String {
@@ -71,7 +81,7 @@ struct VMDeveloperToolsSheet: View {
         problem = nil
         defer { preparing = false }
         do {
-            try await submit(draft.selection)
+            try await submit(draft.selection, useSavedAdministrator && draft.selection.isLocalCLTOnly)
             dismiss()
         } catch {
             problem = error.localizedDescription

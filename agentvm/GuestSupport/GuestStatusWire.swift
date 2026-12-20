@@ -66,7 +66,8 @@ enum GuestStatusWire {
         guard descriptor >= 0 else { return nil }
         defer { close(descriptor) }
         let deadline = ContinuousClock.now + .seconds(1)
-        guard GuestSocketIO.prepare(descriptor), connectToHost(descriptor, deadline: deadline) else { return nil }
+        guard GuestSocketIO.prepare(descriptor), GuestSocketIO.connectToHost(descriptor, port: port, deadline: deadline)
+        else { return nil }
         return respondToHost(
             on: descriptor, deadline: deadline, details: details,
             developerTools: developerTools, setupAction: setupAction, restartEvidence: restartEvidence,
@@ -280,22 +281,4 @@ enum GuestStatusWire {
         [0x41, 0x56, 1, kind.rawValue] + nonce
     }
 
-    private static func connectToHost(_ descriptor: Int32, deadline: ContinuousClock.Instant) -> Bool {
-        var address = sockaddr_vm()
-        address.svm_len = UInt8(MemoryLayout<sockaddr_vm>.size)
-        address.svm_family = sa_family_t(AF_VSOCK)
-        address.svm_cid = 2
-        address.svm_port = port
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_vm>.size))
-            }
-        }
-        if result == 0 { return true }
-        guard errno == EINPROGRESS || errno == EINTR else { return false }
-        guard GuestSocketIO.ready(descriptor, for: POLLOUT, deadline: deadline) else { return false }
-        var status: Int32 = 0
-        var length = socklen_t(MemoryLayout<Int32>.size)
-        return getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &status, &length) == 0 && status == 0
-    }
 }
