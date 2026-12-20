@@ -33,7 +33,7 @@ struct VMDeveloperToolsSheet: View {
                     .foregroundStyle(.red)
             }
             if !draft.selection.tools.isEmpty {
-                Text("Approve the macOS administrator prompt inside the VM to install the selected tools.")
+                Text("If macOS asks, approve the administrator prompt inside the VM.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -7,6 +7,7 @@ enum GuestStatusWire {
         var developerTools: GuestDeveloperToolsReport?
         var setupAction: GuestSetupPlan.Action?
         var restartEvidence: GuestSetupPlan.RestartEvidence?
+        var refreshAction: GuestRefreshPlan.Action?
     }
 
     // Keep the legacy action fields at the top level for older Manager versions.
@@ -15,6 +16,7 @@ enum GuestStatusWire {
         let bootID: UUID
         let kind: GuestSetupPlan.Action.Kind?
         let restartEvidence: GuestSetupPlan.RestartEvidence?
+        let refreshAction: GuestRefreshPlan.Action?
     }
 
     struct HostContact: Sendable {
@@ -45,6 +47,7 @@ enum GuestStatusWire {
         case onlineSetupRequest
         case onlineDeveloperToolsRequest
         case codexArchiveDeveloperToolsRequest
+        case refreshRequest
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -53,7 +56,8 @@ enum GuestStatusWire {
 
     static func probeHost(
         details: @escaping () -> GuestDetails, developerTools: GuestDeveloperToolsReport?,
-        setupAction: GuestSetupPlan.Action? = nil, restartEvidence: GuestSetupPlan.RestartEvidence? = nil
+        setupAction: GuestSetupPlan.Action? = nil, restartEvidence: GuestSetupPlan.RestartEvidence? = nil,
+        refreshAction: GuestRefreshPlan.Action? = nil
     ) -> HostContact? {
         let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
         guard descriptor >= 0 else { return nil }
@@ -62,7 +66,8 @@ enum GuestStatusWire {
         guard GuestSocketIO.prepare(descriptor), connectToHost(descriptor, deadline: deadline) else { return nil }
         return respondToHost(
             on: descriptor, deadline: deadline, details: details,
-            developerTools: developerTools, setupAction: setupAction, restartEvidence: restartEvidence)
+            developerTools: developerTools, setupAction: setupAction, restartEvidence: restartEvidence,
+            refreshAction: refreshAction)
     }
 
     static func checkGuest(
@@ -83,7 +88,9 @@ enum GuestStatusWire {
         if let setupPlan, let bootID = setupPlan.bootID {
             let deadline = ContinuousClock.now + .seconds(1)
             let kind: Message
-            if setupPlan.onlineTools?.isEmpty == false || setupPlan[.codex] != nil {
+            if setupPlan.refresh != nil {
+                kind = .refreshRequest
+            } else if setupPlan.onlineTools?.isEmpty == false || setupPlan[.codex] != nil {
                 kind = .onlineSetupRequest
             } else {
                 kind = setupPlan[.homebrew] == nil ? .setupRequest : .homebrewSetupRequest
@@ -93,8 +100,14 @@ enum GuestStatusWire {
                 let response = readSetup(SetupResponse.self, on: descriptor, deadline: deadline),
                 response.planID == setupPlan.id, response.bootID == bootID
             {
-                contact.setupAction = response.kind.map { .init(planID: response.planID, bootID: bootID, kind: $0) }
-                if setupPlan.restart?.verified == false { contact.restartEvidence = response.restartEvidence }
+                if setupPlan.restart?.verified == false || setupPlan.refresh != nil {
+                    contact.restartEvidence = response.restartEvidence
+                }
+                if setupPlan.refresh != nil {
+                    contact.refreshAction = response.refreshAction
+                } else {
+                    contact.setupAction = response.kind.map { .init(planID: response.planID, bootID: bootID, kind: $0) }
+                }
             }
         } else if let developerToolsID {
             let kind: Message
@@ -126,23 +139,32 @@ enum GuestStatusWire {
     static func respondToHost(
         on descriptor: Int32, deadline: ContinuousClock.Instant, details: () -> GuestDetails,
         developerTools: GuestDeveloperToolsReport?, setupAction: GuestSetupPlan.Action? = nil,
-        restartEvidence: GuestSetupPlan.RestartEvidence? = nil
+        restartEvidence: GuestSetupPlan.RestartEvidence? = nil, refreshAction: GuestRefreshPlan.Action? = nil
     ) -> HostContact? {
         guard let nonce = handshake(on: descriptor, deadline: deadline) else { return nil }
         let responseDeadline = ContinuousClock.now + .seconds(1)
         let next = GuestSocketIO.read(count: 20, on: descriptor, deadline: responseDeadline)
+        let setupRequests: [Message] = [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest, .refreshRequest]
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
-        } else if [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest].contains(
-            where: { next == message($0, nonce) }),
-            let setup = readSetup(GuestSetupPlan.self, on: descriptor, deadline: responseDeadline)
+        } else if setupRequests.contains(where: { next == message($0, nonce) }),
+            let setup = readSetup(GuestSetupPlan.self, on: descriptor, deadline: responseDeadline),
+            (next == message(.refreshRequest, nonce)) == (setup.refresh != nil)
         {
             let action = setupAction.flatMap { action in
                 action.planID == setup.id && action.bootID == setup.bootID ? action : nil
             }
-            let evidence = setup.restart?.verified == false ? restartEvidence : nil
+            let refresh: GuestRefreshPlan.Action? = refreshAction.flatMap { action in
+                guard setup.refresh != nil, action.planID == setup.id, action.bootID == setup.bootID,
+                    action.guest == restartEvidence
+                else { return nil }
+                return action
+            }
+            let sharesBootEvidence = setup.restart?.verified == false || setup.refresh != nil
             let response = setup.bootID.map {
-                SetupResponse(planID: setup.id, bootID: $0, kind: action?.kind, restartEvidence: evidence)
+                SetupResponse(
+                    planID: setup.id, bootID: $0, kind: setup.refresh == nil ? action?.kind : nil,
+                    restartEvidence: sharesBootEvidence ? restartEvidence : nil, refreshAction: refresh)
             }
             _ = sendSetup(response, kind: .setupResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
             return HostContact(setupPlan: setup)

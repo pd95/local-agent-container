@@ -10,6 +10,9 @@ struct GuestSetupNextStep: View {
     let opensAtLogin: Bool
     let restart: () -> Void
     let later: () -> Void
+    let refresh: GuestRefreshPlan?
+    let sendingFinalize: Bool
+    let finalize: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -55,13 +58,20 @@ struct GuestSetupNextStep: View {
             case .finishingGuestSetup:
                 ProgressView("Finishing Guest setup…")
             case .restart:
-                Text("Restart to Finish Setup").font(.headline)
-                Text("Restart the VM to confirm AgentVM-Guest reconnects.")
-                Text("You can adjust Finder, the Dock, and System Settings before restarting.")
-                    .foregroundStyle(.secondary)
-                if !opensAtLogin {
-                    Text("After restarting, sign in and open AgentVM-Guest to finish setup.")
+                Text(refresh == nil ? "Restart to Finish Setup" : "Restart to Verify Refresh").font(.headline)
+                if refresh == nil {
+                    Text("Restart the VM to confirm AgentVM-Guest reconnects.")
+                    Text("You can adjust Finder, the Dock, and System Settings before restarting.")
                         .foregroundStyle(.secondary)
+                } else {
+                    Text("When your changes are ready, restart the VM and check that they work.")
+                }
+                if !opensAtLogin {
+                    let signIn =
+                        refresh == nil
+                        ? "After restarting, sign in and open AgentVM-Guest to finish setup."
+                        : "After restarting, sign in and open AgentVM-Guest to continue the refresh."
+                    Text(signIn).foregroundStyle(.secondary)
                 }
                 HStack {
                     Button("Restart VM", action: restart).buttonStyle(.borderedProminent)
@@ -71,8 +81,25 @@ struct GuestSetupNextStep: View {
             case .verifyingRestart:
                 ProgressView("Waiting for AgentVM to confirm the guest boot…")
             case .returnToSetupAccount:
-                Text("Sign In to the Setup Account").font(.headline)
-                Text("Sign in to the macOS account that finished setup, then open AgentVM-Guest if needed.")
+                Text(refresh == nil ? "Sign In to the Setup Account" : "Sign In to the Refresh Account")
+                    .font(.headline)
+                Text("Sign in to the same macOS account, then open AgentVM-Guest if needed.")
+            case .refreshToolsNeedAttention:
+                Text("Developer Tools Need Attention").font(.headline)
+                Text("Shut down and open Developer Tools in AgentVM Manager to try again.")
+            case .finalizeRefresh:
+                Text("Refresh Restart Verified").font(.headline)
+                Text("Shut down the refresh VM, then choose Save as New Revision in AgentVM Manager.")
+                if refresh?.shutdown == .tryAgain {
+                    Text("Confirm in macOS if prompted. You can also shut down from the Apple menu.")
+                        .foregroundStyle(.secondary)
+                }
+                Button("Shut Down and Finalize", action: finalize)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(sendingFinalize)
+            case .shuttingDownRefresh:
+                ProgressView("Shutting down…")
+                Text("Confirm Shut Down in macOS if prompted.")
             }
         }
         .fixedSize(horizontal: false, vertical: true)

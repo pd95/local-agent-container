@@ -4,6 +4,28 @@ import Testing
 @testable import AgentVM
 
 struct GuestRestartPresentationTests {
+    @Test func deferringRefreshAffectsOnlyThatGuestBootAndGeneration() throws {
+        let suite = "local.agentctl.AgentVM.Guest-refresh-proof.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let previous = UUID()
+        let current = UUID()
+        let restart = GuestSetupPlan.Restart(baselineGuestBoot: previous, baselineConsoleUser: 501)
+        var plan = GuestSetupPlan(id: UUID(), bootID: UUID(), steps: [], refresh: .init(restart: restart))
+        let presentation = GuestRestartPresentation(preferences: defaults)
+        #expect(presentation.shouldOpenSetup(plan, guestBoot: previous))
+        presentation.deferRefresh(for: plan, guestBoot: previous)
+        #expect(!presentation.shouldOpenSetup(plan, guestBoot: previous))
+        #expect(presentation.shouldOpenSetup(plan, guestBoot: current))
+        #expect(!presentation.suppressWelcome(guestBoot: previous))
+        plan.refresh?.restart.verified = true
+        plan.refresh?.verifiedGuest = .init(guestBoot: current, consoleUser: 501)
+        #expect(nextAction(plan, guestBoot: UUID(), consoleUser: 501) == .verifyingRestart)
+        #expect(nextAction(plan, guestBoot: current, consoleUser: 501) == .finalizeRefresh)
+        let next = GuestSetupPlan(id: UUID(), bootID: plan.bootID, steps: [], refresh: .init(restart: restart))
+        #expect(presentation.shouldOpenSetup(next, guestBoot: previous))
+    }
+
     @Test func remembersLaterAndKeepsVerificationQuietOnANewBoot() throws {
         let suite = "local.agentctl.AgentVM.Guest-restart-proof.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

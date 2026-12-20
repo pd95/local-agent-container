@@ -495,8 +495,10 @@ struct ManagerView: View {
             }
             if pendingRefresh {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Refresh in progress").font(.headline)
-                    Text(refreshInstructions(for: refreshBase, record: record, running: boot != nil))
+                    let ready =
+                        model.readyRefreshVMs.contains(record.id) && showsSaveRevision(for: record, state: state)
+                    Text(ready ? "Ready to Save" : "Refresh in progress").font(.headline)
+                    Text(refreshInstructions(for: refreshBase, record: record, boot: boot))
                         .foregroundStyle(.secondary)
                     if showsSaveRevision(for: record, state: state) {
                         saveRevisionButton(record, enabled: state.canSave)
@@ -730,10 +732,17 @@ struct ManagerView: View {
         model.bases.first { $0.id == record.refreshSourceRevisionID }
     }
 
-    private func refreshInstructions(for base: VMBaseRevision?, record: VMRecord, running: Bool) -> String {
+    private func refreshInstructions(for base: VMBaseRevision?, record: VMRecord, boot: VMBoot?) -> String {
         guard let base else { return "The source revision is unavailable." }
         guard model.currentBase(inFamilyOf: base) == base else { return "The current base revision has changed." }
-        if running { return "Make your changes in macOS, then shut down to save a new revision." }
+        if let boot {
+            if record.supportsAgentVMGuest {
+                return boot.guestIsConnected()
+                    ? "Use the Refresh checklist in AgentVM-Guest if available, or shut down normally to save a revision."
+                    : "Sign in and open AgentVM-Guest to continue the refresh."
+            }
+            return "Make your changes in macOS, then shut down to save a new revision."
+        }
         if model.cleanVMs.contains(record.id) { return "Save a new revision when your changes are ready." }
         return "Start this VM and shut down macOS normally before saving a revision."
     }
@@ -849,7 +858,8 @@ struct ManagerView: View {
             }
             if isCurrent, let draft {
                 HStack {
-                    Text("Refresh in progress").foregroundStyle(.secondary)
+                    Text(model.readyRefreshVMs.contains(draft.id) ? "Ready to Save" : "Refresh in progress")
+                        .foregroundStyle(.secondary)
                     refreshVMButton(draft)
                 }
             }
@@ -881,13 +891,20 @@ struct ManagerView: View {
     private func refreshVMButton(_ draft: VMRecord) -> some View {
         let starting = model.starting.contains(draft.id)
         let running = model.boots[draft.id] != nil
+        let ready = model.readyRefreshVMs.contains(draft.id)
         let label: LocalizedStringKey =
-            if starting { "Starting Refresh VM…" } else if running { "Open Refresh VM" } else { "Start Refresh VM" }
+            if starting { "Starting Refresh VM…" } else if running {
+                "Open Refresh VM"
+            } else if ready {
+                "View Refresh VM"
+            } else {
+                "Start Refresh VM"
+            }
         return Button(label) {
             model.selection = draft.id
             if running {
                 model.request(.console, for: draft)
-            } else {
+            } else if !ready {
                 Task { await model.start(draft) }
             }
         }

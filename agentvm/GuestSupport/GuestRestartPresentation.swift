@@ -8,6 +8,7 @@ struct GuestRestartPresentation {
     }
 
     private static let key = "guestRestartPresentation"
+    private static let refreshKey = "guestRefreshPresentation"
     private let preferences: UserDefaults
 
     init(preferences: UserDefaults = .standard) {
@@ -15,7 +16,11 @@ struct GuestRestartPresentation {
     }
 
     private var saved: Preference? {
-        guard let data = preferences.data(forKey: Self.key) else { return nil }
+        preference(for: Self.key)
+    }
+
+    private func preference(for key: String) -> Preference? {
+        guard let data = preferences.data(forKey: key) else { return nil }
         return try? JSONDecoder().decode(Preference.self, from: data)
     }
 
@@ -40,6 +45,11 @@ struct GuestRestartPresentation {
     }
 
     func shouldOpenSetup(_ plan: GuestSetupPlan, guestBoot: UUID?, consoleUser: UInt32? = nil) -> Bool {
+        if plan.refresh != nil {
+            guard let guestBoot else { return true }
+            let deferred = Preference(planID: plan.id, baseline: guestBoot, deferred: true)
+            return preference(for: Self.refreshKey) != deferred
+        }
         if !plan.setupStepsComplete { return true }
         guard let restart = plan.restart, !restart.verified else { return false }
         if let expected = restart.baselineConsoleUser, let consoleUser, expected != consoleUser { return true }
@@ -48,7 +58,12 @@ struct GuestRestartPresentation {
         return saved?.planID != plan.id || saved?.baseline != baseline || saved?.deferred != true
     }
 
-    private func save(_ preference: Preference) {
-        if let data = try? JSONEncoder().encode(preference) { preferences.set(data, forKey: Self.key) }
+    func deferRefresh(for plan: GuestSetupPlan, guestBoot: UUID?) {
+        guard plan.refresh != nil, let guestBoot else { return }
+        save(.init(planID: plan.id, baseline: guestBoot, deferred: true), key: Self.refreshKey)
+    }
+
+    private func save(_ preference: Preference, key: String = Self.key) {
+        if let data = try? JSONEncoder().encode(preference) { preferences.set(data, forKey: key) }
     }
 }

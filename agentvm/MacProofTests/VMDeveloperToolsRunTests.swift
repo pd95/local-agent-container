@@ -7,6 +7,25 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func newlyStagedRefreshToolsAreNotInterruptedBeforeTheRunnerPublishesItsBoot() throws {
+        try withRuntime { runtime in
+            var record = runtime.record
+            record.refreshSourceRevisionID = UUID()
+            let refresh = VMRuntime(library: runtime.library, record: record)
+            let boot = UUID()
+            let tools = VMDeveloperToolsRun(runtime: refresh, id: boot)
+            let media = try tools.prepare([:], onlineTools: [.codex])
+            defer { try? tools.removeMedia(matching: media) }
+            #expect(VMDeveloperToolsRun.readStatus(in: refresh)?.phase == .interrupted)
+            let job = try GuestDeveloperToolsJob.read(from: tools.directory, id: boot).job
+            var run = try #require(try refresh.startRefreshRun(bootID: boot, installers: job))
+            #expect(run.snapshot(shutdown: nil).refresh?.tools == .working)
+            let result = GuestDeveloperToolsReport.Result(tool: .codex, version: "0.179")
+            run.progress.recordTools(.init(jobID: boot, phase: .complete, results: [result]))
+            #expect(run.snapshot(shutdown: nil).refresh?.tools == nil)
+        }
+    }
+
     @Test func validatesRefreshInstallerStartupAndRejectsTemporaryTestRuns() throws {
         try withRuntime { runtime in
             var draft = runtime.record

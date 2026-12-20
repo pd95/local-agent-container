@@ -10,12 +10,32 @@ extension GuestSetupPlan {
         case retryInManager, waitingForInstallation, waitingForFiles, finishingGuestSetup
         case restart, verifyingRestart
         case returnToSetupAccount
+        case refreshToolsNeedAttention, finalizeRefresh, shuttingDownRefresh
     }
 
     func nextAction(
         connected: Bool, additionalFilesAvailable: Bool, adHocInstallInProgress: Bool,
         guestBoot: UUID? = nil, consoleUser: UInt32? = nil
     ) -> NextAction? {
+        if let refresh {
+            guard connected else { return .reconnect }
+            if refresh.tools == .working { return adHocInstallInProgress ? nil : .waitingForInstallation }
+            if refresh.xcode != nil { return .openXcode }
+            if refresh.tools == .needsAttention { return .refreshToolsNeedAttention }
+            if let expected = refresh.restart.baselineConsoleUser, let consoleUser, expected != consoleUser {
+                return .returnToSetupAccount
+            }
+            if refresh.shutdown == .requested { return .shuttingDownRefresh }
+            guard let guestBoot, consoleUser != nil, let baseline = refresh.restart.baselineGuestBoot else {
+                return .verifyingRestart
+            }
+            if let verified = refresh.verifiedGuest, verified.guestBoot == guestBoot,
+                verified.consoleUser == consoleUser
+            {
+                return .finalizeRefresh
+            }
+            return !refresh.restart.verified && guestBoot == baseline ? .restart : .verifyingRestart
+        }
         guard !isComplete else { return nil }
         guard connected else { return .reconnect }
         if adHocInstallInProgress { return nil }

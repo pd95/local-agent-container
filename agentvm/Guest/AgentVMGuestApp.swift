@@ -144,6 +144,7 @@ final class GuestAppState {
     private(set) var additionalFilesAvailable = false
     private(set) var setupPlan: GuestSetupPlan?
     private(set) var setupAction: GuestSetupPlan.Action?
+    private(set) var refreshAction: GuestRefreshPlan.Action?
     private(set) var requestingRestart = false
     let developerTools = GuestDeveloperToolsController()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
@@ -194,10 +195,11 @@ final class GuestAppState {
             while !Task.isCancelled {
                 let report = self?.developerTools.report
                 let action = self?.setupAction
+                let refresh = self?.refreshAction
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     let contact = GuestStatusWire.probeHost(
                         details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
-                        restartEvidence: GuestBoot.restartEvidence())
+                        restartEvidence: GuestBoot.restartEvidence(), refreshAction: refresh)
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
@@ -226,9 +228,11 @@ final class GuestAppState {
     }
 
     func restartVM() async {
-        guard connected, let plan = setupPlan, plan.setupStepsComplete, plan.restart?.verified == false,
-            let baseline = plan.restart?.baselineGuestBoot, baseline == guestBoot,
-            let expectedUser = plan.restart?.baselineConsoleUser, expectedUser == consoleUser, !requestingRestart
+        guard connected, let plan = setupPlan, plan.setupStepsComplete,
+            let checkpoint = plan.refresh?.restart ?? plan.restart, !checkpoint.verified,
+            let baseline = checkpoint.baselineGuestBoot, baseline == guestBoot,
+            let expectedUser = checkpoint.baselineConsoleUser, expectedUser == consoleUser,
+            plan.refresh?.tools == nil, plan.refresh?.xcode == nil, !requestingRestart
         else { return }
         requestingRestart = true
         problem = nil
@@ -236,14 +240,31 @@ final class GuestAppState {
         do {
             try await GuestRestartDialog.show()
         } catch {
-            problem = "Choose Apple menu → Restart in this VM to finish setup."
+            let task = plan.refresh == nil ? "setup" : "the refresh"
+            problem = "Choose Apple menu → Restart in this VM to continue \(task)."
         }
     }
 
     func deferRestart() {
         guard let plan = setupPlan else { return }
-        restartPresentation.deferRestart(for: plan, guestBoot: guestBoot)
+        if plan.refresh == nil {
+            restartPresentation.deferRestart(for: plan, guestBoot: guestBoot)
+        } else {
+            restartPresentation.deferRefresh(for: plan, guestBoot: guestBoot)
+        }
         presentedSetup = true
+    }
+
+    func finalizeRefresh() {
+        guard let plan = setupPlan, plan.refresh != nil, let bootID = plan.bootID,
+            let guest = GuestBoot.restartEvidence(), refreshAction == nil,
+            plan.nextAction(
+                connected: connected, additionalFilesAvailable: additionalFilesAvailable,
+                adHocInstallInProgress: developerTools.report?.phase.isFinished == false,
+                guestBoot: guestBoot, consoleUser: consoleUser) == .finalizeRefresh
+        else { return }
+        problem = nil
+        refreshAction = .init(id: UUID(), planID: plan.id, bootID: bootID, kind: .finalize, guest: guest)
     }
 
     func markAdditionalFilesDone() {
@@ -261,18 +282,30 @@ final class GuestAppState {
                 setupAction = nil
             }
         }
-        guard let step = plan[.xcode], step.status == .firstLaunch, let bootID = plan.bootID,
-            setupAction == nil, xcodeCheck == nil, ContinuousClock.now >= nextXcodeCheck
+        if let action = refreshAction,
+            action.planID != plan.id || action.bootID != plan.bootID
+                || action.kind == .xcodeReady && plan.refresh?.xcode == nil
+                || action.kind == .finalize && plan.refresh?.verifiedGuest != action.guest
+                || plan.refresh?.handledFinalizeID == action.id
+        {
+            refreshAction = nil
+        }
+        guard let step = plan.xcodeFirstLaunch, let bootID = plan.bootID,
+            setupAction == nil, refreshAction == nil, xcodeCheck == nil, ContinuousClock.now >= nextXcodeCheck
         else { return }
         nextXcodeCheck = .now + .seconds(15)
         xcodeCheck = Task { [weak self] in
             let ready = await GuestSetupXcode.isReady(step)
             guard let self else { return }
             xcodeCheck = nil
-            guard ready, setupAction == nil, setupPlan?.id == plan.id, setupPlan?.bootID == bootID,
-                setupPlan?[.xcode] == step
+            guard ready, setupAction == nil, refreshAction == nil, setupPlan?.id == plan.id,
+                setupPlan?.bootID == bootID, setupPlan?.xcodeFirstLaunch == step
             else { return }
-            setupAction = .init(planID: plan.id, bootID: bootID, kind: .xcodeReady)
+            if plan.refresh == nil {
+                setupAction = .init(planID: plan.id, bootID: bootID, kind: .xcodeReady)
+            } else if let guest = GuestBoot.restartEvidence() {
+                refreshAction = .init(id: UUID(), planID: plan.id, bootID: bootID, kind: .xcodeReady, guest: guest)
+            }
         }
     }
 

@@ -12,7 +12,7 @@ struct GuestSetupChecklist: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if case .guided = presentation {
-                Text(plan.isComplete ? "Setup complete" : "Setup Plan")
+                Text(plan.refresh != nil ? "Refresh" : (plan.isComplete ? "Setup complete" : "Setup Plan"))
                     .font(.headline)
                     .accessibilityAddTraits(.isHeader)
             }
@@ -36,6 +36,7 @@ struct GuestSetupChecklist: View {
         case .guided(.finishOnlineHomebrew): .homebrew
         case .guided(.additionalFiles): .additionalFiles
         case .guided(.restart): .restart
+        case .guided(.finalizeRefresh), .guided(.shuttingDownRefresh): .finalizeRefresh
         default: nil
         }
     }

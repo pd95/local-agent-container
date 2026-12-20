@@ -345,6 +345,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var developerToolsIdentity: VMDeveloperToolsRun.MediaIdentity?
     private var developerToolsJob: GuestDeveloperToolsJob?
     private var developerToolsReport: GuestDeveloperToolsReport?
+    private var refreshRun: VMRefreshRun?
     private var work: Task<Void, Never>?
     private var clipboardWork: Task<Void, Never>?
     private var networkChange: Task<Void, Never>?
@@ -440,6 +441,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             developerToolsJob = job
             if job.includesHomebrew { boot.networkConnected = false }
         }
+        loadRefreshRun()
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
         if let proof = privateNetworkProof { try preparePrivateNetworkProof(proof) }
@@ -546,8 +548,18 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private var guestSetupSnapshot: GuestSetupPlan? {
-        guard isOrdinarySession, runtime.record.setupPlan != nil else { return nil }
+        guard isOrdinarySession else { return nil }
+        if let refreshRun { return refreshRun.snapshot(shutdown: boot.shutdown) }
+        guard runtime.record.setupPlan != nil else { return nil }
         return try? runtime.setupSnapshot(boot: boot)
+    }
+
+    private func loadRefreshRun() {
+        do {
+            refreshRun = try runtime.startRefreshRun(bootID: boot.id, installers: developerToolsJob)
+        } catch {
+            NSLog("Could not load refresh progress: %@", error.localizedDescription)
+        }
     }
 
     private func didAttachInstallers(_ job: GuestDeveloperToolsJob) {
@@ -771,6 +783,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 NSLog("Could not save setup plan progress: %@", error.localizedDescription)
             }
         }
+        if isOrdinarySession { recordRefreshGuestContact(contact) }
         if boot.guestSetupCompleted != true {
             do {
                 try Data().write(to: runtime.guestSetupReceipt, options: .atomic)
@@ -805,6 +818,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 NSLog("Could not save setup tool progress: %@", error.localizedDescription)
             }
             developerToolsReport = report
+            recordRefreshTools(report)
             if report.phase.isFinished, report.phase != .interrupted, boot.additionalInstallerFiles != true {
                 GuestSetupShare.removeDeveloperTools(from: machine)
                 retireDeveloperToolsMedia()
@@ -812,6 +826,39 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         } catch {
             NSLog("Could not save Developer Tools status: %@", error.localizedDescription)
         }
+    }
+
+    private func recordRefreshTools(_ report: GuestDeveloperToolsReport) {
+        guard var refresh = refreshRun else { return }
+        let previous = refresh.progress
+        refresh.progress.recordTools(report)
+        guard refresh.progress != previous else { return }
+        do {
+            try runtime.writeRefreshProgress(refresh.progress)
+            refreshRun = refresh
+        } catch {
+            NSLog("Could not save refresh Developer Tools progress: %@", error.localizedDescription)
+        }
+    }
+
+    private func recordRefreshGuestContact(_ contact: GuestStatusWire.Contact) {
+        guard var refresh = refreshRun, let evidence = contact.restartEvidence else { return }
+        let previous = refresh.progress
+        let retryingRefresh = boot.shutdown == .forceAvailable && refresh.handledFinalizeID != nil
+        let shouldFinalize = refresh.receive(
+            evidence, action: contact.refreshAction, canRequestShutdown: boot.shutdown == nil || retryingRefresh)
+        if refresh.progress != previous {
+            do {
+                try runtime.writeRefreshProgress(refresh.progress)
+            } catch {
+                refresh.progress = previous
+                NSLog("Could not save refresh progress: %@", error.localizedDescription)
+            }
+        }
+        if shouldFinalize, requestStop(retryingRefresh: retryingRefresh) {
+            refresh.trackShutdown(evidence, until: .now + .seconds(90))
+        }
+        refreshRun = refresh
     }
 
     private func retireDeveloperToolsMedia() {
@@ -834,11 +881,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
-    private func requestStop() {
-        guard !finishing, boot.shutdown == nil else { return }
+    @discardableResult
+    private func requestStop(retryingRefresh: Bool = false) -> Bool {
+        guard !finishing, boot.shutdown == nil || retryingRefresh && boot.shutdown == .forceAvailable else {
+            return false
+        }
         guard let machine, machine.canRequestStop else {
             shutdownRequestFailed(AgentVMError("macOS did not accept the shutdown request."))
-            return
+            return false
         }
         do {
             try machine.requestStop()
@@ -854,7 +904,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             }
         } catch {
             shutdownRequestFailed(error)
+            return false
         }
+        return true
     }
 
     private var canForceStop: Bool {
@@ -1155,6 +1207,15 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                         try runtime.recordCleanShutdown(bootID: boot.id)
                     } catch {
                         NSLog("Could not record the clean VM shutdown: %@", error.localizedDescription)
+                    }
+                    if let refreshRun, refreshRun.canFinalizeCleanStop(), runtime.hasCleanShutdown(bootID: boot.id) {
+                        var progress = refreshRun.progress
+                        progress.finalizedBootID = boot.id
+                        do {
+                            try runtime.writeRefreshProgress(progress)
+                        } catch {
+                            NSLog("Could not save the finalized refresh: %@", error.localizedDescription)
+                        }
                     }
                 }
                 try? FileManager.default.removeItem(at: runtime.statusFile)

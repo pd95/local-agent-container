@@ -177,7 +177,7 @@ struct GuestSetupView: View {
             adHocInstallInProgress: adHocJob?.phase.isFinished == false,
             guestBoot: state.guestBoot, consoleUser: state.consoleUser)
         return Group {
-            if nextAction == .restart {
+            if nextAction == .restart && plan?.refresh == nil {
                 GuestUnattendedUseView(settings: sessionSettings, openSystemSettings: openSystemSettings)
                 Divider()
             }
@@ -186,7 +186,9 @@ struct GuestSetupView: View {
                     action: nextAction, confirmingFiles: state.setupAction != nil,
                     openXcode: openXcode, openFiles: state.openAdditionalFiles,
                     markFilesDone: state.markAdditionalFilesDone, requestingRestart: state.requestingRestart,
-                    opensAtLogin: state.loginStatus == .enabled, restart: requestRestart, later: deferRestart)
+                    opensAtLogin: state.loginStatus == .enabled, restart: requestRestart, later: deferRestart,
+                    refresh: plan?.refresh, sendingFinalize: state.refreshAction?.kind == .finalize,
+                    finalize: state.finalizeRefresh)
                 Divider()
             }
             if let adHocJob {
@@ -214,7 +216,7 @@ struct GuestSetupView: View {
             }
             Divider()
             GuestStatusOverview(
-                settings: sessionSettings, showUnattendedUse: nextAction != .restart,
+                settings: sessionSettings, showUnattendedUse: nextAction != .restart || plan?.refresh != nil,
                 offersSettings: plan?.isComplete != false, guestBuild: state.builds.opened
             ) { pane in
                 openSystemSettings(pane)

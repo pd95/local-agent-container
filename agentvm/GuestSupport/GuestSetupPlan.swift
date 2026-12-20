@@ -3,6 +3,7 @@ import Foundation
 struct GuestSetupPlan: Codable, Equatable, Sendable {
     enum Step: String, Codable, CaseIterable, Sendable {
         case restore, administrator, guest, commandLineTools, xcode, homebrew, codex, additionalFiles, restart
+        case finalizeRefresh
 
         init(_ tool: GuestDeveloperTool) {
             switch tool {
@@ -24,6 +25,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
             case .codex: "Install Codex CLI"
             case .additionalFiles: "Additional Files"
             case .restart: "Restart VM"
+            case .finalizeRefresh: "Shut Down and Finalize"
             }
         }
 
@@ -70,6 +72,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
     var restart: Restart?
     var onlineTools: Set<GuestDeveloperTool>?
     var requiredNetworkOnNextStart: Bool?
+    var refresh: GuestRefreshPlan?
 
     struct Restart: Codable, Equatable, Sendable {
         var baselineGuestBoot: UUID?
@@ -83,9 +86,23 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
     }
 
     var setupStepsComplete: Bool { steps.allSatisfy { $0.status == .complete } }
-    var isComplete: Bool { setupStepsComplete && restart?.verified != false }
+    var isComplete: Bool { refresh == nil && setupStepsComplete && restart?.verified != false }
+
+    var xcodeFirstLaunch: Entry? {
+        if let xcode = refresh?.xcode {
+            return .init(id: .xcode, status: .firstLaunch, version: xcode.version, build: xcode.build)
+        }
+        guard let step = self[.xcode], step.status == .firstLaunch else { return nil }
+        return step
+    }
 
     var checklist: [Entry] {
+        if let refresh {
+            return [
+                .init(id: .restart, status: refresh.restart.verified ? .complete : .pending),
+                .init(id: .finalizeRefresh, status: .pending),
+            ]
+        }
         guard let restart else { return steps }
         return steps + [.init(id: .restart, status: restart.verified ? .complete : .pending)]
     }

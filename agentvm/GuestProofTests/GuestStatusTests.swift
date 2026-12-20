@@ -202,10 +202,13 @@ struct GuestStatusTests {
         #expect(result.1?.setupPlan == plan)
     }
 
-    @Test func aLegacyGuestCanIgnoreTheSetupPlan() async throws {
+    @Test(arguments: [false, true])
+    func aLegacyGuestCanIgnoreTheSetupPlan(_ refresh: Bool) async throws {
         let sockets = try makeSocketPair()
         defer { for socket in sockets { close(socket) } }
-        let plan = GuestSetupPlan(id: UUID(), bootID: UUID(), steps: [.init(id: .guest, status: .pending)])
+        let plan = GuestSetupPlan(
+            id: UUID(), bootID: UUID(), steps: refresh ? [] : [.init(id: .guest, status: .pending)],
+            refresh: refresh ? .init(restart: .init()) : nil)
         async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
         async let guest = GuestStatusWire.withSocketIO {
             defer { _ = shutdown(sockets[1], SHUT_RDWR) }
@@ -214,6 +217,32 @@ struct GuestStatusTests {
         let result = await (host, guest)
         #expect(result.0 == GuestStatusWire.Contact(details: nil))
         #expect(result.1)
+    }
+
+    @Test(arguments: [false, true])
+    func refreshRequestCarriesFreshEvidenceAndIgnoresAnActionFromAnotherBoot(_ stale: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let bootID = UUID()
+        let evidence = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        let plan = GuestSetupPlan(
+            id: UUID(), bootID: bootID, steps: [], refresh: .init(restart: .init(verified: true)))
+        let action = GuestRefreshPlan.Action(
+            id: UUID(), planID: plan.id, bootID: stale ? UUID() : bootID, kind: .finalize, guest: evidence)
+        let details = GuestDetails(
+            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
+            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil,
+                restartEvidence: evidence, refreshAction: action)
+        }
+        let result = await (host, guest)
+        #expect(result.0?.restartEvidence == evidence)
+        #expect(result.0?.setupAction == nil)
+        #expect(result.0?.refreshAction == (stale ? nil : action))
+        #expect(result.1?.setupPlan == plan)
     }
 
     @Test(arguments: [false, true])

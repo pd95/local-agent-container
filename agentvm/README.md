@@ -34,9 +34,8 @@ Mac, then paste normally inside the guest. Use **Copy VM Clipboard to Mac**
 after copying plain text in the guest. If the Mac clipboard changes during
 the transfer, AgentVM keeps the newer contents. The signed-in guest needs the
 current AgentVM-Guest app running. This works with VM networking disconnected.
-For an older installation, quit AgentVM-Guest inside the VM, move its copy in
-`~/Applications` to the Trash, then run AgentVM-Guest from **My Shared Files →
-AgentVM Setup** to install the current copy.
+To update, open AgentVM-Guest from **My Shared Files → AgentVM Setup** and
+choose **Replace & Connect** when the builds differ.
 
 To capture a restored VM as a base, shut down macOS normally in the guest
 and choose **Save as New Base…** from **More Actions**. The base captures the
@@ -57,9 +56,12 @@ Clones inherit guest settings, including any enabled Remote Login service.
 Use **Refresh…** in **More Actions** on a current base revision to open a
 writable refresh VM.
 **Network on Startup** defaults to **Connected** so the VM can download updates.
-Choose **Disconnected** for an offline refresh. Make your changes inside macOS
-and shut down normally. In Manager, choose
-**Save as New Revision…**. The working VM stays in your library. **Clone…** and
+Choose **Disconnected** for an offline refresh. On a stopped draft, use
+**Developer Tools…** to start it with selected installers. In AgentVM-Guest,
+use the **Refresh** checklist to restart and then choose
+**Shut Down and Finalize**. Confirm the native macOS prompt if shown. You can
+also shut down the VM normally. In Manager, choose **Save as New Revision…**.
+The working VM stays in your library. **Clone…** and
 `agentctl vm create --base NAME` now use the new current revision, and existing
 VMs keep their exact original disk dependency. Use **Previous Revisions** to
 inspect older revisions. The restore image shown for the base describes where

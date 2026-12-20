@@ -24,6 +24,7 @@ final class ManagerModel {
     private(set) var trashing: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
     private(set) var developerToolsReports: [UUID: GuestDeveloperToolsReport] = [:]
+    private(set) var readyRefreshVMs: Set<UUID> = []
     private(set) var setupPlans: [UUID: GuestSetupPlan] = [:]
     private(set) var progress: Double?
     private(set) var cancelling = false
@@ -87,6 +88,13 @@ final class ManagerModel {
                 records.compactMap { record in
                     let runtime = VMRuntime(library: library, record: record)
                     guard boots[record.id] == nil, !VMFileLock.isHeld(at: runtime.lock), runtime.hasCleanShutdown()
+                    else { return nil }
+                    return record.id
+                })
+            readyRefreshVMs = Set(
+                records.compactMap { record in
+                    guard record.refreshSourceRevisionID != nil, cleanVMs.contains(record.id),
+                        VMRuntime(library: library, record: record).refreshIsReadyToSave()
                     else { return nil }
                     return record.id
                 })
