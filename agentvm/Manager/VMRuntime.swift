@@ -244,7 +244,7 @@ struct VMRuntime {
     }
 
     func checkInstallerStartup(automated: Bool, requirement: VMStartRequirement) throws {
-        guard record.isCloneSource, try startRequirement() == requirement else {
+        guard record.allowsInstallerMedia, try startRequirement() == requirement else {
             throw AgentVMError("The VM’s guest setup state changed before the installer share could be prepared.")
         }
         try VMInstallerSelection.checkGuestSupport(GuestMacOSVersion(record.release)?.major ?? 0, automated: automated)

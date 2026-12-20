@@ -7,6 +7,25 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func validatesRefreshInstallerStartupAndRejectsTemporaryTestRuns() throws {
+        try withRuntime { runtime in
+            var draft = runtime.record
+            let revision = UUID()
+            draft.refreshSourceRevisionID = revision
+            let refresh = VMRuntime(library: runtime.library, record: draft)
+            #expect(!draft.isCloneSource)
+            try refresh.checkInstallerStartup(automated: true, requirement: .normal)
+
+            var testRecord = runtime.record
+            testRecord.temporaryTest = true
+            testRecord.baseRevisionID = revision
+            let temporaryTest = VMRuntime(library: runtime.library, record: testRecord)
+            #expect(throws: AgentVMError.self) {
+                try temporaryTest.checkInstallerStartup(automated: true, requirement: .normal)
+            }
+        }
+    }
+
     @Test func defaultsNewOnlineToolsToTheOfficialSourceAndKeepsSavedLocalInstallers() {
         let pkg = URL(filePath: "/tmp/CLT.pkg")
         var draft = VMInstallerDraft(.init(tools: [.commandLineTools: pkg], additionalFiles: []))

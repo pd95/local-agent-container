@@ -21,6 +21,8 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
 
     var isCloneSource: Bool { temporaryTest != true && refreshSourceRevisionID == nil }
 
+    var allowsInstallerMedia: Bool { temporaryTest != true }
+
     var supportsSharedFolders: Bool { VMSharedFolder.supported(in: release) }
 
     var supportsAgentVMGuest: Bool { (GuestMacOSVersion(release)?.major ?? 0) >= 15 }

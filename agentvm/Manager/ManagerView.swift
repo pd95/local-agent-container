@@ -674,6 +674,8 @@ struct ManagerView: View {
             Button("Clone…") { sheet = .cloneVM(record) }
                 .disabled(!state.canSave || state.needsAutomaticSetup || cloning || model.trashing.contains(record.id))
                 .help("Shut down this VM normally before cloning it.")
+        }
+        if record.allowsInstallerMedia {
             let macOS = GuestMacOSVersion(record.release)?.major ?? 0
             if macOS >= VMSharedFolder.minimumGuestMajor {
                 let canInstall = canEditSettings(record, state: state) && state.requirement == .normal
