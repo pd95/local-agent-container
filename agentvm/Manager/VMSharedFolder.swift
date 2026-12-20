@@ -74,6 +74,7 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     static func validated(_ folders: [Self], supported: Bool) throws -> [Self]? {
         guard !folders.isEmpty else { return nil }
         guard supported else { throw AgentVMError("Shared folders require a macOS 13 or later guest.") }
+        try requireCodexNamesAvailable(in: folders)
         _ = try resolveAll(folders)
         return folders
     }
@@ -81,9 +82,20 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     static func nameError(in folders: [Self]) -> String? {
         do {
             try validateNames(folders)
+            try requireCodexNamesAvailable(in: folders)
             return nil
         } catch {
             return error.localizedDescription
+        }
+    }
+
+    private static func requireCodexNamesAvailable(in folders: [Self]) throws {
+        let reserved = GuestCodexMigration.shareNames.map(nameKey)
+        if let conflict = folders.first(where: { folder in
+            let key = nameKey(folder.name)
+            return reserved.contains { key == $0 || key.hasPrefix($0 + " ") }
+        }) {
+            throw AgentVMError("“\(conflict.name)” is reserved for Codex migration. Choose another guest name.")
         }
     }
 

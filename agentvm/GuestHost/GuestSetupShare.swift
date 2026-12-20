@@ -59,4 +59,47 @@ enum GuestSetupShare {
             virtio.share = VZMultipleDirectoryShare(directories: remaining)
         }
     }
+
+    static func mountCodexMigration(_ job: VMCodexMigration.Job, on machine: VZVirtualMachine) throws {
+        let request = GuestCodexMigration.shareName(GuestCodexMigration.requestShare, for: job.request)
+        let data = GuestCodexMigration.shareName(GuestCodexMigration.dataShare, for: job.request)
+        let result = GuestCodexMigration.shareName(GuestCodexMigration.resultShare, for: job.request)
+        let names = [request, data, result]
+        guard let device = machine.directorySharingDevices.compactMap({ $0 as? VZVirtioFileSystemDevice }).first,
+            let current = device.share as? VZMultipleDirectoryShare,
+            !current.directories.keys.contains(where: { name in
+                names.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+            })
+        else { throw AgentVMError("The AgentVM Codex transfer share names are already in use.") }
+        var shares = current.directories
+        shares[request] = VZSharedDirectory(url: job.control, readOnly: true)
+        shares[data] = VZSharedDirectory(url: job.data, readOnly: job.request.role == .import)
+        shares[result] = VZSharedDirectory(url: job.results, readOnly: false)
+        device.share = VZMultipleDirectoryShare(directories: shares)
+        guard let mounted = device.share as? VZMultipleDirectoryShare,
+            names.allSatisfy({ name in
+                mounted.directories[name]?.url == shares[name]?.url
+                    && mounted.directories[name]?.isReadOnly == shares[name]?.isReadOnly
+            })
+        else { throw AgentVMError("Could not mount the AgentVM Codex transfer shares.") }
+    }
+
+    static func unmountCodexMigration(_ job: VMCodexMigration.Job, from machine: VZVirtualMachine) {
+        let roles = [
+            GuestCodexMigration.requestShare: job.control,
+            GuestCodexMigration.dataShare: job.data,
+            GuestCodexMigration.resultShare: job.results,
+        ]
+        guard let device = machine.directorySharingDevices.compactMap({ $0 as? VZVirtioFileSystemDevice }).first,
+            let current = device.share as? VZMultipleDirectoryShare
+        else { return }
+        var directories = current.directories
+        for (role, url) in roles {
+            let name = GuestCodexMigration.shareName(role, for: job.request)
+            if directories[name]?.url == url { directories.removeValue(forKey: name) }
+        }
+        if directories.count != current.directories.count {
+            device.share = VZMultipleDirectoryShare(directories: directories)
+        }
+    }
 }

@@ -22,6 +22,7 @@ enum GuestStatusWire {
     struct HostContact: Sendable {
         var developerToolsID: UUID?
         var setupPlan: GuestSetupPlan?
+        var codexMigration: GuestCodexMigration.Request?
     }
 
     static let port: UInt32 = 51793
@@ -48,6 +49,7 @@ enum GuestStatusWire {
         case onlineDeveloperToolsRequest
         case codexArchiveDeveloperToolsRequest
         case refreshRequest
+        case codexMigrationRequest
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -73,7 +75,7 @@ enum GuestStatusWire {
     static func checkGuest(
         on descriptor: Int32, requestDetails: Bool = false, developerToolsID: UUID? = nil,
         setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false,
-        codexArchiveJob: Bool = false, nonce: UUID = UUID()
+        codexArchiveJob: Bool = false, codexMigration: GuestCodexMigration.Request? = nil, nonce: UUID = UUID()
     ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
@@ -85,7 +87,11 @@ enum GuestStatusWire {
         else { return nil }
         var contact = Contact(details: requestDetails ? readDetails(on: descriptor, nonce: bytes) : nil)
         if requestDetails { return contact }
-        if let setupPlan, let bootID = setupPlan.bootID {
+        if let codexMigration {
+            _ = sendSetup(
+                codexMigration, kind: .codexMigrationRequest, on: descriptor, nonce: bytes,
+                deadline: ContinuousClock.now + .seconds(1))
+        } else if let setupPlan, let bootID = setupPlan.bootID {
             let deadline = ContinuousClock.now + .seconds(1)
             let kind: Message
             if setupPlan.refresh != nil {
@@ -147,6 +153,10 @@ enum GuestStatusWire {
         let setupRequests: [Message] = [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest, .refreshRequest]
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
+        } else if next == message(.codexMigrationRequest, nonce),
+            let request = readSetup(GuestCodexMigration.Request.self, on: descriptor, deadline: responseDeadline)
+        {
+            return HostContact(codexMigration: request)
         } else if setupRequests.contains(where: { next == message($0, nonce) }),
             let setup = readSetup(GuestSetupPlan.self, on: descriptor, deadline: responseDeadline),
             (next == message(.refreshRequest, nonce)) == (setup.refresh != nil)

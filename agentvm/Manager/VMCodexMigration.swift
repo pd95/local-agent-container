@@ -1,0 +1,221 @@
+import Darwin
+import Foundation
+
+struct VMCodexMigration {
+    enum Phase: Equatable {
+        case pending(GuestCodexMigration.Role, GuestCodexMigration.Outcome?)
+        case running(GuestCodexMigration.Role)
+        case complete, skipped
+    }
+
+    private struct Journal: Codable {
+        var captured = false
+        var imported = false
+        var skipped = false
+        var request: GuestCodexMigration.Request?
+        var outcome: GuestCodexMigration.Outcome?
+    }
+
+    static let command = "copy-codex.json"
+
+    let library: VMLibrary
+    let replacement: VMRecord
+
+    var lock: URL { library.instance(replacement.id).appending(path: "codex-migration.lock") }
+    private var directory: URL { library.instance(replacement.id).appending(path: "codex-migration") }
+    private var journalURL: URL { directory.appending(path: "status.json") }
+    private var capture: URL { directory.appending(path: "capture") }
+
+    func phase(records: [VMRecord], boots: [UUID: VMBoot]) -> Phase {
+        let journal = (try? readJournal()) ?? Journal()
+        if journal.imported || journal.skipped { retryTerminalCleanup(journal) }
+        if journal.imported { return .complete }
+        if journal.skipped { return .skipped }
+        let next: GuestCodexMigration.Role = journal.captured ? .import : .export
+        if let request = journal.request, journal.outcome == nil,
+            let record = runner(for: request.role, records: records), boots[record.id]?.id == request.boot
+        {
+            return .running(request.role)
+        }
+        return .pending(next, journal.outcome == .complete ? nil : journal.outcome)
+    }
+
+    func runner(for role: GuestCodexMigration.Role, records: [VMRecord]) -> VMRecord? {
+        role == .import ? replacement : records.first { $0.id == replacement.upgradeSourceVMID }
+    }
+
+    func queue(_ role: GuestCodexMigration.Role, on runtime: VMRuntime, boot: VMBoot) throws {
+        try requireReplacement()
+        let lease = try VMFileLock(at: lock)
+        defer { lease.release() }
+        let current = try library.records()
+        var journal = try readJournal()
+        try requireIdle(journal, records: current)
+        guard runner(for: role, records: current) == runtime.record, runtime.status()?.id == boot.id,
+            !journal.imported, !journal.skipped, journal.captured == (role == .import)
+        else { throw AgentVMError("The Codex transfer changed. Review its status and try again.") }
+        if !FileManager.default.fileExists(atPath: directory.path) { try GuestCodexMigration.makeDirectory(directory) }
+        try library.requireOwnedDirectory(directory)
+        if let previous = journal.request { try removeIfPresent(Job(migration: self, request: previous).directory) }
+        if role == .export {
+            try removeIfPresent(capture)
+            try GuestCodexMigration.makeDirectory(capture)
+        } else {
+            try library.requireOwnedDirectory(capture)
+            try library.requireOwnedDirectory(capture.appending(path: GuestCodexMigration.payloadName))
+        }
+        let request = GuestCodexMigration.Request(id: UUID(), replacement: replacement.id, boot: boot.id, role: role)
+        let job = Job(migration: self, request: request)
+        try job.prepare()
+        journal.request = request
+        journal.outcome = nil
+        try library.write(journal, to: journalURL)
+        do {
+            let session = runtime.session(boot.id)
+            try library.requireOwnedDirectory(session)
+            let ticket = session.appending(path: "codex-\(request.id).json")
+            defer { try? removeIfPresent(ticket) }
+            try GuestCodexMigration.write(request, to: ticket)
+            guard renamex_np(ticket.path, session.appending(path: Self.command).path, UInt32(RENAME_EXCL)) == 0 else {
+                throw AgentVMError("This VM already has a Codex transfer queued. Wait and try again.")
+            }
+        } catch {
+            try? finish(request, outcome: .failed)
+            throw error
+        }
+    }
+
+    func skip() throws {
+        try requireReplacement()
+        let lease = try VMFileLock(at: lock)
+        defer { lease.release() }
+        var journal = try readJournal()
+        try requireIdle(journal, records: library.records())
+        guard !journal.imported else { return }
+        if !FileManager.default.fileExists(atPath: directory.path) { try GuestCodexMigration.makeDirectory(directory) }
+        try library.requireOwnedDirectory(directory)
+        journal.skipped = true
+        try library.write(journal, to: journalURL)
+        try cleanTransfer(journal)
+    }
+
+    func requireIdleForDeletion() throws {
+        try requireIdle(readJournal(), records: library.records())
+    }
+
+    private func requireIdle(_ journal: Journal, records: [VMRecord]) throws {
+        guard journal.outcome == nil, let request = journal.request,
+            let record = runner(for: request.role, records: records),
+            VMRuntime(library: library, record: record).status()?.id == request.boot
+        else { return }
+        throw AgentVMError("Wait for the Codex transfer or shut down the VM before trying again.")
+    }
+
+    private func requireReplacement() throws {
+        try library.requireOwnedDirectory(library.instance(replacement.id))
+        guard replacement.copyCodexOnUpgrade == true, replacement.upgradeSourceVMID != nil,
+            try library.read(VMRecord.self, from: library.instance(replacement.id).appending(path: "vm.json"))
+                == replacement
+        else { throw AgentVMError("The replacement no longer has a Codex transfer request.") }
+    }
+
+    private func readJournal() throws -> Journal {
+        guard FileManager.default.fileExists(atPath: journalURL.path) else { return .init() }
+        try library.requireOwnedDirectory(directory)
+        return try GuestCodexMigration.read(Journal.self, at: journalURL)
+    }
+
+    private func finish(_ request: GuestCodexMigration.Request, outcome: GuestCodexMigration.Outcome) throws {
+        var journal = try readJournal()
+        guard journal.request == request, journal.outcome == nil else { return }
+        let payload = capture.appending(path: GuestCodexMigration.payloadName)
+        let verified =
+            outcome == .complete && request.role == .export
+            ? ((try? library.requireOwnedDirectory(payload)) != nil ? outcome : .failed) : outcome
+        journal.outcome = verified
+        if verified == .complete {
+            if request.role == .export {
+                journal.captured = true
+            } else {
+                journal.imported = true
+            }
+        }
+        try library.write(journal, to: journalURL)
+        try cleanTransfer(journal)
+    }
+
+    private func cleanTransfer(_ journal: Journal) throws {
+        if journal.skipped || journal.imported || !journal.captured { try removeIfPresent(capture) }
+        if let request = journal.request { try removeIfPresent(Job(migration: self, request: request).directory) }
+    }
+
+    private func retryTerminalCleanup(_ journal: Journal) {
+        let job = journal.request.map { Job(migration: self, request: $0).directory }
+        let files = FileManager.default
+        guard files.fileExists(atPath: capture.path) || job.map({ files.fileExists(atPath: $0.path) }) == true,
+            let lease = try? VMFileLock(at: lock)
+        else { return }
+        defer { lease.release() }
+        if let current = try? readJournal(), current.skipped || current.imported { try? cleanTransfer(current) }
+    }
+
+    private func removeIfPresent(_ location: URL) throws {
+        do {
+            try FileManager.default.removeItem(at: location)
+        } catch CocoaError.fileNoSuchFile {}
+    }
+
+    struct Job {
+        let migration: VMCodexMigration
+        let request: GuestCodexMigration.Request
+
+        var directory: URL { migration.directory.appending(path: request.id.uuidString) }
+        var control: URL { directory.appending(path: "control") }
+        var results: URL { directory.appending(path: "result") }
+        var data: URL { migration.capture }
+        var isClaimed: Bool {
+            var file = stat()
+            return lstat(results.appending(path: GuestCodexMigration.claimName).path, &file) == 0
+                && file.st_mode & S_IFMT == S_IFREG
+        }
+
+        func prepare() throws {
+            try GuestCodexMigration.makeDirectory(directory)
+            try GuestCodexMigration.makeDirectory(control)
+            try GuestCodexMigration.makeDirectory(results)
+            try GuestCodexMigration.write(request, to: control.appending(path: GuestCodexMigration.requestName))
+        }
+
+        static func accept(_ request: GuestCodexMigration.Request, runtime: VMRuntime, boot: VMBoot) throws -> Self {
+            let records = try runtime.library.records()
+            guard request.boot == boot.id, let replacement = records.first(where: { $0.id == request.replacement })
+            else { throw AgentVMError("The Codex transfer does not match this VM session.") }
+            let migration = VMCodexMigration(library: runtime.library, replacement: replacement)
+            try migration.requireReplacement()
+            let journal = try migration.readJournal()
+            guard journal.request == request, journal.outcome == nil, !journal.skipped, !journal.imported,
+                migration.runner(for: request.role, records: records)?.id == runtime.record.id
+            else { throw AgentVMError("The Codex transfer does not match this VM session.") }
+            let job = Self(migration: migration, request: request)
+            for path in [job.directory, job.control, job.results, job.data] {
+                try runtime.library.requireOwnedDirectory(path)
+            }
+            return job
+        }
+
+        func result() throws -> GuestCodexMigration.Outcome? {
+            let receipt = results.appending(path: GuestCodexMigration.receiptName)
+            guard FileManager.default.fileExists(atPath: receipt.path) else { return nil }
+            try migration.library.requireOwnedDirectory(results)
+            let saved = try GuestCodexMigration.read(GuestCodexMigration.Receipt.self, at: receipt)
+            guard saved.request == request else { throw AgentVMError("The Codex transfer response is out of date.") }
+            return saved.outcome
+        }
+
+        func finish(_ outcome: GuestCodexMigration.Outcome) throws {
+            let lease = try VMFileLock(at: migration.lock, wait: true)
+            defer { lease.release() }
+            try migration.finish(request, outcome: outcome)
+        }
+    }
+}

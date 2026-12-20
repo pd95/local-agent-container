@@ -8,6 +8,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private let listener = VZVirtioSocketListener()
     private let onContact: (GuestStatusWire.Contact) -> Void
     private let setupPlan: () -> GuestSetupPlan?
+    private let codexMigration: () -> GuestCodexMigration.Request?
     private let homebrewJob: Bool
     private let onlineJob: Bool
     private let codexArchiveJob: Bool
@@ -20,12 +21,14 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         device: VZVirtioSocketDevice, requestsDetails: Bool, developerToolsID: UUID? = nil,
         setupPlan: @escaping () -> GuestSetupPlan? = { nil }, homebrewJob: Bool = false, onlineJob: Bool = false,
         codexArchiveJob: Bool = false,
+        codexMigration: @escaping () -> GuestCodexMigration.Request? = { nil },
         onContact: @escaping (GuestStatusWire.Contact) -> Void
     ) {
         self.onContact = onContact
         self.requestsDetails = requestsDetails
         self.developerToolsID = developerToolsID
         self.setupPlan = setupPlan
+        self.codexMigration = codexMigration
         self.homebrewJob = homebrewJob
         self.onlineJob = onlineJob
         self.codexArchiveJob = codexArchiveJob
@@ -48,6 +51,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         let homebrewJob = self.homebrewJob
         let onlineJob = self.onlineJob
         let codexArchiveJob = self.codexArchiveJob
+        let migration = codexMigration()
         let plan = jobID == nil || prefersSetupPlan ? setupPlan() : nil
         if jobID != nil, !request { prefersSetupPlan.toggle() }
         Task {
@@ -59,7 +63,8 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
                 defer { close(descriptor) }
                 return GuestStatusWire.checkGuest(
                     on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan,
-                    homebrewJob: homebrewJob, onlineJob: onlineJob, codexArchiveJob: codexArchiveJob)
+                    homebrewJob: homebrewJob, onlineJob: onlineJob, codexArchiveJob: codexArchiveJob,
+                    codexMigration: migration)
             }
             if let verified {
                 requestsDetails = false

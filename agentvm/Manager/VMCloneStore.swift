@@ -8,6 +8,7 @@ struct VMCloneOptions: Sendable {
     var memoryGiB: Int
     var networkOnStart = false
     var sharedFolders: [VMSharedFolder] = []
+    var copyCodexOnUpgrade = false
 
     init(base: VMBaseRevision) {
         cpuCount = base.cpuCount
@@ -50,6 +51,11 @@ struct VMCloneStore: Sendable {
     ) async throws -> VMRecord {
         guard source.isCloneSource, source.baseRevisionID != nil else {
             throw AgentVMError("Choose a VM with a saved base to upgrade.")
+        }
+        if options.copyCodexOnUpgrade {
+            guard source.supportsAgentVMGuest, (GuestMacOSVersion(target.release)?.major ?? 0) >= 15 else {
+                throw AgentVMError("Codex transfer requires AgentVM-Guest in both VMs.")
+            }
         }
         return try await create(from: target, options: options, upgradeSource: source)
     }
@@ -161,7 +167,8 @@ struct VMCloneStore: Sendable {
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
             baseRevisionID: refreshing ? nil : base.id, networkOnStart: networkOnStart,
             temporaryTest: testRunID == nil ? nil : true, refreshSourceRevisionID: refreshing ? base.id : nil,
-            sharedFolders: shares, upgradeSourceVMID: upgradeSource?.id)
+            sharedFolders: shares, upgradeSourceVMID: upgradeSource?.id,
+            copyCodexOnUpgrade: upgradeSource != nil && options.copyCodexOnUpgrade ? true : nil)
         return try library.publish(record, from: stage)
     }
 

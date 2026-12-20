@@ -60,6 +60,12 @@ struct VMLibraryTrash: Sendable {
         defer { launch.release() }
         let runner = try claim(runtime.lock, busy: busy)
         defer { runner.release() }
+        let migration = VMCodexMigration(library: library, replacement: expected)
+        let migrationLease =
+            try expected.copyCodexOnUpgrade == true
+            ? claim(migration.lock, busy: "Finish the Codex transfer before moving this VM to Trash.") : nil
+        defer { migrationLease?.release() }
+        if migrationLease != nil { try migration.requireIdleForDeletion() }
         let catalog = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
         defer { catalog.release() }
         try requireUnchanged(runtime.directory, identity: identity)

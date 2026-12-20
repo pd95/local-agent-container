@@ -482,6 +482,9 @@ struct ManagerView: View {
                 }
             }
             upgradeVMRelationships(for: record)
+            if let migration = model.codexMigrations[record.id] {
+                codexMigrationDetail(for: record, phase: migration)
+            }
             if record.setupPlan != nil, plan?.isComplete != true {
                 setupPlanDetail(for: record, plan: plan, state: state, canRetry: editable)
             }
@@ -523,6 +526,49 @@ struct ManagerView: View {
                 Text("Start this VM and shut it down normally before saving it as a base.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func codexMigrationDetail(for record: VMRecord, phase: VMCodexMigration.Phase) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Codex Migration").font(.headline)
+            switch phase {
+            case .pending(let role, let outcome):
+                let original = model.records.first { $0.id == record.upgradeSourceVMID }
+                let runner = role == .import ? record : original
+                if let outcome { Text(outcome.message).foregroundStyle(.secondary) }
+                if let runner {
+                    let explanation =
+                        role == .export
+                        ? "Open AgentVM-Guest in the original VM and quit Codex before copying."
+                        : "Open AgentVM-Guest in the replacement to import with the same macOS account name."
+                    Text(explanation).foregroundStyle(.secondary)
+                    HStack {
+                        let running = model.boots[runner.id] != nil
+                        let title =
+                            role == .export
+                            ? (running ? "Copy from Original" : "Start Original and Copy")
+                            : (running ? "Import Codex Data" : "Start Replacement and Import")
+                        Button(title) { Task { await model.transferCodex(role, for: record) } }
+                            .disabled(model.starting.contains(runner.id))
+                        Button("Continue Without Migration") { model.skipCodexMigration(for: record) }
+                    }
+                } else {
+                    Text("The original VM is unavailable.").foregroundStyle(.secondary)
+                    Button("Continue Without Migration") { model.skipCodexMigration(for: record) }
+                }
+            case .running(let role):
+                let name = role == .export ? "original VM" : "replacement VM"
+                ProgressView(role == .export ? "Copying Codex data…" : "Importing Codex data…")
+                Text("Sign in and open the current AgentVM-Guest in the \(name). Keep Codex closed while copying.")
+                    .foregroundStyle(.secondary)
+            case .complete:
+                Label("Codex data copied", systemImage: "checkmark.circle.fill")
+                Text("Restart this VM, then resume a conversation from its shared project. Sign in to Codex if needed.")
+                    .foregroundStyle(.secondary)
+            case .skipped:
+                Text("Codex migration skipped.").foregroundStyle(.secondary)
             }
         }
     }

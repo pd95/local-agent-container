@@ -17,6 +17,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var sharedFolders: [VMSharedFolder]?
     var setupPlan: VMSetupPlan?
     var upgradeSourceVMID: UUID?
+    var copyCodexOnUpgrade: Bool?
 
     var connectsNetworkOnStart: Bool { networkOnStart != false }
 

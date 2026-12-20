@@ -12,6 +12,7 @@ struct UpgradeBaseSheet: View {
     @State private var memory: String
     @State private var networkOnStart: Bool
     @State private var sharedFolders: [VMSharedFolder]
+    @State private var copyCodex = false
     @State private var creating = false
     @State private var problem: String?
 
@@ -53,13 +54,20 @@ struct UpgradeBaseSheet: View {
                     Divider()
                     VMSharedFoldersEditor(
                         supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
+                    if canCopyCodex {
+                        Toggle("Copy Codex settings and conversations", isOn: $copyCodex)
+                    }
                 }
                 .padding(.horizontal, 2)
             }
             .scrollBounceBehavior(.basedOnSize)
             .disabled(creating)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Guest files and settings stay in the original VM.")
+                if copyCodex && canCopyCodex {
+                    Text("Other guest files and settings stay in the original VM. Sign in to Codex again if needed.")
+                } else {
+                    Text("Guest files and settings stay in the original VM.")
+                }
                 if sharedFolders.contains(where: { !$0.readOnly }) {
                     Text("Changes to Mac folders shared by both VMs are visible in both.")
                 }
@@ -94,6 +102,10 @@ struct UpgradeBaseSheet: View {
     private var target: VMBaseRevision? { upgrade.targets.first { $0.id == targetID } }
 
     private var supportsSharedFolders: Bool? { target.map { VMSharedFolder.supported(in: $0.release) } }
+
+    private var canCopyCodex: Bool {
+        source.supportsAgentVMGuest && (target.flatMap { GuestMacOSVersion($0.release) }?.major ?? 0) >= 15
+    }
 
     private var bounds: VMResourceBounds? {
         guard let target else { return nil }
@@ -155,6 +167,7 @@ struct UpgradeBaseSheet: View {
         options.memoryGiB = gibibytes
         options.networkOnStart = networkOnStart
         options.sharedFolders = sharedFolders
+        options.copyCodexOnUpgrade = canCopyCodex && copyCodex
         do {
             try await create(target, options)
             dismiss()

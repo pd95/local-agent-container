@@ -345,6 +345,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var developerToolsIdentity: VMDeveloperToolsRun.MediaIdentity?
     private var developerToolsJob: GuestDeveloperToolsJob?
     private var developerToolsReport: GuestDeveloperToolsReport?
+    private var codexMigration: VMCodexMigration.Job?
+    private var codexMigrationConnectionDeadline: ContinuousClock.Instant?
     private var refreshRun: VMRefreshRun?
     private var work: Task<Void, Never>?
     private var clipboardWork: Task<Void, Never>?
@@ -479,6 +481,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 homebrewJob: developerToolsJob?.includesHomebrew == true,
                 onlineJob: developerToolsJob?.needsNetwork == true,
                 codexArchiveJob: developerToolsJob?.codexArchive != nil,
+                codexMigration: { [weak self] in self?.codexMigration?.request },
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
         }
         var statusWarning: String?
@@ -497,6 +500,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         defer { networkProbe?.cancel() }
         while !Task.isCancelled {
             allowVerifiedNetworking()
+            advanceCodexMigration(on: vm)
             if consume(.console) { showConsole() }
             if consume(.stop) { requestStop() }
             offerForceStopIfOverdue()
@@ -526,6 +530,39 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private var isOrdinarySession: Bool {
         runtime.record.temporaryTest != true && (privateNetworkProof == nil || verifiedNetworkAvailable)
+    }
+
+    private func advanceCodexMigration(on machine: VZVirtualMachine) {
+        if let job = codexMigration {
+            var outcome: GuestCodexMigration.Outcome?
+            do { outcome = try job.result() } catch { outcome = .failed }
+            if let deadline = codexMigrationConnectionDeadline, .now >= deadline, !job.isClaimed {
+                outcome = .guestUnavailable
+            }
+            guard let outcome else { return }
+            GuestSetupShare.unmountCodexMigration(job, from: machine)
+            codexMigration = nil
+            codexMigrationConnectionDeadline = nil
+            try? job.finish(outcome)
+        }
+        let command = runtime.session(boot.id).appending(path: VMCodexMigration.command)
+        guard FileManager.default.fileExists(atPath: command.path) else { return }
+        defer { try? FileManager.default.removeItem(at: command) }
+        guard let request = try? GuestCodexMigration.read(GuestCodexMigration.Request.self, at: command),
+            let job = try? VMCodexMigration.Job.accept(request, runtime: runtime, boot: boot)
+        else { return }
+        guard privateNetworkProof == nil, runtime.record.isCloneSource, developerToolsJob == nil else {
+            try? job.finish(.failed)
+            return
+        }
+        do {
+            try GuestSetupShare.mountCodexMigration(job, on: machine)
+            codexMigration = job
+            codexMigrationConnectionDeadline = .now + .seconds(60)
+        } catch {
+            GuestSetupShare.unmountCodexMigration(job, from: machine)
+            try? job.finish(.failed)
+        }
     }
 
     private var canChangeNetwork: Bool { isOrdinarySession && developerToolsJob?.includesHomebrew != true }
@@ -1198,6 +1235,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             consoleToolbar = nil
             consolePlacement = nil
             guestStatus = nil
+            if let codexMigration, let machine {
+                GuestSetupShare.unmountCodexMigration(codexMigration, from: machine)
+                let result = (try? codexMigration.result()) ?? .failed
+                try? codexMigration.finish(result)
+                self.codexMigration = nil
+            }
             machine?.delegate = nil
             machine = nil
             retireDeveloperToolsMedia()

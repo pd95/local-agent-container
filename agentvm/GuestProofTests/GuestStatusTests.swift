@@ -25,6 +25,26 @@ struct GuestStatusTests {
         #expect(results.1)
     }
 
+    @Test func advertisesTheExactCodexMigrationJobOverTheGuestConnection() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let job = GuestCodexMigration.Request(id: UUID(), replacement: UUID(), boot: UUID(), role: .import)
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], codexMigration: job) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1),
+                details: {
+                    .init(
+                        macOSVersion: "27.3.0", macOSBuild: "26C62", availableBytes: 1,
+                        xcode: .notDetected, commandLineTools: .notDetected, homebrew: .notDetected)
+                },
+                developerTools: nil)
+        }
+        let (connected, contact) = await (host, guest)
+        #expect(connected != nil)
+        #expect(contact?.codexMigration == job)
+    }
+
     @Test func requestsGuestDetailsAfterTheHeartbeat() async throws {
         let sockets = try makeSocketPair()
         defer { for socket in sockets { close(socket) } }

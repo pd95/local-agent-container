@@ -153,6 +153,8 @@ final class GuestAppState {
     @ObservationIgnored private let restartPresentation = GuestRestartPresentation()
     @ObservationIgnored private var nextXcodeCheck = ContinuousClock.now
     @ObservationIgnored private var xcodeCheck: Task<Void, Never>?
+    @ObservationIgnored private var codexMigration: Task<Void, Never>?
+    @ObservationIgnored private var handledCodexMigration: UUID?
 
     var isInstalled: Bool { GuestInstall.isInstalled }
     var builds: GuestBuildComparison { GuestInstall.builds }
@@ -206,6 +208,7 @@ final class GuestAppState {
                 let reachedHost = contact != nil
                 connected = reachedHost
                 additionalFilesAvailable = additionalFiles
+                if let migration = contact?.codexMigration { receiveCodexMigration(migration) }
                 if let plan = contact?.setupPlan {
                     updateSetupPlan(plan)
                     restartPresentation.update(plan)
@@ -224,6 +227,17 @@ final class GuestAppState {
                     return
                 }
             }
+        }
+    }
+
+    private func receiveCodexMigration(_ request: GuestCodexMigration.Request) {
+        guard codexMigration == nil, handledCodexMigration != request.id,
+            GuestCodexMigrationWorker.mountedRequest(request) == request
+        else { return }
+        codexMigration = Task { [weak self] in
+            let claimed = await Task.detached(priority: .userInitiated) { GuestCodexMigrationWorker.run(request) }.value
+            if claimed { self?.handledCodexMigration = request.id }
+            self?.codexMigration = nil
         }
     }
 

@@ -78,6 +78,20 @@ start it. Guest-local files and settings stay with the original VM. To go back,
 shut down the replacement, follow **Original VM**, and start it. Shared Mac
 folders keep their contents across both VMs.
 
+Enable **Copy Codex settings and conversations** before creating the replacement
+to copy Codex CLI data for the same macOS user. From **Codex Migration** on the
+replacement, start the original to copy its data, then start the replacement
+to import it. Open the current AgentVM-Guest in each VM and keep Codex closed
+during the transfer. Sign in to Codex again if needed.
+
+Migration supports the standard `~/.codex` location and the conversation stores
+used by Codex CLI 0.179.0. The copy includes local and archived conversations and
+adds supported personal preferences where the replacement has no value set.
+The replacement keeps its own credentials, configuration for tools and providers,
+and installed packages. Use the same shared project paths when resuming. Projects
+whose folders are missing keep their recorded paths. A replacement with existing
+conversations can keep its current data or continue without the transfer.
+
 On a saved base, choose **Test Run…** in **More Actions** to check that macOS
 starts and AgentVM-Guest connects while networking is disconnected. AgentVM
 requests a clean shutdown and removes the temporary VM after a pass. If Guest

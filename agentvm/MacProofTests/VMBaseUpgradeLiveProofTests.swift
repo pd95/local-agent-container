@@ -52,6 +52,57 @@ struct VMBaseUpgradeLiveProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
+    func preparesCodexMigrationFromSavedDemo() async throws {
+        let sourceLibrary = VMLibrary.configured(environment: [:])
+        let seed = try #require(try sourceLibrary.records().first { $0.name == "AgentVM Demo — Setup Checklist" })
+        try FileManager.default.createDirectory(
+            at: proofDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var prepared = false
+        defer { if !prepared { try? FileManager.default.removeItem(at: proofDirectory) } }
+        let library = proofLibrary
+        try library.prepare()
+        try library.write(ownerMarker, to: proofDirectory.appending(path: "owner.json"))
+        let copy = try await copySeed(VMRuntime(library: sourceLibrary, record: seed), into: library)
+        let store = VMBaseStore(library: library)
+        let base = try store.save(source: copy, name: baseName)
+        _ = try store.save(source: copy, name: "AgentVM Proof — Codex Target Base")
+        try FileManager.default.removeItem(at: library.instance(copy.id))
+        var options = VMCloneOptions(base: base)
+        options.name = originalName
+        options.sharedFolders = [try prepareCodexFixture()]
+        _ = try await VMCloneStore(library: library).createVM(from: base, options: options)
+        prepared = true
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
+    func verifiesCodexResumeAfterReplacementReboot() throws {
+        struct Witness: Decodable {
+            let phase: String
+            let boot: UUID
+            let ok: Bool
+            let error: String?
+        }
+        let library = try ownedProofLibrary()
+        let records = try library.records()
+        let original = try #require(records.first { $0.name == originalName })
+        let replacement = try #require(records.first { $0.upgradeSourceVMID == original.id })
+        let migration = VMCodexMigration(library: library, replacement: replacement)
+        #expect(migration.phase(records: records, boots: [:]) == .complete)
+        #expect(replacement.sharedFolders == original.sharedFolders)
+        #expect(replacement.baseRevisionID != original.baseRevisionID)
+        let share = proofDirectory.appending(path: "Codex Migration Proof")
+        let witnesses = try ["seed", "before-reboot", "after-reboot", "original"].map { phase in
+            let witness = try library.read(Witness.self, from: share.appending(path: "\(phase)-result.json"))
+            try #require(witness.phase == phase && witness.ok, "\(witness.error ?? phase)")
+            return witness
+        }
+        #expect(witnesses[1].boot != witnesses[2].boot)
+        #expect(witnesses[0].boot != witnesses[2].boot)
+        let data = library.instance(replacement.id).appending(path: "codex-migration/capture")
+        #expect(!FileManager.default.fileExists(atPath: data.path))
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
     func recordsTheStoppedOriginalBeforeReplacement() throws {
         let library = try ownedProofLibrary()
         let original = try #require(try library.records().first { $0.name == originalName })
@@ -149,5 +200,29 @@ struct VMBaseUpgradeLiveProofTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         try Data("Upgrade proof".utf8).write(to: folder.appending(path: "Host Marker.txt"))
         return try VMSharedFolder(directory: folder, name: name, readOnly: readOnly)
+    }
+
+    private func prepareCodexFixture() throws -> VMSharedFolder {
+        let share = try proofShare("Codex Migration Proof", readOnly: false)
+        let folder = try share.resolve()
+        let script = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "CodexMigrationFixture.rb")
+        try FileManager.default.copyItem(at: script, to: folder.appending(path: "CodexMigrationFixture.rb"))
+        try FileManager.default.createDirectory(
+            at: folder.appending(path: "Project"), withIntermediateDirectories: false)
+        try Data().write(to: folder.appending(path: "agentvm-codex-proof"))
+        for (name, phase) in [
+            ("1 Prepare Codex Fixture", "seed"), ("2 Record Replacement Boot", "before-reboot"),
+            ("3 Resume in Replacement", "after-reboot"), ("4 Resume in Original", "original"),
+        ] {
+            let file = folder.appending(path: "\(name).command")
+            let launcher = """
+                #!/bin/bash
+                cd -- "$(dirname -- "$0")" || exit 1
+                exec /usr/bin/ruby ./CodexMigrationFixture.rb \(phase)
+                """
+            try Data(launcher.utf8).write(to: file)
+            try #require(chmod(file.path, 0o700) == 0)
+        }
+        return share
     }
 }

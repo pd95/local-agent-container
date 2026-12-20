@@ -24,6 +24,7 @@ final class ManagerModel {
     private(set) var trashing: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
     private(set) var developerToolsReports: [UUID: GuestDeveloperToolsReport] = [:]
+    private(set) var codexMigrations: [UUID: VMCodexMigration.Phase] = [:]
     private(set) var readyRefreshVMs: Set<UUID> = []
     private(set) var setupPlans: [UUID: GuestSetupPlan] = [:]
     private(set) var progress: Double?
@@ -83,6 +84,11 @@ final class ManagerModel {
                 uniqueKeysWithValues: records.compactMap { record in
                     let runtime = VMRuntime(library: library, record: record)
                     return VMDeveloperToolsRun.readStatus(in: runtime).map { (record.id, $0) }
+                })
+            codexMigrations = Dictionary(
+                uniqueKeysWithValues: records.filter { $0.copyCodexOnUpgrade == true }.map { record in
+                    let migration = VMCodexMigration(library: library, replacement: record)
+                    return (record.id, migration.phase(records: records, boots: boots))
                 })
             cleanVMs = Set(
                 records.compactMap { record in
@@ -371,6 +377,36 @@ final class ManagerModel {
         let store = VMCloneStore(library: library)
         let replacement = try await store.prepareUpgrade(from: source, to: target, options: options)
         selection = replacement.id
+    }
+
+    func transferCodex(_ role: GuestCodexMigration.Role, for replacement: VMRecord) async {
+        let migration = VMCodexMigration(library: library, replacement: replacement)
+        guard let record = migration.runner(for: role, records: records), starting.insert(record.id).inserted else {
+            return
+        }
+        defer {
+            starting.remove(record.id)
+            reload()
+        }
+        do {
+            let runtime = VMRuntime(library: library, record: record)
+            guard try runtime.startRequirement() == .normal else {
+                throw AgentVMError("Finish guest setup from the VM’s details before copying Codex data.")
+            }
+            let boot = try await runtime.start(showConsole: true)
+            try migration.queue(role, on: runtime, boot: boot)
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    func skipCodexMigration(for replacement: VMRecord) {
+        do {
+            try VMCodexMigration(library: library, replacement: replacement).skip()
+            reload()
+        } catch {
+            notice = error.localizedDescription
+        }
     }
 
     @discardableResult
