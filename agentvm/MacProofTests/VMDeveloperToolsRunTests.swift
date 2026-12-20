@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 import Virtualization
@@ -47,12 +48,85 @@ struct VMDeveloperToolsRunTests {
             let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
             let additional = run.directory.appending(path: "Additional Files")
             #expect(manifest.media.isEmpty && manifest.hasAdditionalFiles == true)
+            #expect(GuestDeveloperToolsJob.additionalFilesDirectory(in: run.directory)?.path == additional.path)
             #expect(!FileManager.default.fileExists(atPath: run.statusFile.path))
             #expect(try FileManager.default.contentsOfDirectory(atPath: additional.path) == ["Manual.pkg"])
             #expect(try Data(contentsOf: additional.appending(path: "Manual.pkg")) == data)
             try run.removeMedia(matching: identity)
             #expect(!FileManager.default.fileExists(atPath: run.directory.path))
             #expect(try Data(contentsOf: source) == data)
+        }
+    }
+
+    @Test func stagesOwnedReadOnlyFoldersAndPreservesNestedLinks() throws {
+        try withRuntime { runtime in
+            let source = runtime.library.root.appending(path: "Resources", directoryHint: .isDirectory)
+            let nested = source.appending(path: "Nested", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+            let document = nested.appending(path: "setup.txt")
+            let bytes = Data("installer resources".utf8)
+            try bytes.write(to: document)
+            try FileManager.default.createSymbolicLink(
+                atPath: source.appending(path: "Read Me").path,
+                withDestinationPath: "Nested/setup.txt")
+            try #require(chmod(nested.path, 0o555) == 0 && chmod(source.path, 0o555) == 0)
+            defer {
+                _ = chmod(source.path, 0o700)
+                _ = chmod(nested.path, 0o700)
+            }
+            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
+            let identity = try run.prepare([:], additionalFiles: [source])
+            let staged = run.directory.appending(path: "Additional Files/Resources", directoryHint: .isDirectory)
+            #expect(try Data(contentsOf: staged.appending(path: "Nested/setup.txt")) == bytes)
+            let link = staged.appending(path: "Read Me")
+            let target = try FileManager.default.destinationOfSymbolicLink(atPath: link.path)
+            #expect(target == "Nested/setup.txt")
+            var stagedNested = stat()
+            try #require(lstat(staged.appending(path: "Nested").path, &stagedNested) == 0)
+            #expect(stagedNested.st_mode & 0o777 == 0o700)
+            try run.removeMedia(matching: identity)
+            #expect(!FileManager.default.fileExists(atPath: run.directory.path))
+            #expect(try Data(contentsOf: document) == bytes)
+            var original = stat()
+            try #require(lstat(source.path, &original) == 0)
+            #expect(original.st_mode & 0o777 == 0o555)
+        }
+    }
+
+    @Test func rejectsAFolderWithAFIFOAndRetiresThePartialShare() throws {
+        try withRuntime { runtime in
+            let source = runtime.library.root.appending(path: "Resources", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+            try #require(mkfifo(source.appending(path: "pipe").path, 0o600) == 0)
+            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
+            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [source]) }
+            #expect(!FileManager.default.fileExists(atPath: run.directory.path))
+        }
+    }
+
+    @Test func keepsDisabledFilesInTheDraftAndOutOfTheSelection() {
+        let extra = URL(filePath: "/tmp/Resources", directoryHint: .isDirectory)
+        var draft = VMInstallerDraft(.init(tools: [:], additionalFiles: [extra]))
+        draft.includesAdditionalFiles = false
+        #expect(draft.additionalFiles == [extra] && draft.selection.isEmpty)
+        draft.includesAdditionalFiles = true
+        #expect(draft.selection.additionalFiles == [extra])
+        draft.selectedTools.insert(.xcode)
+        #expect(!draft.isComplete)
+    }
+
+    @Test func additionalFilesShortcutRequiresTheManifestAndAnActualFolder() throws {
+        try withRuntime { runtime in
+            let share = runtime.directory.appending(path: "installer-share")
+            let additional = share.appending(path: GuestDeveloperToolsJob.additionalFilesName)
+            try FileManager.default.createDirectory(at: additional, withIntermediateDirectories: true)
+            #expect(GuestDeveloperToolsJob.additionalFilesDirectory(in: share) == nil)
+            let job = GuestDeveloperToolsJob(id: UUID(), media: [], hasAdditionalFiles: true)
+            try runtime.library.write(job, to: share.appending(path: GuestDeveloperToolsJob.filename))
+            #expect(GuestDeveloperToolsJob.additionalFilesDirectory(in: share)?.path == additional.path)
+            try FileManager.default.removeItem(at: additional)
+            try FileManager.default.createSymbolicLink(at: additional, withDestinationURL: runtime.directory)
+            #expect(GuestDeveloperToolsJob.additionalFilesDirectory(in: share) == nil)
         }
     }
 
@@ -110,19 +184,24 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
-    @Test func rejectsAdditionalFileAliasesAndConflictingNames() throws {
+    @Test func rejectsAdditionalFileAliasesConflictingNamesAndTheStagingAncestor() throws {
         try withRuntime { runtime in
             let first = runtime.library.root.appending(path: "notes.txt")
             let secondFolder = runtime.directory
             let second = secondFolder.appending(path: "Notes.txt")
             let alias = runtime.library.root.appending(path: "alias.txt")
+            let aliasFolder = runtime.library.root.appending(path: "Alias Folder")
             try Data().write(to: first)
             try Data().write(to: second)
             try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: first)
+            try FileManager.default.createSymbolicLink(
+                at: aliasFolder, withDestinationURL: secondFolder.deletingLastPathComponent())
+            let aliasedAncestor = aliasFolder.appending(path: secondFolder.lastPathComponent)
             let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
             #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [first, second]) }
             #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [alias]) }
             #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [secondFolder]) }
+            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [aliasedAncestor]) }
             #expect(!FileManager.default.fileExists(atPath: run.directory.path))
         }
     }

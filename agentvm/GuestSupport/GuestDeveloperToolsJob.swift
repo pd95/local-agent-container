@@ -21,6 +21,7 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     static let filename = ".request.json"
     static let maximumRequestBytes = 2048
     static let guestVolume = URL(filePath: "/Volumes/My Shared Files", directoryHint: .isDirectory)
+    static let guestShare = guestVolume.appending(path: shareName, directoryHint: .isDirectory)
 
     let id: UUID
     let media: [Media]
@@ -32,12 +33,53 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     }
 
     static func read(from directory: URL, id: UUID) throws -> (job: Self, digest: String) {
+        let request = try readManifest(from: directory)
+        guard request.job.id == id else {
+            throw GuestDeveloperToolsError("The Developer Tools request does not match this VM boot.")
+        }
+        return request
+    }
+
+    static func additionalFilesDirectory(in share: URL) -> URL? {
+        guard (try? readManifest(from: share).job.hasAdditionalFiles) == true else { return nil }
+        let directory = share.appending(path: additionalFilesName, directoryHint: .isDirectory)
+        var info = stat()
+        return lstat(directory.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR ? directory : nil
+    }
+
+    static func mountedAdditionalFilesDirectory() -> URL? {
+        guard (try? verifyInstallerMount(at: guestShare)) != nil,
+            let directory = additionalFilesDirectory(in: guestShare), (try? verifyInstallerMount(at: directory)) != nil
+        else { return nil }
+        return directory
+    }
+
+    static func verifyInstallerMount(at directory: URL) throws {
+        var volume = statfs()
+        var folder = statfs()
+        var info = stat()
+        guard statfs(guestVolume.path, &volume) == 0,
+            statfs(directory.path, &folder) == 0, lstat(directory.path, &info) == 0,
+            info.st_mode & S_IFMT == S_IFDIR, memcmp(&volume.f_fsid, &folder.f_fsid, MemoryLayout<fsid_t>.size) == 0
+        else { throw GuestDeveloperToolsError("The Apple installer is not on the AgentVM VirtioFS share.") }
+        let type = mountText(volume.f_fstypename)
+        let mount = mountText(volume.f_mntonname)
+        guard type == "AppleVirtIOFS", mount == guestVolume.path else {
+            throw GuestDeveloperToolsError("Unexpected installer mount (\(type) at \(mount)).")
+        }
+    }
+
+    private static func mountText<Value>(_ bytes: Value) -> String {
+        withUnsafeBytes(of: bytes) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
+    private static func readManifest(from directory: URL) throws -> (job: Self, digest: String) {
         let url = directory.appending(path: filename)
         let (file, size) = try openFile(url)
         defer { try? file.close() }
         guard size <= Int64(maximumRequestBytes), let data = try file.read(upToCount: maximumRequestBytes + 1),
             data.count <= maximumRequestBytes, let job = try? JSONDecoder().decode(Self.self, from: data),
-            job.isValid, job.id == id
+            job.isValid
         else { throw GuestDeveloperToolsError("The Developer Tools request does not match this VM boot.") }
         return (job, hex(SHA256.hash(data: data)))
     }

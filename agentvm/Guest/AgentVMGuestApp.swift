@@ -92,6 +92,7 @@ final class GuestAppState {
     private(set) var installing = false
     private(set) var loginStatus = SMAppService.mainApp.status
     private(set) var problem: String?
+    private(set) var additionalFilesAvailable = false
     let developerTools = GuestDeveloperToolsController()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
@@ -108,12 +109,15 @@ final class GuestAppState {
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
                 let report = self?.developerTools.report
-                let contact = await GuestSocketIO.perform {
-                    GuestStatusWire.probeHost(details: GuestDetailsReporter.collect, developerTools: report)
+                let (contact, additionalFiles) = await GuestSocketIO.perform {
+                    let contact = GuestStatusWire.probeHost(
+                        details: GuestDetailsReporter.collect, developerTools: report)
+                    return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
                 connected = reachedHost
+                additionalFilesAvailable = additionalFiles
                 if let job = contact?.developerToolsID, developerTools.receive(job) { showJob() }
                 setupPresentation.updateConnection(reachedHost)
                 loginStatus = SMAppService.mainApp.status
@@ -124,6 +128,15 @@ final class GuestAppState {
                 }
             }
         }
+    }
+
+    func openAdditionalFiles() {
+        problem = nil
+        guard let folder = GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() else {
+            additionalFilesAvailable = false
+            return
+        }
+        if !NSWorkspace.shared.open(folder) { problem = "Finder could not open Additional Files." }
     }
 
     func install(openAtLogin: Bool) async {

@@ -19,7 +19,12 @@ struct GuestSetupView: View {
                     }
                     Divider()
                 }
-                GuestDeveloperToolsSection()
+                GuestDeveloperToolsSection(
+                    report: state.developerTools.report,
+                    offersManualInstall: !state.developerTools.hasManagedJob && !state.additionalFilesAvailable)
+                if state.additionalFilesAvailable {
+                    Button("Open Additional Files", systemImage: "folder", action: state.openAdditionalFiles)
+                }
             } else {
                 Text(setupMessage)
                 Toggle("Open at login", isOn: $openAtLogin)

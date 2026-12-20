@@ -7,8 +7,7 @@ import Security
 enum GuestDeveloperToolsWorker {
     static let authorizeArgument = "--authorize-developer-tools"
     static let installArgument = "--install-developer-tools"
-    private static let installerShare = GuestDeveloperToolsJob.guestVolume
-        .appending(path: GuestDeveloperToolsJob.shareName, directoryHint: .isDirectory)
+    private static let installerShare = GuestDeveloperToolsJob.guestShare
     private static let mountedApp = GuestDeveloperToolsJob.guestVolume
         .appending(path: "AgentVM Setup/AgentVM-Guest.app", directoryHint: .isDirectory)
 
@@ -47,7 +46,7 @@ enum GuestDeveloperToolsWorker {
         guard uid != 0, consoleUser(matches: uid), GuestInstall.isInstalled else {
             throw GuestDeveloperToolsError("Open the installed AgentVM-Guest in the signed-in macOS desktop.")
         }
-        try verifyInstallerMount()
+        try GuestDeveloperToolsJob.verifyInstallerMount(at: installerShare)
         let request = try GuestDeveloperToolsJob.read(from: installerShare, id: id)
         guard !request.job.media.isEmpty else { throw GuestDeveloperToolsError("No tools were selected to install.") }
         let boot = try kernelBootID()
@@ -141,7 +140,7 @@ enum GuestDeveloperToolsWorker {
             work.lastPathComponent.hasPrefix("agentvm-tools."), lstat(work.path, &info) == 0,
             info.st_uid == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700
         else { throw GuestDeveloperToolsError("The approved guest administrator or installer workspace changed.") }
-        try verifyInstallerMount()
+        try GuestDeveloperToolsJob.verifyInstallerMount(at: installerShare)
         let request = try GuestDeveloperToolsJob.read(from: installerShare, id: id)
         guard request.digest == planDigest, !request.job.media.isEmpty else {
             throw GuestDeveloperToolsError("The approved installer request changed.")
@@ -182,25 +181,6 @@ enum GuestDeveloperToolsWorker {
             report.phase = report.results.contains(where: { $0.failure != nil }) ? .failed : .complete
         }
         return report
-    }
-
-    private static func verifyInstallerMount() throws {
-        var volume = statfs()
-        var folder = statfs()
-        var info = stat()
-        guard statfs(GuestDeveloperToolsJob.guestVolume.path, &volume) == 0,
-            statfs(installerShare.path, &folder) == 0, lstat(installerShare.path, &info) == 0,
-            info.st_mode & S_IFMT == S_IFDIR, memcmp(&volume.f_fsid, &folder.f_fsid, MemoryLayout<fsid_t>.size) == 0
-        else { throw GuestDeveloperToolsError("The Apple installer is not on the AgentVM VirtioFS share.") }
-        let type = mountText(volume.f_fstypename)
-        let mount = mountText(volume.f_mntonname)
-        guard type == "AppleVirtIOFS", mount == GuestDeveloperToolsJob.guestVolume.path else {
-            throw GuestDeveloperToolsError("Unexpected installer mount (\(type) at \(mount)).")
-        }
-    }
-
-    private static func mountText<Value>(_ bytes: Value) -> String {
-        withUnsafeBytes(of: bytes) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
     }
 
     private static func verifyAsGuestUser(_ installed: GuestDeveloperToolsReport) -> GuestDeveloperToolsReport {

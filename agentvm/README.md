@@ -149,11 +149,13 @@ progress in Manager. If Xcode needs first-launch setup, open it in the guest
 and follow its prompts. To update AgentVM-Guest, open it from **My Shared Files →
 AgentVM Setup** in Finder.
 
-Use **Add Files…** to make other files available for manual use. Find them under
+Enable **Additional Files** and choose **Add Files or Folders…** to share items
+for manual use. Find them under
 **My Shared Files → AgentVM Installers → Additional Files** until the VM shuts
-down. Choose **Start VM** when you only want to share files.
+down, or choose **Open Additional Files** in AgentVM-Guest. Choose **Start VM**
+when you only want to share files.
 
-In **Create VM**, use **Developer Tools & Files…** to select the same installers
+In **Create VM**, use the **Developer Tools & Files** section to select the same installers
 and files ahead of time. AgentVM mounts them on the first ordinary boot. If you
 enable automatic Guest setup, the share becomes available after temporary SSH
 has been turned off and verified. Otherwise, sign in and open AgentVM-Guest

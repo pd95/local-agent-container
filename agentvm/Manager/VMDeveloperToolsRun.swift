@@ -8,7 +8,7 @@ struct VMInstallerSelection: Codable, Equatable, Sendable {
     var isEmpty: Bool { tools.isEmpty && additionalFiles.isEmpty }
 
     func validate(guestMajor: Int, sharedFolders: [VMSharedFolder]) throws {
-        guard !isEmpty else { throw AgentVMError("Choose an installer or add a file.") }
+        guard !isEmpty else { throw AgentVMError("Choose an installer or add a file or folder.") }
         try Self.checkGuestSupport(guestMajor, automated: !tools.isEmpty)
         try VMSharedFolder.requireInstallerShareNameAvailable(in: sharedFolders)
         for (tool, url) in tools { _ = try tool.installer(at: url) }
@@ -29,11 +29,11 @@ struct VMInstallerSelection: Codable, Equatable, Sendable {
             let name = url.lastPathComponent
             guard url.isFileURL, !name.isEmpty, name != ".", name != "..", !name.contains("/"),
                 !name.contains(":"), name.rangeOfCharacter(from: .controlCharacters) == nil
-            else { throw AgentVMError("Choose files with valid Finder names.") }
+            else { throw AgentVMError("Choose files or folders with valid Finder names.") }
             let key = name.precomposedStringWithCanonicalMapping
                 .folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
-            guard names.insert(key).inserted else { throw AgentVMError("Choose only one file named “\(name)”.") }
-            _ = try VMFileIdentity(of: url)
+            guard names.insert(key).inserted else { throw AgentVMError("Choose only one item named “\(name)”.") }
+            _ = try VMInstallerFolderCopy.sourceStatus(url)
         }
     }
 }
@@ -84,7 +84,7 @@ struct VMDeveloperToolsRun: Sendable {
             if !additionalFiles.isEmpty { try stageAdditionalFiles(additionalFiles) }
             let job = GuestDeveloperToolsJob(
                 id: id, media: media, hasAdditionalFiles: additionalFiles.isEmpty ? nil : true)
-            guard job.isValid else { throw AgentVMError("Choose an installer or add a file.") }
+            guard job.isValid else { throw AgentVMError("Choose an installer or add a file or folder.") }
             let request = directory.appending(path: GuestDeveloperToolsJob.filename)
             try JSONEncoder().encode(job).write(to: request, options: .atomic)
             if !job.media.isEmpty { try write(.init(jobID: id, phase: .waitingForGuest)) }
@@ -101,8 +101,13 @@ struct VMDeveloperToolsRun: Sendable {
             at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         for url in files {
             try Task.checkCancellation()
-            let original = try VMFileIdentity(of: url)
+            let status = try VMInstallerFolderCopy.sourceStatus(url)
             let destination = folder.appending(path: url.lastPathComponent)
+            if status.st_mode & S_IFMT == S_IFDIR {
+                try VMInstallerFolderCopy.copy(url, to: destination, identity: status)
+                continue
+            }
+            let original = try VMFileIdentity(of: url)
             try VMBaseStore.copyFile(at: url, to: destination, mode: 0o400)
             _ = try VMFileIdentity(of: destination)
             guard try VMFileIdentity(of: url) == original else {

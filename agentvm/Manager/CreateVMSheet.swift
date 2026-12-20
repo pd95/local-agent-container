@@ -12,7 +12,7 @@ struct CreateVMSheet: View {
     @State private var sharedFolders: [VMSharedFolder]
     @State private var pickerPresented = false
     @State private var restoreImagesPresented = false
-    @State private var installersPresented = false
+    @State private var installerDraft: VMInstallerDraft
     @State private var cachedImages: [VMRestoreImageCache.Entry] = []
     @State private var latestImage: VMRestoreImageOffer?
     @State private var versionCatalog = VMRestoreImageReleaseService.cached()
@@ -39,6 +39,7 @@ struct CreateVMSheet: View {
         _cpuCount = State(initialValue: String(options.cpuCount))
         _memory = State(initialValue: String(options.memoryGiB))
         _sharedFolders = State(initialValue: options.sharedFolders ?? [])
+        _installerDraft = State(initialValue: VMInstallerDraft(options.installers))
         _configuresGuest = State(initialValue: options.guestAccount != nil)
         _fullName = State(initialValue: options.guestAccount?.fullName ?? "")
         _accountName = State(initialValue: options.guestAccount?.username ?? "")
@@ -85,22 +86,13 @@ struct CreateVMSheet: View {
                 cache: VMRestoreImageCache(library: library), images: cachedImages, catalogError: catalogError,
                 refreshCatalog: loadCatalog, latest: $latestImage, versionCatalog: $versionCatalog)
         }
-        .sheet(isPresented: $installersPresented) {
-            if let guest = installerGuest {
-                VMDeveloperToolsSheet(
-                    name: options.name, guest: guest, selection: options.installers, configuresCreation: true
-                ) { selection in
-                    options.installers = selection.isEmpty ? nil : selection
-                }
-            }
-        }
         .fileImporter(
             isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data],
             onCompletion: chooseLocalImage)
     }
 
     private var createTitle: String {
-        options.installers?.tools.isEmpty == false ? "Create VM and Install" : "Create VM"
+        installerDraft.selectedTools.isEmpty ? "Create VM" : "Create VM and Install"
     }
 
     private var configuration: some View {
@@ -123,11 +115,6 @@ struct CreateVMSheet: View {
                     networkOnStart: networkOnStart)
             }
             .formStyle(.columns)
-            if let guest = installerGuest,
-                guest.major >= VMSharedFolder.minimumGuestMajor || options.installers != nil
-            {
-                installerOptions(guest)
-            }
             Divider()
             VMSharedFoldersEditor(supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
             if configuresGuest, installGuestAutomatically, !sharedFolders.isEmpty {
@@ -135,6 +122,13 @@ struct CreateVMSheet: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if let guest = installerGuest,
+                guest.major >= VMSharedFolder.minimumGuestMajor || !installerDraft.selection.isEmpty
+                    || !installerDraft.selectedTools.isEmpty
+            {
+                Divider()
+                installerOptions(guest)
             }
             if imageSelection.pending == nil { guestSetup }
             if let pickerError {
@@ -144,28 +138,27 @@ struct CreateVMSheet: View {
     }
 
     private func installerOptions(_ guest: GuestMacOSVersion) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button("Developer Tools & Files…") { installersPresented = true }
-                .disabled(guest.major < VMSharedFolder.minimumGuestMajor)
-            if let installers = options.installers {
-                let tools = GuestDeveloperTool.allCases.filter { installers.tools[$0] != nil }.map(\.title)
-                let count = installers.additionalFiles.count
-                let extras = count > 0 ? [count == 1 ? "1 additional file" : "\(count) additional files"] : []
-                Text((tools + extras).joined(separator: ", "))
-                if let installerSupportProblem {
-                    Text(installerSupportProblem).foregroundStyle(.red)
-                    Button("Clear Installer Selections") { options.installers = nil }
-                } else if !installers.tools.isEmpty {
-                    Text(
-                        configuresGuest && installGuestAutomatically
-                            ? "Installation starts after automatic Guest setup."
-                            : "After signing in, open AgentVM-Guest from My Shared Files → AgentVM Setup."
-                    )
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Developer Tools & Files").font(.headline)
+            if guest.major >= VMSharedFolder.minimumGuestMajor {
+                VMInstallerFields(guest: guest, draft: $installerDraft, limitListHeight: false)
+            }
+            if let installerSupportProblem {
+                Text(installerSupportProblem).foregroundStyle(.red)
+                if guest.major >= VMSharedFolder.minimumGuestMajor {
+                    Button("Clear Developer Tools Selections") { installerDraft.selectedTools = [] }
+                } else {
+                    Button("Clear Installer Selections") { installerDraft = VMInstallerDraft() }
                 }
+            } else if !installerDraft.selectedTools.isEmpty {
+                Text(
+                    configuresGuest && installGuestAutomatically
+                        ? "Installation starts after automatic Guest setup."
+                        : "After signing in, open AgentVM-Guest from My Shared Files → AgentVM Setup."
+                )
+                .foregroundStyle(.secondary)
             }
         }
-        .font(.callout)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -343,9 +336,11 @@ struct CreateVMSheet: View {
     }
 
     private var installerSupportProblem: String? {
-        guard let guest = installerGuest, let installers = options.installers else { return nil }
+        guard let guest = installerGuest,
+            !installerDraft.selection.isEmpty || !installerDraft.selectedTools.isEmpty
+        else { return nil }
         do {
-            try VMInstallerSelection.checkGuestSupport(guest.major, automated: !installers.tools.isEmpty)
+            try VMInstallerSelection.checkGuestSupport(guest.major, automated: !installerDraft.selectedTools.isEmpty)
             return nil
         } catch {
             return error.localizedDescription
@@ -353,7 +348,7 @@ struct CreateVMSheet: View {
     }
 
     private var canCreate: Bool {
-        resourcesAreValid && foldersAreValid && (!configuresGuest || offersGuestAccount)
+        resourcesAreValid && foldersAreValid && (!configuresGuest || offersGuestAccount) && installerDraft.isComplete
             && installerSupportProblem == nil
     }
 
@@ -443,6 +438,8 @@ struct CreateVMSheet: View {
         guard let resourceBounds else { throw AgentVMError("Wait for the restore image check to finish.") }
         try resourceBounds.validate(cpu: settings.cpuCount, memory: settings.memoryGiB)
         settings.sharedFolders = try VMSharedFolder.validated(sharedFolders, supported: supportsSharedFolders == true)
+        let selection = installerDraft.selection
+        settings.installers = selection.isEmpty ? nil : selection
         if let installers = settings.installers, let guest = installerGuest {
             try installers.validate(guestMajor: guest.major, sharedFolders: settings.sharedFolders ?? [])
         }

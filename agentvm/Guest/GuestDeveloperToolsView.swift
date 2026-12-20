@@ -3,6 +3,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct GuestDeveloperToolsSection: View {
+    private struct Refresh: Equatable {
+        var result: GuestDeveloperToolsReport.Result?
+        var finishedJob: UUID?
+    }
+
+    let report: GuestDeveloperToolsReport?
+    let offersManualInstall: Bool
     @State private var selectedTool: GuestDeveloperTool?
     @State private var statuses: [GuestDeveloperTool: GuestToolInstallation] = [:]
 
@@ -18,10 +25,12 @@ struct GuestDeveloperToolsSection: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Install…") { selectedTool = tool }
-                        .accessibilityLabel("Install \(tool.title)")
+                    if offersManualInstall {
+                        Button("Install…") { selectedTool = tool }
+                            .accessibilityLabel("Install \(tool.title)")
+                    }
                 }
-                .task {
+                .task(id: refresh(for: tool)) {
                     let status = await GuestToolInstallation.detect(tool)
                     if !Task.isCancelled { statuses[tool] = status }
                 }
@@ -30,6 +39,14 @@ struct GuestDeveloperToolsSection: View {
         .sheet(item: $selectedTool) { tool in
             GuestDeveloperToolSheet(tool: tool, status: statuses[tool]) { statuses[tool] = $0 }
         }
+        .onChange(of: offersManualInstall) { _, allowed in
+            if !allowed { selectedTool = nil }
+        }
+    }
+
+    private func refresh(for tool: GuestDeveloperTool) -> Refresh {
+        let result = report?.results.first { $0.tool == tool && $0.version != nil && $0.failure == nil }
+        return Refresh(result: result, finishedJob: report?.phase.isFinished == true ? report?.jobID : nil)
     }
 }
 
