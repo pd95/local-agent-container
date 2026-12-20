@@ -1,8 +1,8 @@
-import AppKit
 import SwiftUI
 
 struct GuestUnattendedUseView: View {
     let settings: GuestSessionSettings
+    let openSystemSettings: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -17,18 +17,10 @@ struct GuestUnattendedUseView: View {
                 guidance: "In Lock Screen, set Require password after screen saver begins "
                     + "or display is turned off to Never.")
             if settings.automaticLogin != .thisUser || settings.idleLockPassword != .never {
-                Button("Open System Settings", systemImage: "gear") {
-                    openSystemSettings()
-                }
+                Button("Open System Settings", systemImage: "gear", action: openSystemSettings)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func openSystemSettings() {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
-            NSWorkspace.shared.open(url)
-        }
     }
 
     private func check(_ title: String, status: String, ready: Bool, guidance: String) -> some View {

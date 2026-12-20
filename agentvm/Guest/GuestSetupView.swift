@@ -81,7 +81,7 @@ struct GuestSetupView: View {
             Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
             Divider()
             if nextAction == .restart {
-                GuestUnattendedUseView(settings: sessionSettings)
+                GuestUnattendedUseView(settings: sessionSettings, openSystemSettings: openSystemSettings)
                 Divider()
             }
             if let nextAction {
@@ -112,23 +112,20 @@ struct GuestSetupView: View {
                 Button("Open Additional Files", systemImage: "folder", action: state.openAdditionalFiles)
             }
             Divider()
-            VStack(alignment: .leading, spacing: 6) {
-                let screenSaver = GuestSessionSettings.idleTimerText(seconds: sessionSettings.screenSaverStarts)
-                let displayOff = GuestSessionSettings.idleTimerText(seconds: sessionSettings.displayTurnsOff)
-                Text("Status Overview").font(.headline)
-                if nextAction != .restart {
-                    LabeledContent("Automatic macOS Login", value: sessionSettings.automaticLogin.text)
-                    LabeledContent("Lock Screen Password", value: sessionSettings.idleLockPassword.text)
-                }
-                LabeledContent("Screen Saver Starts", value: screenSaver)
-                LabeledContent("Display Turns Off", value: displayOff)
-            }
-            .help("To change these settings, use Users & Groups and Lock Screen in the guest’s System Settings.")
+            GuestStatusOverview(
+                settings: sessionSettings, showUnattendedUse: nextAction != .restart,
+                offersSettings: plan?.isComplete != false, openSystemSettings: openSystemSettings)
         }
     }
 
     private func openXcode() {
         NSWorkspace.shared.open(GuestSetupXcode.application)
+    }
+
+    private func openSystemSettings() {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func requestRestart() {
