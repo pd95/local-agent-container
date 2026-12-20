@@ -2,23 +2,22 @@ import SwiftUI
 
 struct GuestSetupChecklist: View {
     enum Presentation {
-        case summary
+        case manager(next: GuestSetupPlan.Step?, isRunning: Bool)
         case guided(GuestSetupPlan.NextAction?)
     }
 
     let plan: GuestSetupPlan
-    var presentation: Presentation = .summary
+    let presentation: Presentation
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(plan.isComplete ? "Setup complete" : "Setup Plan").font(.headline)
+            Text(plan.isComplete ? "Setup complete" : "Setup Plan")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
             ForEach(plan.checklist) { step in
                 switch presentation {
-                case .summary:
-                    VStack(alignment: .leading, spacing: 3) {
-                        LabeledContent(step.id.title, value: step.status.title)
-                        detail(for: step)
-                    }
+                case .manager(let next, let isRunning):
+                    managerRow(step, isNext: step.id == next, isRunning: isRunning)
                 case .guided:
                     guidedRow(step, isNext: step.id == nextStep)
                 }
@@ -43,9 +42,7 @@ struct GuestSetupChecklist: View {
         let status = guidedStatus(step.status, isNext: isNext)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                indicator(for: step.status, isNext: isNext)
-                    .frame(width: 16)
-                    .accessibilityHidden(true)
+                isNext ? SetupStatusMarker.next : marker(for: step.status, isNext: false)
                 LabeledContent {
                     Text(status).foregroundStyle(.secondary)
                 } label: {
@@ -59,21 +56,24 @@ struct GuestSetupChecklist: View {
         }
     }
 
-    @ViewBuilder
-    private func indicator(for status: GuestSetupPlan.Status, isNext: Bool) -> some View {
-        if isNext {
-            Image(systemName: "arrow.right.circle.fill").foregroundStyle(Color.accentColor)
-        } else {
-            switch status {
-            case .complete:
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            case .paused:
-                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
-            case .installing:
-                ProgressView().progressViewStyle(.circular).controlSize(.small)
-            default:
-                Image(systemName: "circle").foregroundStyle(.secondary)
-            }
+    private func managerRow(_ step: GuestSetupPlan.Entry, isNext: Bool, isRunning: Bool) -> some View {
+        let status =
+            !isRunning && step.status == .installing
+            ? "Waiting to resume" : guidedStatus(step.status, isNext: isNext)
+        let release = step.version.map { version in step.build.map { "\(version) (\($0))" } ?? version }
+        return SetupStatusRow(
+            marker: !isRunning && step.status == .installing ? .pending : marker(for: step.status, isNext: isNext),
+            title: step.id.title, value: release ?? status,
+            spokenValue: release.map { "\(status), \($0)" },
+            detail: step.status == .firstLaunch && release != nil ? step.status.title : step.detail)
+    }
+
+    private func marker(for status: GuestSetupPlan.Status, isNext: Bool) -> SetupStatusMarker {
+        switch status {
+        case .complete: .complete
+        case .paused: .attention
+        case .installing: .working
+        default: isNext ? .next : .pending
         }
     }
 

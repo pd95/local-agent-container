@@ -470,7 +470,11 @@ struct ManagerView: View {
                 }
             }
             if record.setupPlan != nil {
-                setupPlanDetail(for: record, boot: boot, canRetry: editable)
+                setupPlanDetail(
+                    for: record, boot: boot, canRetry: editable,
+                    showsGuidance: !state.starting && !state.setupActive && !state.needsAutomaticSetup
+                )
+                .frame(maxWidth: 420, alignment: .leading)
             }
             if record.isCloneSource {
                 VMSharedFoldersOverview(
@@ -485,14 +489,11 @@ struct ManagerView: View {
                 model.setupPlans[record.id]?.toolJobID != report.jobID,
                 boot?.additionalInstallerFiles != true || report.jobID == boot?.id
             {
-                VMDeveloperToolsStatus(report: report, hasGuestConnection: boot?.guestIsConnected() == true)
-            } else if let plan = model.setupPlans[record.id],
-                plan[.homebrew]?.status == .waitingForGuest || plan.onlineTools?.isEmpty == false,
-                boot?.guestIsConnected() == true, model.developerToolsReports[record.id]?.phase == .waitingForGuest
-            {
-                Text(VMDeveloperToolsStatus.updateGuestHint)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VMDeveloperToolsStatus(
+                    report: report, hasGuestConnection: boot?.guestIsConnected() == true,
+                    presentation: .manager(currentBoot: boot?.id)
+                )
+                .frame(maxWidth: 420, alignment: .leading)
             }
             if boot?.additionalInstallerFiles == true,
                 model.setupPlans[record.id]?[.additionalFiles]?.status != .pending
@@ -522,68 +523,62 @@ struct ManagerView: View {
     }
 
     @ViewBuilder
-    private func setupPlanDetail(for record: VMRecord, boot: VMBoot?, canRetry: Bool) -> some View {
+    private func setupPlanDetail(
+        for record: VMRecord, boot: VMBoot?, canRetry: Bool, showsGuidance: Bool
+    ) -> some View {
         if let plan = model.setupPlans[record.id] {
-            VStack(alignment: .leading, spacing: 8) {
-                GuestSetupChecklist(plan: plan)
-                if let online = plan.requiredNetworkOnNextStart, let boot, boot.networkConnected != online {
-                    let network = online ? "connected" : "disconnected"
-                    Text("Shut down and start \(network) to continue setup.").foregroundStyle(.secondary)
-                }
-                if record.guestAccount == nil, plan[.administrator]?.status == .pending {
-                    Text("Finish macOS Setup Assistant to create an administrator.")
-                        .foregroundStyle(.secondary)
-                    if !record.supportsAgentVMGuest {
-                        Button("Mark Administrator Done") {
-                            model.completeManualSetupStep(.administrator, for: record)
-                        }
+            let job = model.developerToolsReports[record.id]
+            let needsGuestUpdate =
+                job?.phase == .waitingForGuest && job?.jobID == plan.toolJobID
+                && boot?.id == job?.jobID && boot?.guestIsConnected() == true
+            let guidance =
+                showsGuidance
+                ? VMSetupGuidance.next(
+                    for: plan, boot: boot, record: record, canRetry: canRetry, needsGuestUpdate: needsGuestUpdate)
+                : nil
+            VStack(alignment: .leading, spacing: 10) {
+                if let guidance {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(guidance.title).font(.headline).accessibilityAddTraits(.isHeader)
+                        if let detail = guidance.detail { Text(detail).foregroundStyle(.secondary) }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                 }
-                if plan[.guest]?.status == .pending, record.guestAccount?.installGuestAutomatically != true {
-                    Text(
-                        "In Finder, open AgentVM-Guest from My Shared Files → AgentVM Setup. "
-                            + "Choose Install & Connect with Open at login enabled."
-                    )
-                    .foregroundStyle(.secondary)
-                }
-                if plan[.additionalFiles]?.status == .pending, let boot, plan.additionalFilesMounted {
-                    Text("In Finder, open My Shared Files → AgentVM Installers → Additional Files.")
-                        .foregroundStyle(.secondary)
-                    Button("Mark Additional Files Done") {
-                        model.completeManualSetupStep(.additionalFiles, for: record, bootID: boot.id)
-                    }
-                }
-                if plan.steps.contains(where: { $0.status == .paused }) {
-                    if canRetry {
-                        Button("Retry Setup…") {
-                            do {
-                                if let media = try model.pausedSetupMedia(for: record) {
-                                    sheet = .retrySetup(record, media)
-                                }
-                            } catch {
-                                model.notice = error.localizedDescription
-                            }
-                        }
-                    } else {
-                        Text("Shut down the VM to retry setup.").foregroundStyle(.secondary)
-                    }
-                }
-                if plan.setupStepsComplete, let restart = plan.restart, !restart.verified {
-                    if boot == nil {
-                        Text("Start this VM, sign in if prompted, and open AgentVM-Guest if needed.")
-                            .foregroundStyle(.secondary)
-                    } else if restart.baselineGuestBoot == nil {
-                        Text("Open or update AgentVM-Guest from My Shared Files → AgentVM Setup.")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Restart this VM and let AgentVM-Guest reconnect. Sign in or open Guest if needed.")
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                setupPlanActions(for: record, plan: plan, boot: boot, canRetry: canRetry)
+                GuestSetupChecklist(plan: plan, presentation: .manager(next: guidance?.step, isRunning: boot != nil))
             }
         } else {
             Text("Saved setup progress is unavailable. Review installations in the guest before retrying them.")
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func setupPlanActions(
+        for record: VMRecord, plan: GuestSetupPlan, boot: VMBoot?, canRetry: Bool
+    ) -> some View {
+        if record.guestAccount == nil, plan[.administrator]?.status == .pending, !record.supportsAgentVMGuest {
+            Button("Mark Administrator Done") { model.completeManualSetupStep(.administrator, for: record) }
+        }
+        if plan[.additionalFiles]?.status == .pending, let boot, plan.additionalFilesMounted {
+            Button("Mark Additional Files Done") {
+                model.completeManualSetupStep(.additionalFiles, for: record, bootID: boot.id)
+            }
+        }
+        if canRetry, plan.steps.contains(where: { $0.status == .paused }) {
+            Button("Retry Setup…") { retrySetup(for: record) }
+        }
+    }
+
+    private func retrySetup(for record: VMRecord) {
+        do {
+            if let media = try model.pausedSetupMedia(for: record) {
+                sheet = .retrySetup(record, media)
+            }
+        } catch {
+            model.notice = error.localizedDescription
         }
     }
 
