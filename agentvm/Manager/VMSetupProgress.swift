@@ -15,7 +15,7 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
         id = plan.id
         var entries: [GuestSetupPlan.Step] = [.restore, .administrator]
         if supportsGuest { entries.append(.guest) }
-        for tool in GuestDeveloperTool.allCases where plan.installers?.tools[tool] != nil {
+        for tool in GuestDeveloperTool.allCases where plan.installers?.selectedTools.contains(tool) == true {
             entries.append(.init(tool))
         }
         if plan.installers?.additionalFiles.isEmpty == false { entries.append(.additionalFiles) }
@@ -53,28 +53,44 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
     }
 
     func pendingMedia(from selection: VMInstallerSelection) -> VMInstallerSelection {
-        VMInstallerSelection(
-            tools: selection.tools.filter { steps[.init($0.key)]?.status == .pending },
-            additionalFiles: steps[.additionalFiles]?.status == .pending ? selection.additionalFiles : [])
+        media(from: selection, matching: .pending)
     }
 
     func pausedMedia(from selection: VMInstallerSelection) -> VMInstallerSelection {
-        VMInstallerSelection(
-            tools: selection.tools.filter { steps[.init($0.key)]?.status == .paused },
-            additionalFiles: steps[.additionalFiles]?.status == .paused ? selection.additionalFiles : [])
+        media(from: selection, matching: .paused)
+    }
+
+    private func media(from selection: VMInstallerSelection, matching status: GuestSetupPlan.Status)
+        -> VMInstallerSelection
+    {
+        let online = selection.requestedOnlineTools.filter { steps[.init($0)]?.status == status }
+        return VMInstallerSelection(
+            tools: selection.tools.filter { steps[.init($0.key)]?.status == status },
+            additionalFiles: steps[.additionalFiles]?.status == status ? selection.additionalFiles : [],
+            onlineTools: online.isEmpty ? nil : online)
+    }
+
+    func installerBatch(from selection: VMInstallerSelection, networkConnected: Bool) -> VMInstallerSelection {
+        let pending = pendingMedia(from: selection)
+        let cltPaused = pausedMedia(from: selection).requestedOnlineTools.contains(.commandLineTools)
+        guard pending.needsNetwork || cltPaused else { return pending }
+        let local = pending.tools.filter { $0.key != .homebrew }
+        return .init(
+            tools: local, additionalFiles: pending.additionalFiles,
+            onlineTools: networkConnected ? pending.onlineTools : nil)
     }
 
     mutating func claim(_ selection: VMInstallerSelection, bootID: UUID) {
-        if !selection.tools.isEmpty {
+        if !selection.selectedTools.isEmpty {
             toolBootID = bootID
             lastToolJobID = bootID
         }
         if !selection.additionalFiles.isEmpty { additionalFilesBootID = bootID }
-        for tool in selection.tools.keys { steps[.init(tool)]?.status = .waitingForGuest }
+        for tool in selection.selectedTools { steps[.init(tool)]?.status = .waitingForGuest }
     }
 
     mutating func pauseMedia(_ selection: VMInstallerSelection) {
-        var keys = selection.tools.keys.map(GuestSetupPlan.Step.init)
+        var keys = selection.selectedTools.map(GuestSetupPlan.Step.init)
         if !selection.additionalFiles.isEmpty { keys.append(.additionalFiles) }
         for key in keys {
             steps[key]?.status = .paused
@@ -93,6 +109,7 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
         guard report.jobID == toolBootID else { return }
         let verifiedResults =
             report.phase == .complete
+            || (report.phase == .interrupted && report.hasVerifiedResults == true)
             || (report.phase == .failed && report.message == nil && report.results.contains { $0.failure != nil })
         for key in GuestDeveloperTool.allCases {
             let step = GuestSetupPlan.Step(key)

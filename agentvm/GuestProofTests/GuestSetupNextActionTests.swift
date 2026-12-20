@@ -4,6 +4,19 @@ import Testing
 @testable import AgentVM
 
 struct GuestSetupNextActionTests {
+    @Test func keepsTheNativeInstallerAndNextBootInstructionsDistinct() {
+        let id = UUID()
+        let boot = UUID()
+        let installer = GuestSetupPlan(
+            id: id, bootID: boot, steps: [.init(id: .commandLineTools, status: .installing)],
+            onlineTools: [.commandLineTools])
+        #expect(nextAction(for: installer) == .finishOnlineCLT)
+        let deferred = GuestSetupPlan(
+            id: id, bootID: boot, steps: [.init(id: .codex, status: .pending)],
+            onlineTools: [.codex], requiredNetworkOnNextStart: true)
+        #expect(nextAction(for: deferred) == .startWithNetwork(true))
+    }
+
     @Test func liveInstallationTakesPriorityOverPausedStepsAndMountedFiles() {
         let plan = GuestSetupPlan(
             id: UUID(), bootID: UUID(),

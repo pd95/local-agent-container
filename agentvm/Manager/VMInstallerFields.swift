@@ -17,7 +17,7 @@ struct VMInstallerFields: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if guest.major >= 15 {
-                ForEach(GuestDeveloperTool.allCases.filter { replacement == nil || replacement?.tools[$0] != nil }) {
+                ForEach(GuestDeveloperTool.allCases.filter { replacement?.selectedTools.contains($0) ?? true }) {
                     toolRow($0)
                 }
             }
@@ -44,30 +44,53 @@ struct VMInstallerFields: View {
             Toggle(tool.title, isOn: selection(for: tool)).disabled(replacement != nil)
             if draft.selectedTools.contains(tool) {
                 VStack(alignment: .leading, spacing: 4) {
-                    if let url = draft.installers[tool] {
-                        Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
-                    }
-                    HStack {
-                        Button(tool == .homebrew ? "Choose Homebrew Package…" : "Choose Installer…") {
-                            choosing = tool
-                            importer = true
+                    if tool.supportsOnlineInstallation && tool.supportsLocalInstaller {
+                        Picker("Source", selection: source(for: tool)) {
+                            Text(tool.onlineInstallerTitle).tag(false)
+                            Text(tool == .homebrew ? "Local Package" : "Local Installer").tag(true)
                         }
-                        if tool != .homebrew {
-                            Button("Browse Apple Downloads…") { browsing = tool }
-                        }
-                    }
-                    if tool == .homebrew {
-                        Text("The VM starts with networking disconnected for this installation.")
-                            .foregroundStyle(.secondary)
+                    } else if tool.supportsOnlineInstallation {
+                        Text("Official online installer. Internet required.")
                             .font(.callout)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(.secondary)
+                    }
+                    if draft.usesLocalInstaller(tool) {
+                        if let url = draft.installers[tool] {
+                            Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
+                        }
+                        HStack {
+                            Button(tool == .homebrew ? "Choose Homebrew Package…" : "Choose Installer…") {
+                                choosing = tool
+                                importer = true
+                            }
+                            if tool != .homebrew {
+                                Button("Browse Apple Downloads…") { browsing = tool }
+                            }
+                        }
+                        if tool == .homebrew {
+                            Text("This package installs on a disconnected boot.")
+                                .foregroundStyle(.secondary)
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
                 .padding(.leading, 21)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .fileDropTarget(enabled: !importer && !choosingItems) { acceptInstaller($0, for: tool) }
+        .fileDropTarget(enabled: tool.supportsLocalInstaller && !importer && !choosingItems) {
+            acceptInstaller($0, for: tool)
+        }
+    }
+
+    private func source(for tool: GuestDeveloperTool) -> Binding<Bool> {
+        Binding(
+            get: { draft.usesLocalInstaller(tool) },
+            set: { useLocal in
+                if useLocal { draft.localTools.insert(tool) } else { draft.localTools.remove(tool) }
+                problem = nil
+            })
     }
 
     private var additionalFiles: some View {
@@ -131,6 +154,7 @@ struct VMInstallerFields: View {
         do {
             let installer = try tool.installer(at: result.get())
             draft.installers[tool] = installer.url
+            draft.localTools.insert(tool)
             draft.selectedTools.insert(tool)
             problem = nil
         } catch CocoaError.userCancelled {

@@ -7,6 +7,48 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func defaultsNewOnlineToolsToTheOfficialSourceAndKeepsSavedLocalInstallers() {
+        let pkg = URL(filePath: "/tmp/CLT.pkg")
+        var draft = VMInstallerDraft(.init(tools: [.commandLineTools: pkg], additionalFiles: []))
+        draft.selectedTools.formUnion([.homebrew, .codex])
+        #expect(draft.isComplete)
+        #expect(draft.selection.tools == [.commandLineTools: pkg])
+        #expect(draft.selection.requestedOnlineTools == [.homebrew, .codex])
+        draft.localTools.insert(.homebrew)
+        #expect(!draft.isComplete)
+
+        var fresh = VMInstallerDraft()
+        fresh.selectedTools = [.commandLineTools]
+        #expect(fresh.isComplete && fresh.selection.requestedOnlineTools == [.commandLineTools])
+    }
+
+    @Test func stagesOnlinePrerequisitesBeforeTheOfflineHomebrewPackage() throws {
+        try withRuntime { runtime in
+            let pkg = runtime.library.root.appending(path: "Homebrew.pkg")
+            try Data([1]).write(to: pkg)
+            let selection = VMInstallerSelection(
+                tools: [.homebrew: pkg], additionalFiles: [], onlineTools: [.commandLineTools, .codex])
+            let options = try VMSetupPlan(id: UUID(), installers: selection)
+            var progress = VMSetupProgress(plan: options, supportsGuest: true)
+            #expect(progress.installerBatch(from: selection, networkConnected: false).isEmpty)
+            let first = progress.installerBatch(from: selection, networkConnected: true)
+            #expect(first.tools.isEmpty && first.requestedOnlineTools == [.commandLineTools, .codex])
+            let boot = UUID()
+            let run = VMDeveloperToolsRun(runtime: runtime, id: boot)
+            let identity = try run.prepare(first.tools, onlineTools: first.requestedOnlineTools)
+            defer { try? run.removeMedia(matching: identity) }
+            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: boot).job
+            #expect(job.needsNetwork && job.media.isEmpty && job.selectedTools == [.commandLineTools, .codex])
+            progress.claim(first, bootID: boot)
+            let results: [GuestDeveloperToolsReport.Result] = [
+                .init(tool: .commandLineTools, version: "27.3"), .init(tool: .codex, version: "0.172.0"),
+            ]
+            progress.record(.init(jobID: boot, phase: .complete, results: results))
+            let remaining = progress.installerBatch(from: selection, networkConnected: false)
+            #expect(remaining.needsOfflineBoot && remaining.tools == [.homebrew: pkg] && !remaining.needsNetwork)
+        }
+    }
+
     @Test func stagesHomebrewAfterSelectedDeveloperToolsAndRetainsItsSetupStep() throws {
         try withRuntime { runtime in
             let folder = runtime.library.root

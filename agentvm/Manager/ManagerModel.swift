@@ -205,7 +205,9 @@ final class ManagerModel {
     }
 
     @discardableResult
-    func start(_ record: VMRecord, password: String? = nil, installers: VMInstallerSelection? = nil) async -> Process? {
+    func start(
+        _ record: VMRecord, password: String? = nil, installers: VMInstallerSelection? = nil, offline: Bool? = nil
+    ) async -> Process? {
         guard starting.insert(record.id).inserted else { return nil }
         startupFailures[record.id] = nil
         defer {
@@ -216,7 +218,7 @@ final class ManagerModel {
         let runtime = VMRuntime(library: library, record: record)
         do {
             let started = try await runtime.startWithGuestSetup(
-                showConsole: true, password: password, installers: installers
+                showConsole: true, offline: offline, password: password, installers: installers
             ) { phase in
                 self.guestSetupProgress[record.id] = phase
             }
@@ -241,7 +243,8 @@ final class ManagerModel {
             starting.remove(record.id)
             reload()
         }
-        _ = try await VMRuntime(library: library, record: record).start(showConsole: true, installers: installers)
+        _ = try await VMRuntime(library: library, record: record).start(
+            showConsole: true, offline: installers.needsNetwork ? false : nil, installers: installers)
         selection = record.id
     }
 

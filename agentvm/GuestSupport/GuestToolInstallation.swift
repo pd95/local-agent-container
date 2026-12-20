@@ -5,6 +5,14 @@ enum GuestToolInstallation: Equatable, Sendable {
     case notDetected, unavailable
     case installed(version: String, build: String?, supported: Bool)
 
+    static let cltDirectory = "/Library/Developer/CommandLineTools"
+    static let cltCompiler = "\(cltDirectory)/usr/bin/clang"
+    static let cltSDK = "\(cltDirectory)/SDKs/MacOSX.sdk"
+
+    static var codexExecutable: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/codex")
+    }
+
     var isInstalled: Bool {
         if case .installed = self { return true }
         return false
@@ -31,8 +39,7 @@ enum GuestToolInstallation: Equatable, Sendable {
                 ]
                 return findXcode(in: directories, macOS: ProcessInfo.processInfo.operatingSystemVersion)
             case .commandLineTools:
-                let compiler = "/Library/Developer/CommandLineTools/usr/bin/clang"
-                guard isRegularExecutable(compiler) else { return .notDetected }
+                guard isRegularExecutable(cltCompiler) else { return .notDetected }
                 guard let receipt = readReceipt("com.apple.pkg.CLTools_Executables"),
                     let version = cltVersion(from: receipt)
                 else {
@@ -41,8 +48,23 @@ enum GuestToolInstallation: Equatable, Sendable {
                 return .installed(version: version, build: nil, supported: true)
             case .homebrew:
                 guard isRegularExecutable(GuestHomebrewPackage.executable) else { return .notDetected }
+                let brew = GuestHomebrewPackage.executable
+                let options = ["HOMEBREW_NO_AUTO_UPDATE=1", brew, "--version"]
+                let arguments = GuestHomebrewPackage.toolchainEnvironment + options
+                if let output = readToolOutput("/usr/bin/env", arguments),
+                    let version = reportedVersion(String(decoding: output, as: UTF8.self), prefix: "Homebrew ")
+                {
+                    return .installed(version: version, build: nil, supported: true)
+                }
                 guard let receipt = readReceipt(GuestHomebrewPackage.receipt),
                     let version = packageVersion(from: receipt, receipt: GuestHomebrewPackage.receipt)
+                else { return .unavailable }
+                return .installed(version: version, build: nil, supported: true)
+            case .codex:
+                let path = codexExecutable.path
+                guard isRegularExecutable(path) else { return .notDetected }
+                guard let output = readToolOutput(path, ["--version"]),
+                    let version = reportedVersion(String(decoding: output, as: UTF8.self), prefix: "codex-cli ")
                 else { return .unavailable }
                 return .installed(version: version, build: nil, supported: true)
             }
@@ -88,6 +110,16 @@ enum GuestToolInstallation: Equatable, Sendable {
         return versionText(info["pkg-version"])
     }
 
+    static func reportedVersion(_ output: String, prefix: String) -> String? {
+        guard let line = output.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix(prefix) }) else {
+            return nil
+        }
+        let version = String(line.dropFirst(prefix.count))
+        guard version.first?.isASCII == true, version.first?.isNumber == true, GuestDetails.isVersionText(version)
+        else { return nil }
+        return version
+    }
+
     private static func xcodeInstallation(at app: URL, macOS: OperatingSystemVersion) -> Self? {
         let contents = app.appending(path: "Contents", directoryHint: .isDirectory)
         guard let info = boundedPlist(at: contents.appending(path: "Info.plist")),
@@ -131,10 +163,14 @@ enum GuestToolInstallation: Equatable, Sendable {
     }
 
     private static func readReceipt(_ id: String) -> Data? {
+        readToolOutput("/usr/sbin/pkgutil", ["--pkg-info-plist", id])
+    }
+
+    private static func readToolOutput(_ executable: String, _ arguments: [String]) -> Data? {
         let process = Process()
         let output = Pipe()
-        process.executableURL = URL(filePath: "/usr/sbin/pkgutil")
-        process.arguments = ["--pkg-info-plist", id]
+        process.executableURL = URL(filePath: executable)
+        process.arguments = arguments
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice

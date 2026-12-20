@@ -150,7 +150,7 @@ struct ManagerView: View {
                     name: record.name, account: record.guestAccount?.username ?? "",
                     automaticSetup: record.guestAccount?.installGuestAutomatically == true
                 ) { password in
-                    Task { await model.start(record, password: password) }
+                    Task { await model.start(record, password: password, offline: setupBootOverride(for: record)) }
                 }
             case .renameVM(let record):
                 RenameSheet(title: "Rename VM", name: record.name) {
@@ -486,7 +486,8 @@ struct ManagerView: View {
                 boot?.additionalInstallerFiles != true || report.jobID == boot?.id
             {
                 VMDeveloperToolsStatus(report: report, hasGuestConnection: boot?.guestIsConnected() == true)
-            } else if let plan = model.setupPlans[record.id], plan[.homebrew]?.status == .waitingForGuest,
+            } else if let plan = model.setupPlans[record.id],
+                plan[.homebrew]?.status == .waitingForGuest || plan.onlineTools?.isEmpty == false,
                 boot?.guestIsConnected() == true, model.developerToolsReports[record.id]?.phase == .waitingForGuest
             {
                 Text(VMDeveloperToolsStatus.updateGuestHint)
@@ -525,6 +526,10 @@ struct ManagerView: View {
         if let plan = model.setupPlans[record.id] {
             VStack(alignment: .leading, spacing: 8) {
                 GuestSetupChecklist(plan: plan)
+                if let online = plan.requiredNetworkOnNextStart, let boot, boot.networkConnected != online {
+                    let network = online ? "connected" : "disconnected"
+                    Text("Shut down and start \(network) to continue setup.").foregroundStyle(.secondary)
+                }
                 if record.guestAccount == nil, plan[.administrator]?.status == .pending {
                     Text("Finish macOS Setup Assistant to create an administrator.")
                         .foregroundStyle(.secondary)
@@ -620,7 +625,7 @@ struct ManagerView: View {
                 if state.requirement.needsPassword {
                     sheet = .firstStartup(record)
                 } else {
-                    Task { await model.start(record) }
+                    Task { await model.start(record, offline: setupBootOverride(for: record)) }
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -774,7 +779,17 @@ struct ManagerView: View {
         if model.startRequirements[record.id] == .guestPassword {
             return model.startupFailures[record.id] == nil ? "Finish Guest Setup…" : "Retry Startup…"
         }
+        if let offline = setupBootOverride(for: record) {
+            return offline ? "Start Disconnected" : "Start Connected"
+        }
         return model.startupFailures[record.id] == nil ? "Start" : "Retry Startup"
+    }
+
+    private func setupBootOverride(for record: VMRecord) -> Bool? {
+        guard let online = model.setupPlans[record.id]?.requiredNetworkOnNextStart,
+            online != record.connectsNetworkOnStart
+        else { return nil }
+        return !online
     }
 
     private func baseDetail(_ base: VMBaseRevision) -> some View {

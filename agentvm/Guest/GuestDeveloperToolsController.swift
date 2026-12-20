@@ -14,10 +14,11 @@ final class GuestDeveloperToolsController {
         guard report?.jobID != id, work == nil, GuestInstall.isInstalled else { return false }
         hasManagedJob = true
         let result = GuestDeveloperToolsWorker.resultFile(id)
-        let saved = Self.read(result, id: id, owner: geteuid())
-        if let saved, saved.phase.isFinished {
+        if let saved = Self.readReport(result, id: id, owner: geteuid()) {
             report = saved
-            return false
+            if saved.phase.isFinished { return false }
+            startMonitor(id: id, process: nil, timeout: .seconds(6700))
+            return true
         }
         let share = GuestDeveloperToolsJob.guestShare
         if !FileManager.default.fileExists(atPath: share.appending(path: GuestDeveloperToolsJob.filename).path) {
@@ -28,26 +29,39 @@ final class GuestDeveloperToolsController {
         }
         waitingForManifest = nil
         var process: Process?
+        var timeout: Duration = .seconds(3860)
+        var launchFailure: String?
         do {
-            _ = try GuestDeveloperToolsJob.read(from: share, id: id)
             let folder = result.deletingLastPathComponent()
             try FileManager.default.createDirectory(
                 at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if let saved {
-                report = saved
-            } else {
-                let initial = GuestDeveloperToolsReport(jobID: id, phase: .approval)
-                try JSONEncoder().encode(initial).write(to: result, options: .withoutOverwriting)
-                report = initial
-                process = try launchAuthorization(id)
-            }
+            let job = try GuestDeveloperToolsJob.read(from: share, id: id).job
+            if job.needsNetwork { timeout = .seconds(6700) }
+            let firstOnline = GuestDeveloperTool.installationOrder.first(where: job.requestedOnlineTools.contains)
+            let initial = GuestDeveloperToolsReport(
+                jobID: id, phase: job.media.isEmpty ? .installing : .approval,
+                currentTool: job.media.isEmpty ? firstOnline : nil,
+                currentToolIsOnline: job.media.isEmpty && firstOnline != nil ? true : nil)
+            try JSONEncoder().encode(initial).write(to: result, options: .withoutOverwriting)
+            report = initial
+            process = try launchAuthorization(id)
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            // Another Guest process created the result. Attach to its worker.
         } catch {
-            report = .init(
-                jobID: id, phase: .failed, message: "Could not start the selected Developer Tools installation.")
-            return true
+            launchFailure = "Could not start the selected Developer Tools installation."
         }
-        work = Task { await monitor(id: id, process: process) }
+        startMonitor(id: id, process: process, timeout: timeout, launchFailure: launchFailure)
         return true
+    }
+
+    private func startMonitor(id: UUID, process: Process?, timeout: Duration, launchFailure: String? = nil) {
+        let now = ContinuousClock.now
+        // A newly spawned authorizer needs time to acquire its claim.
+        work = Task {
+            await monitor(
+                id: id, process: process, deadline: now + timeout, claimDeadline: now + .seconds(6),
+                launchFailure: launchFailure)
+        }
     }
 
     private func launchAuthorization(_ id: UUID) throws -> Process {
@@ -64,25 +78,39 @@ final class GuestDeveloperToolsController {
         return process
     }
 
-    private func monitor(id: UUID, process: Process?) async {
+    private func monitor(
+        id: UUID, process: Process?, deadline: ContinuousClock.Instant, claimDeadline: ContinuousClock.Instant,
+        launchFailure: String?
+    ) async {
         defer { work = nil }
-        let deadline = ContinuousClock.now + .seconds(3860)
         let result = GuestDeveloperToolsWorker.resultFile(id)
         let progress = GuestDeveloperToolsWorker.progressFile(id)
-        while !Task.isCancelled, ContinuousClock.now < deadline {
-            if let current = Self.read(result, id: id, owner: geteuid()) {
+        while !Task.isCancelled {
+            if let current = Self.readReport(result, id: id, owner: geteuid()) {
                 report = current
                 if current.phase.isFinished { return }
             }
-            if let current = Self.read(progress, id: id, owner: 0) { report = current }
-            if process?.isRunning == false { break }
+            if let current = Self.readReport(progress, id: id, owner: 0) { report = current }
+            let now = ContinuousClock.now
+            if now >= deadline || (now >= claimDeadline && process?.isRunning != true) {
+                let finished = GuestDeveloperToolsWorker.withIdleAuthorization(id) {
+                    if let final = Self.readReport(result, id: id, owner: geteuid()), final.phase.isFinished {
+                        report = final
+                        return
+                    }
+                    let final = GuestDeveloperToolsReport(
+                        jobID: id, phase: launchFailure == nil ? .interrupted : .failed,
+                        results: report?.results ?? [], message: launchFailure)
+                    if let data = try? JSONEncoder().encode(final) { try? data.write(to: result, options: .atomic) }
+                    report = final
+                }
+                if finished { return }
+            }
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
         }
-        report = .init(jobID: id, phase: .interrupted, results: report?.results ?? [])
-        if let report, let data = try? JSONEncoder().encode(report) { try? data.write(to: result, options: .atomic) }
     }
 
-    private static func read(_ url: URL, id: UUID, owner: uid_t) -> GuestDeveloperToolsReport? {
+    static func readReport(_ url: URL, id: UUID, owner: uid_t) -> GuestDeveloperToolsReport? {
         guard let (file, size) = try? GuestDeveloperToolsJob.openFile(url) else { return nil }
         defer { try? file.close() }
         var info = stat()

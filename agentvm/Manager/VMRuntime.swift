@@ -193,13 +193,18 @@ struct VMRuntime {
         }
         let provisioning = password.map { VMGuestProvisioning(password: $0) }
         try checkGuestAccountInput(provisioning)
+        let networkConnected = !(offline ?? !record.connectsNetworkOnStart)
         let toolsRun: VMDeveloperToolsRun.Staged?
         if let installers {
+            guard !installers.needsNetwork || (networkConnected && !installers.needsOfflineBoot) else {
+                throw AgentVMError("Online tools need a connected boot. Install the local Homebrew package separately.")
+            }
             toolsRun = try await stageInstallers(
                 installers, bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
         } else if resumeSetupPlan {
             toolsRun = try await stageSavedSetup(
-                bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
+                bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword,
+                networkConnected: networkConnected)
         } else {
             toolsRun = nil
         }
@@ -223,10 +228,12 @@ struct VMRuntime {
     func stageInstallers(
         _ installers: VMInstallerSelection, bootID: UUID, requirement: VMStartRequirement
     ) async throws -> VMDeveloperToolsRun.Staged {
-        try checkInstallerStartup(automated: !installers.tools.isEmpty, requirement: requirement)
+        try checkInstallerStartup(automated: !installers.selectedTools.isEmpty, requirement: requirement)
         let run = VMDeveloperToolsRun(runtime: self, id: bootID)
         let preparation = Task.detached(priority: .userInitiated) {
-            try run.prepare(installers.tools, additionalFiles: installers.additionalFiles)
+            try run.prepare(
+                installers.tools, additionalFiles: installers.additionalFiles,
+                onlineTools: installers.requestedOnlineTools)
         }
         let identity = try await withTaskCancellationHandler {
             try await preparation.value
@@ -426,7 +433,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let job = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id).job
             let ordinary: VMStartRequirement = provisioning == nil ? .normal : .guestPassword
             let requirement = privateNetworkProof == .verify ? .verifyGuestSetup : ordinary
-            try runtime.checkInstallerStartup(automated: !job.media.isEmpty, requirement: requirement)
+            try runtime.checkInstallerStartup(automated: !job.selectedTools.isEmpty, requirement: requirement)
+            guard !job.needsNetwork || (boot.networkConnected && privateNetworkProof == nil) else {
+                throw AgentVMError("Online installers need an ordinary connected VM boot.")
+            }
             developerToolsJob = job
             if job.includesHomebrew { boot.networkConnected = false }
         }
@@ -465,6 +475,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 developerToolsID: activeDeveloperToolsID,
                 setupPlan: { [weak self] in self?.guestSetupSnapshot },
                 homebrewJob: developerToolsJob?.includesHomebrew == true,
+                onlineJob: developerToolsJob?.needsNetwork == true,
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
         }
         var statusWarning: String?
@@ -527,7 +538,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private var activeDeveloperToolsID: UUID? {
-        guard boot.installerShare == .attached, let job = developerToolsJob, !job.media.isEmpty else { return nil }
+        guard boot.installerShare == .attached, let job = developerToolsJob, !job.selectedTools.isEmpty else {
+            return nil
+        }
         return job.id
     }
 
@@ -544,7 +557,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func activateInstallersAfterGuestSetup() {
         guard let job = developerToolsJob, let run = developerToolsRun, let machine else { return }
         do {
-            guard job.media.isEmpty || guestStatus != nil else {
+            guard job.selectedTools.isEmpty || guestStatus != nil else {
                 throw AgentVMError("The AgentVM-Guest connection is unavailable.")
             }
             try GuestSetupShare.addInstallers(run.directory, to: machine)
@@ -556,7 +569,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.additionalInstallerFiles = nil
             boot.startupWarning = "\(error.localizedDescription) \(VMStartup.installerRetryHint)"
             if job.hasAdditionalFiles == true { try? runtime.saveSetupShareFailure(bootID: boot.id) }
-            if !job.media.isEmpty {
+            if !job.selectedTools.isEmpty {
                 let report = GuestDeveloperToolsReport(
                     jobID: job.id, phase: .failed, message: "Could not attach AgentVM Installers.")
                 try? runtime.saveSetupToolProgress(report)
@@ -777,10 +790,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             report.jobID == activeDeveloperToolsID, developerToolsReport?.phase.isFinished != true,
             report != developerToolsReport
         else { return }
-        let selected = Set(job.media.map(\.tool))
+        let selected = job.selectedTools
         let reported = Set(report.results.map(\.tool))
         guard reported.isSubset(of: selected), report.phase != .complete || reported == selected,
-            report.currentTool.map(selected.contains) ?? true
+            report.currentTool.map(selected.contains) ?? true,
+            report.currentToolIsOnline != true || report.currentTool.map(job.requestedOnlineTools.contains) == true
         else { return }
         do {
             try run.write(report)

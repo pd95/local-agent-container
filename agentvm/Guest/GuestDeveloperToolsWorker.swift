@@ -22,33 +22,132 @@ enum GuestDeveloperToolsWorker {
 
     static func run(_ arguments: [String]) -> Never {
         guard arguments.count >= 2, let id = UUID(uuidString: arguments[1]) else { exit(EXIT_FAILURE) }
+        if arguments[0] == authorizeArgument, arguments.count == 2 {
+            authorize(id)
+            exit(EXIT_SUCCESS)
+        }
         do {
-            let report: GuestDeveloperToolsReport
-            switch arguments[0] {
-            case authorizeArgument where arguments.count == 2:
-                report = try authorize(id)
-            case installArgument where arguments.count == 8:
-                report = try install(id, arguments: Array(arguments.dropFirst(2)))
-            default:
+            guard arguments[0] == installArgument, arguments.count == 8 else {
                 throw GuestDeveloperToolsError("Invalid Developer Tools request.")
             }
-            try publish(report, savingToGuest: arguments[0] == authorizeArgument)
+            let report = try install(id, arguments: Array(arguments.dropFirst(2)))
+            try publish(report, savingToGuest: false)
             exit(EXIT_SUCCESS)
         } catch {
             let failed = GuestDeveloperToolsReport(jobID: id, phase: .failed, message: describe(error))
-            try? publish(failed, savingToGuest: arguments[0] == authorizeArgument)
+            try? publish(failed, savingToGuest: false)
             exit(EXIT_SUCCESS)
         }
     }
 
-    private static func authorize(_ id: UUID) throws -> GuestDeveloperToolsReport {
+    private static func authorize(_ id: UUID) {
         let uid = geteuid()
-        guard uid != 0, consoleUser(matches: uid), GuestInstall.isInstalled else {
-            throw GuestDeveloperToolsError("Open the installed AgentVM-Guest in the signed-in macOS desktop.")
+        guard uid != 0, consoleUser(matches: uid), GuestInstall.isInstalled,
+            let lease = lockAuthorization(id, exclusiveCreation: true)
+        else { return }
+        defer { close(lease) }
+        if let saved = GuestDeveloperToolsController.readReport(resultFile(id), id: id, owner: uid),
+            saved.phase.isFinished
+        {
+            return
         }
-        try GuestDeveloperToolsJob.verifyInstallerMount(at: installerShare)
-        let request = try GuestDeveloperToolsJob.read(from: installerShare, id: id)
-        guard !request.job.media.isEmpty else { throw GuestDeveloperToolsError("No tools were selected to install.") }
+        let report: GuestDeveloperToolsReport
+        do {
+            try GuestDeveloperToolsJob.verifyInstallerMount(at: installerShare)
+            let request = try GuestDeveloperToolsJob.read(from: installerShare, id: id)
+            guard !request.job.selectedTools.isEmpty else {
+                throw GuestDeveloperToolsError("No tools were selected to install.")
+            }
+            report = try performRequest(id, request: request, uid: uid)
+        } catch {
+            report = .init(jobID: id, phase: .failed, message: describe(error))
+        }
+        try? publish(report, savingToGuest: true)
+    }
+
+    private static func performRequest(
+        _ id: UUID, request: (job: GuestDeveloperToolsJob, digest: String), uid: uid_t
+    ) throws -> GuestDeveloperToolsReport {
+        if request.job.media.isEmpty {
+            _ = try pinnedExecutable()
+            return installOnline(request.job, owner: uid, completed: [])
+        }
+        let local = try installLocal(id, request: request, uid: uid)
+        guard request.job.needsNetwork, local.phase != .cancelled, local.phase != .interrupted, local.message == nil
+        else { return local }
+        return installOnline(request.job, owner: uid, completed: local.results)
+    }
+
+    private static func installOnline(
+        _ job: GuestDeveloperToolsJob, owner: uid_t, completed: [GuestDeveloperToolsReport.Result]
+    ) -> GuestDeveloperToolsReport {
+        let work = FileManager.default.temporaryDirectory.appending(path: "avm-online-tools-\(UUID().uuidString)")
+        let onlineTools = GuestDeveloperTool.installationOrder.filter(job.requestedOnlineTools.contains)
+        do {
+            try FileManager.default.createDirectory(
+                at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        } catch {
+            let failed = onlineTools.map { GuestDeveloperToolsReport.Result(tool: $0, failure: describe(error)) }
+            return .init(jobID: job.id, phase: .failed, results: completed + failed)
+        }
+        var retainWork = false
+        defer { if !retainWork { try? FileManager.default.removeItem(at: work) } }
+        let installer = GuestOnlineToolInstaller(commands: .init(work: work))
+        var report = GuestDeveloperToolsReport(jobID: job.id, phase: .installing, results: completed)
+        for tool in onlineTools {
+            report.currentTool = tool
+            report.currentToolIsOnline = true
+            do {
+                try publish(report, savingToGuest: true)
+                guard consoleUser(matches: owner) else {
+                    throw GuestDeveloperToolsError("Sign in as the original guest user to continue setup.")
+                }
+                if tool == .homebrew,
+                    report.results.contains(where: { $0.tool == .commandLineTools && $0.failure != nil })
+                {
+                    throw GuestDeveloperToolsError("Finish Command Line Tools before installing Homebrew.")
+                }
+                report.results.append(try installer.install(tool))
+            } catch let error as GuestOnlineInstallUncertain {
+                retainWork = true
+                let failed = GuestDeveloperToolsReport.Result(tool: tool, failure: error.localizedDescription)
+                return .init(
+                    jobID: job.id, phase: .interrupted, results: report.results + [failed], hasVerifiedResults: true)
+            } catch {
+                report.results.append(.init(tool: tool, failure: describe(error)))
+            }
+        }
+        report.currentTool = nil
+        report.currentToolIsOnline = nil
+        report.phase = report.results.contains(where: { $0.failure != nil }) ? .failed : .complete
+        return report
+    }
+
+    static func withIdleAuthorization(_ id: UUID, _ action: () -> Void) -> Bool {
+        guard let fd = lockAuthorization(id, exclusiveCreation: false) else { return false }
+        defer { close(fd) }
+        action()
+        return true
+    }
+
+    private static func lockAuthorization(_ id: UUID, exclusiveCreation: Bool) -> Int32? {
+        let path = "/private/var/tmp/local.agentctl.developer-tools-\(id.uuidString).lock"
+        let flags = O_CREAT | O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
+        let fd = open(path, exclusiveCreation ? flags | O_EXCL : flags, 0o600)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFREG,
+            info.st_mode & 0o077 == 0, flock(fd, LOCK_EX | LOCK_NB) == 0
+        else {
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    private static func installLocal(
+        _ id: UUID, request: (job: GuestDeveloperToolsJob, digest: String), uid: uid_t
+    ) throws -> GuestDeveloperToolsReport {
         let boot = try kernelBootID()
         let executable = try pinnedExecutable()
         var stage: (directory: URL, device: dev_t, inode: ino_t)?
@@ -170,6 +269,8 @@ enum GuestDeveloperToolsWorker {
                 case .homebrew:
                     let archive = try GuestInstallerFile(media, in: installerShare)
                     result = try GuestHomebrewInstaller(commands: commands).install(archive, owner: uid)
+                case .codex:
+                    throw GuestDeveloperToolsError("Choose the official online installer for Codex CLI.")
                 }
                 report.results.append(result)
             } catch let error as GuestInstallerMountUncertain {
@@ -217,6 +318,8 @@ enum GuestDeveloperToolsWorker {
                         }
                     case .homebrew:
                         try GuestHomebrewInstaller(commands: commands).verifyVersion(report.results[index].version)
+                    case .codex:
+                        throw GuestDeveloperToolsError("Codex CLI was not installed from the online source.")
                     }
                 } catch {
                     report.results[index].failure = describe(error)
@@ -233,13 +336,12 @@ enum GuestDeveloperToolsWorker {
         return report
     }
 
-    private static func verifyCLT(_ commands: GuestDeveloperToolsCommand) throws {
-        let compiler = "/Library/Developer/CommandLineTools/usr/bin/clang"
-        let sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+    static func verifyCLT(_ commands: GuestDeveloperToolsCommand) throws {
         let source = commands.work.appending(path: "verify.c")
         let binary = commands.work.appending(path: "verify-clt")
         try Data("int main(void) { return 0; }\n".utf8).write(to: source, options: .withoutOverwriting)
-        _ = try commands.run(compiler, ["-isysroot", sdk, source.path, "-o", binary.path])
+        let arguments = ["-isysroot", GuestToolInstallation.cltSDK, source.path, "-o", binary.path]
+        _ = try commands.run(GuestToolInstallation.cltCompiler, arguments)
         _ = try commands.run(binary.path, [])
     }
 

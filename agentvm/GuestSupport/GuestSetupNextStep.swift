@@ -21,6 +21,18 @@ struct GuestSetupNextStep: View {
                 Text("Approve the macOS administrator prompt when it appears.")
             case .installing(let step):
                 ProgressView(step.installationProgress)
+            case .finishOnlineCLT:
+                Text("Finish Command Line Tools Installation").font(.headline)
+                Text("In the macOS installer, click Install and follow the prompts. Keep the VM running.")
+                ProgressView("Waiting for the macOS installer…")
+            case .finishOnlineHomebrew:
+                Text("Homebrew Setup").font(.headline)
+                Text("If Terminal asks for approval, follow its instructions inside the VM.")
+                ProgressView("Installing or updating Homebrew…")
+            case .startWithNetwork(let online):
+                Text("Continue on the Next Start").font(.headline)
+                let network = online ? "connected" : "disconnected"
+                Text("Shut down and start with networking \(network) in Manager.")
             case .openXcode:
                 Text("Finish Xcode Setup").font(.headline)
                 Text("Open Xcode and follow its first-launch prompts.")

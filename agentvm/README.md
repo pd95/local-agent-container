@@ -149,12 +149,22 @@ progress in Manager. If Xcode needs first-launch setup, open it in the guest
 and follow its prompts. To update AgentVM-Guest, open it from **My Shared Files →
 AgentVM Setup** in Finder.
 
-Select **Homebrew** and a local official Homebrew `.pkg` (7.0.4 or later) in
-**Developer Tools & Files** when creating a VM, or in **Developer Tools…** for
-an existing VM. The install boot stays disconnected. AgentVM-Guest installs
-from **AgentVM Installers** after native administrator approval and checks that
-`brew --version` matches the selected package. Select Command Line Tools as
-well when the VM has no active developer tools. [Homebrew installation](https://docs.brew.sh/Installation)
+Homebrew, Codex CLI, and Command Line Tools default to online installation from
+**Developer Tools & Files** in Create VM or **Developer Tools…** on a stopped
+VM. Use a connected startup. Apple’s Command Line Tools installer presents its
+own approval. A fresh Homebrew setup may ask for administrator approval in guest
+Terminal. Guest verifies the tool versions and runs `brew update` for an
+existing Homebrew installation. Codex CLI sign-in happens after installation.
+[Command Line Tools](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/)
+· [Homebrew installation](https://docs.brew.sh/Installation)
+· [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)
+
+For offline setup, select **Local Installer** for Command Line Tools or
+**Local Package** for an official Homebrew `.pkg` (7.0.4 or later). Guest installs
+it from **AgentVM Installers** after native administrator approval and verifies
+the package version. The local Homebrew package runs on a disconnected boot.
+If the saved plan also includes online tools, finish those first and then start
+the VM again to install the local Homebrew package.
 
 Enable **Additional Files** and choose **Add Files or Folders…** to share items
 for manual use. Find them under

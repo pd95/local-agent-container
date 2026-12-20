@@ -2,17 +2,25 @@ import Darwin
 import Foundation
 
 enum GuestDeveloperTool: String, Codable, CaseIterable, Identifiable, Sendable {
-    case xcode, commandLineTools, homebrew
+    case xcode, commandLineTools, homebrew, codex
 
-    static let installationOrder: [Self] = [.commandLineTools, .xcode, .homebrew]
+    static let installationOrder: [Self] = [.commandLineTools, .xcode, .homebrew, .codex]
 
     var id: Self { self }
+
+    var supportsOnlineInstallation: Bool { self != .xcode }
+    var supportsLocalInstaller: Bool { self != .codex }
+
+    var onlineInstallerTitle: String {
+        self == .commandLineTools ? "macOS Installer (Online)" : "Official Online Installer"
+    }
 
     var title: String {
         switch self {
         case .xcode: "Xcode"
         case .commandLineTools: "Command Line Tools"
         case .homebrew: "Homebrew"
+        case .codex: "Codex CLI"
         }
     }
 
@@ -21,6 +29,7 @@ enum GuestDeveloperTool: String, Codable, CaseIterable, Identifiable, Sendable {
         case .xcode: ["xip", "aea"]
         case .commandLineTools: ["dmg", "pkg"]
         case .homebrew: ["pkg"]
+        case .codex: []
         }
     }
 
@@ -56,6 +65,9 @@ enum GuestDeveloperTool: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 
     func installer(at url: URL) throws -> Installer {
+        guard supportsLocalInstaller else {
+            throw GuestDeveloperToolsError("Choose the online installer for \(title).")
+        }
         let format = url.pathExtension.lowercased()
         guard url.isFileURL, extensions.contains(format) else {
             let formats = extensions.map { ".\($0)" }.joined(separator: " or ")

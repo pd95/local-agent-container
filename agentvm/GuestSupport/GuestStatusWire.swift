@@ -42,6 +42,8 @@ enum GuestStatusWire {
         // An older Guest still replies to the heartbeat, but will ignore plans and jobs it cannot decode.
         case homebrewSetupRequest
         case homebrewDeveloperToolsRequest
+        case onlineSetupRequest
+        case onlineDeveloperToolsRequest
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -64,7 +66,7 @@ enum GuestStatusWire {
 
     static func checkGuest(
         on descriptor: Int32, requestDetails: Bool = false, developerToolsID: UUID? = nil,
-        setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, nonce: UUID = UUID()
+        setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false, nonce: UUID = UUID()
     ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
@@ -78,7 +80,12 @@ enum GuestStatusWire {
         if requestDetails { return contact }
         if let setupPlan, let bootID = setupPlan.bootID {
             let deadline = ContinuousClock.now + .seconds(1)
-            let kind: Message = setupPlan[.homebrew] == nil ? .setupRequest : .homebrewSetupRequest
+            let kind: Message
+            if setupPlan.onlineTools?.isEmpty == false {
+                kind = .onlineSetupRequest
+            } else {
+                kind = setupPlan[.homebrew] == nil ? .setupRequest : .homebrewSetupRequest
+            }
             if sendSetup(setupPlan, kind: kind, on: descriptor, nonce: bytes, deadline: deadline),
                 GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.setupResponse, bytes),
                 let response = readSetup(SetupResponse.self, on: descriptor, deadline: deadline),
@@ -88,7 +95,12 @@ enum GuestStatusWire {
                 if setupPlan.restart?.verified == false { contact.restartEvidence = response.restartEvidence }
             }
         } else if let developerToolsID {
-            let kind: Message = homebrewJob ? .homebrewDeveloperToolsRequest : .developerToolsRequest
+            let kind: Message
+            if onlineJob {
+                kind = .onlineDeveloperToolsRequest
+            } else {
+                kind = homebrewJob ? .homebrewDeveloperToolsRequest : .developerToolsRequest
+            }
             contact.developerTools = readDeveloperTools(on: descriptor, nonce: bytes, id: developerToolsID, kind: kind)
         }
         return contact
@@ -117,7 +129,8 @@ enum GuestStatusWire {
         let next = GuestSocketIO.read(count: 20, on: descriptor, deadline: responseDeadline)
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
-        } else if next == message(.setupRequest, nonce) || next == message(.homebrewSetupRequest, nonce),
+        } else if [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest].contains(
+            where: { next == message($0, nonce) }),
             let setup = readSetup(GuestSetupPlan.self, on: descriptor, deadline: responseDeadline)
         {
             let action = setupAction.flatMap { action in
@@ -129,8 +142,8 @@ enum GuestStatusWire {
             }
             _ = sendSetup(response, kind: .setupResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
             return HostContact(setupPlan: setup)
-        } else if next == message(.developerToolsRequest, nonce)
-            || next == message(.homebrewDeveloperToolsRequest, nonce),
+        } else if [.developerToolsRequest, .homebrewDeveloperToolsRequest, .onlineDeveloperToolsRequest].contains(
+            where: { next == message($0, nonce) }),
             let encodedID = GuestSocketIO.read(count: 36, on: descriptor, deadline: responseDeadline),
             let id = UUID(uuidString: String(decoding: encodedID, as: UTF8.self))
         {

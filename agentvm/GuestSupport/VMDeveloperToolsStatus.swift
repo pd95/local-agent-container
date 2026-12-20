@@ -24,7 +24,14 @@ struct VMDeveloperToolsStatus: View {
                 ? "Waiting for AgentVM-Guest. \(Self.updateGuestHint)"
                 : "Waiting for AgentVM-Guest…"
         case .approval: "Approve the administrator prompt in the guest to continue."
-        case .installing: report.currentTool.map { "Installing \($0.title)…" } ?? "Installing…"
+        case .installing:
+            if report.currentToolIsOnline == true, report.currentTool == .commandLineTools {
+                "Follow the macOS Command Line Tools installer in the VM."
+            } else if report.currentToolIsOnline == true, report.currentTool == .homebrew {
+                "Installing or updating Homebrew. Follow any prompts in guest Terminal."
+            } else {
+                report.currentTool.map { "Installing \($0.title)…" } ?? "Installing…"
+            }
         case .complete: "Installation finished."
         case .cancelled: "Administrator approval was cancelled."
         case .failed: "Setup needs attention."

@@ -84,6 +84,34 @@ struct VMDeveloperToolsProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
+    func verifiesOnlineToolsInTheSavedDemo() async throws {
+        let library = VMLibrary.configured(environment: [:])
+        let matches = try library.records().filter { $0.name == "AgentVM Demo — Setup Checklist" }
+        try #require(matches.count == 1)
+        let runtime = VMRuntime(library: library, record: try #require(matches.first))
+        let expected: Set<GuestDeveloperTool> = [.commandLineTools, .codex, .homebrew]
+        let deadline = ContinuousClock.now + .seconds(100)
+        while ContinuousClock.now < deadline {
+            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
+                report.jobID == boot.id
+            {
+                try #require(boot.networkConnected && boot.privateSetupEndpoint == nil)
+                if report.phase.isFinished {
+                    let failures = report.results.compactMap(\.failure).joined(separator: " ")
+                    guard report.phase == .complete else {
+                        throw AgentVMError(report.message ?? "Online setup ended in \(report.phase). \(failures)")
+                    }
+                    #expect(Set(report.results.map(\.tool)) == expected)
+                    #expect(report.results.allSatisfy { $0.version != nil && $0.failure == nil })
+                    return
+                }
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The saved demo did not report a completed online installation in the proof window.")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
     func verifiesHomebrewInTheSavedOfflineDemo() async throws {
         let library = VMLibrary.configured(environment: [:])
         let matches = try library.records().filter { $0.name == "AgentVM Demo — Setup Checklist" }

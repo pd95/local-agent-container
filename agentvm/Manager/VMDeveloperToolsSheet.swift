@@ -28,7 +28,11 @@ struct VMDeveloperToolsSheet: View {
                 .font(.title2.bold())
             Text(name).foregroundStyle(.secondary)
             VMInstallerFields(guest: guest, draft: $draft, replacement: replacement)
-            if !draft.selectedTools.isEmpty {
+            if conflictingSources {
+                Text("Install online tools and the local Homebrew package in separate boots.")
+                    .foregroundStyle(.red)
+            }
+            if !draft.selection.tools.isEmpty {
                 Text("Approve the macOS administrator prompt inside the VM to install the selected tools.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -42,7 +46,7 @@ struct VMDeveloperToolsSheet: View {
                     Task { await submitSelection() }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isComplete || draft.selection.isEmpty)
+                .disabled(!draft.isComplete || draft.selection.isEmpty || conflictingSources)
             }
         }
         .padding(24)
@@ -53,7 +57,12 @@ struct VMDeveloperToolsSheet: View {
 
     private var submitTitle: String {
         if replacement != nil { return "Retry on Next Start" }
+        if draft.selection.needsNetwork { return "Start Connected and Install" }
         return draft.selectedTools.isEmpty ? "Start VM" : "Start VM and Install"
+    }
+
+    private var conflictingSources: Bool {
+        replacement == nil && draft.selection.needsOfflineBoot && draft.selection.needsNetwork
     }
 
     private func submitSelection() async {

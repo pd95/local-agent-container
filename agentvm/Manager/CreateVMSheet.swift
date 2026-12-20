@@ -166,9 +166,12 @@ struct CreateVMSheet: View {
                 }
                 if !tools.isEmpty, installerSupportProblem == nil {
                     let toolNames = ListFormatter.localizedString(byJoining: tools.map(\.title))
-                    Text("AgentVM installs \(toolNames) after Guest connects. Approve the prompt in the VM.")
-                    if tools == [.homebrew] {
+                    Text("AgentVM installs \(toolNames) after Guest connects. Follow any prompts in the VM.")
+                    if installerDraft.selection.needsOfflineBoot && !tools.contains(.commandLineTools) {
                         Text("Include Command Line Tools to verify the installed Homebrew version offline.")
+                    }
+                    if installerDraft.selection.needsNetwork && installerDraft.selection.needsOfflineBoot {
+                        Text("After online setup, start disconnected to install the local Homebrew package.")
                     }
                 }
                 if !installerDraft.selection.additionalFiles.isEmpty, installerSupportProblem == nil {
@@ -382,6 +385,9 @@ struct CreateVMSheet: View {
         else { return nil }
         do {
             try VMInstallerSelection.checkGuestSupport(guest.major, automated: !installerDraft.selectedTools.isEmpty)
+            if installerDraft.selection.needsNetwork, options.networkOnStart == false {
+                return "Online installation requires networking on startup. Choose Connected or a local installer."
+            }
             return nil
         } catch {
             return error.localizedDescription
@@ -484,6 +490,9 @@ struct CreateVMSheet: View {
         settings.savesSetupPlan = true
         if let installers = settings.installers, let guest = installerGuest {
             try installers.validate(guestMajor: guest.major, sharedFolders: settings.sharedFolders ?? [])
+            guard !installers.needsNetwork || settings.networkOnStart != false else {
+                throw AgentVMError("Online installation requires networking on startup.")
+            }
         }
         settings.guestAccount = nil
         if configuresGuest {

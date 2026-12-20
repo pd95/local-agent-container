@@ -9,6 +9,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private let onContact: (GuestStatusWire.Contact) -> Void
     private let setupPlan: () -> GuestSetupPlan?
     private let homebrewJob: Bool
+    private let onlineJob: Bool
     private var requestsDetails: Bool
     private var prefersSetupPlan = true
     var developerToolsID: UUID?
@@ -16,7 +17,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
 
     init(
         device: VZVirtioSocketDevice, requestsDetails: Bool, developerToolsID: UUID? = nil,
-        setupPlan: @escaping () -> GuestSetupPlan? = { nil }, homebrewJob: Bool = false,
+        setupPlan: @escaping () -> GuestSetupPlan? = { nil }, homebrewJob: Bool = false, onlineJob: Bool = false,
         onContact: @escaping (GuestStatusWire.Contact) -> Void
     ) {
         self.onContact = onContact
@@ -24,6 +25,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         self.developerToolsID = developerToolsID
         self.setupPlan = setupPlan
         self.homebrewJob = homebrewJob
+        self.onlineJob = onlineJob
         super.init()
         listener.delegate = self
         device.setSocketListener(listener, forPort: GuestStatusWire.port)
@@ -41,6 +43,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         let request = requestsDetails
         let jobID = developerToolsID
         let homebrewJob = self.homebrewJob
+        let onlineJob = self.onlineJob
         let plan = jobID == nil || prefersSetupPlan ? setupPlan() : nil
         if jobID != nil, !request { prefersSetupPlan.toggle() }
         Task {
@@ -52,7 +55,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
                 defer { close(descriptor) }
                 return GuestStatusWire.checkGuest(
                     on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan,
-                    homebrewJob: homebrewJob)
+                    homebrewJob: homebrewJob, onlineJob: onlineJob)
             }
             if let verified {
                 requestsDetails = false

@@ -31,6 +31,8 @@ struct GuestSetupChecklist: View {
         switch presentation {
         case .guided(.approveInstallation): plan.steps.first { $0.status == .approval }?.id
         case .guided(.openXcode): .xcode
+        case .guided(.finishOnlineCLT): .commandLineTools
+        case .guided(.finishOnlineHomebrew): .homebrew
         case .guided(.additionalFiles): .additionalFiles
         case .guided(.restart): .restart
         default: nil

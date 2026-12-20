@@ -26,12 +26,17 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     let id: UUID
     let media: [Media]
     var hasAdditionalFiles: Bool?
+    var onlineTools: Set<GuestDeveloperTool>?
 
     var includesHomebrew: Bool { media.contains { $0.tool == .homebrew } }
+    var requestedOnlineTools: Set<GuestDeveloperTool> { onlineTools ?? [] }
+    var selectedTools: Set<GuestDeveloperTool> { Set(media.map(\.tool)).union(requestedOnlineTools) }
+    var needsNetwork: Bool { !requestedOnlineTools.isEmpty }
 
     var isValid: Bool {
-        (!media.isEmpty || hasAdditionalFiles == true) && Set(media.map(\.tool)).count == media.count
-            && media.allSatisfy(\.isValid)
+        (!selectedTools.isEmpty || hasAdditionalFiles == true) && Set(media.map(\.tool)).count == media.count
+            && media.allSatisfy(\.isValid) && requestedOnlineTools.allSatisfy(\.supportsOnlineInstallation)
+            && requestedOnlineTools.isDisjoint(with: media.map(\.tool)) && (!needsNetwork || !includesHomebrew)
     }
 
     static func read(from directory: URL, id: UUID) throws -> (job: Self, digest: String) {
@@ -144,8 +149,10 @@ struct GuestDeveloperToolsReport: Codable, Equatable, Sendable {
     let jobID: UUID
     var phase: Phase
     var currentTool: GuestDeveloperTool?
+    var currentToolIsOnline: Bool?
     var results: [Result] = []
     var message: String?
+    var hasVerifiedResults: Bool?
 
     var isValid: Bool {
         results.count <= GuestDeveloperTool.allCases.count && Set(results.map(\.tool)).count == results.count

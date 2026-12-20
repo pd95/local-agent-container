@@ -5,6 +5,11 @@ enum GuestHomebrewPackage {
     static let prefix = "/opt/homebrew"
     static let executable = "\(prefix)/bin/brew"
 
+    static var toolchainEnvironment: [String] {
+        guard FileManager.default.isExecutableFile(atPath: GuestToolInstallation.cltCompiler) else { return [] }
+        return ["DEVELOPER_DIR=\(GuestToolInstallation.cltDirectory)"]
+    }
+
     static func isTrustedSignature(_ output: String) -> Bool {
         let lines = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
         let leaf = lines.first { $0.hasPrefix("1. ") }

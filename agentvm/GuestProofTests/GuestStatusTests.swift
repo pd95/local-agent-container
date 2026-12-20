@@ -155,6 +155,27 @@ struct GuestStatusTests {
         #expect(received?.setupPlan == plan)
     }
 
+    @Test func carriesAnOnlinePlanAndReportWithoutAPackage() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let job = UUID()
+        let report = GuestDeveloperToolsReport(
+            jobID: job, phase: .complete, results: [.init(tool: .codex, version: "0.172.0")])
+        let details = GuestDetails(
+            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
+            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+        async let host = GuestSocketIO.perform {
+            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: job, onlineJob: true)
+        }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: report)
+        }
+        let (contact, received) = await (host, guest)
+        #expect(contact?.developerTools == report)
+        #expect(received?.developerToolsID == job)
+    }
+
     @Test(arguments: [false, true])
     func setupAcknowledgementRequiresTheCurrentBoot(_ stale: Bool) async throws {
         let sockets = try makeSocketPair()

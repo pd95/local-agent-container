@@ -45,7 +45,20 @@ extension VMRuntime {
         } else if (try? recordedFirstStartup()) != nil {
             progress.completeAccount(guest: false)
         }
-        return progress.snapshot(bootID: boot?.id, additionalFilesMounted: boot?.additionalInstallerFiles == true)
+        var snapshot = progress.snapshot(
+            bootID: boot?.id, additionalFilesMounted: boot?.additionalInstallerFiles == true)
+        if let installers = progress.replacementMedia?.installers ?? record.setupPlan?.installers {
+            snapshot.onlineTools = installers.onlineTools
+            if progress.toolBootID == nil {
+                let pending = progress.pendingMedia(from: installers)
+                if pending.needsNetwork { snapshot.requiredNetworkOnNextStart = true }
+                let cltPaused = progress.pausedMedia(from: installers).requestedOnlineTools.contains(.commandLineTools)
+                if !pending.needsNetwork && pending.needsOfflineBoot && !cltPaused {
+                    snapshot.requiredNetworkOnNextStart = false
+                }
+            }
+        }
+        return snapshot
     }
 
     private func reconcile(_ progress: inout VMSetupProgress, bootID: UUID?) {
@@ -56,7 +69,9 @@ extension VMRuntime {
     }
 
     @MainActor
-    func stageSavedSetup(bootID: UUID, requirement: VMStartRequirement) async throws -> VMDeveloperToolsRun.Staged? {
+    func stageSavedSetup(
+        bootID: UUID, requirement: VMStartRequirement, networkConnected: Bool = false
+    ) async throws -> VMDeveloperToolsRun.Staged? {
         guard let plan = record.setupPlan, plan.installers != nil else { return nil }
         let progress: VMSetupProgress
         do {
@@ -68,7 +83,7 @@ extension VMRuntime {
         }
         let media = progress.replacementMedia ?? plan
         guard let installers = media.installers else { return nil }
-        let selection = progress.pendingMedia(from: installers)
+        let selection = progress.installerBatch(from: installers, networkConnected: networkConnected)
         guard !selection.isEmpty else { return nil }
         var staged: VMDeveloperToolsRun.Staged?
         do {
@@ -158,13 +173,17 @@ extension VMRuntime {
                 throw AgentVMError("Saved setup media is unavailable.")
             }
             let paused = progress.pausedMedia(from: previous)
-            guard Set(selected.tools.keys) == Set(paused.tools.keys),
+            guard selected.selectedTools == paused.selectedTools,
                 selected.additionalFiles.isEmpty == paused.additionalFiles.isEmpty
             else { throw AgentVMError("Choose replacement media for all paused steps.") }
 
+            let replaced = paused.selectedTools
+            let retainedLocal = previous.tools.filter { !replaced.contains($0.key) }
+            let online = previous.requestedOnlineTools.subtracting(replaced).union(selected.requestedOnlineTools)
             let updated = VMInstallerSelection(
-                tools: previous.tools.merging(selected.tools) { _, replacement in replacement },
-                additionalFiles: paused.additionalFiles.isEmpty ? previous.additionalFiles : selected.additionalFiles)
+                tools: retainedLocal.merging(selected.tools) { _, replacement in replacement },
+                additionalFiles: paused.additionalFiles.isEmpty ? previous.additionalFiles : selected.additionalFiles,
+                onlineTools: online.isEmpty ? nil : online)
             let selectedMedia = try VMSetupPlan(id: media.id, installers: selected)
             let sources = media.sources.merging(selectedMedia.sources) { _, new in new }
             progress.replacementMedia = VMSetupPlan(
