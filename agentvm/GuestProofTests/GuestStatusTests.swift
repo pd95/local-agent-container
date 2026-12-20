@@ -172,6 +172,30 @@ struct GuestStatusTests {
         #expect(result.1)
     }
 
+    @Test(arguments: [false, true])
+    func setupRestartEvidenceCanTravelWithOrWithoutAnAction(_ withAction: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let bootID = UUID()
+        let plan = GuestSetupPlan(id: UUID(), bootID: bootID, steps: [], restart: .init())
+        let evidence = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        let action =
+            withAction ? GuestSetupPlan.Action(planID: plan.id, bootID: bootID, kind: .additionalFilesDone) : nil
+        let details = GuestDetails(
+            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
+            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil,
+                setupAction: action, restartEvidence: evidence)
+        }
+        let result = await (host, guest)
+        #expect(result.0?.restartEvidence == evidence)
+        #expect(result.0?.setupAction == action)
+        #expect(result.1?.setupPlan == plan)
+    }
+
     enum InvalidDetails: CaseIterable {
         case oversized, wrongNonce, invalidJSON, invalidFields
     }

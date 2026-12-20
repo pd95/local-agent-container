@@ -244,9 +244,9 @@ struct VMLibrary: Sendable {
         var published = record
         published.name = name
         if let plan = published.setupPlan {
-            try write(
-                VMSetupProgress(plan: plan, supportsGuest: published.supportsAgentVMGuest),
-                to: stage.appending(path: VMSetupProgress.filename))
+            var progress = VMSetupProgress(plan: plan, supportsGuest: published.supportsAgentVMGuest)
+            if published.supportsAgentVMGuest { progress.restart = VMSetupRestart() }
+            try write(progress, to: stage.appending(path: VMSetupProgress.filename))
         }
         try write(published, to: stage.appending(path: "vm.json"))
         guard renamex_np(stage.path, instance(record.id).path, UInt32(RENAME_EXCL)) == 0 else {

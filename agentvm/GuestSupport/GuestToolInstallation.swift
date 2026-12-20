@@ -5,6 +5,11 @@ enum GuestToolInstallation: Equatable, Sendable {
     case notDetected, unavailable
     case installed(version: String, build: String?, supported: Bool)
 
+    var isInstalled: Bool {
+        if case .installed = self { return true }
+        return false
+    }
+
     var summary: String {
         switch self {
         case .notDetected: return "Not detected"

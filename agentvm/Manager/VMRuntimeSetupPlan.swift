@@ -103,17 +103,21 @@ extension VMRuntime {
         }
     }
 
-    func recordSetupGuestContact(_ action: GuestSetupPlan.Action?, boot: VMBoot) throws {
+    func recordSetupGuestContact(
+        _ action: GuestSetupPlan.Action?, restartEvidence: GuestSetupPlan.RestartEvidence?, boot: VMBoot
+    ) throws {
         guard let plan = record.setupPlan else { return }
         try updateSetupProgress { progress in
             progress.completeAccount(guest: true)
-            guard let action, action.planID == plan.id, action.bootID == boot.id else { return }
-            switch action.kind {
-            case .additionalFilesDone:
-                if boot.additionalInstallerFiles == true { progress.completeAdditionalFiles(bootID: boot.id) }
-            case .xcodeReady:
-                if progress.steps[.xcode]?.status == .firstLaunch { progress.steps[.xcode]?.status = .complete }
+            if let action, action.planID == plan.id, action.bootID == boot.id {
+                switch action.kind {
+                case .additionalFilesDone:
+                    if boot.additionalInstallerFiles == true { progress.completeAdditionalFiles(bootID: boot.id) }
+                case .xcodeReady:
+                    if progress.steps[.xcode]?.status == .firstLaunch { progress.steps[.xcode]?.status = .complete }
+                }
             }
+            if let restartEvidence { progress.observeRestart(restartEvidence) }
         }
     }
 

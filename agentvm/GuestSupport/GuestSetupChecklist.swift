@@ -12,7 +12,7 @@ struct GuestSetupChecklist: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(plan.isComplete ? "Setup complete" : "Setup Plan").font(.headline)
-            ForEach(plan.steps) { step in
+            ForEach(plan.checklist) { step in
                 switch presentation {
                 case .summary:
                     VStack(alignment: .leading, spacing: 3) {
@@ -32,6 +32,7 @@ struct GuestSetupChecklist: View {
         case .guided(.approveInstallation): plan.steps.first { $0.status == .approval }?.id
         case .guided(.openXcode): .xcode
         case .guided(.additionalFiles): .additionalFiles
+        case .guided(.restart): .restart
         default: nil
         }
     }

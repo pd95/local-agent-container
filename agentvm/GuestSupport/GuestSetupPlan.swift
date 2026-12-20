@@ -2,7 +2,7 @@ import Foundation
 
 struct GuestSetupPlan: Codable, Equatable, Sendable {
     enum Step: String, Codable, CaseIterable, Sendable {
-        case restore, administrator, guest, commandLineTools, xcode, additionalFiles
+        case restore, administrator, guest, commandLineTools, xcode, additionalFiles, restart
 
         init(_ tool: GuestDeveloperTool) {
             self = tool == .xcode ? .xcode : .commandLineTools
@@ -16,6 +16,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
             case .commandLineTools: "Install Command Line Tools"
             case .xcode: "Install Xcode"
             case .additionalFiles: "Additional Files"
+            case .restart: "Restart VM"
             }
         }
     }
@@ -49,8 +50,26 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
     let steps: [Entry]
     var additionalFilesMounted = false
     var toolJobID: UUID?
+    var restart: Restart?
 
-    var isComplete: Bool { steps.allSatisfy { $0.status == .complete } }
+    struct Restart: Codable, Equatable, Sendable {
+        var baselineGuestBoot: UUID?
+        var baselineConsoleUser: UInt32?
+        var verified = false
+    }
+
+    struct RestartEvidence: Codable, Equatable, Sendable {
+        let guestBoot: UUID
+        let consoleUser: UInt32
+    }
+
+    var setupStepsComplete: Bool { steps.allSatisfy { $0.status == .complete } }
+    var isComplete: Bool { setupStepsComplete && restart?.verified != false }
+
+    var checklist: [Entry] {
+        guard let restart else { return steps }
+        return steps + [.init(id: .restart, status: restart.verified ? .complete : .pending)]
+    }
 
     subscript(step: Step) -> Entry? { steps.first { $0.id == step } }
 

@@ -161,16 +161,21 @@ struct VMSavedSetupLiveProofTests {
         try #require(try runtime.setupSnapshot(boot: second)[.additionalFiles]?.status == .pending)
         let deadline = ContinuousClock.now + .seconds(100)
         while ContinuousClock.now < deadline {
-            if try runtime.setupSnapshot(boot: second).isComplete { break }
+            if try runtime.setupSnapshot(boot: second).restart?.baselineGuestBoot != nil { break }
             try await Task.sleep(for: .milliseconds(250))
         }
-        let complete = try runtime.setupSnapshot(boot: second).isComplete
-        try #require(complete, "The guest did not acknowledge Additional Files.")
+        let awaitingRestart = try runtime.setupSnapshot(boot: second)
+        try #require(awaitingRestart.setupStepsComplete, "The guest did not acknowledge Additional Files.")
+        try #require(awaitingRestart.restart?.baselineGuestBoot != nil && !awaitingRestart.isComplete)
         try await stop(runtime)
 
         progress.title = "Verifying the completed plan on another boot…"
         let third = try await runtime.startWithGuestSetup(showConsole: false, offline: true).boot
         #expect(third.id != second.id && third.additionalInstallerFiles != true)
+        let reconnect = ContinuousClock.now + .seconds(60)
+        while ContinuousClock.now < reconnect, try !runtime.setupSnapshot(boot: third).isComplete {
+            try await Task.sleep(for: .milliseconds(250))
+        }
         #expect(try runtime.setupSnapshot(boot: third).isComplete)
     }
 

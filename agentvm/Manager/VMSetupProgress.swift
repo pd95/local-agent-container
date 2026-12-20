@@ -8,6 +8,7 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
     var lastToolJobID: UUID?
     var additionalFilesBootID: UUID?
     var replacementMedia: VMSetupPlan?
+    var restart: VMSetupRestart?
     var steps: [GuestSetupPlan.Step: GuestSetupPlan.Entry]
 
     init(plan: VMSetupPlan, supportsGuest: Bool) {
@@ -26,12 +27,17 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
         .init(
             id: id, bootID: bootID, steps: GuestSetupPlan.Step.allCases.compactMap { steps[$0] },
             additionalFilesMounted: additionalFilesMounted && bootID != nil && bootID == additionalFilesBootID,
-            toolJobID: lastToolJobID)
+            toolJobID: lastToolJobID, restart: restart?.snapshot)
     }
 
     mutating func completeAccount(guest: Bool) {
         steps[.administrator]?.status = .complete
         if guest { steps[.guest]?.status = .complete }
+    }
+
+    mutating func observeRestart(_ evidence: GuestSetupPlan.RestartEvidence) {
+        guard steps.values.allSatisfy({ $0.status == .complete }) else { return }
+        restart?.observe(evidence)
     }
 
     mutating func interruptTools(currentBootID: UUID?) {

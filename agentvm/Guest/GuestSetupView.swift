@@ -4,15 +4,47 @@ import SwiftUI
 
 struct GuestSetupView: View {
     let state: GuestAppState
+    let close: () -> Void
     @State private var openAtLogin = false
+    @State private var sessionSettings = GuestSessionSettings()
+    @State private var settingsRefresh = 0
+    @State private var contentHeight: CGFloat = 440
 
     var body: some View {
+        Group {
+            if state.isInstalled {
+                ScrollView {
+                    content
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                            if height > 0 { contentHeight = height }
+                        }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(contentHeight, max(280, (NSScreen.main?.visibleFrame.height ?? 560) - 44)))
+            } else {
+                content
+            }
+        }
+        .frame(width: 400)
+        .task(id: settingsRefresh) {
+            guard state.isInstalled else { return }
+            let settings = await GuestSessionSettingsReader.read()
+            if !Task.isCancelled { sessionSettings = settings }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            settingsRefresh += 1
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("AgentVM-Guest").font(.title2.bold())
             if state.isInstalled {
                 installedSetup
             } else {
                 Text(setupMessage)
+                    .fixedSize(horizontal: false, vertical: true)
                 Toggle("Open at login", isOn: $openAtLogin)
             }
             if let problem = state.problem {
@@ -35,7 +67,6 @@ struct GuestSetupView: View {
             }
         }
         .padding(24)
-        .frame(width: 400)
     }
 
     private var installedSetup: some View {
@@ -44,15 +75,21 @@ struct GuestSetupView: View {
         let adHocJob = report.flatMap { plan?.toolJobID == $0.jobID ? nil : $0 }
         let nextAction = plan?.nextAction(
             connected: state.connected, additionalFilesAvailable: state.additionalFilesAvailable,
-            adHocInstallInProgress: adHocJob?.phase.isFinished == false)
+            adHocInstallInProgress: adHocJob?.phase.isFinished == false,
+            guestBoot: state.guestBoot, consoleUser: state.consoleUser)
         return Group {
             Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
             Divider()
+            if nextAction == .restart {
+                GuestUnattendedUseView(settings: sessionSettings)
+                Divider()
+            }
             if let nextAction {
                 GuestSetupNextStep(
                     action: nextAction, confirmingFiles: state.setupAction != nil,
                     openXcode: openXcode, openFiles: state.openAdditionalFiles,
-                    markFilesDone: state.markAdditionalFilesDone)
+                    markFilesDone: state.markAdditionalFilesDone, requestingRestart: state.requestingRestart,
+                    opensAtLogin: state.loginStatus == .enabled, restart: requestRestart, later: deferRestart)
                 Divider()
             }
             if let adHocJob {
@@ -74,6 +111,19 @@ struct GuestSetupView: View {
             if state.additionalFilesAvailable, nextAction != .additionalFiles {
                 Button("Open Additional Files", systemImage: "folder", action: state.openAdditionalFiles)
             }
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                let screenSaver = GuestSessionSettings.idleTimerText(seconds: sessionSettings.screenSaverStarts)
+                let displayOff = GuestSessionSettings.idleTimerText(seconds: sessionSettings.displayTurnsOff)
+                Text("Status Overview").font(.headline)
+                if nextAction != .restart {
+                    LabeledContent("Automatic macOS Login", value: sessionSettings.automaticLogin.text)
+                    LabeledContent("Lock Screen Password", value: sessionSettings.idleLockPassword.text)
+                }
+                LabeledContent("Screen Saver Starts", value: screenSaver)
+                LabeledContent("Display Turns Off", value: displayOff)
+            }
+            .help("To change these settings, use Users & Groups and Lock Screen in the guest’s System Settings.")
         }
     }
 
@@ -81,8 +131,17 @@ struct GuestSetupView: View {
         NSWorkspace.shared.open(GuestSetupXcode.application)
     }
 
+    private func requestRestart() {
+        Task { await state.restartVM() }
+    }
+
+    private func deferRestart() {
+        state.deferRestart()
+        close()
+    }
+
     private var setupMessage: String {
-        if GuestInstall.mayUpdate { return "Update AgentVM-Guest using the copy supplied by Manager." }
+        if GuestInstall.mayUpdate { return "Update the installed copy and reconnect to AgentVM Manager." }
         return "Install AgentVM-Guest for this macOS user. It runs in the menu bar and connects to AgentVM Manager."
     }
 }

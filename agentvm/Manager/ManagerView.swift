@@ -557,6 +557,18 @@ struct ManagerView: View {
                         Text("Shut down the VM to retry setup.").foregroundStyle(.secondary)
                     }
                 }
+                if plan.setupStepsComplete, let restart = plan.restart, !restart.verified {
+                    if boot == nil {
+                        Text("Start this VM, sign in if prompted, and open AgentVM-Guest if needed.")
+                            .foregroundStyle(.secondary)
+                    } else if restart.baselineGuestBoot == nil {
+                        Text("Open or update AgentVM-Guest from My Shared Files → AgentVM Setup.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Restart this VM and let AgentVM-Guest reconnect. Sign in or open Guest if needed.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
         } else {
             Text("Saved setup progress is unavailable. Review installations in the guest before retrying them.")

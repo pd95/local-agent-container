@@ -6,6 +6,10 @@ struct GuestSetupNextStep: View {
     let openXcode: () -> Void
     let openFiles: () -> Void
     let markFilesDone: () -> Void
+    let requestingRestart: Bool
+    let opensAtLogin: Bool
+    let restart: () -> Void
+    let later: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -38,6 +42,25 @@ struct GuestSetupNextStep: View {
                 ProgressView("Waiting for Additional Files…")
             case .finishingGuestSetup:
                 ProgressView("Finishing Guest setup…")
+            case .restart:
+                Text("Restart to Finish Setup").font(.headline)
+                Text("Restart the VM to confirm AgentVM-Guest reconnects.")
+                Text("You can adjust Finder, the Dock, and System Settings before restarting.")
+                    .foregroundStyle(.secondary)
+                if !opensAtLogin {
+                    Text("After restarting, sign in and open AgentVM-Guest to finish setup.")
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button("Restart VM", action: restart).buttonStyle(.borderedProminent)
+                    Button("Later", action: later)
+                }
+                .disabled(requestingRestart)
+            case .verifyingRestart:
+                ProgressView("Waiting for AgentVM to confirm the guest boot…")
+            case .returnToSetupAccount:
+                Text("Sign In to the Setup Account").font(.headline)
+                Text("Sign in to the macOS account that finished setup, then open AgentVM-Guest if needed.")
             }
         }
         .fixedSize(horizontal: false, vertical: true)

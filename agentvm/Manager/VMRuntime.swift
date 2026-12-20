@@ -747,7 +747,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if let report = contact.developerTools { recordDeveloperTools(report) }
         if isOrdinarySession, runtime.record.setupPlan != nil {
             do {
-                try runtime.recordSetupGuestContact(contact.setupAction, boot: boot)
+                try runtime.recordSetupGuestContact(
+                    contact.setupAction, restartEvidence: contact.restartEvidence, boot: boot)
             } catch {
                 NSLog("Could not save setup plan progress: %@", error.localizedDescription)
             }

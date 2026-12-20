@@ -57,7 +57,10 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func showSetup() {
         if setupWindow == nil {
-            let controller = NSHostingController(rootView: GuestSetupView(state: state))
+            let view = GuestSetupView(state: state) { [weak self] in
+                self?.setupWindow?.close()
+            }
+            let controller = NSHostingController(rootView: view)
             let window = NSWindow(contentViewController: controller)
             window.title = state.isInstalled ? "AgentVM-Guest" : "Set Up AgentVM-Guest"
             window.styleMask = [.titled, .closable, .miniaturizable]
@@ -95,15 +98,21 @@ final class GuestAppState {
     private(set) var additionalFilesAvailable = false
     private(set) var setupPlan: GuestSetupPlan?
     private(set) var setupAction: GuestSetupPlan.Action?
+    private(set) var requestingRestart = false
     let developerTools = GuestDeveloperToolsController()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
     @ObservationIgnored private var presentedSetup = false
+    @ObservationIgnored private let restartPresentation = GuestRestartPresentation()
     @ObservationIgnored private var nextXcodeCheck = ContinuousClock.now
     @ObservationIgnored private var xcodeCheck: Task<Void, Never>?
 
     var isInstalled: Bool { GuestInstall.isInstalled }
-    var opensSetupOnLaunch: Bool { setupPresentation.opensOnLaunch }
+    var guestBoot: UUID? { GuestBoot.id }
+    var consoleUser: UInt32? { GuestBoot.restartEvidence()?.consoleUser }
+    var opensSetupOnLaunch: Bool {
+        setupPresentation.opensOnLaunch && (!isInstalled || !restartPresentation.suppressWelcome(guestBoot: guestBoot))
+    }
 
     func setupWindowDidAppear() {
         presentedSetup = true
@@ -124,7 +133,8 @@ final class GuestAppState {
                 let action = self?.setupAction
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     let contact = GuestStatusWire.probeHost(
-                        details: GuestDetailsReporter.collect, developerTools: report, setupAction: action)
+                        details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
+                        restartEvidence: GuestBoot.restartEvidence())
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
@@ -133,7 +143,10 @@ final class GuestAppState {
                 additionalFilesAvailable = additionalFiles
                 if let plan = contact?.setupPlan {
                     updateSetupPlan(plan)
-                    if !plan.isComplete { presentSetupOnce(showJob) }
+                    restartPresentation.update(plan)
+                    if restartPresentation.shouldOpenSetup(plan, guestBoot: guestBoot, consoleUser: consoleUser) {
+                        presentSetupOnce(showJob)
+                    }
                 }
                 if let job = contact?.developerToolsID, developerTools.receive(job) {
                     presentSetupOnce(showJob)
@@ -147,6 +160,27 @@ final class GuestAppState {
                 }
             }
         }
+    }
+
+    func restartVM() async {
+        guard connected, let plan = setupPlan, plan.setupStepsComplete, plan.restart?.verified == false,
+            let baseline = plan.restart?.baselineGuestBoot, baseline == guestBoot,
+            let expectedUser = plan.restart?.baselineConsoleUser, expectedUser == consoleUser, !requestingRestart
+        else { return }
+        requestingRestart = true
+        problem = nil
+        defer { requestingRestart = false }
+        do {
+            try await GuestRestartDialog.show()
+        } catch {
+            problem = "Choose Apple menu → Restart in this VM to finish setup."
+        }
+    }
+
+    func deferRestart() {
+        guard let plan = setupPlan else { return }
+        restartPresentation.deferRestart(for: plan, guestBoot: guestBoot)
+        presentedSetup = true
     }
 
     func markAdditionalFilesDone() {

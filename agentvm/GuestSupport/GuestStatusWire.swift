@@ -6,6 +6,15 @@ enum GuestStatusWire {
         let details: GuestDetails?
         var developerTools: GuestDeveloperToolsReport?
         var setupAction: GuestSetupPlan.Action?
+        var restartEvidence: GuestSetupPlan.RestartEvidence?
+    }
+
+    // Keep the legacy action fields at the top level for older Manager versions.
+    private struct SetupResponse: Codable {
+        let planID: UUID
+        let bootID: UUID
+        let kind: GuestSetupPlan.Action.Kind?
+        let restartEvidence: GuestSetupPlan.RestartEvidence?
     }
 
     struct HostContact: Sendable {
@@ -38,7 +47,7 @@ enum GuestStatusWire {
 
     static func probeHost(
         details: @escaping () -> GuestDetails, developerTools: GuestDeveloperToolsReport?,
-        setupAction: GuestSetupPlan.Action? = nil
+        setupAction: GuestSetupPlan.Action? = nil, restartEvidence: GuestSetupPlan.RestartEvidence? = nil
     ) -> HostContact? {
         let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
         guard descriptor >= 0 else { return nil }
@@ -47,7 +56,7 @@ enum GuestStatusWire {
         guard GuestSocketIO.prepare(descriptor), connectToHost(descriptor, deadline: deadline) else { return nil }
         return respondToHost(
             on: descriptor, deadline: deadline, details: details,
-            developerTools: developerTools, setupAction: setupAction)
+            developerTools: developerTools, setupAction: setupAction, restartEvidence: restartEvidence)
     }
 
     static func checkGuest(
@@ -68,10 +77,11 @@ enum GuestStatusWire {
             let deadline = ContinuousClock.now + .seconds(1)
             if sendSetup(setupPlan, kind: .setupRequest, on: descriptor, nonce: bytes, deadline: deadline),
                 GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.setupResponse, bytes),
-                let action = readSetup(GuestSetupPlan.Action.self, on: descriptor, deadline: deadline),
-                action.planID == setupPlan.id, action.bootID == bootID
+                let response = readSetup(SetupResponse.self, on: descriptor, deadline: deadline),
+                response.planID == setupPlan.id, response.bootID == bootID
             {
-                contact.setupAction = action
+                contact.setupAction = response.kind.map { .init(planID: response.planID, bootID: bootID, kind: $0) }
+                if setupPlan.restart?.verified == false { contact.restartEvidence = response.restartEvidence }
             }
         } else if let developerToolsID {
             contact.developerTools = readDeveloperTools(on: descriptor, nonce: bytes, id: developerToolsID)
@@ -94,7 +104,8 @@ enum GuestStatusWire {
 
     static func respondToHost(
         on descriptor: Int32, deadline: ContinuousClock.Instant, details: () -> GuestDetails,
-        developerTools: GuestDeveloperToolsReport?, setupAction: GuestSetupPlan.Action? = nil
+        developerTools: GuestDeveloperToolsReport?, setupAction: GuestSetupPlan.Action? = nil,
+        restartEvidence: GuestSetupPlan.RestartEvidence? = nil
     ) -> HostContact? {
         guard let nonce = handshake(on: descriptor, deadline: deadline) else { return nil }
         let responseDeadline = ContinuousClock.now + .seconds(1)
@@ -107,7 +118,11 @@ enum GuestStatusWire {
             let action = setupAction.flatMap { action in
                 action.planID == setup.id && action.bootID == setup.bootID ? action : nil
             }
-            _ = sendSetup(action, kind: .setupResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
+            let evidence = setup.restart?.verified == false ? restartEvidence : nil
+            let response = setup.bootID.map {
+                SetupResponse(planID: setup.id, bootID: $0, kind: action?.kind, restartEvidence: evidence)
+            }
+            _ = sendSetup(response, kind: .setupResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
             return HostContact(setupPlan: setup)
         } else if next == message(.developerToolsRequest, nonce),
             let encodedID = GuestSocketIO.read(count: 36, on: descriptor, deadline: responseDeadline),
