@@ -36,6 +36,23 @@ struct VMAdministratorKeychainTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func guestEnrollmentPreservesAnExistingPassword() throws {
+        let machine = VMHardware.newIdentity()
+        let target = try VMAdministratorKeychain.Target.vm(UUID(), machineIdentity: machine.machineIdentifier)
+        let store = VMAdministratorKeychain(target: target, service: "local.agentctl.agentvm.keychain-proof")
+        defer { try? store.forget() }
+        let first = try credential(1)
+        let second = try credential(2)
+        #expect(try store.addIfAbsent(first))
+        #expect(try !store.addIfAbsent(second))
+        let entry = try #require(try store.read())
+        #expect(entry.username == first.username)
+        let passwordMatches = entry.password == first.password
+        #expect(passwordMatches)
+        try store.forget()
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
     func savesVMAndBaseRevisionPasswordsBeforeRebuild() async throws {
         let group = try #require(VMAdministratorKeychain.accessGroup, "Use the signed AgentVM build.")
         try verifySignedBundle(group: group)

@@ -73,6 +73,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
     var onlineTools: Set<GuestDeveloperTool>?
     var requiredNetworkOnNextStart: Bool?
     var refresh: GuestRefreshPlan?
+    var offersAdministratorEnrollment: Bool?
 
     struct Restart: Codable, Equatable, Sendable {
         var baselineGuestBoot: UUID?

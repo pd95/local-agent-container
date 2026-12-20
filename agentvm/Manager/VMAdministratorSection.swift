@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct VMAdministratorSection: View {
@@ -46,6 +47,9 @@ struct VMAdministratorSection: View {
             }
         }
         .task(id: revision) { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refresh()
+        }
         .sheet(item: $request, onDismiss: refresh) { request in
             switch request.action {
             case .save:

@@ -71,14 +71,14 @@ struct VMAdministratorKeychain {
         }
 
         @MainActor
-        func target(in library: VMLibrary) throws -> Target {
+        func target(in library: VMLibrary, matching expected: VMRecord? = nil) throws -> Target {
             switch item {
             case .vm(let id):
                 let directory = library.instance(id)
                 try library.requireOwnedDirectory(directory.deletingLastPathComponent())
                 let record = try JSONDecoder().decode(
                     VMRecord.self, from: readOwned("vm.json", in: directory, limit: 1024 * 1024))
-                guard record.id == id, record.temporaryTest != true else {
+                guard record.id == id, record.temporaryTest != true, expected.map({ $0 == record }) ?? true else {
                     throw AgentVMError("This VM is no longer available for saved credentials.")
                 }
                 let identity = try readOwned("identity", in: directory, limit: 4096)
@@ -200,6 +200,17 @@ struct VMAdministratorKeychain {
     func forget() throws {
         let status = try SecItemDelete(query() as CFDictionary)
         if status != errSecItemNotFound { try Self.check(status) }
+    }
+
+    func addIfAbsent(_ credential: Credential) throws -> Bool {
+        var item = try query()
+        item[kSecValueData as String] = try JSONEncoder().encode(credential)
+        item[kSecAttrLabel as String] = credential.username
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let status = SecItemAdd(item as CFDictionary, nil)
+        if status == errSecDuplicateItem { return false }
+        try Self.check(status)
+        return true
     }
 
     private func matching(_ selection: [String: Any]) throws -> CFTypeRef? {

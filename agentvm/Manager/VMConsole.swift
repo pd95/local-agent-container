@@ -11,6 +11,8 @@ final class VMConsoleStatus {
     var capturesSystemShortcuts = false
     var passwordRequest: GuestPasswordRequestWire.Identity?
     var authenticatingPasswordRequest = false
+    var administratorEnrollment: GuestAdministratorEnrollmentWire.Offer?
+    var authenticatingAdministratorEnrollment = false
 }
 
 struct VMConsoleContent: View {
@@ -19,6 +21,8 @@ struct VMConsoleContent: View {
     let name: String
     var approvePasswordRequest: (GuestPasswordRequestWire.Identity) -> Void = { _ in }
     var denyPasswordRequest: (GuestPasswordRequestWire.Identity) -> Void = { _ in }
+    var approveAdministratorEnrollment: (GuestAdministratorEnrollmentWire.Offer) -> Void = { _ in }
+    var denyAdministratorEnrollment: (GuestAdministratorEnrollmentWire.Offer) -> Void = { _ in }
     let forceStop: () -> Void
     @State private var confirmingForceStop = false
 
@@ -39,6 +43,22 @@ struct VMConsoleContent: View {
             }
             if let hint = status.networkHint {
                 notice(hint, image: "network.slash")
+            }
+            if let enrollment = status.administratorEnrollment {
+                HStack(spacing: 12) {
+                    Label(
+                        "Save \(enrollment.guest.username)’s password in the Mac Keychain for \(name)?",
+                        systemImage: "key"
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Don’t Save") { denyAdministratorEnrollment(enrollment) }
+                    Button("Authenticate and Save") { approveAdministratorEnrollment(enrollment) }
+                        .disabled(status.authenticatingAdministratorEnrollment)
+                }
+                .font(.callout)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(.regularMaterial)
             }
             if let request = status.passwordRequest {
                 HStack(spacing: 12) {

@@ -10,6 +10,8 @@ struct GuestSetupView: View {
     @State private var contentHeight: CGFloat = 440
     @State private var headerHeight: CGFloat = 64
     @State private var collapsedToolJob: UUID?
+    @State private var showsAdministratorEnrollment = false
+    @AppStorage("guestSetup.administratorEnrollmentDeferred") private var deferredAdministratorPlan = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -40,6 +42,11 @@ struct GuestSetupView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             settingsRefresh += 1
+        }
+        .sheet(isPresented: $showsAdministratorEnrollment) {
+            if let plan = state.setupPlan {
+                GuestAdministratorEnrollmentSheet(enrollment: state.administratorEnrollment, plan: plan)
+            }
         }
     }
 
@@ -176,9 +183,23 @@ struct GuestSetupView: View {
             connected: state.connected, additionalFilesAvailable: state.additionalFilesAvailable,
             adHocInstallInProgress: adHocJob?.phase.isFinished == false,
             guestBoot: state.guestBoot, consoleUser: state.consoleUser)
+        let showEnrollment = plan?.offersAdministratorEnrollment == true && state.connected
+        let showOptionalStep =
+            showEnrollment && nextAction == .restart
+            && deferredAdministratorPlan != plan?.id.uuidString
         return Group {
             if nextAction == .restart && plan?.refresh == nil {
                 GuestUnattendedUseView(settings: sessionSettings, openSystemSettings: openSystemSettings)
+                Divider()
+            }
+            if showOptionalStep, let plan {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Save Administrator Password on Mac").font(.headline)
+                    HStack {
+                        Button("Save Password…") { showsAdministratorEnrollment = true }
+                        Button("Skip for Now") { deferredAdministratorPlan = plan.id.uuidString }
+                    }
+                }
                 Divider()
             }
             if let nextAction {
@@ -222,6 +243,9 @@ struct GuestSetupView: View {
                 openSystemSettings(pane)
             }
             GuestPasswordRequestView(controller: state.passwordRequest, connected: state.connected)
+            if showEnrollment, !showOptionalStep {
+                Button("Save Administrator Password on Mac…") { showsAdministratorEnrollment = true }
+            }
         }
     }
 

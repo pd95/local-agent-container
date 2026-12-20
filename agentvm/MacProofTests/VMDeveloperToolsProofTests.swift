@@ -36,6 +36,11 @@ struct VMDeveloperToolsProofTests {
         try await prepareSavedAdministratorGuest(in: .passwordCopy)
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func preparesSourceForGuestAdministratorEnrollment() async throws {
+        try await prepareSavedAdministratorGuest(in: .administratorEnrollment)
+    }
+
     static let savedAdministratorProofPassword = "AgentVM-proof-!$'\"\\-CLT"
 
     private func prepareSavedAdministratorGuest(in workspace: AssistedRestoreCheckpoint.Workspace) async throws {

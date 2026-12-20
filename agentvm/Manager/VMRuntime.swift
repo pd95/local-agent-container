@@ -371,6 +371,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
     private var passwordRequests: GuestPasswordRequestListener?
+    private var administratorEnrollment: GuestAdministratorEnrollmentListener?
     private var runningAdministratorTarget: VMAdministratorKeychain.Target?
     private var cltGrant: GuestCLTAuthorization.Grant?
     private var cltAuthorization: GuestCLTAuthorizationListener?
@@ -517,6 +518,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.guestSetupCompleted = FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path)
         if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
             listenForPasswordRequests(on: device)
+            listenForAdministratorEnrollment(on: device)
             if let grant = cltGrant, isOrdinarySession, activeDeveloperToolsID == grant.request.job,
                 runningAdministratorTarget == .vm(runtime.record.id, machineIdentifier: grant.machineIdentifier)
             {
@@ -645,7 +647,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard isOrdinarySession else { return nil }
         if let refreshRun { return refreshRun.snapshot(shutdown: boot.shutdown) }
         guard runtime.record.setupPlan != nil else { return nil }
-        return try? runtime.setupSnapshot(boot: boot)
+        var plan = try? runtime.setupSnapshot(boot: boot)
+        if administratorEnrollment?.acceptsEnrollment == true, boot.shutdown == nil {
+            plan?.offersAdministratorEnrollment = true
+        }
+        return plan
     }
 
     private func loadRefreshRun() {
@@ -1030,6 +1036,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func updateShutdown(_ state: VMBoot.Shutdown, hint: String) {
         passwordRequests?.consoleClosed()
+        administratorEnrollment?.revoke()
         boot.shutdown = state
         consoleStatus.shutdownHint = hint
         consoleStatus.canForceStop = state == .forceAvailable
@@ -1081,6 +1088,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     Task { await self.passwordRequests?.approve(identity) }
                 },
                 denyPasswordRequest: { [weak self] identity in self?.passwordRequests?.deny(identity) },
+                approveAdministratorEnrollment: { [weak self] offer in
+                    guard let self, window?.isKeyWindow == true else { return }
+                    Task { await self.administratorEnrollment?.approve(offer) }
+                },
+                denyAdministratorEnrollment: { [weak self] offer in self?.administratorEnrollment?.deny(offer) },
                 forceStop: { [weak self] in self?.forceStop() })
             let newWindow = NSWindow(contentViewController: NSHostingController(rootView: content))
             newWindow.title = "AgentVM — \(runtime.record.name)"
@@ -1089,6 +1101,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             newWindow.isReleasedWhenClosed = false
             let placement = VMConsolePlacement(runtime: runtime) { [weak self] in
                 self?.passwordRequests?.consoleClosed()
+                self?.administratorEnrollment?.revoke()
             }
             placement.restore(on: newWindow)
             window = newWindow
@@ -1118,6 +1131,35 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             onUpdate: { [weak self] request, authenticating in
                 self?.consoleStatus.passwordRequest = request
                 self?.consoleStatus.authenticatingPasswordRequest = authenticating
+            })
+    }
+
+    private func listenForAdministratorEnrollment(on device: VZVirtioSocketDevice) {
+        guard privateNetworkProof == nil, runtime.record.temporaryTest != true, runtime.record.guestAccount == nil,
+            runtime.record.refreshSourceRevisionID == nil, runtime.record.supportsAgentVMGuest,
+            let plan = runtime.record.setupPlan, let target = runningAdministratorTarget,
+            VMAdministratorKeychain.accessGroup != nil
+        else { return }
+        let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
+        do {
+            guard try VMAdministratorKeychain(target: target).savedUsername() == nil else { return }
+        } catch { return }
+        administratorEnrollment = GuestAdministratorEnrollmentListener(
+            device: device, name: runtime.record.name,
+            keychain: { [weak self] offer in
+                guard let self, offer.plan == plan.id, offer.hostBoot == boot.id, !finishing, boot.shutdown == nil,
+                    boot.guestIsConnected(), machine?.state == .running,
+                    (try? subject.target(in: runtime.library, matching: runtime.record)) == target
+                else { return nil }
+                return VMAdministratorKeychain(target: target)
+            },
+            consoleIsVisible: { [weak self] in
+                guard let window = self?.window else { return false }
+                return window.isVisible && !window.isMiniaturized
+            },
+            update: { [weak self] offer, authenticating in
+                self?.consoleStatus.administratorEnrollment = offer
+                self?.consoleStatus.authenticatingAdministratorEnrollment = authenticating
             })
     }
 
@@ -1314,6 +1356,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         finishing = true
         passwordRequests?.stop()
         passwordRequests = nil
+        administratorEnrollment?.stop()
+        administratorEnrollment = nil
         cltAuthorization?.invalidate()
         cltAuthorization = nil
         cltGrant = nil

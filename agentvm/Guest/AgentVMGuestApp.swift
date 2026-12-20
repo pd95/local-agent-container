@@ -110,6 +110,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
         state.clearUpdateConfirmation()
         state.passwordRequest.cancel()
+        state.administratorEnrollment.cancel()
         if !state.isInstalled {
             NSApp.terminate(nil)
             return
@@ -157,6 +158,7 @@ final class GuestAppState {
     private(set) var requestingRestart = false
     let developerTools = GuestDeveloperToolsController()
     let passwordRequest = GuestPasswordRequestController()
+    let administratorEnrollment = GuestAdministratorEnrollment()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
     @ObservationIgnored private var presentedSetup = false
