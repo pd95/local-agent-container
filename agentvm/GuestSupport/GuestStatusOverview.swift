@@ -4,7 +4,7 @@ struct GuestStatusOverview: View {
     let settings: GuestSessionSettings
     let showUnattendedUse: Bool
     let offersSettings: Bool
-    let openSystemSettings: () -> Void
+    let openSystemSettings: (GuestSessionSettings.SettingsPane) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -34,24 +34,11 @@ struct GuestStatusOverview: View {
             .padding(.vertical, 3)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
 
-            if showUnattendedUse, offersSettings, let settingsHint {
-                Text(settingsHint)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Open System Settings…", systemImage: "gear", action: openSystemSettings)
+            if showUnattendedUse, offersSettings {
+                ForEach(settings.settingsPanesToReview, id: \.self) { pane in
+                    Button(pane.buttonTitle, systemImage: "gear") { openSystemSettings(pane) }
+                }
             }
-        }
-    }
-
-    private var settingsHint: String? {
-        let reviewLogin = settings.automaticLogin == .off || settings.automaticLogin == .otherUser
-        let reviewLock = settings.idleLockPassword != .never && settings.idleLockPassword != .unavailable
-        return switch (reviewLogin, reviewLock) {
-        case (true, true): "Review automatic login in Users & Groups and the password requirement in Lock Screen."
-        case (true, false): "Review Automatically log in as in Users & Groups."
-        case (false, true): "Review when a password is required in Lock Screen."
-        case (false, false): nil
         }
     }
 

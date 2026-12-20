@@ -6,6 +6,27 @@ struct GuestSessionSettings: Equatable, Sendable {
     var screenSaverStarts: Int?
     var displayTurnsOff: Int?
 
+    var settingsPanesToReview: [SettingsPane] {
+        var panes: [SettingsPane] = []
+        if automaticLogin == .off || automaticLogin == .otherUser { panes.append(.usersAndGroups) }
+        if idleLockPassword != .never && idleLockPassword != .unavailable { panes.append(.lockScreen) }
+        return panes
+    }
+
+    enum SettingsPane: String, Hashable, Sendable {
+        case usersAndGroups = "com.apple.Users-Groups-Settings.extension"
+        case lockScreen = "com.apple.Lock-Screen-Settings.extension"
+
+        var url: URL? { URL(string: "x-apple.systempreferences:\(rawValue)") }
+
+        var buttonTitle: String {
+            switch self {
+            case .usersAndGroups: "Open Users & Groups…"
+            case .lockScreen: "Open Lock Screen Settings…"
+            }
+        }
+    }
+
     static func idleTimerText(seconds: Int?) -> String {
         guard let seconds else { return "Unavailable" }
         return seconds == 0 ? "Never" : "After " + durationText(seconds)

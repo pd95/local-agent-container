@@ -31,4 +31,29 @@ struct GuestSessionSettingsTests {
         #expect(status("This action requires admin privileges") == nil)
         #expect(status("screenLock delay is immediate\nscreenLock delay is off") == nil)
     }
+
+    @Test func offersDirectSettingsPanesForKnownIssues() {
+        var settings = GuestSessionSettings()
+        #expect(settings.settingsPanesToReview.isEmpty)
+
+        settings.idleLockPassword = .immediately
+        #expect(settings.settingsPanesToReview == [.lockScreen])
+        settings.automaticLogin = .off
+        #expect(settings.settingsPanesToReview == [.usersAndGroups, .lockScreen])
+        settings.idleLockPassword = .never
+        #expect(settings.settingsPanesToReview == [.usersAndGroups])
+        settings.automaticLogin = .otherUser
+        #expect(settings.settingsPanesToReview == [.usersAndGroups])
+        settings.automaticLogin = .thisUser
+        #expect(settings.settingsPanesToReview.isEmpty)
+    }
+
+    @Test func linksToTheSystemSettingsExtensions() {
+        #expect(
+            GuestSessionSettings.SettingsPane.usersAndGroups.url?.absoluteString
+                == "x-apple.systempreferences:com.apple.Users-Groups-Settings.extension")
+        #expect(
+            GuestSessionSettings.SettingsPane.lockScreen.url?.absoluteString
+                == "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension")
+    }
 }

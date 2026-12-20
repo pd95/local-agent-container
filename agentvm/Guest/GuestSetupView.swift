@@ -114,7 +114,10 @@ struct GuestSetupView: View {
             Divider()
             GuestStatusOverview(
                 settings: sessionSettings, showUnattendedUse: nextAction != .restart,
-                offersSettings: plan?.isComplete != false, openSystemSettings: openSystemSettings)
+                offersSettings: plan?.isComplete != false
+            ) { pane in
+                openSystemSettings(pane)
+            }
         }
     }
 
@@ -122,9 +125,21 @@ struct GuestSetupView: View {
         NSWorkspace.shared.open(GuestSetupXcode.application)
     }
 
-    private func openSystemSettings() {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
-            NSWorkspace.shared.open(url)
+    private func openSystemSettings(_ pane: GuestSessionSettings.SettingsPane?) {
+        let workspace = NSWorkspace.shared
+        guard let app = workspace.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") else {
+            return
+        }
+        guard let url = pane?.url else {
+            workspace.open(app)
+            return
+        }
+        Task {
+            do {
+                _ = try await workspace.open([url], withApplicationAt: app, configuration: .init())
+            } catch {
+                workspace.open(app)
+            }
         }
     }
 
