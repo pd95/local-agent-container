@@ -15,13 +15,37 @@ enum GuestInstall {
         Bundle.main.bundleURL.standardizedFileURL.path == destination.standardizedFileURL.path
     }
 
-    static var mayUpdate: Bool {
-        let source = GuestDeveloperToolsJob.guestVolume.appending(path: "AgentVM Setup/AgentVM-Guest.app")
-        return Bundle.main.bundleURL.standardizedFileURL.path == source.path
-            && FileManager.default.fileExists(atPath: destination.path)
+    private static var isFromSetupShare: Bool {
+        let source = Bundle.main.bundleURL.standardizedFileURL
+        guard source.path == GuestDeveloperToolsWorker.mountedApp.standardizedFileURL.path else { return false }
+        return (try? GuestDeveloperToolsJob.verifyInstallerMount(at: source.deletingLastPathComponent())) != nil
+            && (try? GuestDeveloperToolsJob.verifyInstallerMount(at: source)) != nil
     }
 
-    static func installAndOpen(openAtLogin: Bool, replaceExisting: Bool = false) async throws {
+    static let builds: GuestBuildComparison = {
+        let opened = build(at: Bundle.main.bundleURL)
+        let hasInstallation = FileManager.default.fileExists(atPath: destination.path)
+        return GuestBuildComparison(
+            opened: opened, installed: isInstalled ? opened : build(at: destination),
+            hasInstallation: hasInstallation, isFromSetupShare: isFromSetupShare)
+    }()
+
+    static func openInstalled() async throws {
+        try requireOwnedDirectory(applications)
+        let lock = try installLock()
+        defer { close(lock) }
+        try requireOwnedDirectory(destination)
+        _ = try signingIdentity(at: destination)
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.allowsRunningApplicationSubstitution = false
+        if runningCopies.isEmpty {
+            configuration.arguments = [showSetupArgument]
+            configuration.createsNewApplicationInstance = true
+        }
+        _ = try await NSWorkspace.shared.openApplication(at: destination, configuration: configuration)
+    }
+
+    static func installAndOpen(openAtLogin: Bool, replacing expected: GuestBuild? = nil) async throws {
         let files = FileManager.default
         try files.createDirectory(
             at: applications, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -30,6 +54,17 @@ enum GuestInstall {
         defer { close(lock) }
         let source = Bundle.main.bundleURL
         let identifier = try signingIdentity(at: source)
+        if let expected {
+            guard isFromSetupShare else {
+                throw GuestInstallError("Open AgentVM Setup to replace the installed copy.")
+            }
+            try requireOwnedDirectory(destination)
+            let current = try signingIdentity(at: destination)
+            guard current == expected.identity, current != identifier else {
+                throw GuestInstallError("The installed build has changed. Reopen this copy to compare the builds.")
+            }
+        }
+
         let work = applications.appending(path: ".AgentVM-Guest-\(UUID().uuidString)", directoryHint: .isDirectory)
         try files.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var keepPreviousCopy = false
@@ -37,48 +72,42 @@ enum GuestInstall {
         let staged = work.appending(path: destination.lastPathComponent, directoryHint: .isDirectory)
         try files.copyItem(at: source, to: staged)
         try validate(staged, identity: identifier)
-        var swapped = false
-        if renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) != 0 {
-            guard errno == EEXIST else { throw GuestInstallError("Could not install AgentVM-Guest in Applications.") }
+        if let expected {
+            try await quitInstalledCopy()
             try requireOwnedDirectory(destination)
-            let previous = try signingIdentity(at: destination)
-            if previous != identifier {
-                guard replaceExisting, mayUpdate else {
-                    throw GuestInstallError("Open AgentVM Setup and choose Update & Connect to replace the older copy.")
-                }
-                try await quitInstalledCopy()
-                try requireOwnedDirectory(destination)
-                try validate(destination, identity: previous)
-                try validate(staged, identity: identifier)
-                guard renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
-                    throw GuestInstallError("Could not replace AgentVM-Guest in Applications.")
-                }
-                swapped = true
+            try validate(destination, identity: expected.identity)
+            try validate(staged, identity: identifier)
+            guard renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
+                throw GuestInstallError("Could not replace AgentVM-Guest in Applications.")
             }
-        }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.allowsRunningApplicationSubstitution = false
-        if !runningCopies.isEmpty, !swapped {
-            if replaceExisting {
-                _ = try await NSWorkspace.shared.openApplication(at: destination, configuration: configuration)
-            } else if openAtLogin {
+        } else if renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) != 0 {
+            guard errno == EEXIST else {
+                throw GuestInstallError("Could not install AgentVM-Guest in Applications.")
+            }
+            try requireOwnedDirectory(destination)
+            guard try signingIdentity(at: destination) == identifier else {
+                throw GuestInstallError("AgentVM-Guest is now installed. Reopen this copy to compare the builds.")
+            }
+            if openAtLogin, !runningCopies.isEmpty {
                 throw GuestInstallError(
                     "AgentVM-Guest is already running. Choose Open at Login from its menu bar item.")
             }
-            return
         }
-        configuration.createsNewApplicationInstance = true
-        if swapped {
+
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.allowsRunningApplicationSubstitution = false
+        configuration.createsNewApplicationInstance = runningCopies.isEmpty
+        if expected != nil {
             configuration.arguments = [updateCompletedArgument]
-        } else if replaceExisting {
-            configuration.arguments = [showSetupArgument]
         } else if openAtLogin {
             configuration.arguments = ["--open-at-login"]
+        } else {
+            configuration.arguments = [showSetupArgument]
         }
         do {
             _ = try await NSWorkspace.shared.openApplication(at: destination, configuration: configuration)
         } catch {
-            if swapped, !restorePreviousCopy(at: staged, replacing: identifier) {
+            if expected != nil, !restorePreviousCopy(at: staged, replacing: identifier) {
                 keepPreviousCopy = true
                 throw GuestInstallError("Could not reopen AgentVM-Guest. The previous copy is at \(staged.path).")
             }
@@ -103,7 +132,8 @@ enum GuestInstall {
         let deadline = ContinuousClock.now + .seconds(5)
         while !runningCopies.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(100)) }
         guard runningCopies.isEmpty else {
-            throw GuestInstallError("Quit the old AgentVM-Guest from its menu bar, then choose Update & Connect again.")
+            throw GuestInstallError(
+                "Quit AgentVM-Guest from its menu bar, then choose Replace & Connect again.")
         }
     }
 
@@ -144,6 +174,21 @@ enum GuestInstall {
             throw GuestInstallError("Could not validate the AgentVM-Guest app signature.")
         }
         return identity
+    }
+
+    private static func build(at url: URL) -> GuestBuild? {
+        guard let identity = try? signingIdentity(at: url) else { return nil }
+        let metadata = url.appending(path: "Contents/Resources/GuestBuildRevision.txt")
+        let revision = try? readRevision(at: metadata)
+        return GuestBuild(identity: identity, revision: revision)
+    }
+
+    private static func readRevision(at url: URL) throws -> String? {
+        let (file, size) = try GuestDeveloperToolsJob.openFile(url)
+        defer { try? file.close() }
+        let limit = GuestBuild.maximumRevisionBytes
+        guard size <= Int64(limit), let data = try file.read(upToCount: limit + 1) else { return nil }
+        return GuestBuild.parseRevision(data)
     }
 
     private static func validate(_ url: URL, identity: Data) throws {

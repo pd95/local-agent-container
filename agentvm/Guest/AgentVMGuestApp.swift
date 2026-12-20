@@ -17,17 +17,10 @@ enum AgentVMGuestEntry {
         {
             GuestDeveloperToolsWorker.run(arguments)
         }
-        AgentVMGuestApp.main()
-    }
-}
-
-struct AgentVMGuestApp: App {
-    @NSApplicationDelegateAdaptor(GuestAppDelegate.self) private var delegate
-
-    var body: some Scene {
-        MenuBarExtra("AgentVM-Guest", systemImage: "macwindow") {
-            GuestMenu(state: delegate.state, showSetup: delegate.showSetup)
-        }
+        let app = NSApplication.shared
+        let delegate = GuestAppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
     }
 }
 
@@ -36,11 +29,14 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     let state = GuestAppState()
     private var setupWindow: NSWindow?
     private var clipboardService: GuestClipboardService?
+    private var statusMenu: GuestStatusMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        GuestStatusMenu.installApplicationMenus()
         let arguments = CommandLine.arguments
         var showInstalledWindow = false
         if state.isInstalled {
+            statusMenu = GuestStatusMenu(state: state) { [weak self] in self?.showSetup() }
             state.startStatusUpdates { [weak self] in self?.showSetup() }
             clipboardService = GuestClipboardService()
             if arguments.contains("--open-at-login") {
@@ -58,6 +54,10 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        state.installing ? .terminateCancel : .terminateNow
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showSetup()
         return false
@@ -70,7 +70,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             }
             let controller = NSHostingController(rootView: view)
             let window = NSWindow(contentViewController: controller)
-            window.title = state.isInstalled ? "AgentVM-Guest" : "Set Up AgentVM-Guest"
+            window.title = state.windowTitle
             window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
@@ -81,8 +81,10 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             window.center()
             setupWindow = window
         }
+        NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         if let setupWindow {
+            if setupWindow.isMiniaturized { setupWindow.deminiaturize(nil) }
             setupWindow.makeKeyAndOrderFront(nil)
             setupWindow.orderFrontRegardless()
             keepSetupWindowVisible(setupWindow)
@@ -94,9 +96,19 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         keepSetupWindowVisible(window)
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool { !state.installing }
+
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
         state.clearUpdateConfirmation()
+        if !state.isInstalled {
+            NSApp.terminate(nil)
+            return
+        }
+        DispatchQueue.main.async { [weak window] in
+            guard let window, !window.isVisible, !window.isMiniaturized else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -142,6 +154,15 @@ final class GuestAppState {
     @ObservationIgnored private var xcodeCheck: Task<Void, Never>?
 
     var isInstalled: Bool { GuestInstall.isInstalled }
+    var builds: GuestBuildComparison { GuestInstall.builds }
+    var windowTitle: String {
+        if isInstalled { return "AgentVM-Guest" }
+        switch builds.action {
+        case .install: return "Set Up AgentVM-Guest"
+        case .openInstalled: return "AgentVM-Guest"
+        case .replace: return "Replace AgentVM-Guest"
+        }
+    }
     var guestBoot: UUID? { GuestBoot.id }
     var consoleUser: UInt32? { GuestBoot.restartEvidence()?.consoleUser }
     var opensSetupOnLaunch: Bool {
@@ -264,16 +285,24 @@ final class GuestAppState {
         if !NSWorkspace.shared.open(folder) { problem = "Finder could not open Additional Files." }
     }
 
-    func install(openAtLogin: Bool) async {
-        guard !installing else { return }
+    func completeLauncherAction(openAtLogin: Bool) async -> Bool {
+        guard !installing else { return false }
         installing = true
         problem = nil
         defer { installing = false }
         do {
-            try await GuestInstall.installAndOpen(openAtLogin: openAtLogin, replaceExisting: GuestInstall.mayUpdate)
-            NSApp.terminate(nil)
+            switch builds.action {
+            case .install:
+                try await GuestInstall.installAndOpen(openAtLogin: openAtLogin, replacing: nil)
+            case .openInstalled:
+                try await GuestInstall.openInstalled()
+            case .replace:
+                try await GuestInstall.installAndOpen(openAtLogin: false, replacing: builds.installed)
+            }
+            return true
         } catch {
             problem = error.localizedDescription
+            return false
         }
     }
 

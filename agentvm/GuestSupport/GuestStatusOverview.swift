@@ -4,6 +4,7 @@ struct GuestStatusOverview: View {
     let settings: GuestSessionSettings
     let showUnattendedUse: Bool
     let offersSettings: Bool
+    let guestBuild: GuestBuild?
     let openSystemSettings: (GuestSessionSettings.SettingsPane) -> Void
 
     var body: some View {
@@ -28,6 +29,10 @@ struct GuestStatusOverview: View {
                     "Display Turns Off", symbol: "display",
                     value: GuestSessionSettings.idleTimerText(seconds: settings.displayTurnsOff),
                     available: settings.displayTurnsOff != nil)
+                separator
+                row(
+                    "AgentVM-Guest Version", symbol: "macwindow",
+                    value: guestBuild?.label ?? "Unavailable", available: guestBuild != nil)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 3)

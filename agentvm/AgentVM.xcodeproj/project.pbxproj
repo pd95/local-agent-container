@@ -158,6 +158,7 @@
 			buildConfigurationList = A10000000000000000000046 /* Build configuration list for PBXNativeTarget "AgentVM-Guest" */;
 			buildPhases = (
 				A10000000000000000000047 /* Sources */,
+				A10000000000000000000054 /* Stamp Guest Build */,
 			);
 			buildRules = (
 			);
@@ -242,6 +243,23 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
 			shellScript = "exec /bin/bash \"$PROJECT_DIR/swift-style.sh\" lint\n";
+		};
+		A10000000000000000000054 /* Stamp Guest Build */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/stamp-guest-revision.sh",
+			);
+			name = "Stamp Guest Build";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/GuestBuildRevision.txt",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "exec /bin/bash \"$PROJECT_DIR/stamp-guest-revision.sh\" \"$PROJECT_DIR\" \"$SCRIPT_OUTPUT_FILE_0\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

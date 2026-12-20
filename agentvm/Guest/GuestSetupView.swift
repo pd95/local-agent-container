@@ -1,5 +1,4 @@
 import AppKit
-import ServiceManagement
 import SwiftUI
 
 struct GuestSetupView: View {
@@ -50,7 +49,7 @@ struct GuestSetupView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(windowHeading)
+            Text(state.windowTitle)
                 .font(.title2.bold())
                 .accessibilityAddTraits(.isHeader)
             if state.isInstalled {
@@ -73,44 +72,100 @@ struct GuestSetupView: View {
         .padding(.leading, 76)
     }
 
-    private var windowHeading: String {
-        if state.isInstalled { return "AgentVM-Guest" }
-        return GuestInstall.mayUpdate ? "Update AgentVM-Guest" : "Set Up AgentVM-Guest"
-    }
-
     private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
             if state.isInstalled {
                 installedSetup
             } else {
-                Text(setupMessage)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !GuestInstall.mayUpdate {
-                    Toggle("Open at Login", isOn: $openAtLogin)
-                }
+                launcher
             }
             if let problem = state.problem {
                 Text(problem).foregroundStyle(.red)
-            }
-            if !state.isInstalled {
-                if state.installing {
-                    ProgressView(GuestInstall.mayUpdate ? "Updating AgentVM-Guest…" : "Installing AgentVM-Guest…")
-                }
-                HStack {
-                    Spacer()
-                    Button("Cancel", role: .cancel) { NSApp.terminate(nil) }
-                        .keyboardShortcut(.cancelAction)
-                    Button(GuestInstall.mayUpdate ? "Update & Connect" : "Install & Connect") {
-                        Task { await state.install(openAtLogin: openAtLogin) }
-                    }
-                    .keyboardShortcut(.defaultAction)
-                }
-                .disabled(state.installing)
             }
         }
         .padding(.horizontal, 24)
         .padding(.top, 10)
         .padding(.bottom, 24)
+    }
+
+    private var launcher: some View {
+        let builds = state.builds
+        let action = builds.action
+        return Group {
+            VStack(alignment: .leading, spacing: 6) {
+                buildRow(builds.hasInstallation ? "Opened Copy" : "Version", build: builds.opened)
+                if builds.hasInstallation {
+                    buildRow("Installed", build: builds.installed)
+                }
+            }
+            Text(launcherMessage)
+                .fixedSize(horizontal: false, vertical: true)
+            if action == .install {
+                Toggle("Open at Login", isOn: $openAtLogin)
+                    .disabled(state.installing)
+            }
+            if state.installing {
+                ProgressView(launcherProgress)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { NSApp.terminate(nil) }
+                    .keyboardShortcut(.cancelAction)
+                Button(launcherButton) {
+                    Task {
+                        if await state.completeLauncherAction(openAtLogin: openAtLogin) {
+                            NSApp.terminate(nil)
+                        }
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            .disabled(state.installing)
+        }
+    }
+
+    private func buildRow(_ title: String, build: GuestBuild?) -> some View {
+        StatusValueLayout {
+            Text(title)
+        } value: {
+            Text(build?.label ?? "Unavailable")
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var launcherMessage: String {
+        switch state.builds.action {
+        case .install:
+            "Install AgentVM-Guest for this macOS user. It runs in the menu bar and connects to AgentVM Manager."
+        case .openInstalled:
+            if state.builds.matchesInstallation {
+                "This build is already installed."
+            } else if !state.builds.isFromSetupShare {
+                "To replace the installed copy, open AgentVM-Guest from AgentVM Setup."
+            } else {
+                "Could not verify both builds. You can open the installed copy."
+            }
+        case .replace:
+            "Replace the installed build with this copy. Your Open at Login preference is preserved."
+        }
+    }
+
+    private var launcherButton: String {
+        switch state.builds.action {
+        case .install: "Install & Connect"
+        case .openInstalled: "Open Installed App"
+        case .replace: "Replace & Connect"
+        }
+    }
+
+    private var launcherProgress: String {
+        switch state.builds.action {
+        case .install: "Installing AgentVM-Guest…"
+        case .openInstalled: "Opening AgentVM-Guest…"
+        case .replace: "Replacing AgentVM-Guest…"
+        }
     }
 
     private var installedSetup: some View {
@@ -160,7 +215,7 @@ struct GuestSetupView: View {
             Divider()
             GuestStatusOverview(
                 settings: sessionSettings, showUnattendedUse: nextAction != .restart,
-                offersSettings: plan?.isComplete != false
+                offersSettings: plan?.isComplete != false, guestBuild: state.builds.opened
             ) { pane in
                 openSystemSettings(pane)
             }
@@ -196,39 +251,5 @@ struct GuestSetupView: View {
     private func deferRestart() {
         state.deferRestart()
         close()
-    }
-
-    private var setupMessage: String {
-        if GuestInstall.mayUpdate {
-            return "Update the installed copy. Your Open at Login preference is preserved."
-        }
-        return "Install AgentVM-Guest for this macOS user. It runs in the menu bar and connects to AgentVM Manager."
-    }
-}
-
-struct GuestMenu: View {
-    let state: GuestAppState
-    let showSetup: () -> Void
-
-    var body: some View {
-        if state.isInstalled {
-            Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
-            Divider()
-            switch state.loginStatus {
-            case .enabled:
-                Button("Stop Opening at Login", action: state.disableOpenAtLogin)
-            case .requiresApproval:
-                Text("Open at Login needs approval")
-                Button("Open Login Items Settings", action: SMAppService.openSystemSettingsLoginItems)
-            default:
-                Button("Open at Login", action: state.enableOpenAtLogin)
-            }
-            Button("Open AgentVM-Guest…", action: showSetup)
-        } else {
-            Button("Set Up AgentVM-Guest…", action: showSetup)
-        }
-        Divider()
-        Button("Quit AgentVM-Guest") { NSApp.terminate(nil) }
-            .keyboardShortcut("q")
     }
 }
