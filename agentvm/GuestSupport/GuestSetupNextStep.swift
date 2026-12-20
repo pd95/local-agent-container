@@ -1,0 +1,45 @@
+import SwiftUI
+
+struct GuestSetupNextStep: View {
+    let action: GuestSetupPlan.NextAction
+    let confirmingFiles: Bool
+    let openXcode: () -> Void
+    let openFiles: () -> Void
+    let markFilesDone: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch action {
+            case .reconnect:
+                ProgressView("Waiting for AgentVM to reconnect…")
+            case .approveInstallation:
+                Text("Approve Developer Tools Installation").font(.headline)
+                Text("Approve the macOS administrator prompt when it appears.")
+            case .installing(let step):
+                ProgressView(step == .xcode ? "Setting up Xcode…" : "Installing Command Line Tools…")
+            case .openXcode:
+                Text("Finish Xcode Setup").font(.headline)
+                Text("Open Xcode and follow its first-launch prompts.")
+                Button("Open Xcode", action: openXcode).buttonStyle(.borderedProminent)
+            case .additionalFiles:
+                Text("Additional Files").font(.headline)
+                Text("Open the shared files in Finder. Mark this step done when you finish.")
+                HStack {
+                    Button("Open Additional Files", systemImage: "folder", action: openFiles)
+                        .buttonStyle(.borderedProminent)
+                    Button("Mark Files Done", action: markFilesDone).disabled(confirmingFiles)
+                }
+            case .retryInManager:
+                Text("Setup Needs Attention").font(.headline)
+                Text("Open this VM in AgentVM Manager to review the issue and retry setup.")
+            case .waitingForInstallation:
+                ProgressView("Waiting for Developer Tools installation…")
+            case .waitingForFiles:
+                ProgressView("Waiting for Additional Files…")
+            case .finishingGuestSetup:
+                ProgressView("Finishing Guest setup…")
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}

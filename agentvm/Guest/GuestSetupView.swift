@@ -10,42 +10,7 @@ struct GuestSetupView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("AgentVM-Guest").font(.title2.bold())
             if state.isInstalled {
-                Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
-                Divider()
-                if let plan = state.setupPlan {
-                    GuestSetupChecklist(plan: plan)
-                    if plan[.xcode]?.status == .firstLaunch {
-                        Button("Open Xcode") { NSWorkspace.shared.open(GuestSetupXcode.application) }
-                    }
-                    if plan.steps.contains(where: { $0.status == .paused }) {
-                        Text("Open this VM in Manager to review or retry setup.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    Divider()
-                }
-                if let report = state.developerTools.report, state.setupPlan?.toolJobID != report.jobID {
-                    VMDeveloperToolsStatus(report: report, hasGuestConnection: state.connected)
-                    if report.results.contains(where: { $0.tool == .xcode && $0.needsFirstLaunch == true }) {
-                        Button("Open Xcode") { NSWorkspace.shared.open(URL(filePath: "/Applications/Xcode.app")) }
-                    }
-                    Divider()
-                }
-                GuestDeveloperToolsSection(
-                    report: state.developerTools.report,
-                    offersManualInstall: !state.developerTools.hasManagedJob && !state.additionalFilesAvailable
-                        && state.setupPlan?.isComplete != false)
-                if state.additionalFilesAvailable {
-                    HStack {
-                        Button("Open Additional Files", systemImage: "folder", action: state.openAdditionalFiles)
-                        if let plan = state.setupPlan, plan.additionalFilesMounted,
-                            plan[.additionalFiles]?.status == .pending
-                        {
-                            Button("Mark Done", action: state.markAdditionalFilesDone)
-                                .disabled(!state.connected || state.setupAction != nil)
-                        }
-                    }
-                }
+                installedSetup
             } else {
                 Text(setupMessage)
                 Toggle("Open at login", isOn: $openAtLogin)
@@ -71,6 +36,49 @@ struct GuestSetupView: View {
         }
         .padding(24)
         .frame(width: 400)
+    }
+
+    private var installedSetup: some View {
+        let plan = state.setupPlan
+        let report = state.developerTools.report
+        let adHocJob = report.flatMap { plan?.toolJobID == $0.jobID ? nil : $0 }
+        let nextAction = plan?.nextAction(
+            connected: state.connected, additionalFilesAvailable: state.additionalFilesAvailable,
+            adHocInstallInProgress: adHocJob?.phase.isFinished == false)
+        return Group {
+            Text(state.connected ? "Connected to AgentVM" : "Waiting for AgentVM")
+            Divider()
+            if let nextAction {
+                GuestSetupNextStep(
+                    action: nextAction, confirmingFiles: state.setupAction != nil,
+                    openXcode: openXcode, openFiles: state.openAdditionalFiles,
+                    markFilesDone: state.markAdditionalFilesDone)
+                Divider()
+            }
+            if let adHocJob {
+                VMDeveloperToolsStatus(report: adHocJob, hasGuestConnection: state.connected)
+                if nextAction != .openXcode,
+                    adHocJob.results.contains(where: { $0.tool == .xcode && $0.needsFirstLaunch == true })
+                {
+                    Button("Open Xcode", action: openXcode)
+                }
+                Divider()
+            }
+            if let plan { GuestSetupChecklist(plan: plan) }
+            if plan?.isComplete != false {
+                if plan != nil { Divider() }
+                GuestDeveloperToolsSection(
+                    report: report,
+                    offersManualInstall: !state.developerTools.hasManagedJob && !state.additionalFilesAvailable)
+            }
+            if state.additionalFilesAvailable, nextAction != .additionalFiles {
+                Button("Open Additional Files", systemImage: "folder", action: state.openAdditionalFiles)
+            }
+        }
+    }
+
+    private func openXcode() {
+        NSWorkspace.shared.open(GuestSetupXcode.application)
     }
 
     private var setupMessage: String {

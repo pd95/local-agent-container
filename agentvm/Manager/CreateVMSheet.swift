@@ -123,6 +123,13 @@ struct CreateVMSheet: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if imageSelection.pending == nil, imageInfo != nil || inspectionError != nil {
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Guest Setup").font(.headline)
+                    guestSetup
+                }
+            }
             if let guest = installerGuest,
                 guest.major >= VMSharedFolder.minimumGuestMajor || !installerDraft.selection.isEmpty
                     || !installerDraft.selectedTools.isEmpty
@@ -130,7 +137,6 @@ struct CreateVMSheet: View {
                 Divider()
                 installerOptions(guest)
             }
-            if imageSelection.pending == nil { guestSetup }
             if let guest = installerGuest { setupPlanSummary(guest) }
             if let pickerError {
                 Text(pickerError).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -140,13 +146,37 @@ struct CreateVMSheet: View {
 
     private func setupPlanSummary(_ guest: GuestMacOSVersion) -> some View {
         let tools = [GuestDeveloperTool.commandLineTools, .xcode].filter(installerDraft.selectedTools.contains)
-        let steps =
-            ["Restore macOS", configuresGuest ? "Create administrator" : "Finish Setup Assistant"]
-            + (guest.major >= 15 ? ["Connect AgentVM-Guest"] : [])
-            + tools.map(\.title) + (installerDraft.includesAdditionalFiles ? ["Additional Files"] : [])
-        return VStack(alignment: .leading, spacing: 4) {
+        let createsAdministrator = configuresGuest && offersGuestAccount
+        let installsGuest = createsAdministrator && installGuestAutomatically
+        return VStack(alignment: .leading, spacing: 6) {
             Text("Setup Plan").font(.headline)
-            Text(steps.joined(separator: " · ")).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 5) {
+                if installsGuest {
+                    Text("AgentVM restores macOS, creates the administrator, and installs AgentVM-Guest.")
+                } else if createsAdministrator {
+                    Text("AgentVM restores macOS and creates the administrator.")
+                } else {
+                    Text("AgentVM restores macOS. Create the administrator in macOS Setup Assistant.")
+                }
+                if guest.major >= 15, !installsGuest {
+                    Text(
+                        "In the VM, open AgentVM-Guest from My Shared Files → AgentVM Setup "
+                            + "and choose Install & Connect."
+                    )
+                }
+                if !tools.isEmpty, installerSupportProblem == nil {
+                    let toolNames = ListFormatter.localizedString(byJoining: tools.map(\.title))
+                    Text("AgentVM installs \(toolNames) after Guest connects. Approve the prompt in the VM.")
+                }
+                if !installerDraft.selection.additionalFiles.isEmpty, installerSupportProblem == nil {
+                    Text(
+                        guest.major >= 15
+                            ? "Use the additional files in the VM, then mark the step done in AgentVM-Guest."
+                            : "Use the additional files in the VM, then mark the step done in AgentVM Manager."
+                    )
+                }
+            }
+            .foregroundStyle(.secondary)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -164,13 +194,6 @@ struct CreateVMSheet: View {
                 } else {
                     Button("Clear Installer Selections") { installerDraft = VMInstallerDraft() }
                 }
-            } else if !installerDraft.selectedTools.isEmpty {
-                Text(
-                    configuresGuest && installGuestAutomatically
-                        ? "Installation starts after automatic Guest setup."
-                        : "After signing in, open AgentVM-Guest from My Shared Files → AgentVM Setup."
-                )
-                .foregroundStyle(.secondary)
             }
         }
         .fixedSize(horizontal: false, vertical: true)

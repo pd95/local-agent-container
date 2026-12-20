@@ -155,7 +155,7 @@ struct VMSavedSetupLiveProofTests {
 
         progress.title = "Checking the saved plan after reboot…"
         progress.restoreFraction = nil
-        progress.detail = "In the test guest, open AgentVM-Guest and click Mark Done beside Open Additional Files."
+        progress.detail = "In the test guest, click Mark Files Done in AgentVM-Guest."
         let second = try await runtime.startWithGuestSetup(showConsole: true, offline: true).boot
         try #require(second.id != first.id && second.additionalInstallerFiles == true)
         try #require(try runtime.setupSnapshot(boot: second)[.additionalFiles]?.status == .pending)
