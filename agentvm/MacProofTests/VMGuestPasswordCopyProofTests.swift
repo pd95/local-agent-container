@@ -59,6 +59,40 @@ struct VMGuestPasswordCopyProofTests {
         try await bootAndWait(.init(library: work.library, record: record))
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func reopensSavedGuestWithDisplayProofPage() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.passwordCopy)
+        var record = try proofClone(in: work)
+        guard record.sharedFolders?.isEmpty != false else {
+            throw AgentVMError("The display proof VM already has shared folders.")
+        }
+        let runtime = VMRuntime(library: work.library, record: record)
+        let locks = try runtime.lockStoppedRecord(busy: "The display proof VM is running.")
+        do {
+            defer { for lock in locks.reversed() { lock.release() } }
+            let folder = work.library.root.appending(path: "Display Proof", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let report = """
+                <!doctype html>
+                <meta charset="utf-8">
+                <title>AgentVM display proof</title>
+                <h1>Guest display</h1>
+                <p id="dimensions"></p>
+                <script>
+                  const scale = window.devicePixelRatio;
+                  document.querySelector("#dimensions").textContent =
+                    `${screen.width} × ${screen.height} logical points, ${scale}× backing scale`;
+                </script>
+                """
+            try Data(report.utf8).write(to: folder.appending(path: "Guest Display.html"), options: .withoutOverwriting)
+            record.sharedFolders = [try VMSharedFolder(directory: folder)]
+            try work.library.write(record, to: runtime.directory.appending(path: "vm.json"))
+        }
+        try await bootAndWait(.init(library: work.library, record: record))
+    }
+
     private func bootAndWait(_ runtime: VMRuntime) async throws {
         let boot = try await runtime.start(showConsole: true, offline: true)
         let deadline = ContinuousClock.now + .seconds(35)

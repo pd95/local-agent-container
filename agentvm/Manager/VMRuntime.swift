@@ -1093,10 +1093,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 },
                 denyAdministratorEnrollment: { [weak self] offer in self?.administratorEnrollment?.deny(offer) },
                 forceStop: { [weak self] in self?.forceStop() })
-            let newWindow = NSWindow(contentViewController: NSHostingController(rootView: content))
+            let host = NSHostingController(rootView: content)
+            host.sizingOptions = []
+            let newWindow = NSWindow(contentViewController: host)
             newWindow.title = "AgentVM — \(runtime.record.name)"
             toolbar.attach(to: newWindow)
-            newWindow.setContentSize(NSSize(width: 1000, height: 650))
+            newWindow.setContentSize(VMConsolePlacement.preferredContentSize)
             newWindow.isReleasedWhenClosed = false
             let placement = VMConsolePlacement(runtime: runtime) { [weak self] in
                 self?.passwordRequests?.consoleClosed()

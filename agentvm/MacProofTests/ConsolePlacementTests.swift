@@ -6,24 +6,63 @@ import Testing
 
 @MainActor
 struct ConsolePlacementTests {
-    @Test func fitsAFrameToTheDisplayWithTheLargestOverlap() {
+    @Test func fitsAnUndersizedFrameToTheDisplayWithTheLargestOverlap() {
         let primary = CGRect(x: 0, y: 0, width: 1200, height: 800)
         let left = CGRect(x: -1000, y: 0, width: 1000, height: 700)
         let saved = CGRect(x: -350, y: 400, width: 500, height: 400)
-        #expect(
-            VMConsolePlacement.visibleFrame(for: saved, on: [primary, left])
-                == CGRect(x: -500, y: 300, width: 500, height: 400))
+        #expect(VMConsolePlacement.destination(for: saved, on: [primary, left]) == left)
+        let fitted = VMConsolePlacement.fit(saved, to: left, minimumFrameSize: CGSize(width: 1152, height: 772))
+        #expect(fitted == left)
     }
 
     @Test func recentersAFrameWhenItsDisplayIsGone() {
         let primary = CGRect(x: 0, y: 20, width: 1200, height: 800)
         let saved = CGRect(x: 1600, y: 100, width: 1400, height: 600)
-        #expect(
-            VMConsolePlacement.visibleFrame(for: saved, on: [primary])
-                == CGRect(x: 0, y: 120, width: 1200, height: 600))
-        #expect(VMConsolePlacement.visibleFrame(for: .zero, on: [primary]) == nil)
-        #expect(VMConsolePlacement.visibleFrame(for: .infinite, on: [primary]) == nil)
-        #expect(VMConsolePlacement.visibleFrame(for: saved, on: []) == nil)
+        #expect(VMConsolePlacement.destination(for: saved, on: [primary]) == primary)
+        let fitted = VMConsolePlacement.fit(saved, to: primary, minimumFrameSize: CGSize(width: 1152, height: 772))
+        #expect(fitted == CGRect(x: 0, y: 34, width: 1200, height: 772))
+        #expect(VMConsolePlacement.destination(for: .zero, on: [primary]) == nil)
+        #expect(VMConsolePlacement.destination(for: .infinite, on: [primary]) == nil)
+        #expect(VMConsolePlacement.destination(for: saved, on: []) == nil)
+    }
+
+    @Test func restoresAnOldSmallFrameAtTheConsoleMinimum() async throws {
+        let display = try #require(NSScreen.main?.visibleFrame)
+        let library = try makeLibrary()
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        let runtime = try makeRuntime(library)
+        let saved = CGRect(x: display.minX + 32, y: display.minY + 40, width: 375, height: 350)
+        let file = runtime.directory.appending(path: "console-window.json")
+        try library.write(saved, to: file)
+        let window = makeWindow()
+        defer { window.close() }
+        let placement = VMConsolePlacement(runtime: runtime)
+        placement.restore(on: window, visibleFrames: [display])
+        let available = window.contentRect(forFrameRect: display).size
+        #expect(window.contentMinSize.width == min(1152, available.width))
+        #expect(window.contentMinSize.height == min(720, available.height))
+        #expect(window.contentRect(forFrameRect: window.frame).size == window.contentMinSize)
+        #expect(display.contains(window.frame))
+        window.orderBack(nil)
+        window.setContentSize(CGSize(width: 375, height: 350))
+        let deadline = ContinuousClock.now + .seconds(1)
+        while window.contentRect(forFrameRect: window.frame).size != window.contentMinSize, .now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(window.contentRect(forFrameRect: window.frame).size == window.contentMinSize)
+    }
+
+    @Test func keepsAtLeastTheReferenceDesktopAtSmallViewports() {
+        let normal = CGSize(width: 1152, height: 720)
+        let wide = CGSize(width: 1100, height: 550)
+        let large = CGSize(width: 1800, height: 1100)
+        let invalidAspect = CGSize(width: 1024, height: 1)
+        let minimum = CGSize(width: 1440, height: 900)
+        #expect(VMConsoleDisplayView.desktopSize(for: normal) == minimum)
+        #expect(VMConsoleDisplayView.desktopSize(for: wide) == CGSize(width: 1800, height: 900))
+        #expect(VMConsoleDisplayView.desktopSize(for: large) == large)
+        #expect(VMConsoleDisplayView.desktopSize(for: invalidAspect) == minimum)
+        #expect(VMConsoleDisplayView.desktopSize(for: .zero) == nil)
     }
 
     @Test func remembersSeparateFramesAcrossConsoleWindows() throws {
@@ -31,8 +70,10 @@ struct ConsolePlacementTests {
         try withLibrary { library in
             let first = try makeRuntime(library)
             let second = try makeRuntime(library)
-            let firstFrame = CGRect(x: primary.minX + 32, y: primary.minY + 46, width: 420, height: 300)
-            let secondFrame = CGRect(x: primary.minX + 125, y: primary.minY + 88, width: 360, height: 280)
+            let width = min(1210, primary.width - 40)
+            let height = min(800, primary.height - 20)
+            let firstFrame = CGRect(x: primary.minX, y: primary.minY, width: width, height: height)
+            let secondFrame = firstFrame.offsetBy(dx: 20, dy: 10)
             try changeAndClose(runtime: first, frame: firstFrame)
             try changeAndClose(runtime: second, frame: secondFrame)
 
@@ -72,8 +113,9 @@ struct ConsolePlacementTests {
             try Data("not a rectangle".utf8).write(to: file)
             placement.restore(on: window)
             window.orderBack(nil)
-            let normal = CGRect(x: primary.minX + 38, y: primary.minY + 32, width: 410, height: 300)
-            window.setFrame(normal, display: false)
+            window.setFrame(primary, display: false)
+            window.setFrameOrigin(CGPoint(x: primary.minX, y: primary.minY + 1))
+            let normal = window.frame
             placement.windowWillEnterFullScreen(
                 Notification(name: NSWindow.willEnterFullScreenNotification, object: window))
             window.setFrame(primary, display: false)
@@ -109,11 +151,16 @@ struct ConsolePlacementTests {
         #expect(try runtime.library.read(CGRect.self, from: file) == frame)
     }
 
-    private func withLibrary(_ body: (VMLibrary) throws -> Void) throws {
+    private func makeLibrary() throws -> VMLibrary {
         let root = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try body(VMLibrary(root: root))
+        return VMLibrary(root: root)
+    }
+
+    private func withLibrary(_ body: (VMLibrary) throws -> Void) throws {
+        let library = try makeLibrary()
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        try body(library)
     }
 }

@@ -82,15 +82,14 @@ struct VMConsole: NSViewRepresentable {
     let machine: VZVirtualMachine
     let capturesSystemShortcuts: Bool
 
-    func makeNSView(context: Context) -> VZVirtualMachineView {
-        let view = VZVirtualMachineView()
+    func makeNSView(context: Context) -> VMConsoleDisplayView {
+        let view = VMConsoleDisplayView()
         view.virtualMachine = machine
-        view.automaticallyReconfiguresDisplay = true
         Self.applyShortcutCapture(capturesSystemShortcuts, to: view)
         return view
     }
 
-    func updateNSView(_ view: VZVirtualMachineView, context: Context) {
+    func updateNSView(_ view: VMConsoleDisplayView, context: Context) {
         Self.applyShortcutCapture(capturesSystemShortcuts, to: view)
     }
 
