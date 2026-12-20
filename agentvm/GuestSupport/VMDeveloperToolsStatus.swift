@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct VMDeveloperToolsStatus: View {
+    static let updateGuestHint = "To update AgentVM-Guest, open it from My Shared Files → AgentVM Setup."
+
     let report: GuestDeveloperToolsReport
     let hasGuestConnection: Bool
 
@@ -19,7 +21,7 @@ struct VMDeveloperToolsStatus: View {
         switch report.phase {
         case .waitingForGuest:
             hasGuestConnection
-                ? "Waiting for AgentVM-Guest. To update it, quit Guest and open My Shared Files → AgentVM Setup."
+                ? "Waiting for AgentVM-Guest. \(Self.updateGuestHint)"
                 : "Waiting for AgentVM-Guest…"
         case .approval: "Approve the administrator prompt in the guest to continue."
         case .installing: report.currentTool.map { "Installing \($0.title)…" } ?? "Installing…"

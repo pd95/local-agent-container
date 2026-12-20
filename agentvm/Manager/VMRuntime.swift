@@ -428,6 +428,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let requirement = privateNetworkProof == .verify ? .verifyGuestSetup : ordinary
             try runtime.checkInstallerStartup(automated: !job.media.isEmpty, requirement: requirement)
             developerToolsJob = job
+            if job.includesHomebrew { boot.networkConnected = false }
         }
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
@@ -463,6 +464,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 device: device, requestsDetails: runtime.record.temporaryTest == true,
                 developerToolsID: activeDeveloperToolsID,
                 setupPlan: { [weak self] in self?.guestSetupSnapshot },
+                homebrewJob: developerToolsJob?.includesHomebrew == true,
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
         }
         var statusWarning: String?
@@ -512,6 +514,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         runtime.record.temporaryTest != true && (privateNetworkProof == nil || verifiedNetworkAvailable)
     }
 
+    private var canChangeNetwork: Bool { isOrdinarySession && developerToolsJob?.includesHomebrew != true }
+
     private func allowVerifiedNetworking() {
         guard privateNetworkProof == .verify, !verifiedNetworkAvailable,
             let device = machine?.networkDevices.first, device.attachment == nil,
@@ -519,7 +523,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         else { return }
         verifiedNetworkAvailable = true
         activateInstallersAfterGuestSetup()
-        if let window { consoleToolbar?.allowNetworkChanges(on: window) }
+        if canChangeNetwork, let window { consoleToolbar?.allowNetworkChanges(on: window) }
     }
 
     private var activeDeveloperToolsID: UUID? {
@@ -895,7 +899,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if window == nil {
             let toolbar = VMConsoleToolbar(
                 networkConnected: boot.networkConnected,
-                networkAvailable: isOrdinarySession,
+                networkAvailable: canChangeNetwork,
                 networkCanConnectLive: bootNetworkAttachment != nil,
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) },
@@ -1065,7 +1069,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     #endif
 
     private func changeNetwork(_ connected: Bool) {
-        guard isOrdinarySession, networkChange == nil, machine?.state == .running else { return }
+        guard canChangeNetwork, networkChange == nil, machine?.state == .running else { return }
         guard let bootNetworkAttachment, let device = machine?.networkDevices.first else {
             consoleStatus.networkHint =
                 "To connect networking, shut down this VM, choose Connected under Network on Startup in Manager, "

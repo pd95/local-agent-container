@@ -20,7 +20,7 @@ struct GuestSetupNextStep: View {
                 Text("Approve Developer Tools Installation").font(.headline)
                 Text("Approve the macOS administrator prompt when it appears.")
             case .installing(let step):
-                ProgressView(step == .xcode ? "Setting up Xcode…" : "Installing Command Line Tools…")
+                ProgressView(step.installationProgress)
             case .openXcode:
                 Text("Finish Xcode Setup").font(.headline)
                 Text("Open Xcode and follow its first-launch prompts.")

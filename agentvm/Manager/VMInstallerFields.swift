@@ -48,11 +48,19 @@ struct VMInstallerFields: View {
                         Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
                     }
                     HStack {
-                        Button("Choose Installer…") {
+                        Button(tool == .homebrew ? "Choose Homebrew Package…" : "Choose Installer…") {
                             choosing = tool
                             importer = true
                         }
-                        Button("Browse Apple Downloads…") { browsing = tool }
+                        if tool != .homebrew {
+                            Button("Browse Apple Downloads…") { browsing = tool }
+                        }
+                    }
+                    if tool == .homebrew {
+                        Text("The VM starts with networking disconnected for this installation.")
+                            .foregroundStyle(.secondary)
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.leading, 21)

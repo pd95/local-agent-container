@@ -68,8 +68,7 @@ struct VMDeveloperToolsRun: Sendable {
         let identity = try mediaIdentity()
         do {
             var media: [GuestDeveloperToolsJob.Media] = []
-            // Install standalone CLT first so the Xcode app can finish independently.
-            for tool in [GuestDeveloperTool.commandLineTools, .xcode] {
+            for tool in GuestDeveloperTool.installationOrder {
                 guard let selected = selections[tool] else { continue }
                 try Task.checkCancellation()
                 let installer = try tool.installer(at: selected)

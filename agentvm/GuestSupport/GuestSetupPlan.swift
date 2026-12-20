@@ -2,10 +2,14 @@ import Foundation
 
 struct GuestSetupPlan: Codable, Equatable, Sendable {
     enum Step: String, Codable, CaseIterable, Sendable {
-        case restore, administrator, guest, commandLineTools, xcode, additionalFiles, restart
+        case restore, administrator, guest, commandLineTools, xcode, homebrew, additionalFiles, restart
 
         init(_ tool: GuestDeveloperTool) {
-            self = tool == .xcode ? .xcode : .commandLineTools
+            switch tool {
+            case .commandLineTools: self = .commandLineTools
+            case .xcode: self = .xcode
+            case .homebrew: self = .homebrew
+            }
         }
 
         var title: String {
@@ -15,8 +19,18 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
             case .guest: "Connect AgentVM-Guest"
             case .commandLineTools: "Install Command Line Tools"
             case .xcode: "Install Xcode"
+            case .homebrew: "Install Homebrew"
             case .additionalFiles: "Additional Files"
             case .restart: "Restart VM"
+            }
+        }
+
+        var installationProgress: String {
+            switch self {
+            case .commandLineTools: "Installing Command Line Tools…"
+            case .xcode: "Setting up Xcode…"
+            case .homebrew: "Installing and checking Homebrew…"
+            default: "Installing…"
             }
         }
     }

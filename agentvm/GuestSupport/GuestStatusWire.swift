@@ -39,6 +39,9 @@ enum GuestStatusWire {
         case developerToolsResponse
         case setupRequest
         case setupResponse
+        // An older Guest still replies to the heartbeat, but will ignore plans and jobs it cannot decode.
+        case homebrewSetupRequest
+        case homebrewDeveloperToolsRequest
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -61,7 +64,7 @@ enum GuestStatusWire {
 
     static func checkGuest(
         on descriptor: Int32, requestDetails: Bool = false, developerToolsID: UUID? = nil,
-        setupPlan: GuestSetupPlan? = nil, nonce: UUID = UUID()
+        setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, nonce: UUID = UUID()
     ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
@@ -75,7 +78,8 @@ enum GuestStatusWire {
         if requestDetails { return contact }
         if let setupPlan, let bootID = setupPlan.bootID {
             let deadline = ContinuousClock.now + .seconds(1)
-            if sendSetup(setupPlan, kind: .setupRequest, on: descriptor, nonce: bytes, deadline: deadline),
+            let kind: Message = setupPlan[.homebrew] == nil ? .setupRequest : .homebrewSetupRequest
+            if sendSetup(setupPlan, kind: kind, on: descriptor, nonce: bytes, deadline: deadline),
                 GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.setupResponse, bytes),
                 let response = readSetup(SetupResponse.self, on: descriptor, deadline: deadline),
                 response.planID == setupPlan.id, response.bootID == bootID
@@ -84,7 +88,8 @@ enum GuestStatusWire {
                 if setupPlan.restart?.verified == false { contact.restartEvidence = response.restartEvidence }
             }
         } else if let developerToolsID {
-            contact.developerTools = readDeveloperTools(on: descriptor, nonce: bytes, id: developerToolsID)
+            let kind: Message = homebrewJob ? .homebrewDeveloperToolsRequest : .developerToolsRequest
+            contact.developerTools = readDeveloperTools(on: descriptor, nonce: bytes, id: developerToolsID, kind: kind)
         }
         return contact
     }
@@ -112,7 +117,7 @@ enum GuestStatusWire {
         let next = GuestSocketIO.read(count: 20, on: descriptor, deadline: responseDeadline)
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
-        } else if next == message(.setupRequest, nonce),
+        } else if next == message(.setupRequest, nonce) || next == message(.homebrewSetupRequest, nonce),
             let setup = readSetup(GuestSetupPlan.self, on: descriptor, deadline: responseDeadline)
         {
             let action = setupAction.flatMap { action in
@@ -124,7 +129,8 @@ enum GuestStatusWire {
             }
             _ = sendSetup(response, kind: .setupResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
             return HostContact(setupPlan: setup)
-        } else if next == message(.developerToolsRequest, nonce),
+        } else if next == message(.developerToolsRequest, nonce)
+            || next == message(.homebrewDeveloperToolsRequest, nonce),
             let encodedID = GuestSocketIO.read(count: 36, on: descriptor, deadline: responseDeadline),
             let id = UUID(uuidString: String(decoding: encodedID, as: UTF8.self))
         {
@@ -175,10 +181,10 @@ enum GuestStatusWire {
     }
 
     private static func readDeveloperTools(
-        on descriptor: Int32, nonce: [UInt8], id: UUID
+        on descriptor: Int32, nonce: [UInt8], id: UUID, kind: Message
     ) -> GuestDeveloperToolsReport? {
         let deadline = ContinuousClock.now + .seconds(1)
-        let request = message(.developerToolsRequest, nonce) + Array(id.uuidString.utf8)
+        let request = message(kind, nonce) + Array(id.uuidString.utf8)
         guard GuestSocketIO.write(request, on: descriptor, deadline: deadline),
             let header = GuestSocketIO.read(count: 22, on: descriptor, deadline: deadline),
             Array(header.prefix(20)) == message(.developerToolsResponse, nonce)

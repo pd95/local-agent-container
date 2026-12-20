@@ -27,6 +27,8 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     let media: [Media]
     var hasAdditionalFiles: Bool?
 
+    var includesHomebrew: Bool { media.contains { $0.tool == .homebrew } }
+
     var isValid: Bool {
         (!media.isEmpty || hasAdditionalFiles == true) && Set(media.map(\.tool)).count == media.count
             && media.allSatisfy(\.isValid)
@@ -61,7 +63,7 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
         guard statfs(guestVolume.path, &volume) == 0,
             statfs(directory.path, &folder) == 0, lstat(directory.path, &info) == 0,
             info.st_mode & S_IFMT == S_IFDIR, memcmp(&volume.f_fsid, &folder.f_fsid, MemoryLayout<fsid_t>.size) == 0
-        else { throw GuestDeveloperToolsError("The Apple installer is not on the AgentVM VirtioFS share.") }
+        else { throw GuestDeveloperToolsError("The installer is not on the AgentVM VirtioFS share.") }
         let type = mountText(volume.f_fstypename)
         let mount = mountText(volume.f_mntonname)
         guard type == "AppleVirtIOFS", mount == guestVolume.path else {
@@ -134,6 +136,7 @@ struct GuestDeveloperToolsReport: Codable, Equatable, Sendable {
         var isValid: Bool {
             (version.map(GuestDetails.isVersionText) ?? (failure != nil))
                 && (build.map(GuestDetails.isVersionText) ?? true)
+                && (needsFirstLaunch != true || tool == .xcode)
                 && (failure.map(GuestDeveloperToolsReport.validMessage) ?? true)
         }
     }

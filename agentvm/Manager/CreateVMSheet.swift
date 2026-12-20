@@ -145,7 +145,7 @@ struct CreateVMSheet: View {
     }
 
     private func setupPlanSummary(_ guest: GuestMacOSVersion) -> some View {
-        let tools = [GuestDeveloperTool.commandLineTools, .xcode].filter(installerDraft.selectedTools.contains)
+        let tools = GuestDeveloperTool.installationOrder.filter(installerDraft.selectedTools.contains)
         let createsAdministrator = configuresGuest && offersGuestAccount
         let installsGuest = createsAdministrator && installGuestAutomatically
         return VStack(alignment: .leading, spacing: 6) {
@@ -167,6 +167,9 @@ struct CreateVMSheet: View {
                 if !tools.isEmpty, installerSupportProblem == nil {
                     let toolNames = ListFormatter.localizedString(byJoining: tools.map(\.title))
                     Text("AgentVM installs \(toolNames) after Guest connects. Approve the prompt in the VM.")
+                    if tools == [.homebrew] {
+                        Text("Include Command Line Tools to verify the installed Homebrew version offline.")
+                    }
                 }
                 if !installerDraft.selection.additionalFiles.isEmpty, installerSupportProblem == nil {
                     Text(

@@ -486,6 +486,12 @@ struct ManagerView: View {
                 boot?.additionalInstallerFiles != true || report.jobID == boot?.id
             {
                 VMDeveloperToolsStatus(report: report, hasGuestConnection: boot?.guestIsConnected() == true)
+            } else if let plan = model.setupPlans[record.id], plan[.homebrew]?.status == .waitingForGuest,
+                boot?.guestIsConnected() == true, model.developerToolsReports[record.id]?.phase == .waitingForGuest
+            {
+                Text(VMDeveloperToolsStatus.updateGuestHint)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if boot?.additionalInstallerFiles == true,
                 model.setupPlans[record.id]?[.additionalFiles]?.status != .pending

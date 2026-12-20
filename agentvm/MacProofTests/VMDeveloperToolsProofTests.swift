@@ -84,6 +84,37 @@ struct VMDeveloperToolsProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
+    func verifiesHomebrewInTheSavedOfflineDemo() async throws {
+        let library = VMLibrary.configured(environment: [:])
+        let matches = try library.records().filter { $0.name == "AgentVM Demo — Setup Checklist" }
+        try #require(matches.count == 1)
+        let runtime = VMRuntime(library: library, record: try #require(matches.first))
+        let deadline = ContinuousClock.now + .seconds(100)
+        while ContinuousClock.now < deadline {
+            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
+                report.jobID == boot.id
+            {
+                try #require(!boot.networkConnected)
+                if report.phase.isFinished {
+                    let result = report.results.first { $0.tool == .homebrew }
+                    guard report.phase == .complete else {
+                        let message = result?.failure ?? report.message ?? "Homebrew setup ended in \(report.phase)."
+                        throw AgentVMError(message)
+                    }
+                    let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
+                    if !FileManager.default.fileExists(atPath: run.directory.path) {
+                        #expect(result?.version == "7.0.17")
+                        #expect(boot.installerShare == .attached)
+                        return
+                    }
+                }
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The saved demo did not report a verified Homebrew version within the proof window.")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
     func verifiesSharedInstallersInRegularLibrary() async throws {
         let library = VMLibrary.configured(environment: [:])
         let matches = try library.records().filter {

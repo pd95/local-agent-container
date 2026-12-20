@@ -8,6 +8,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private let listener = VZVirtioSocketListener()
     private let onContact: (GuestStatusWire.Contact) -> Void
     private let setupPlan: () -> GuestSetupPlan?
+    private let homebrewJob: Bool
     private var requestsDetails: Bool
     private var prefersSetupPlan = true
     var developerToolsID: UUID?
@@ -15,13 +16,14 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
 
     init(
         device: VZVirtioSocketDevice, requestsDetails: Bool, developerToolsID: UUID? = nil,
-        setupPlan: @escaping () -> GuestSetupPlan? = { nil },
+        setupPlan: @escaping () -> GuestSetupPlan? = { nil }, homebrewJob: Bool = false,
         onContact: @escaping (GuestStatusWire.Contact) -> Void
     ) {
         self.onContact = onContact
         self.requestsDetails = requestsDetails
         self.developerToolsID = developerToolsID
         self.setupPlan = setupPlan
+        self.homebrewJob = homebrewJob
         super.init()
         listener.delegate = self
         device.setSocketListener(listener, forPort: GuestStatusWire.port)
@@ -38,6 +40,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         activeConnection = connection
         let request = requestsDetails
         let jobID = developerToolsID
+        let homebrewJob = self.homebrewJob
         let plan = jobID == nil || prefersSetupPlan ? setupPlan() : nil
         if jobID != nil, !request { prefersSetupPlan.toggle() }
         Task {
@@ -48,7 +51,8 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
             let verified = await GuestSocketIO.perform {
                 defer { close(descriptor) }
                 return GuestStatusWire.checkGuest(
-                    on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan)
+                    on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan,
+                    homebrewJob: homebrewJob)
             }
             if let verified {
                 requestsDetails = false

@@ -150,7 +150,8 @@ enum GuestDeveloperToolsWorker {
             try? FileManager.default.removeItem(at: progressFile(id))
             close(lease)
         }
-        let installer = GuestAppleToolInstallers(commands: .init(work: work))
+        let commands = GuestDeveloperToolsCommand(work: work)
+        let installer = GuestAppleToolInstallers(commands: commands)
         var report = GuestDeveloperToolsReport(jobID: id, phase: .installing)
         for media in request.job.media {
             report.currentTool = media.tool
@@ -166,6 +167,9 @@ enum GuestDeveloperToolsWorker {
                         throw GuestDeveloperToolsError("Xcode could not be prepared by the guest user.")
                     }
                     result = try installer.installXcode(URL(filePath: arguments[4]), codeHash: arguments[5], owner: uid)
+                case .homebrew:
+                    let archive = try GuestInstallerFile(media, in: installerShare)
+                    result = try GuestHomebrewInstaller(commands: commands).install(archive, owner: uid)
                 }
                 report.results.append(result)
             } catch let error as GuestInstallerMountUncertain {
@@ -211,6 +215,8 @@ enum GuestDeveloperToolsWorker {
                         default:
                             throw GuestDeveloperToolsError("Xcode’s first-launch check failed (\(readiness.status)).")
                         }
+                    case .homebrew:
+                        try GuestHomebrewInstaller(commands: commands).verifyVersion(report.results[index].version)
                     }
                 } catch {
                     report.results[index].failure = describe(error)
@@ -290,7 +296,7 @@ enum GuestDeveloperToolsWorker {
         return hash
     }
 
-    private static func consoleUser(matches uid: uid_t) -> Bool {
+    nonisolated static func consoleUser(matches uid: uid_t) -> Bool {
         var info = stat()
         return stat("/dev/console", &info) == 0 && info.st_uid == uid
     }

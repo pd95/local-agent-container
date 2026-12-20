@@ -33,9 +33,17 @@ enum GuestToolInstallation: Equatable, Sendable {
             case .commandLineTools:
                 let compiler = "/Library/Developer/CommandLineTools/usr/bin/clang"
                 guard isRegularExecutable(compiler) else { return .notDetected }
-                guard let receipt = readCLTReceipt(), let version = cltVersion(from: receipt) else {
+                guard let receipt = readReceipt("com.apple.pkg.CLTools_Executables"),
+                    let version = cltVersion(from: receipt)
+                else {
                     return .unavailable
                 }
+                return .installed(version: version, build: nil, supported: true)
+            case .homebrew:
+                guard isRegularExecutable(GuestHomebrewPackage.executable) else { return .notDetected }
+                guard let receipt = readReceipt(GuestHomebrewPackage.receipt),
+                    let version = packageVersion(from: receipt, receipt: GuestHomebrewPackage.receipt)
+                else { return .unavailable }
                 return .installed(version: version, build: nil, supported: true)
             }
         }.value
@@ -72,10 +80,12 @@ enum GuestToolInstallation: Equatable, Sendable {
     }
 
     static func cltVersion(from data: Data) -> String? {
-        guard let receipt = plist(data), receipt["pkgid"] as? String == "com.apple.pkg.CLTools_Executables" else {
-            return nil
-        }
-        return versionText(receipt["pkg-version"])
+        packageVersion(from: data, receipt: "com.apple.pkg.CLTools_Executables")
+    }
+
+    static func packageVersion(from data: Data, receipt: String) -> String? {
+        guard let info = plist(data), info["pkgid"] as? String == receipt else { return nil }
+        return versionText(info["pkg-version"])
     }
 
     private static func xcodeInstallation(at app: URL, macOS: OperatingSystemVersion) -> Self? {
@@ -120,11 +130,11 @@ enum GuestToolInstallation: Equatable, Sendable {
         return plist(data)
     }
 
-    private static func readCLTReceipt() -> Data? {
+    private static func readReceipt(_ id: String) -> Data? {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(filePath: "/usr/sbin/pkgutil")
-        process.arguments = ["--pkg-info-plist", "com.apple.pkg.CLTools_Executables"]
+        process.arguments = ["--pkg-info-plist", id]
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice

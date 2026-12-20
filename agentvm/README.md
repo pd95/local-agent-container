@@ -149,6 +149,13 @@ progress in Manager. If Xcode needs first-launch setup, open it in the guest
 and follow its prompts. To update AgentVM-Guest, open it from **My Shared Files →
 AgentVM Setup** in Finder.
 
+Select **Homebrew** and a local official Homebrew `.pkg` (7.0.4 or later) in
+**Developer Tools & Files** when creating a VM, or in **Developer Tools…** for
+an existing VM. The install boot stays disconnected. AgentVM-Guest installs
+from **AgentVM Installers** after native administrator approval and checks that
+`brew --version` matches the selected package. Select Command Line Tools as
+well when the VM has no active developer tools. [Homebrew installation](https://docs.brew.sh/Installation)
+
 Enable **Additional Files** and choose **Add Files or Folders…** to share items
 for manual use. Find them under
 **My Shared Files → AgentVM Installers → Additional Files** until the VM shuts

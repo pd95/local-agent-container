@@ -28,7 +28,7 @@ extension GuestSetupPlan {
             }
             return restart.baselineGuestBoot.map { $0 == guestBoot } == true ? .restart : .verifyingRestart
         }
-        let toolWaiting = [Step.commandLineTools, .xcode].contains {
+        let toolWaiting = GuestDeveloperTool.installationOrder.map(Step.init).contains {
             self[$0]?.status == .waitingForGuest || self[$0]?.status == .pending
         }
         if toolWaiting {

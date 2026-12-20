@@ -2,11 +2,27 @@ import Darwin
 import Foundation
 
 enum GuestDeveloperTool: String, Codable, CaseIterable, Identifiable, Sendable {
-    case xcode, commandLineTools
+    case xcode, commandLineTools, homebrew
+
+    static let installationOrder: [Self] = [.commandLineTools, .xcode, .homebrew]
 
     var id: Self { self }
-    var title: String { self == .xcode ? "Xcode" : "Command Line Tools" }
-    var extensions: [String] { self == .xcode ? ["xip", "aea"] : ["dmg", "pkg"] }
+
+    var title: String {
+        switch self {
+        case .xcode: "Xcode"
+        case .commandLineTools: "Command Line Tools"
+        case .homebrew: "Homebrew"
+        }
+    }
+
+    var extensions: [String] {
+        switch self {
+        case .xcode: ["xip", "aea"]
+        case .commandLineTools: ["dmg", "pkg"]
+        case .homebrew: ["pkg"]
+        }
+    }
 
     struct Installer: Equatable, Sendable {
         let url: URL

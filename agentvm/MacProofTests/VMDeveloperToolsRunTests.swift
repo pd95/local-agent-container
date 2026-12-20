@@ -7,6 +7,35 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func stagesHomebrewAfterSelectedDeveloperToolsAndRetainsItsSetupStep() throws {
+        try withRuntime { runtime in
+            let folder = runtime.library.root
+            let brew = folder.appending(path: "Homebrew.pkg")
+            let clt = folder.appending(path: "CLT.dmg")
+            let xcode = folder.appending(path: "Xcode.xip")
+            for file in [brew, clt, xcode] { try Data([1]).write(to: file) }
+            let input = VMInstallerSelection(
+                tools: [.homebrew: brew, .xcode: xcode, .commandLineTools: clt], additionalFiles: [])
+            #expect(throws: GuestDeveloperToolsError.self) { try GuestDeveloperTool.homebrew.installer(at: clt) }
+            try input.validate(guestMajor: 27, sharedFolders: [])
+            let id = UUID()
+            let run = VMDeveloperToolsRun(runtime: runtime, id: id)
+            let identity = try run.prepare(input.tools)
+            let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: id).job
+            #expect(manifest.includesHomebrew)
+            #expect(manifest.media.map(\.fileName) == ["commandLineTools.dmg", "xcode.xip", "homebrew.pkg"])
+            let plan = try VMSetupPlan(id: UUID(), installers: input)
+            var progress = VMSetupProgress(plan: plan, supportsGuest: true)
+            progress.claim(input, bootID: id)
+            progress.record(.init(jobID: id, phase: .installing, currentTool: .homebrew))
+            #expect(progress.steps[.homebrew]?.status == .installing)
+            progress.record(.init(jobID: id, phase: .complete, results: [.init(tool: .homebrew, version: "7.0.17")]))
+            #expect(progress.steps[.homebrew]?.status == .complete)
+            #expect(progress.steps[.homebrew]?.version == "7.0.17")
+            try run.removeMedia(matching: identity)
+        }
+    }
+
     @Test func stagesOnlyTheExplicitInstallerAndAttachesItReadOnly() throws {
         try withRuntime { runtime in
             let location = runtime.library.root.appending(path: "Example CLT.dmg")

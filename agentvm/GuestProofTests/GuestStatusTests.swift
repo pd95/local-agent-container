@@ -96,13 +96,15 @@ struct GuestStatusTests {
         #expect(result.1?.developerToolsID == requested)
     }
 
-    @Test func returnsTheMatchingDeveloperToolsReport() async throws {
+    @Test(arguments: [false, true])
+    func returnsTheMatchingDeveloperToolsReport(_ homebrew: Bool) async throws {
         let sockets = try makeSocketPair()
         defer { for socket in sockets { close(socket) } }
-        let report = GuestDeveloperToolsReport(
-            jobID: UUID(), phase: .complete, results: [.init(tool: .commandLineTools, version: "27.3.0.0.1796019205")])
+        let result = GuestDeveloperToolsReport.Result(
+            tool: homebrew ? .homebrew : .commandLineTools, version: homebrew ? "7.0.17" : "27.3.0.0.1796019205")
+        let report = GuestDeveloperToolsReport(jobID: UUID(), phase: .complete, results: [result])
         async let host = GuestSocketIO.perform {
-            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: report.jobID)
+            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: report.jobID, homebrewJob: homebrew)
         }
         let details = GuestDetails(
             macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
@@ -111,27 +113,46 @@ struct GuestStatusTests {
             GuestStatusWire.respondToHost(
                 on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: report)
         }
-        let result = await (host, guest)
-        #expect(result.0?.developerTools == report)
-        #expect(result.1?.developerToolsID == report.jobID)
+        let exchange = await (host, guest)
+        #expect(exchange.0?.developerTools == report)
+        #expect(exchange.1?.developerToolsID == report.jobID)
     }
 
-    @Test func preservesTheHeartbeatForAGuestWithoutTheRenamedInstallerShare() async throws {
+    @Test(arguments: [false, true])
+    func preservesTheHeartbeatForAGuestWithoutTheInstallerRequest(_ homebrew: Bool) async throws {
         let sockets = try makeSocketPair()
         defer { for socket in sockets { close(socket) } }
-        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: UUID()) }
+        async let host = GuestSocketIO.perform {
+            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: UUID(), homebrewJob: homebrew)
+        }
         async let legacyGuest = GuestStatusWire.withSocketIO {
             defer { _ = shutdown(sockets[1], SHUT_RDWR) }
             let deadline = ContinuousClock.now + .seconds(1)
             guard GuestStatusWire.respond(on: sockets[1], deadline: deadline),
                 let request = GuestSocketIO.read(count: 20, on: sockets[1], deadline: deadline)
             else { return false }
-            // The old Guest handles installer opcode 6 and ignores the new opcode.
-            return request[3] == 8
+            return request[3] == (homebrew ? 13 : 8)
         }
         let result = await (host, legacyGuest)
         #expect(result.0 == GuestStatusWire.Contact(details: nil))
         #expect(result.1)
+    }
+
+    @Test func sendsTheHomebrewSetupStepToTheCurrentGuest() async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let plan = GuestSetupPlan(id: UUID(), bootID: UUID(), steps: [.init(id: .homebrew, status: .waitingForGuest)])
+        let details = GuestDetails(
+            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
+            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil)
+        }
+        let (contact, received) = await (host, guest)
+        #expect(contact != nil)
+        #expect(received?.setupPlan == plan)
     }
 
     @Test(arguments: [false, true])
