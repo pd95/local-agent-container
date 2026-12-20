@@ -62,6 +62,8 @@ struct ManagerView: View {
     @State private var itemToTrash: VMLibraryTrash.Candidate?
     @State private var forceStopTarget: ForceStopTarget?
     @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
+    @State private var expandedSetupPlans: [UUID: UUID] = [:]
+    @State private var collapsedToolResults: [UUID: UUID] = [:]
     private let onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)?
 
     init(library: VMLibrary, onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)? = nil) {
@@ -365,6 +367,7 @@ struct ManagerView: View {
         let refreshBase = refreshPredecessor(for: record)
         let editable = record.isCloneSource && canEditSettings(record, state: state)
         let canEditHardware = editable && shareDrafts[record.id] == nil
+        let plan = model.setupPlans[record.id]
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
                 Text(record.name).font(.title2.bold())
@@ -469,12 +472,8 @@ struct ManagerView: View {
                     }
                 }
             }
-            if record.setupPlan != nil {
-                setupPlanDetail(
-                    for: record, boot: boot, canRetry: editable,
-                    showsGuidance: !state.starting && !state.setupActive && !state.needsAutomaticSetup
-                )
-                .frame(maxWidth: 420, alignment: .leading)
+            if record.setupPlan != nil, plan?.isComplete != true {
+                setupPlanDetail(for: record, plan: plan, state: state, canRetry: editable)
             }
             if record.isCloneSource {
                 VMSharedFoldersOverview(
@@ -485,16 +484,10 @@ struct ManagerView: View {
                 }
                 .id(record.id)
             }
-            if let report = model.developerToolsReports[record.id],
-                model.setupPlans[record.id]?.toolJobID != report.jobID,
-                boot?.additionalInstallerFiles != true || report.jobID == boot?.id
-            {
-                VMDeveloperToolsStatus(
-                    report: report, hasGuestConnection: boot?.guestIsConnected() == true,
-                    presentation: .manager(currentBoot: boot?.id)
-                )
-                .frame(maxWidth: 420, alignment: .leading)
+            if let plan, plan.isComplete {
+                setupPlanDetail(for: record, plan: plan, state: state, canRetry: editable)
             }
+            developerToolsDetail(for: record, plan: plan, boot: boot)
             if boot?.additionalInstallerFiles == true,
                 model.setupPlans[record.id]?[.additionalFiles]?.status != .pending
             {
@@ -522,11 +515,37 @@ struct ManagerView: View {
         }
     }
 
+    private func toolResultsExpansion(for record: VMRecord, resultID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { collapsedToolResults[record.id] != resultID },
+            set: { collapsedToolResults[record.id] = $0 ? nil : resultID })
+    }
+
+    @ViewBuilder
+    private func developerToolsDetail(for record: VMRecord, plan: GuestSetupPlan?, boot: VMBoot?) -> some View {
+        Group {
+            if let report = model.developerToolsReports[record.id],
+                plan?.toolJobID != report.jobID,
+                boot?.additionalInstallerFiles != true || report.jobID == boot?.id
+            {
+                VMDeveloperToolsStatus(
+                    report: report, hasGuestConnection: boot?.guestIsConnected() == true,
+                    presentation: .manager(
+                        currentBoot: boot?.id, isExpanded: toolResultsExpansion(for: record, resultID: report.jobID)))
+            } else if let plan, plan.isComplete {
+                VMSetupToolResults(plan: plan, isExpanded: toolResultsExpansion(for: record, resultID: plan.id))
+            }
+        }
+        .frame(maxWidth: 420, alignment: .leading)
+    }
+
     @ViewBuilder
     private func setupPlanDetail(
-        for record: VMRecord, boot: VMBoot?, canRetry: Bool, showsGuidance: Bool
+        for record: VMRecord, plan: GuestSetupPlan?, state: VMActionState, canRetry: Bool
     ) -> some View {
-        if let plan = model.setupPlans[record.id] {
+        if let plan {
+            let boot = state.boot
+            let showsGuidance = !state.starting && !state.setupActive && !state.needsAutomaticSetup
             let job = model.developerToolsReports[record.id]
             let needsGuestUpdate =
                 job?.phase == .waitingForGuest && job?.jobID == plan.toolJobID
@@ -536,7 +555,14 @@ struct ManagerView: View {
                 ? VMSetupGuidance.next(
                     for: plan, boot: boot, record: record, canRetry: canRetry, needsGuestUpdate: needsGuestUpdate)
                 : nil
-            VStack(alignment: .leading, spacing: 10) {
+            let isExpanded = Binding(
+                get: { expandedSetupPlans[record.id] == plan.id },
+                set: { expandedSetupPlans[record.id] = $0 ? plan.id : nil })
+            let status = setupSectionStatus(plan: plan, active: boot != nil || state.starting || state.setupActive)
+            VMStatusSection(
+                title: "Setup", status: status.label, marker: status.marker,
+                isExpanded: plan.isComplete ? isExpanded : nil
+            ) {
                 if let guidance {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(guidance.title).font(.headline).accessibilityAddTraits(.isHeader)
@@ -549,10 +575,17 @@ struct ManagerView: View {
                 setupPlanActions(for: record, plan: plan, boot: boot, canRetry: canRetry)
                 GuestSetupChecklist(plan: plan, presentation: .manager(next: guidance?.step, isRunning: boot != nil))
             }
+            .frame(maxWidth: 420, alignment: .leading)
         } else {
             Text("Saved setup progress is unavailable. Review installations in the guest before retrying them.")
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func setupSectionStatus(plan: GuestSetupPlan, active: Bool) -> (label: String, marker: SetupStatusMarker) {
+        if plan.isComplete { return ("Complete", .complete) }
+        if plan.steps.contains(where: { $0.status == .paused }) { return ("Needs attention", .attention) }
+        return (active ? "In progress" : "Pending", .pending)
     }
 
     @ViewBuilder

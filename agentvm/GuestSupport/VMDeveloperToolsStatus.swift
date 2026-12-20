@@ -3,7 +3,7 @@ import SwiftUI
 struct VMDeveloperToolsStatus: View {
     enum Presentation {
         case guest
-        case manager(currentBoot: UUID?)
+        case manager(currentBoot: UUID?, isExpanded: Binding<Bool>)
     }
 
     static let updateGuestHint = "To update AgentVM-Guest, open it from My Shared Files → AgentVM Setup."
@@ -13,41 +13,67 @@ struct VMDeveloperToolsStatus: View {
     var presentation: Presentation = .guest
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("Developer Tools Setup").font(.headline).accessibilityAddTraits(.isHeader)
-            switch presentation {
-            case .guest:
+        switch presentation {
+        case .guest:
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Developer Tools Setup").font(.headline).accessibilityAddTraits(.isHeader)
                 Text(phaseLabel).foregroundStyle(.secondary)
-            case .manager(let currentBoot):
-                managerPhase(currentBoot: currentBoot)
+                if let message = report.message { Text(message).foregroundStyle(.secondary) }
+                ForEach(report.results, id: \.tool) { result in
+                    LabeledContent(result.tool.title, value: summary(result))
+                }
+            }
+        case .manager(let currentBoot, let isExpanded):
+            managerSection(isCurrent: currentBoot == report.jobID, isExpanded: isExpanded)
+        }
+    }
+
+    private func managerSection(isCurrent: Bool, isExpanded: Binding<Bool>) -> some View {
+        let canCollapse =
+            report.phase == .complete && report.message == nil && !report.results.isEmpty
+            && report.results.allSatisfy { $0.version != nil && $0.failure == nil && $0.needsFirstLaunch != true }
+        return VMStatusSection(
+            title: "Developer Tools Setup", status: managerStatus(isCurrent: isCurrent),
+            marker: phaseMarker(isCurrent: isCurrent), isExpanded: canCollapse ? isExpanded : nil
+        ) {
+            if let detail = managerPhaseDetail(isCurrent: isCurrent) {
+                Text(detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let message = report.message { Text(message).foregroundStyle(.secondary) }
             ForEach(report.results, id: \.tool) { result in
-                switch presentation {
-                case .guest:
-                    LabeledContent(result.tool.title, value: summary(result))
-                case .manager(let currentBoot):
-                    managerRow(result, isCurrent: currentBoot == report.jobID)
-                }
+                managerRow(result, isCurrent: isCurrent)
             }
         }
     }
 
-    private func managerPhase(currentBoot: UUID?) -> some View {
-        let isCurrent = currentBoot == report.jobID
-        let label: String
-        if needsXcodeFirstLaunch {
-            label = "Xcode needs first launch."
-        } else if !report.phase.isFinished, !isCurrent {
-            label = "The last installation ended before AgentVM verified all tools."
-        } else {
-            label = phaseLabel
+    private func managerStatus(isCurrent: Bool) -> String {
+        if !report.phase.isFinished, !isCurrent { return "Unverified" }
+        switch report.phase {
+        case .waitingForGuest: return "Waiting for Guest"
+        case .approval: return "Needs approval"
+        case .installing:
+            return report.currentTool.map { "Installing \($0.title)…" } ?? "Installing…"
+        case .complete: return needsXcodeFirstLaunch ? "Xcode needs first launch" : "Installation finished"
+        case .cancelled: return "Approval cancelled"
+        case .failed: return "Needs attention"
+        case .interrupted: return "Interrupted"
         }
-        return HStack(alignment: .firstTextBaseline, spacing: 8) {
-            phaseMarker(isCurrent: isCurrent)
-            Text(label)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func managerPhaseDetail(isCurrent: Bool) -> String? {
+        if !report.phase.isFinished, !isCurrent {
+            return "The last installation ended before AgentVM verified all tools."
+        }
+        switch report.phase {
+        case .waitingForGuest where hasGuestConnection: return Self.updateGuestHint
+        case .approval, .interrupted: return phaseLabel
+        case .installing where report.currentToolIsOnline == true:
+            switch report.currentTool {
+            case .commandLineTools: return "Follow the macOS installer in the VM."
+            case .homebrew: return "Follow any prompts in guest Terminal."
+            default: return nil
+            }
+        default: return nil
         }
     }
 

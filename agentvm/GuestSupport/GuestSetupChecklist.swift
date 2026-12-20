@@ -11,9 +11,11 @@ struct GuestSetupChecklist: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(plan.isComplete ? "Setup complete" : "Setup Plan")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
+            if case .guided = presentation {
+                Text(plan.isComplete ? "Setup complete" : "Setup Plan")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+            }
             ForEach(plan.checklist) { step in
                 switch presentation {
                 case .manager(let next, let isRunning):
