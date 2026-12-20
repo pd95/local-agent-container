@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 import Testing
@@ -5,63 +6,70 @@ import Testing
 @testable import AgentVM
 
 struct GuestCodexMigrationTests {
-    @Test func copiesConversationDataAndSafePreferencesWhileKeepingTargetCredentials() throws {
+    @Test func copiesTheWholeHomeAndFileSignInWhileKeepingReplacementPackages() throws {
         try withDirectory { root in
             let home = root.appending(path: ".codex")
             let source = root.appending(path: "original")
             let payload = root.appending(path: "payload")
             let replacement = UUID()
-            let project = "/Volumes/My Shared Files/Shared Project"
-            let rollout = "sessions/2026/12/20/rollout.jsonl"
-            let archive = "archived_sessions/rollout.jsonl.zst"
-            try put("active transcript", in: home.appending(path: rollout))
-            try put("archived fixture", in: home.appending(path: archive))
-            try put("original sign-in", in: home.appending(path: "auth.json"))
-            try put(
-                "model = \"gpt-5\"\nmodel_reasoning_effort = \"high\"\nmodel_provider = \"private\"\n[hooks]\n",
-                in: home.appending(path: "config.toml"))
-            let state = home.appending(path: GuestCodexDatabase.state)
-            try sql(
-                """
-                \(migration(version: 64, checksum: GuestCodexDatabase.stateChecksum))
-                CREATE TABLE threads(rollout_path TEXT, history_mode TEXT, cwd TEXT);
-                CREATE TABLE thread_attachments(id TEXT);
-                CREATE TABLE remote_control_enrollments(token TEXT);
-                INSERT INTO threads VALUES ('\(home.path)/\(rollout)', 'paginated', '\(project)');
-                INSERT INTO remote_control_enrollments VALUES ('private enrollment fixture');
-                """, at: state)
-            try sql(
-                """
-                \(migration(version: 11, checksum: GuestCodexDatabase.historyChecksum))
-                CREATE TABLE thread_turns(id TEXT);
-                CREATE TABLE thread_items(id TEXT);
-                CREATE TABLE thread_history_projection_state(cursor INTEGER);
-                INSERT INTO thread_turns VALUES ('turn');
-                """, at: home.appending(path: GuestCodexDatabase.history))
+            let files = [
+                "sessions/2026/12/20/rollout.jsonl": "active transcript",
+                "archived_sessions/rollout.jsonl.zst": "archived fixture",
+                "auth.json": "synthetic original sign-in",
+                "config.toml": "model_provider = \"private\"\n[hooks]\n",
+                "state_99.sqlite": "an unknown source schema",
+                "state_99.sqlite-wal": "SQLite sidecar bytes",
+                "new-codex-feature/nested/data": "an unknown persistent file",
+                "manifest.json": "user data with the protocol manifest's name",
+                "skills/tool.sh": "#!/bin/sh\n",
+                "tmp/user-data": "persistent data alongside command shims",
+            ]
+            for (path, contents) in files { try put(contents, in: home.appending(path: path)) }
+            try put("source binary", in: home.appending(path: "packages/standalone/bin/codex"))
+            try put("source shim", in: home.appending(path: "tmp/arg0-macos/codex-arg0original/.lock"))
+            try put("legacy shim", in: home.appending(path: "tmp/arg0/codex-arg0original/.lock"))
+            try GuestCodexMigration.makeDirectory(home.appending(path: "empty"))
+            try FileManager.default.createSymbolicLink(
+                atPath: home.appending(path: "linked-skill").path, withDestinationPath: "../project/skill")
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o755], ofItemAtPath: home.appending(path: "skills/tool.sh").path)
             let backup = worker(role: .export, home: home, payload: payload, replacement: replacement)
             try backup.export()
-            #expect(!FileManager.default.fileExists(atPath: payload.appending(path: "auth.json").path))
-            #expect(try string(at: home.appending(path: "auth.json")) == "original sign-in")
-            let stateBytes = try Data(contentsOf: payload.appending(path: GuestCodexDatabase.state))
-            let stored = String(decoding: stateBytes, as: UTF8.self)
-            #expect(!stored.contains("private enrollment fixture"))
-            #expect(stored.contains(project))
+            let capture = try FileManager.default.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil)
+            #expect(capture.count == files.count + 1)
+            for item in capture where item.lastPathComponent.hasPrefix("file-") {
+                let permissions = try FileManager.default.attributesOfItem(atPath: item.path)[.posixPermissions] as? Int
+                #expect(permissions == 0o600)
+            }
 
             try FileManager.default.moveItem(at: home, to: source)
-            try put("replacement sign-in", in: home.appending(path: "auth.json"))
-            try put("model = \"gpt-5.5\"\n[projects]\n", in: home.appending(path: "config.toml"))
-            try put("binary", in: home.appending(path: "packages/standalone/bin/codex"))
-            let restore = worker(role: .import, home: home, payload: payload, replacement: replacement)
+            let packages = home.appending(path: "packages/standalone/bin/codex")
+            try put("replacement binary", in: packages)
+            try put("old target default", in: home.appending(path: "config.toml"))
+            var restore = worker(role: .import, home: home, payload: payload, replacement: replacement)
+            var signInChecks = 0
+            restore.requireTargetSignedOut = {
+                signInChecks += 1
+                let shim = home.appending(path: "tmp/arg0-macos/codex-arg0\(signInChecks)/.lock")
+                try put("sign-in probe shim", in: shim)
+            }
             try restore.importData()
             try restore.importData()
-            #expect(try string(at: home.appending(path: rollout)) == "active transcript")
-            #expect(try string(at: home.appending(path: archive)) == "archived fixture")
-            #expect(try string(at: home.appending(path: "auth.json")) == "replacement sign-in")
-            #expect(try string(at: home.appending(path: "packages/standalone/bin/codex")) == "binary")
-            let config = try string(at: home.appending(path: "config.toml"))
-            #expect(config == "model_reasoning_effort = \"high\"\nmodel = \"gpt-5.5\"\n[projects]\n")
-            #expect(try GuestCodexDatabase.containsConversations(home.appending(path: GuestCodexDatabase.history)))
-            #expect(try string(at: source.appending(path: rollout)) == "active transcript")
+            #expect(signInChecks == 2)
+            for (path, contents) in files {
+                #expect(try string(at: home.appending(path: path)) == contents)
+                #expect(try string(at: source.appending(path: path)) == contents)
+            }
+            #expect(try string(at: packages) == "replacement binary")
+            #expect(!FileManager.default.fileExists(atPath: home.appending(path: "tmp/arg0-macos").path))
+            #expect(!FileManager.default.fileExists(atPath: home.appending(path: "tmp/arg0").path))
+            let link = home.appending(path: "linked-skill")
+            let target = try FileManager.default.destinationOfSymbolicLink(atPath: link.path)
+            #expect(target == "../project/skill")
+            #expect(try home.appending(path: "empty").resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true)
+            #expect(FileManager.default.isExecutableFile(atPath: home.appending(path: "skills/tool.sh").path))
+            let mode = try FileManager.default.attributesOfItem(atPath: home.appending(path: "auth.json").path)
+            #expect(mode[.posixPermissions] as? Int == 0o600)
         }
     }
 
@@ -72,17 +80,11 @@ struct GuestCodexMigrationTests {
             let relative = "sessions/rollout.jsonl"
             let replacement = UUID()
             try put("source", in: home.appending(path: relative))
-            try sql(
-                """
-                \(migration(version: 64, checksum: GuestCodexDatabase.stateChecksum))
-                CREATE TABLE threads(rollout_path TEXT, history_mode TEXT);
-                CREATE TABLE thread_attachments(id TEXT);
-                INSERT INTO threads VALUES ('\(home.path)/\(relative)', 'legacy');
-                """, at: home.appending(path: GuestCodexDatabase.state))
             try worker(role: .export, home: home, payload: payload, replacement: replacement).export()
             let other = worker(
                 role: .import, home: root.appending(path: "other"), payload: payload, replacement: replacement)
-            #expect(throws: GuestCodexMigration.Failure.self) { try other.importData() }
+            let account = #expect(throws: GuestCodexMigration.Failure.self) { try other.importData() }
+            #expect(account?.outcome == .differentAccount)
             let restore = worker(role: .import, home: home, payload: payload, replacement: replacement)
             let conflict = #expect(throws: GuestCodexMigration.Failure.self) { try restore.importData() }
             #expect(conflict?.outcome == .existingHistory)
@@ -98,9 +100,55 @@ struct GuestCodexMigrationTests {
             #expect(drift?.outcome == .existingHistory)
             #expect(try string(at: home.appending(path: relative)) == "new destination conversation")
             try FileManager.default.removeItem(at: home)
-            try put("corrupted", in: payload.appending(path: relative))
+            try put("corrupted", in: payload.appending(path: "file-1"))
             #expect(throws: GuestCodexMigration.Failure.self) { try restore.importData() }
             #expect(!FileManager.default.fileExists(atPath: home.path))
+        }
+    }
+
+    @Test func protectsExistingSignInAndHistoryStoredOnlyInSQLite() throws {
+        try withDirectory { root in
+            let home = root.appending(path: ".codex")
+            let payload = root.appending(path: "payload")
+            let replacement = UUID()
+            let key = home.appending(path: "auth.json")
+            try put("synthetic source sign-in", in: key)
+            try worker(role: .export, home: home, payload: payload, replacement: replacement).export()
+            try put("synthetic replacement sign-in", in: key)
+            var restore = worker(role: .import, home: home, payload: payload, replacement: replacement)
+            let file = #expect(throws: GuestCodexMigration.Failure.self) { try restore.importData() }
+            #expect(file?.outcome == .existingSignIn)
+            #expect(try string(at: key) == "synthetic replacement sign-in")
+
+            try FileManager.default.removeItem(at: key)
+            restore.requireTargetSignedOut = { throw GuestCodexMigration.Failure(.existingSignIn) }
+            let keychain = #expect(throws: GuestCodexMigration.Failure.self) { try restore.importData() }
+            #expect(keychain?.outcome == .existingSignIn)
+
+            let known = home.appending(path: "state_16.sqlite")
+            var database: OpaquePointer?
+            defer { sqlite3_close(database) }
+            try #require(sqlite3_open(known.path, &database) == SQLITE_OK)
+            let statements = "CREATE TABLE threads (id); INSERT INTO threads VALUES (1);"
+            try #require(sqlite3_exec(database, statements, nil, nil, nil) == SQLITE_OK)
+            let history = #expect(throws: GuestCodexMigration.Failure.self) { try restore.importData() }
+            #expect(history?.outcome == .existingHistory)
+
+            try FileManager.default.removeItem(at: home)
+            let absentHome = #expect(throws: GuestCodexMigration.Failure.self) { try restore.importData() }
+            #expect(absentHome?.outcome == .existingSignIn)
+        }
+    }
+
+    @Test func rejectsAnUnsupportedFilesystemObjectWithoutPublishing() throws {
+        try withDirectory { root in
+            let home = root.appending(path: ".codex")
+            let payload = root.appending(path: "payload")
+            try GuestCodexMigration.makeDirectory(home)
+            try #require(mkfifo(home.appending(path: "fifo").path, 0o600) == 0)
+            let backup = worker(role: .export, home: home, payload: payload, replacement: UUID())
+            #expect(throws: GuestCodexMigration.Failure.self) { try backup.export() }
+            #expect(!FileManager.default.fileExists(atPath: payload.path))
         }
     }
 
@@ -126,19 +174,5 @@ struct GuestCodexMigrationTests {
 
     private func string(at file: URL) throws -> String {
         try String(contentsOf: file, encoding: .utf8)
-    }
-
-    private func sql(_ statements: String, at url: URL) throws {
-        var handle: OpaquePointer?
-        defer { sqlite3_close(handle) }
-        try #require(sqlite3_open(url.path, &handle) == SQLITE_OK)
-        try #require(sqlite3_exec(handle, statements, nil, nil, nil) == SQLITE_OK)
-    }
-
-    private func migration(version: Int, checksum: String) -> String {
-        """
-        CREATE TABLE _sqlx_migrations(version INTEGER, success INTEGER, checksum BLOB);
-        INSERT INTO _sqlx_migrations VALUES (\(version), 1, x'\(checksum)');
-        """
     }
 }

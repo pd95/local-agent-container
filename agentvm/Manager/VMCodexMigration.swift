@@ -10,10 +10,15 @@ struct VMCodexMigration {
 
     private struct Journal: Codable {
         var captured = false
+        var captureFormat: Int?
         var imported = false
         var skipped = false
         var request: GuestCodexMigration.Request?
         var outcome: GuestCodexMigration.Outcome?
+
+        var hasFullCapture: Bool {
+            captured && captureFormat == GuestCodexMigration.currentFormat
+        }
     }
 
     static let command = "copy-codex.json"
@@ -31,12 +36,13 @@ struct VMCodexMigration {
         if journal.imported || journal.skipped { retryTerminalCleanup(journal) }
         if journal.imported { return .complete }
         if journal.skipped { return .skipped }
-        let next: GuestCodexMigration.Role = journal.captured ? .import : .export
+        let next: GuestCodexMigration.Role = journal.hasFullCapture ? .import : .export
         if let request = journal.request, journal.outcome == nil,
             let record = runner(for: request.role, records: records), boots[record.id]?.id == request.boot
         {
             return .running(request.role)
         }
+        if journal.captured && !journal.hasFullCapture { return .pending(.export, .oldCapture) }
         return .pending(next, journal.outcome == .complete ? nil : journal.outcome)
     }
 
@@ -52,7 +58,7 @@ struct VMCodexMigration {
         var journal = try readJournal()
         try requireIdle(journal, records: current)
         guard runner(for: role, records: current) == runtime.record, runtime.status()?.id == boot.id,
-            !journal.imported, !journal.skipped, journal.captured == (role == .import)
+            !journal.imported, !journal.skipped, journal.hasFullCapture == (role == .import)
         else { throw AgentVMError("The Codex transfer changed. Review its status and try again.") }
         if !FileManager.default.fileExists(atPath: directory.path) { try GuestCodexMigration.makeDirectory(directory) }
         try library.requireOwnedDirectory(directory)
@@ -60,10 +66,13 @@ struct VMCodexMigration {
         if role == .export {
             try removeIfPresent(capture)
             try GuestCodexMigration.makeDirectory(capture)
+            journal.captured = false
+            journal.captureFormat = nil
         } else {
             try library.requireOwnedDirectory(capture)
             try library.requireOwnedDirectory(capture.appending(path: GuestCodexMigration.payloadName))
         }
+        try protectCaptureFromBackup()
         let request = GuestCodexMigration.Request(id: UUID(), replacement: replacement.id, boot: boot.id, role: role)
         let job = Job(migration: self, request: request)
         try job.prepare()
@@ -99,8 +108,17 @@ struct VMCodexMigration {
         try cleanTransfer(journal)
     }
 
-    func requireIdleForDeletion() throws {
-        try requireIdle(readJournal(), records: library.records())
+    // The caller holds the migration lease. Do not send the host credential snapshot to Finder Trash.
+    func clearCaptureForDeletion() throws {
+        var journal = try readJournal()
+        try requireIdle(journal, records: library.records())
+        if !journal.imported, FileManager.default.fileExists(atPath: journalURL.path) {
+            journal.captured = false
+            journal.captureFormat = nil
+            journal.outcome = .failed
+            try library.write(journal, to: journalURL)
+        }
+        try cleanTransfer(journal)
     }
 
     private func requireIdle(_ journal: Journal, records: [VMRecord]) throws {
@@ -125,6 +143,20 @@ struct VMCodexMigration {
         return try GuestCodexMigration.read(Journal.self, at: journalURL)
     }
 
+    private func protectCaptureFromBackup() throws {
+        var folder = capture
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        do {
+            try folder.setResourceValues(values)
+            guard try capture.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        } catch {
+            throw AgentVMError("Choose a library location that lets AgentVM exclude the Codex transfer from backups.")
+        }
+    }
+
     private func finish(_ request: GuestCodexMigration.Request, outcome: GuestCodexMigration.Outcome) throws {
         var journal = try readJournal()
         guard journal.request == request, journal.outcome == nil else { return }
@@ -136,6 +168,7 @@ struct VMCodexMigration {
         if verified == .complete {
             if request.role == .export {
                 journal.captured = true
+                journal.captureFormat = request.format
             } else {
                 journal.imported = true
             }
@@ -145,7 +178,7 @@ struct VMCodexMigration {
     }
 
     private func cleanTransfer(_ journal: Journal) throws {
-        if journal.skipped || journal.imported || !journal.captured { try removeIfPresent(capture) }
+        if journal.skipped || journal.imported || !journal.hasFullCapture { try removeIfPresent(capture) }
         if let request = journal.request { try removeIfPresent(Job(migration: self, request: request).directory) }
     }
 
@@ -188,7 +221,8 @@ struct VMCodexMigration {
 
         static func accept(_ request: GuestCodexMigration.Request, runtime: VMRuntime, boot: VMBoot) throws -> Self {
             let records = try runtime.library.records()
-            guard request.boot == boot.id, let replacement = records.first(where: { $0.id == request.replacement })
+            guard request.format == GuestCodexMigration.currentFormat, request.boot == boot.id,
+                let replacement = records.first(where: { $0.id == request.replacement })
             else { throw AgentVMError("The Codex transfer does not match this VM session.") }
             let migration = VMCodexMigration(library: runtime.library, replacement: replacement)
             try migration.requireReplacement()

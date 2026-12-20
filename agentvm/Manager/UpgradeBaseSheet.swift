@@ -54,17 +54,18 @@ struct UpgradeBaseSheet: View {
                     Divider()
                     VMSharedFoldersEditor(
                         supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
-                    if canCopyCodex {
-                        Toggle("Copy Codex settings and conversations", isOn: $copyCodex)
-                    }
                 }
                 .padding(.horizontal, 2)
             }
             .scrollBounceBehavior(.basedOnSize)
             .disabled(creating)
             VStack(alignment: .leading, spacing: 4) {
+                if canCopyCodex {
+                    Toggle("Copy Codex data", isOn: $copyCodex).foregroundStyle(.primary)
+                }
                 if copyCodex && canCopyCodex {
-                    Text("Other guest files and settings stay in the original VM. Sign in to Codex again if needed.")
+                    Text("Copies the original Codex folder, including any sign-in saved to a file.")
+                    Text("The replacement keeps its installed Codex CLI. Other guest data stays in the original.")
                 } else {
                     Text("Guest files and settings stay in the original VM.")
                 }

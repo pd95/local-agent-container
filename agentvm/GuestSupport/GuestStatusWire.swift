@@ -49,7 +49,8 @@ enum GuestStatusWire {
         case onlineDeveloperToolsRequest
         case codexArchiveDeveloperToolsRequest
         case refreshRequest
-        case codexMigrationRequest
+        case codexMigrationRequest  // Legacy scoped transfer. Whole-home consent uses a separate opcode.
+        case codexFullHomeRequest
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -87,9 +88,9 @@ enum GuestStatusWire {
         else { return nil }
         var contact = Contact(details: requestDetails ? readDetails(on: descriptor, nonce: bytes) : nil)
         if requestDetails { return contact }
-        if let codexMigration {
+        if let codexMigration, codexMigration.format == GuestCodexMigration.currentFormat {
             _ = sendSetup(
-                codexMigration, kind: .codexMigrationRequest, on: descriptor, nonce: bytes,
+                codexMigration, kind: .codexFullHomeRequest, on: descriptor, nonce: bytes,
                 deadline: ContinuousClock.now + .seconds(1))
         } else if let setupPlan, let bootID = setupPlan.bootID {
             let deadline = ContinuousClock.now + .seconds(1)
@@ -153,8 +154,9 @@ enum GuestStatusWire {
         let setupRequests: [Message] = [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest, .refreshRequest]
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
-        } else if next == message(.codexMigrationRequest, nonce),
-            let request = readSetup(GuestCodexMigration.Request.self, on: descriptor, deadline: responseDeadline)
+        } else if next == message(.codexFullHomeRequest, nonce),
+            let request = readSetup(GuestCodexMigration.Request.self, on: descriptor, deadline: responseDeadline),
+            request.format == GuestCodexMigration.currentFormat
         {
             return HostContact(codexMigration: request)
         } else if setupRequests.contains(where: { next == message($0, nonce) }),

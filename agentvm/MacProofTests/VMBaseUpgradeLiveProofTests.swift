@@ -80,6 +80,8 @@ struct VMBaseUpgradeLiveProofTests {
             let phase: String
             let boot: UUID
             let ok: Bool
+            let signedIn: Bool
+            let authenticatedTurn: Bool
             let error: String?
         }
         let library = try ownedProofLibrary()
@@ -94,9 +96,11 @@ struct VMBaseUpgradeLiveProofTests {
         let witnesses = try ["seed", "before-reboot", "after-reboot", "original"].map { phase in
             let witness = try library.read(Witness.self, from: share.appending(path: "\(phase)-result.json"))
             try #require(witness.phase == phase && witness.ok, "\(witness.error ?? phase)")
+            #expect(witness.signedIn)
             return witness
         }
         #expect(witnesses[1].boot != witnesses[2].boot)
+        #expect(witnesses[2].authenticatedTurn)
         #expect(witnesses[0].boot != witnesses[2].boot)
         let data = library.instance(replacement.id).appending(path: "codex-migration/capture")
         #expect(!FileManager.default.fileExists(atPath: data.path))

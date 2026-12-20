@@ -2,13 +2,14 @@ import Darwin
 import Foundation
 
 enum GuestCodexMigration {
+    static let currentFormat = 2
     enum Role: String, Codable, Sendable {
         case export, `import`
     }
 
     enum Outcome: String, Codable, Sendable {
         case complete, codexOpen, noCodexHome, differentAccount, existingHistory, unsupportedHistory, guestUnavailable
-        case preservedTarget, failed
+        case preservedTarget, existingSignIn, oldCapture, failed
 
         var message: String {
             switch self {
@@ -17,10 +18,12 @@ enum GuestCodexMigration {
             case .noCodexHome: "Sign in to the original guest account that uses Codex, then try again."
             case .differentAccount: "Sign in to the replacement with the same macOS account name, then try again."
             case .existingHistory: "The replacement already has Codex conversations. Both copies were kept."
-            case .unsupportedHistory: "This Codex history format could not be copied. The original is available."
+            case .unsupportedHistory: "AgentVM could not copy this Codex folder safely. The original is available."
             case .guestUnavailable: "Open the current AgentVM-Guest in the VM and try again."
             case .preservedTarget:
                 "The previous Codex data was kept in a hidden .agentvm-codex-import folder in the guest’s home."
+            case .existingSignIn: "The replacement has a different Codex sign-in. Sign out there before importing."
+            case .oldCapture: "Copy Codex data from the original again to include its full folder and saved sign-in."
             case .failed: "Codex data could not be copied. Try again from Manager."
             }
         }
@@ -31,6 +34,7 @@ enum GuestCodexMigration {
         let replacement: UUID
         let boot: UUID
         let role: Role
+        var format: Int? = GuestCodexMigration.currentFormat
     }
 
     struct Receipt: Codable, Equatable, Sendable {

@@ -65,7 +65,6 @@ struct VMLibraryTrash: Sendable {
             try expected.copyCodexOnUpgrade == true
             ? claim(migration.lock, busy: "Finish the Codex transfer before moving this VM to Trash.") : nil
         defer { migrationLease?.release() }
-        if migrationLease != nil { try migration.requireIdleForDeletion() }
         let catalog = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
         defer { catalog.release() }
         try requireUnchanged(runtime.directory, identity: identity)
@@ -75,6 +74,7 @@ struct VMLibraryTrash: Sendable {
         guard !VMFileLock.isHeld(at: library.attemptLock(expected.id)) else {
             throw AgentVMError("Wait for the restore to finish before moving this VM to Trash.")
         }
+        if migrationLease != nil { try migration.clearCaptureForDeletion() }
         try moveToTrash(runtime.directory)
     }
 

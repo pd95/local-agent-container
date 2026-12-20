@@ -61,6 +61,31 @@ struct VMLibraryTrashTests {
         }
     }
 
+    @Test func requestsAFullRecaptureAndKeepsHostCodexPayloadOutOfTrash() throws {
+        try withFixture { library, trash, base, source in
+            var replacement = try publishVM("Replacement", base: base.id, in: library)
+            replacement.copyCodexOnUpgrade = true
+            replacement.upgradeSourceVMID = source.id
+            let vm = library.instance(replacement.id)
+            try library.write(replacement, to: vm.appending(path: "vm.json"))
+            let transfer = vm.appending(path: "codex-migration")
+            let payload = transfer.appending(path: "capture/payload")
+            try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+            try Data("synthetic sign-in".utf8).write(to: payload.appending(path: "file-0"))
+            let legacy = #"{"captured":true,"imported":false,"skipped":false,"outcome":"complete"}"#
+            try Data(legacy.utf8).write(to: transfer.appending(path: "status.json"))
+            let migration = VMCodexMigration(library: library, replacement: replacement)
+            let phase = migration.phase(records: [replacement, source], boots: [:])
+            #expect(phase == .pending(.export, .oldCapture))
+
+            try move(.vm(replacement), with: trash)
+            let discarded = library.root.appending(path: "fixture-trash/\(replacement.id.uuidString)")
+            #expect(FileManager.default.fileExists(atPath: discarded.path))
+            #expect(!FileManager.default.fileExists(atPath: discarded.appending(path: "codex-migration/capture").path))
+            #expect(try library.records() == [source])
+        }
+    }
+
     @Test(arguments: [false, true])
     func refusesAReplacementWithIdenticalMetadata(isBase: Bool) throws {
         try withFixture { library, trash, base, source in

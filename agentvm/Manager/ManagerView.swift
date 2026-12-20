@@ -66,6 +66,7 @@ struct ManagerView: View {
     @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
     @State private var expandedSetupPlans: [UUID: UUID] = [:]
     @State private var collapsedToolResults: [UUID: UUID] = [:]
+    @State private var codexExportToConfirm: VMRecord?
     private let onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)?
 
     init(library: VMLibrary, onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)? = nil) {
@@ -241,6 +242,19 @@ struct ManagerView: View {
             Button("Move to Trash", role: .destructive) { Task { await model.moveToTrash(item) } }
         } message: { _ in
             Text("You can recover it from Finder Trash until the Trash is emptied.")
+        }
+        .confirmationDialog(
+            "Copy Codex data and saved sign-in?",
+            isPresented: Binding(get: { codexExportToConfirm != nil }, set: { if !$0 { codexExportToConfirm = nil } }),
+            titleVisibility: .visible, presenting: codexExportToConfirm
+        ) { record in
+            Button("Copy Codex Data") { Task { await model.transferCodex(.export, for: record) } }
+        } message: { _ in
+            Text(
+                """
+                The original Codex folder, including any file-based sign-in, will be copied for the replacement VM. \
+                Keychain sign-in stays with its VM.
+                """)
         }
         .confirmationDialog(
             libraryToConfirm?.kind == .existing ? "Open this AgentVM library?" : "Create an AgentVM library?",
@@ -542,7 +556,7 @@ struct ManagerView: View {
                     let explanation =
                         role == .export
                         ? "Open AgentVM-Guest in the original VM and quit Codex before copying."
-                        : "Open AgentVM-Guest in the replacement to import with the same macOS account name."
+                        : "Use the same macOS account. Import replaces the replacement’s Codex data and file sign-in."
                     Text(explanation).foregroundStyle(.secondary)
                     HStack {
                         let running = model.boots[runner.id] != nil
@@ -550,8 +564,14 @@ struct ManagerView: View {
                             role == .export
                             ? (running ? "Copy from Original" : "Start Original and Copy")
                             : (running ? "Import Codex Data" : "Start Replacement and Import")
-                        Button(title) { Task { await model.transferCodex(role, for: record) } }
-                            .disabled(model.starting.contains(runner.id))
+                        Button(title) {
+                            if role == .export {
+                                codexExportToConfirm = record
+                            } else {
+                                Task { await model.transferCodex(.import, for: record) }
+                            }
+                        }
+                        .disabled(model.starting.contains(runner.id))
                         Button("Continue Without Migration") { model.skipCodexMigration(for: record) }
                     }
                 } else {

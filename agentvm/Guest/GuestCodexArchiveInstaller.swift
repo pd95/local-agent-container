@@ -20,7 +20,7 @@ struct GuestCodexArchiveInstaller {
         defer { try? FileManager.default.removeItem(at: candidate) }
         try extract(member, from: try archive.checkedURL(), to: candidate)
         _ = try archive.checkedURL()
-        try verifyExecutable(candidate)
+        try Self.verifyExecutable(candidate)
         let version = try command.version(of: candidate, using: commands)
         try command.installOffline(candidate, replacing: previous)
         return .init(tool: .codex, version: version)
@@ -83,7 +83,7 @@ struct GuestCodexArchiveInstaller {
         throw GuestDeveloperToolsError("Could not finish reading the Codex archive.")
     }
 
-    private func verifyExecutable(_ candidate: URL) throws {
+    static func verifyExecutable(_ candidate: URL) throws {
         let (file, _) = try GuestDeveloperToolsJob.openFile(candidate)
         defer { try? file.close() }
         let header = try file.read(upToCount: 16)

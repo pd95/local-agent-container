@@ -14,7 +14,7 @@ enum GuestCodexMigrationWorker {
     static func run(_ request: GuestCodexMigration.Request) -> Bool {
         let data = GuestCodexMigration.share(GuestCodexMigration.dataShare, for: request)
         let result = GuestCodexMigration.share(GuestCodexMigration.resultShare, for: request)
-        guard mountedRequest(request) == request,
+        guard request.format == GuestCodexMigration.currentFormat, mountedRequest(request) == request,
             (try? GuestDeveloperToolsJob.verifyInstallerMount(at: data)) != nil,
             (try? GuestDeveloperToolsJob.verifyInstallerMount(at: result)) != nil
         else { return false }
@@ -27,7 +27,7 @@ enum GuestCodexMigrationWorker {
             let files = GuestCodexMigrationFiles(
                 home: FileManager.default.homeDirectoryForCurrentUser.appending(path: ".codex"),
                 payload: data.appending(path: GuestCodexMigration.payloadName), request: request,
-                requireQuiescence: requireClosedCodex)
+                requireQuiescence: requireClosedCodex, requireTargetSignedOut: requireTargetSignedOut)
             switch request.role {
             case .export: try files.export()
             case .import: try files.importData()
@@ -43,6 +43,31 @@ enum GuestCodexMigrationWorker {
             GuestCodexMigration.Receipt(request: request, outcome: outcome),
             to: result.appending(path: GuestCodexMigration.receiptName))
         return true
+    }
+
+    private static func requireTargetSignedOut() throws {
+        let files = FileManager.default
+        let candidates = [
+            GuestCodexCommand().executable,
+            URL(filePath: "/opt/homebrew/bin/codex"),
+            URL(filePath: "/usr/local/bin/codex"),
+        ]
+        guard let command = candidates.first(where: { files.isExecutableFile(atPath: $0.path) }) else { return }
+        let binary = command.resolvingSymlinksInPath()
+        do {
+            try GuestCodexArchiveInstaller.verifyExecutable(binary)
+            let commands = GuestDeveloperToolsCommand(work: files.temporaryDirectory)
+            for options in [[], ["-c", "cli_auth_credentials_store=\"keyring\""]] {
+                let status = try commands.run(
+                    binary.path, options + ["login", "status"], timeout: .seconds(8), acceptFailure: true)
+                let result = status.output.split(whereSeparator: \.isNewline).last?.lowercased()
+                guard status.status == 1, result == "not logged in" || result == "not signed in" else {
+                    throw GuestCodexMigration.Failure(.existingSignIn)
+                }
+            }
+        } catch {
+            throw GuestCodexMigration.Failure(.existingSignIn)
+        }
     }
 
     private static func requireClosedCodex() throws {

@@ -9,10 +9,21 @@ struct GuestCodexMigrationFiles {
     }
 
     private struct Manifest: Codable {
+        let format: Int
         let replacement: UUID
         let home: String
-        let files: [String: Signature]
-        let preferences: [String: String]
+        let entries: [Entry]
+    }
+
+    private struct Entry: Codable {
+        let path: String
+        let contents: Contents
+    }
+
+    private enum Contents: Codable {
+        case directory
+        case regular(Signature, executable: Bool)
+        case symbolicLink(String)
     }
 
     private struct LocalIdentity: Codable, Equatable {
@@ -34,84 +45,64 @@ struct GuestCodexMigrationFiles {
         let operation: UUID
         let originalIdentity: Data
         let originalRoot: FileObject?
+        var format: Int? = GuestCodexMigration.currentFormat
         var retiredOriginal = false
     }
 
     private static let rolloutFolders = ["sessions", "archived_sessions"]
-    private static let singleFiles = ["session_index.jsonl"]
     private static let maxFiles = 100_000
     private static let maxBytes: Int64 = 32 * 1024 * 1024 * 1024
     private static let manifestName = "manifest.json"
     private static let markerName = ".agentvm-codex-migration"
+    private static let excluded = Set(["packages", markerName])
+    private static let commandShimDirectories = ["tmp/arg0", "tmp/arg0-macos"]
 
     let home: URL
     let payload: URL
     let request: GuestCodexMigration.Request
     var requireQuiescence: () throws -> Void = {}
+    var requireTargetSignedOut: () throws -> Void = {}
 
     func export() throws {
         try requireQuiescence()
         guard try kind(home) == S_IFDIR else { throw GuestCodexMigration.Failure(.noCodexHome) }
-        let homeIdentity = try localIdentity(home)
-        let work = home.deletingLastPathComponent().appending(path: ".agentvm-codex-export-\(request.id)")
-        try GuestCodexMigration.makeDirectory(work)
-        defer { try? FileManager.default.removeItem(at: work) }
+        let before = try directoryIdentities(home, excluding: Self.excluded)
         let output = payload.deletingLastPathComponent().appending(path: "export-\(request.id)")
         try GuestCodexMigration.makeDirectory(output)
         defer { try? FileManager.default.removeItem(at: output) }
-        let before = try inventory(of: home)
-        let originalConfig = try configuration(in: home)
-        try requireDefaultLocations(originalConfig)
-        let sidecars = try sidecarSignatures()
-        let indexed = before[GuestCodexDatabase.state] != nil
-        if !indexed && before.keys.contains(where: { $0.contains("/") }) {
-            throw GuestCodexMigration.Failure(.unsupportedHistory)
-        }
-        var rolloutPaths: [String] = []
-        for (path, signature) in before.sorted(by: { $0.key < $1.key }) {
-            let source = home.appending(path: path)
-            let destination = output.appending(path: path)
-            if GuestCodexDatabase.names.contains(path) {
-                let local = work.appending(path: path)
-                try copyFile(source, beneath: home, to: local, matching: signature)
-                for suffix in ["-wal", "-journal"] {
-                    if let snapshot = sidecars[path + suffix] {
-                        try copyFile(
-                            home.appending(path: path + suffix), beneath: home,
-                            to: work.appending(path: path + suffix), matching: snapshot)
-                    }
+        var entries: [Entry] = []
+        var remaining = Self.maxBytes
+        for (path, identity) in before.sorted(by: { $0.key < $1.key }) where !path.isEmpty {
+            let contents: Contents
+            switch identity.mode & S_IFMT {
+            case S_IFDIR:
+                contents = .directory
+            case S_IFREG:
+                guard identity.size >= 0, identity.size <= remaining else {
+                    throw GuestCodexMigration.Failure(.unsupportedHistory)
                 }
-                let sanitized = work.appending(path: "sanitized-\(path)")
-                rolloutPaths += try GuestCodexDatabase.export(local, to: sanitized)
-                let signature = try fileSignature(sanitized, beneath: work)
-                try copyFile(sanitized, beneath: work, to: destination, matching: signature)
-            } else {
-                try copyFile(source, beneath: home, to: destination, matching: signature)
+                let signature = try copyFile(
+                    path, beneath: home, to: blob(entries.count, in: output), expected: identity)
+                remaining -= signature.size
+                contents = .regular(signature, executable: identity.mode & S_IXUSR != 0)
+            case S_IFLNK:
+                contents = try .symbolicLink(linkTarget(path, beneath: home))
+            case S_IFSOCK:
+                continue
+            default:
+                throw GuestCodexMigration.Failure(.unsupportedHistory)
             }
-        }
-        let files = try inventory(of: output)
-        let prefix = home.path + "/"
-        guard rolloutPaths.count <= Self.maxFiles,
-            rolloutPaths.allSatisfy({ path in
-                guard path.hasPrefix(prefix) else { return false }
-                let relative = String(path.dropFirst(prefix.count))
-                return files[relative] != nil || files[relative + ".zst"] != nil
-            })
-        else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
-        if before[GuestCodexDatabase.state] != nil, before[GuestCodexDatabase.history] == nil,
-            try GuestCodexDatabase.needsProjection(work.appending(path: "sanitized-\(GuestCodexDatabase.state)"))
-        {
-            throw GuestCodexMigration.Failure(.unsupportedHistory)
+            entries.append(.init(path: path, contents: contents))
         }
         try requireQuiescence()
-        guard try localIdentity(home) == homeIdentity, try inventory(of: home) == before,
-            try configuration(in: home) == originalConfig,
-            try sidecarSignatures() == sidecars
+        guard try directoryIdentities(home, excluding: Self.excluded) == before
         else { throw GuestCodexMigration.Failure(.codexOpen) }
         let manifest = Manifest(
-            replacement: request.replacement, home: home.path, files: files,
-            preferences: GuestCodexPreferences.select(from: originalConfig))
-        try GuestCodexMigration.write(manifest, to: output.appending(path: Self.manifestName))
+            format: GuestCodexMigration.currentFormat, replacement: request.replacement, home: home.path,
+            entries: entries)
+        let encoded = try JSONEncoder().encode(manifest)
+        guard encoded.count <= Self.manifestLimit else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
+        try encoded.write(to: output.appending(path: Self.manifestName), options: .atomic)
         try FileManager.default.moveItem(at: output, to: payload)
     }
 
@@ -119,56 +110,52 @@ struct GuestCodexMigrationFiles {
         let marker = home.appending(path: Self.markerName)
         try requireQuiescence()
         if let previous = try? GuestCodexMigration.read(ImportMarker.self, at: marker),
-            previous.replacement == request.replacement
+            previous.replacement == request.replacement, previous.format == GuestCodexMigration.currentFormat
         {
             try retireOriginal(previous, marker: marker)
             return
         }
         guard try kind(payload) == S_IFDIR else { throw GuestCodexMigration.Failure(.failed) }
         let manifest = try GuestCodexMigration.read(
-            Manifest.self, at: payload.appending(path: Self.manifestName), limit: 32 * 1024 * 1024)
-        guard manifest.replacement == request.replacement else { throw GuestCodexMigration.Failure(.failed) }
+            Manifest.self, at: payload.appending(path: Self.manifestName), limit: Self.manifestLimit)
+        guard manifest.format == GuestCodexMigration.currentFormat, manifest.replacement == request.replacement else {
+            throw GuestCodexMigration.Failure(.oldCapture)
+        }
         guard manifest.home == home.path else { throw GuestCodexMigration.Failure(.differentAccount) }
-        let inventory = try inventory(of: payload)
-        guard inventory == manifest.files else { throw GuestCodexMigration.Failure(.failed) }
+        try validate(manifest.entries)
         let homeKind = try kind(home)
         guard homeKind == nil || homeKind == S_IFDIR else { throw GuestCodexMigration.Failure(.failed) }
+        let preflight = try directoryIdentities(home)
+        try requireEmptyHistory(preflight)
+        try requireCompatibleSignIn(entries: manifest.entries, target: preflight)
+        // The sign-in probe can create the Codex home and tmp directory before its command shims run.
         let targetIdentity = try directoryIdentities(home)
-        try requireEmptyHistory()
+        guard targetIdentity[""].map({ $0.mode & S_IFMT == S_IFDIR }) ?? true else {
+            throw GuestCodexMigration.Failure(.failed)
+        }
+        try requireEmptyHistory(targetIdentity)
 
-        let localConfig = try configuration(in: home)
-        try requireDefaultLocations(localConfig)
         let staging = importDirectory(request.id)
         try GuestCodexMigration.makeDirectory(staging)
         var published = false
         defer { if !published { try? FileManager.default.removeItem(at: staging) } }
-        if homeKind != nil { try cloneDirectoryContents(home, to: staging, excluding: Set(Self.rolloutFolders)) }
-        for name in GuestCodexDatabase.names where inventory[name] != nil {
-            for suffix in ["-wal", "-shm", "-journal"] {
-                let file = staging.appending(path: name + suffix)
-                if try kind(file) != nil { try FileManager.default.removeItem(at: file) }
-            }
+        if targetIdentity["packages"] != nil {
+            try clonePackageEntry(home.appending(path: "packages"), to: staging.appending(path: "packages"))
         }
-        for (path, signature) in inventory.sorted(by: { $0.key < $1.key }) {
-            let destination = staging.appending(path: path)
-            if try kind(destination) != nil { try FileManager.default.removeItem(at: destination) }
-            try copyFile(payload.appending(path: path), beneath: payload, to: destination, matching: signature)
-        }
-        let config = GuestCodexPreferences.adding(manifest.preferences, to: localConfig)
-        if config != localConfig {
-            try Data(config.utf8).write(to: staging.appending(path: "config.toml"), options: .atomic)
-        }
+        try assemble(manifest.entries, in: staging)
         let receipt = ImportMarker(
             replacement: request.replacement, operation: request.id,
             originalIdentity: try identityDigest(targetIdentity),
             originalRoot: targetIdentity[""]?.object)
         try GuestCodexMigration.write(receipt, to: staging.appending(path: Self.markerName))
         try requireQuiescence()
-        try requireEmptyHistory()
-        guard try directoryIdentities(home) == targetIdentity else {
+        try requireCompatibleSignIn(entries: manifest.entries, target: targetIdentity)
+        let current = try directoryIdentities(home)
+        try requireEmptyHistory(current)
+        guard current == targetIdentity else {
             throw GuestCodexMigration.Failure(.codexOpen)
         }
-        let operation = homeKind == nil ? RENAME_EXCL : RENAME_SWAP
+        let operation = targetIdentity[""] == nil ? RENAME_EXCL : RENAME_SWAP
         guard renamex_np(staging.path, home.path, UInt32(operation)) == 0 else {
             throw GuestCodexMigration.Failure(.failed)
         }
@@ -209,108 +196,98 @@ struct GuestCodexMigrationFiles {
         return Data(SHA256.hash(data: try encoder.encode(contents)))
     }
 
-    private func requireEmptyHistory() throws {
-        for folder in Self.rolloutFolders {
-            let directory = home.appending(path: folder)
-            if try rolloutPaths(in: directory, prefix: folder, limit: 1).isEmpty == false {
-                throw GuestCodexMigration.Failure(.existingHistory)
-            }
-        }
-        for name in GuestCodexDatabase.names {
-            let database = home.appending(path: name)
-            if try kind(database) != nil, try GuestCodexDatabase.containsConversations(database) {
-                throw GuestCodexMigration.Failure(.existingHistory)
-            }
-        }
-        let index = home.appending(path: "session_index.jsonl")
-        if try kind(index) != nil, try fileSignature(index, beneath: home).size > 0 {
-            throw GuestCodexMigration.Failure(.existingHistory)
-        }
+    private static let manifestLimit = 32 * 1024 * 1024
+
+    private func blob(_ index: Int, in directory: URL) -> URL {
+        directory.appending(path: "file-\(index)")
     }
 
-    private func inventory(of root: URL) throws -> [String: Signature] {
-        var paths: [String] = []
-        for folder in Self.rolloutFolders {
-            paths += try rolloutPaths(in: root.appending(path: folder), prefix: folder, limit: Self.maxFiles)
-        }
-        for path in Self.singleFiles + GuestCodexDatabase.names where try kind(root.appending(path: path)) != nil {
-            paths.append(path)
-        }
-        guard paths.count <= Self.maxFiles else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
-        var inventory: [String: Signature] = [:]
+    private func validate(_ entries: [Entry]) throws {
+        guard entries.count <= Self.maxFiles else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
+        var directories = Set([""])
+        var previous: String?
         var remaining = Self.maxBytes
-        for path in paths {
-            let signature = try fileSignature(root.appending(path: path), beneath: root)
-            remaining -= signature.size
-            guard remaining >= 0 else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
-            inventory[path] = signature
-        }
-        return inventory
-    }
-
-    private func rolloutPaths(in root: URL, prefix: String, limit: Int) throws -> [String] {
-        guard let type = try kind(root) else { return [] }
-        guard type == S_IFDIR else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
-        var folders = [(root, prefix)]
-        var result: [String] = []
-        var visited = 0
-        while let (directory, relative) = folders.popLast() {
-            let entries = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            for entry in entries {
-                let name = entry.lastPathComponent
-                visited += 1
-                guard visited <= Self.maxFiles, !name.contains("\\"), !name.contains("\n") else {
-                    throw GuestCodexMigration.Failure(.unsupportedHistory)
+        for entry in entries {
+            let parts = try components(entry.path)
+            guard let root = parts.first,
+                !Self.excluded.contains(where: { $0.caseInsensitiveCompare(root) == .orderedSame }),
+                previous.map({ $0 < entry.path }) ?? true,
+                directories.contains(parts.dropLast().joined(separator: "/"))
+            else { throw GuestCodexMigration.Failure(.failed) }
+            previous = entry.path
+            switch entry.contents {
+            case .directory:
+                directories.insert(entry.path)
+            case .regular(let signature, _):
+                guard signature.size >= 0, signature.size <= remaining, signature.digest.count == 32 else {
+                    throw GuestCodexMigration.Failure(.failed)
                 }
-                let path = "\(relative)/\(name)"
-                let type = try kind(entry)
-                if type == S_IFDIR {
-                    folders.append((entry, path))
-                } else if name.hasSuffix(".jsonl") || name.hasSuffix(".jsonl.zst") {
-                    guard type == S_IFREG else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
-                    result.append(path)
-                    if result.count == limit { return result }
+                remaining -= signature.size
+            case .symbolicLink(let target):
+                guard !target.isEmpty, target.utf8.count < Int(MAXPATHLEN), !target.utf8.contains(0) else {
+                    throw GuestCodexMigration.Failure(.failed)
                 }
             }
         }
-        return result
     }
 
-    private func sidecarSignatures() throws -> [String: Signature] {
-        var sidecars: [String: Signature] = [:]
-        for db in GuestCodexDatabase.names {
-            for suffix in ["-wal", "-journal"] {
-                let name = db + suffix
-                let file = home.appending(path: name)
-                if try kind(file) != nil { sidecars[name] = try fileSignature(file, beneath: home) }
+    private func assemble(_ entries: [Entry], in staging: URL) throws {
+        var links: [(URL, String)] = []
+        for (index, entry) in entries.enumerated() where !Self.isCommandShimPath(entry.path) {
+            let destination = staging.appending(path: entry.path)
+            switch entry.contents {
+            case .directory:
+                try GuestCodexMigration.makeDirectory(destination)
+            case .regular(let signature, let executable):
+                let source = blob(index, in: payload)
+                let copied = try copyFile(
+                    source.lastPathComponent, beneath: payload, to: destination,
+                    requiredSize: signature.size, executable: executable)
+                guard copied == signature else { throw GuestCodexMigration.Failure(.failed) }
+            case .symbolicLink(let target):
+                links.append((destination, target))
             }
         }
-        return sidecars
+        // Parents are declared directories and links only appear after all file writes.
+        for (path, target) in links {
+            guard symlink(target, path.path) == 0 else { throw GuestCodexMigration.Failure(.failed) }
+        }
     }
 
-    private func configuration(in directory: URL) throws -> String {
-        let file = directory.appending(path: "config.toml")
-        guard try kind(file) != nil else { return "" }
-        let (input, length) = try openFile(file, beneath: directory)
-        defer { try? input.close() }
-        if length == 0 { return "" }
-        guard length <= 1_048_576, let data = try input.readToEnd(), data.count == length,
-            let text = String(data: data, encoding: .utf8)
-        else { throw GuestCodexMigration.Failure(.failed) }
-        return text
-    }
-
-    private func requireDefaultLocations(_ config: String) throws {
-        let environment = ProcessInfo.processInfo.environment
-        for key in ["CODEX_HOME", "CODEX_SQLITE_HOME"] {
-            if let value = environment[key], value != home.path {
-                throw GuestCodexMigration.Failure(.unsupportedHistory)
+    private func requireEmptyHistory(_ target: [String: LocalIdentity]) throws {
+        for (path, identity) in target where !path.isEmpty {
+            let key = path.lowercased()
+            let type = identity.mode & S_IFMT
+            if Self.rolloutFolders.contains(key), type != S_IFDIR {
+                throw GuestCodexMigration.Failure(.existingHistory)
+            }
+            if Self.rolloutFolders.contains(where: { key.hasPrefix($0 + "/") }),
+                type == S_IFLNK || (type == S_IFREG && (key.hasSuffix(".jsonl") || key.hasSuffix(".jsonl.zst")))
+            {
+                throw GuestCodexMigration.Failure(.existingHistory)
+            }
+            if key == "session_index.jsonl", type != S_IFREG || identity.size > 0 {
+                throw GuestCodexMigration.Failure(.existingHistory)
+            }
+            if GuestCodexDatabase.isHistoryStore(key),
+                (try? GuestCodexDatabase.containsConversations(home.appending(path: path))) != false
+            {
+                throw GuestCodexMigration.Failure(.existingHistory)
             }
         }
-        let locationKey = #"(?m)^\h*(?:sqlite_home|"sqlite_home"|'sqlite_home')\h*="#
-        if config.range(of: locationKey, options: .regularExpression) != nil {
-            throw GuestCodexMigration.Failure(.unsupportedHistory)
+    }
+
+    private func requireCompatibleSignIn(entries: [Entry], target: [String: LocalIdentity]) throws {
+        let keys = target.keys.filter { $0.caseInsensitiveCompare("auth.json") == .orderedSame }
+        guard let key = keys.first, let existing = target[key] else {
+            try requireTargetSignedOut()
+            return
         }
+        let incoming = entries.filter { $0.path.caseInsensitiveCompare("auth.json") == .orderedSame }
+        guard keys.count == 1, incoming.count == 1, case .regular(let signature, _)? = incoming.first?.contents,
+            let current = try? transfer(key, beneath: home, output: nil, expected: existing),
+            current == signature
+        else { throw GuestCodexMigration.Failure(.existingSignIn) }
     }
 
     private func kind(_ path: URL) throws -> mode_t? {
@@ -320,111 +297,170 @@ struct GuestCodexMigrationFiles {
         throw GuestCodexMigration.Failure(.failed)
     }
 
-    private func openFile(_ path: URL, beneath root: URL) throws -> (FileHandle, Int64) {
-        let prefix = root.path + "/"
-        guard path.path.hasPrefix(prefix) else { throw GuestCodexMigration.Failure(.failed) }
-        let parts = path.path.dropFirst(prefix.count).split(separator: "/").map(String.init)
-        guard let name = parts.last, !parts.contains(".."), !parts.contains(".") else {
+    private func components(_ path: String) throws -> [String] {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !path.utf8.contains(0), path.utf8.count < Int(MAXPATHLEN),
+            parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+        else { throw GuestCodexMigration.Failure(.failed) }
+        return parts
+    }
+
+    private func openDirectory(_ root: URL, parents: ArraySlice<String>) throws -> Int32 {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var descriptor = open(root.path, flags)
+        guard descriptor >= 0 else { throw GuestCodexMigration.Failure(.failed) }
+        for part in parents {
+            let child = openat(descriptor, part, flags)
+            close(descriptor)
+            guard child >= 0 else { throw GuestCodexMigration.Failure(.failed) }
+            descriptor = child
+        }
+        return descriptor
+    }
+
+    private func children(of path: String, beneath root: URL) throws -> [(String, LocalIdentity)] {
+        let parts = path.isEmpty ? [] : try components(path)
+        let descriptor = try openDirectory(root, parents: parts[...])
+        guard let stream = fdopendir(descriptor) else {
+            close(descriptor)
             throw GuestCodexMigration.Failure(.failed)
         }
-        let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        var directory = open(root.path, directoryFlags)
-        guard directory >= 0 else { throw GuestCodexMigration.Failure(.failed) }
-        defer { if directory >= 0 { close(directory) } }
-        for part in parts.dropLast() {
-            let child = openat(directory, part, directoryFlags)
-            close(directory)
-            directory = child
-            guard directory >= 0 else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
+        defer { closedir(stream) }
+        var children: [(String, LocalIdentity)] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { throw GuestCodexMigration.Failure(.failed) }
+                return children
+            }
+            let bytes = withUnsafeBytes(of: entry.pointee.d_name) { Array($0.prefix { $0 != 0 }) }
+            guard let name = String(bytes: bytes, encoding: .utf8) else {
+                throw GuestCodexMigration.Failure(.unsupportedHistory)
+            }
+            if name == "." || name == ".." { continue }
+            guard children.count < Self.maxFiles else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
+            var metadata = stat()
+            guard fstatat(descriptor, name, &metadata, AT_SYMLINK_NOFOLLOW) == 0 else {
+                throw GuestCodexMigration.Failure(.codexOpen)
+            }
+            children.append((name, identity(of: metadata)))
         }
-        let raw = openat(directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-        var statResult = stat()
-        guard raw >= 0 else { throw GuestCodexMigration.Failure(.failed) }
-        guard fstat(raw, &statResult) == 0, statResult.st_mode & S_IFMT == S_IFREG, statResult.st_nlink == 1,
-            statResult.st_size <= Self.maxBytes
-        else {
-            close(raw)
-            throw GuestCodexMigration.Failure(.unsupportedHistory)
-        }
-        return (FileHandle(fileDescriptor: raw, closeOnDealloc: true), statResult.st_size)
     }
 
-    private func fileSignature(_ file: URL, beneath root: URL) throws -> Signature {
-        try transfer(file, beneath: root, output: nil)
+    private func linkTarget(_ path: String, beneath root: URL) throws -> String {
+        let parts = try components(path)
+        let directory = try openDirectory(root, parents: parts.dropLast())
+        defer { close(directory) }
+        var buffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+        let count = buffer.withUnsafeMutableBytes {
+            readlinkat(directory, parts[parts.count - 1], $0.baseAddress, $0.count)
+        }
+        guard count > 0, count < buffer.count, let target = String(bytes: buffer.prefix(count), encoding: .utf8)
+        else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
+        return target
     }
 
-    private func copyFile(_ source: URL, beneath root: URL, to destination: URL, matching expected: Signature) throws {
-        try FileManager.default.createDirectory(
-            at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let raw = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    private func copyFile(
+        _ source: String, beneath root: URL, to destination: URL, expected: LocalIdentity? = nil,
+        requiredSize: Int64? = nil, executable: Bool = false
+    ) throws -> Signature {
+        let mode: mode_t = executable ? 0o700 : 0o600
+        let raw = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
         guard raw >= 0 else { throw GuestCodexMigration.Failure(.failed) }
         let output = FileHandle(fileDescriptor: raw, closeOnDealloc: true)
         defer { try? output.close() }
-        guard try transfer(source, beneath: root, output: output) == expected else {
-            throw GuestCodexMigration.Failure(.failed)
-        }
+        let copied = try transfer(source, beneath: root, output: output, expected: expected, requiredSize: requiredSize)
         try output.synchronize()
+        return copied
     }
 
-    private func transfer(_ source: URL, beneath root: URL, output: FileHandle?) throws -> Signature {
-        let (input, size) = try openFile(source, beneath: root)
+    private func transfer(
+        _ path: String, beneath root: URL, output: FileHandle?, expected: LocalIdentity?, requiredSize: Int64? = nil
+    ) throws -> Signature {
+        let parts = try components(path)
+        let directory = try openDirectory(root, parents: parts.dropLast())
+        defer { close(directory) }
+        let raw = openat(directory, parts[parts.count - 1], O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard raw >= 0 else { throw GuestCodexMigration.Failure(.failed) }
+        let input = FileHandle(fileDescriptor: raw, closeOnDealloc: true)
         defer { try? input.close() }
+        var metadata = stat()
+        guard fstat(raw, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG,
+            0...Self.maxBytes ~= metadata.st_size,
+            metadata.st_nlink == 1 || (expected != nil && metadata.st_uid == geteuid())
+        else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
+        let before = identity(of: metadata)
+        if let expected, before != expected { throw GuestCodexMigration.Failure(.codexOpen) }
+        if let requiredSize, before.size != requiredSize { throw GuestCodexMigration.Failure(.failed) }
         var digest = SHA256()
-        var remaining = size
+        var remaining = before.size
         while let block = try input.read(upToCount: 1024 * 1024), !block.isEmpty {
             remaining -= Int64(block.count)
             guard remaining >= 0 else { throw GuestCodexMigration.Failure(.codexOpen) }
             digest.update(data: block)
             try output?.write(contentsOf: block)
         }
-        guard remaining == 0 else { throw GuestCodexMigration.Failure(.codexOpen) }
-        return Signature(size: size, digest: Data(digest.finalize()))
+        guard remaining == 0, fstat(raw, &metadata) == 0, identity(of: metadata) == before else {
+            throw GuestCodexMigration.Failure(.codexOpen)
+        }
+        return Signature(size: before.size, digest: Data(digest.finalize()))
     }
 
     private func localIdentity(_ file: URL) throws -> LocalIdentity {
         var value = stat()
         guard lstat(file.path, &value) == 0 else { throw GuestCodexMigration.Failure(.failed) }
+        return identity(of: value)
+    }
+
+    private func identity(of value: stat) -> LocalIdentity {
         return .init(
             object: .init(device: value.st_dev, inode: value.st_ino, user: value.st_uid),
             mode: value.st_mode, size: value.st_size,
             modifiedSeconds: value.st_mtimespec.tv_sec, modifiedNanoseconds: value.st_mtimespec.tv_nsec)
     }
 
-    private func directoryIdentities(_ directory: URL) throws -> [String: LocalIdentity] {
+    private func directoryIdentities(_ directory: URL, excluding: Set<String> = []) throws -> [String: LocalIdentity] {
         guard try kind(directory) != nil else { return [:] }
-        var pending = [(directory, "")]
+        var pending = [("", try localIdentity(directory))]
         var result: [String: LocalIdentity] = [:]
-        while let (file, relative) = pending.popLast() {
+        while let (path, identity) = pending.popLast() {
             guard result.count < Self.maxFiles else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
-            let identity = try localIdentity(file)
-            result[relative] = identity
+            result[path] = identity
             if identity.mode & S_IFMT == S_IFDIR {
-                let children = try FileManager.default.contentsOfDirectory(at: file, includingPropertiesForKeys: nil)
-                pending += children.map { ($0, "\(relative)/\($0.lastPathComponent)") }
+                for (name, child) in try children(of: path, beneath: directory) {
+                    let childPath = path.isEmpty ? name : "\(path)/\(name)"
+                    if excluding.contains(childPath) || Self.isCommandShimPath(childPath) { continue }
+                    guard result.count + pending.count < Self.maxFiles else {
+                        throw GuestCodexMigration.Failure(.unsupportedHistory)
+                    }
+                    pending.append((childPath, child))
+                }
             }
         }
         return result
     }
 
-    private func cloneDirectoryContents(_ source: URL, to destination: URL, excluding: Set<String> = []) throws {
+    private static func isCommandShimPath(_ path: String) -> Bool {
+        let path = path.lowercased()
+        return commandShimDirectories.contains { path == $0 || path.hasPrefix($0 + "/") }
+    }
+
+    private func clonePackageEntry(_ source: URL, to destination: URL) throws {
         let manager = FileManager.default
-        for entry in try manager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)
-        where !excluding.contains(entry.lastPathComponent) {
-            let copy = destination.appending(path: entry.lastPathComponent)
-            switch try kind(entry) {
-            case S_IFDIR:
-                try GuestCodexMigration.makeDirectory(copy)
-                try cloneDirectoryContents(entry, to: copy)
-            case S_IFREG:
-                if clonefile(entry.path, copy.path, UInt32(CLONE_NOFOLLOW)) != 0 {
-                    try manager.copyItem(at: entry, to: copy)
-                }
-            case S_IFLNK:
-                try manager.copyItem(at: entry, to: copy)
-            default:
-                // A background server's socket is transient.
-                break
+        switch try kind(source) {
+        case S_IFDIR:
+            try GuestCodexMigration.makeDirectory(destination)
+            for child in try manager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
+                try clonePackageEntry(child, to: destination.appending(path: child.lastPathComponent))
             }
+        case S_IFREG:
+            if clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) != 0 {
+                try manager.copyItem(at: source, to: destination)
+            }
+        case S_IFLNK:
+            try manager.copyItem(at: source, to: destination)
+        default:
+            throw GuestCodexMigration.Failure(.unsupportedHistory)
         }
     }
 }
