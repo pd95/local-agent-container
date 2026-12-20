@@ -64,7 +64,7 @@ struct GuestSetupView: View {
                 }
                 Divider()
             }
-            if let plan { GuestSetupChecklist(plan: plan) }
+            if let plan { GuestSetupChecklist(plan: plan, presentation: .guided(nextAction)) }
             if plan?.isComplete != false {
                 if plan != nil { Divider() }
                 GuestDeveloperToolsSection(
