@@ -90,9 +90,11 @@ final class GuestPasswordRequestListener: NSObject, @preconcurrency VZVirtioSock
         self.pending = pending
         onUpdate(pending.identity, true)
         let context = LAContext()
+        context.localizedCancelTitle = String(localized: "Don’t Allow")
         authentication = context
         defer { if authentication === context { authentication = nil } }
-        let reason = "Share the saved guest password with \(subject.name)."
+        let reason = String(
+            localized: "Allow “\(subject.name)” to copy the saved password for “\(request.username)” once.")
         let authenticated =
             (try? await VMAdministratorKeychain.approveDisclosure(for: subject.name, reason: reason, context: context))
             == true

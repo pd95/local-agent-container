@@ -1080,14 +1080,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) },
                 sendClipboard: { [weak self] in self?.sendClipboard() },
-                receiveClipboard: { [weak self] in self?.copyClipboard() })
-            let content = VMConsoleContent(
-                machine: machine, status: consoleStatus, name: runtime.record.name,
+                receiveClipboard: { [weak self] in self?.copyClipboard() },
                 approvePasswordRequest: { [weak self] identity in
                     guard let self, window?.isKeyWindow == true else { return }
                     Task { await self.passwordRequests?.approve(identity) }
-                },
-                denyPasswordRequest: { [weak self] identity in self?.passwordRequests?.deny(identity) },
+                })
+            let content = VMConsoleContent(
+                machine: machine, status: consoleStatus, name: runtime.record.name,
                 approveAdministratorEnrollment: { [weak self] offer in
                     guard let self, window?.isKeyWindow == true else { return }
                     Task { await self.administratorEnrollment?.approve(offer) }
@@ -1131,6 +1130,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             onUpdate: { [weak self] request, authenticating in
                 self?.consoleStatus.passwordRequest = request
                 self?.consoleStatus.authenticatingPasswordRequest = authenticating
+                self?.consoleToolbar?.updatePasswordRequest()
             })
     }
 

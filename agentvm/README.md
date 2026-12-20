@@ -124,8 +124,9 @@ verify it in the guest. Entries belong to individual VMs and exact base revision
 Renaming and restoring an item from Finder Trash keep its saved entry.
 
 In an ordinary VM, open AgentVM-Guest and choose **Request Saved Administrator
-Password…**. Review the named account in the Mac console and choose
-**Authenticate and Allow**. Then choose **Copy Password** inside the guest.
+Password…**. Click **Approve Password Request…** in the console toolbar.
+The Mac authentication prompt names the VM and guest account. After approving,
+choose **Copy Password** inside the guest.
 AgentVM clears that clipboard entry after 30 seconds if it is still current.
 The console’s copy-to-Mac action skips the password entry. Other apps inside
 the VM can read its clipboard.

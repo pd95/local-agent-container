@@ -15,7 +15,8 @@ struct VMConsoleToolbarTests {
         let status = VMConsoleStatus()
         let toolbar = VMConsoleToolbar(
             status: status, networkConnected: false, networkAvailable: false, networkCanConnectLive: false,
-            stop: {}, changeNetwork: { _ in }, sendClipboard: {}, receiveClipboard: {})
+            stop: {}, changeNetwork: { _ in }, sendClipboard: {}, receiveClipboard: {},
+            approvePasswordRequest: { _ in })
         toolbar.attach(to: window)
         let display = VZVirtualMachineView()
         let initial = try #require(captureItem(in: window)?.view as? NSButton)
@@ -43,6 +44,82 @@ struct VMConsoleToolbarTests {
         #expect(!display.capturesSystemKeys)
         #expect(rebuilt.state == .off)
         #expect(overflow.state == .off)
+    }
+
+    @Test func approvesOnlyTheCurrentPasswordRequestFromItsOwnToolbarOrOverflow() throws {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 820, height: 560),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let status = VMConsoleStatus()
+        var approvals: [GuestPasswordRequestWire.Identity] = []
+        let toolbar = VMConsoleToolbar(
+            status: status, networkConnected: false, networkAvailable: false, networkCanConnectLive: false,
+            stop: {}, changeNetwork: { _ in }, sendClipboard: {}, receiveClipboard: {},
+            approvePasswordRequest: { approvals.append($0) })
+        toolbar.attach(to: window)
+        let windowToolbar = try #require(window.toolbar)
+        #expect(passwordItem(in: window) == nil)
+        #expect(!windowToolbar.autosavesConfiguration)
+
+        let boot = UUID()
+        let earlier = GuestPasswordRequestWire.Identity(id: UUID(), boot: boot, userID: 501, username: "proof")
+        let current = GuestPasswordRequestWire.Identity(id: UUID(), boot: boot, userID: 501, username: "proof")
+        status.passwordRequest = earlier
+        toolbar.updatePasswordRequest()
+        let first = try #require(passwordItem(in: window))
+        let oldButton = try #require(first.view as? NSButton)
+        let oldOverflow = try #require(first.menuFormRepresentation)
+        let action = try #require(oldButton.action)
+        #expect(first.label == "Approve Password Request…")
+        #expect(oldButton.title == first.label)
+        #expect(oldButton.imagePosition == .imageLeading)
+        #expect(oldButton.bezelColor == .controlAccentColor)
+        #expect(windowToolbar.items.dropFirst().first === first)
+
+        status.passwordRequest = current
+        toolbar.updatePasswordRequest()
+        let currentButton = try #require(passwordItem(in: window)?.view as? NSButton)
+        #expect(currentButton !== oldButton)
+        NSApp.sendAction(action, to: oldButton.target, from: oldButton)
+        NSApp.sendAction(action, to: oldOverflow.target, from: oldOverflow)
+        #expect(approvals.isEmpty)
+
+        currentButton.performClick(nil)
+        #expect(approvals == [current])
+        status.authenticatingPasswordRequest = true
+        toolbar.updatePasswordRequest()
+        #expect(!currentButton.isEnabled)
+        #expect(currentButton.title == first.label)
+        #expect(currentButton.bezelColor == nil)
+        NSApp.sendAction(action, to: currentButton.target, from: currentButton)
+        #expect(approvals == [current])
+
+        toolbar.allowNetworkChanges(on: window)
+        let rebuilt = try #require(passwordItem(in: window))
+        let rebuiltButton = try #require(rebuilt.view as? NSButton)
+        #expect(rebuiltButton !== currentButton)
+        #expect(!rebuiltButton.isEnabled)
+        status.authenticatingPasswordRequest = false
+        toolbar.updatePasswordRequest()
+        let overflow = try #require(rebuilt.menuFormRepresentation?.copy() as? NSMenuItem)
+        NSApp.sendAction(action, to: currentButton.target, from: currentButton)
+        #expect(approvals == [current])
+        NSApp.sendAction(action, to: overflow.target, from: overflow)
+        #expect(approvals == [current, current])
+
+        let pendingItemCount = try #require(window.toolbar?.items.count)
+        status.passwordRequest = nil
+        toolbar.updatePasswordRequest()
+        #expect(passwordItem(in: window) == nil)
+        NSApp.sendAction(action, to: overflow.target, from: overflow)
+        #expect(approvals == [current, current])
+        #expect(window.toolbar?.items.count == pendingItemCount - 2)
+    }
+
+    private func passwordItem(in window: NSWindow) -> NSToolbarItem? {
+        window.toolbar?.items.first { $0.itemIdentifier.rawValue == "ApprovePasswordRequest" }
     }
 
     private func captureItem(in window: NSWindow) -> NSToolbarItem? {

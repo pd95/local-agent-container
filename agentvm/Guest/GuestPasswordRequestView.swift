@@ -8,7 +8,8 @@ struct GuestPasswordRequestView: View {
         switch controller.phase {
         case .waiting:
             HStack {
-                ProgressView("Approve this request on your Mac").controlSize(.small)
+                ProgressView("On your Mac, click Approve Password Request in this VM’s toolbar.")
+                    .controlSize(.small)
                 Spacer()
                 Button("Cancel", action: controller.cancel)
             }

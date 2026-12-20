@@ -19,8 +19,6 @@ struct VMConsoleContent: View {
     let machine: VZVirtualMachine
     let status: VMConsoleStatus
     let name: String
-    var approvePasswordRequest: (GuestPasswordRequestWire.Identity) -> Void = { _ in }
-    var denyPasswordRequest: (GuestPasswordRequestWire.Identity) -> Void = { _ in }
     var approveAdministratorEnrollment: (GuestAdministratorEnrollmentWire.Offer) -> Void = { _ in }
     var denyAdministratorEnrollment: (GuestAdministratorEnrollmentWire.Offer) -> Void = { _ in }
     let forceStop: () -> Void
@@ -54,19 +52,6 @@ struct VMConsoleContent: View {
                     Button("Don’t Save") { denyAdministratorEnrollment(enrollment) }
                     Button("Authenticate and Save") { approveAdministratorEnrollment(enrollment) }
                         .disabled(status.authenticatingAdministratorEnrollment)
-                }
-                .font(.callout)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(.regularMaterial)
-            }
-            if let request = status.passwordRequest {
-                HStack(spacing: 12) {
-                    Label("Share the saved password for \(request.username) with \(name)?", systemImage: "key")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Don’t Allow") { denyPasswordRequest(request) }
-                    Button("Authenticate and Allow") { approvePasswordRequest(request) }
-                        .disabled(status.authenticatingPasswordRequest)
                 }
                 .font(.callout)
                 .padding(.horizontal, 16)
@@ -123,11 +108,13 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private static let clipboard = NSToolbarItem.Identifier("SendMacClipboard")
     private static let copyClipboard = NSToolbarItem.Identifier("CopyVMClipboard")
     private static let shortcutCapture = NSToolbarItem.Identifier("CaptureSystemShortcuts")
+    private static let passwordRequest = NSToolbarItem.Identifier("ApprovePasswordRequest")
     private let status: VMConsoleStatus
     private let stop: () -> Void
     private let changeNetwork: (Bool) -> Void
     private let sendClipboard: () -> Void
     private let receiveClipboard: () -> Void
+    private let approvePasswordRequest: (GuestPasswordRequestWire.Identity) -> Void
     private var networkAvailable: Bool
     private var networkConnected: Bool
     private let networkCanConnectLive: Bool
@@ -136,11 +123,15 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private weak var clipboardItem: NSToolbarItem?
     private weak var copyClipboardItem: NSToolbarItem?
     private weak var shortcutCaptureItem: NSToolbarItem?
+    private weak var toolbar: NSToolbar?
+    private weak var passwordRequestItem: NSToolbarItem?
+    private var renderedPasswordRequest: GuestPasswordRequestWire.Identity?
 
     init(
         status: VMConsoleStatus, networkConnected: Bool, networkAvailable: Bool, networkCanConnectLive: Bool,
         stop: @escaping () -> Void, changeNetwork: @escaping (Bool) -> Void, sendClipboard: @escaping () -> Void,
-        receiveClipboard: @escaping () -> Void
+        receiveClipboard: @escaping () -> Void,
+        approvePasswordRequest: @escaping (GuestPasswordRequestWire.Identity) -> Void
     ) {
         self.status = status
         self.networkConnected = networkConnected
@@ -150,12 +141,17 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         self.changeNetwork = changeNetwork
         self.sendClipboard = sendClipboard
         self.receiveClipboard = receiveClipboard
+        self.approvePasswordRequest = approvePasswordRequest
     }
 
     func attach(to window: NSWindow) {
-        let toolbar = NSToolbar(identifier: "AgentVMConsole")
+        let toolbar = NSToolbar(identifier: .init("AgentVMConsole-\(UUID())"))
+        toolbar.autosavesConfiguration = false
         toolbar.displayMode = .iconOnly
         toolbar.delegate = self
+        self.toolbar = toolbar
+        passwordRequestItem = nil
+        renderedPasswordRequest = nil
         window.toolbar = toolbar
         window.toolbarStyle = .unified
     }
@@ -167,15 +163,36 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        let items = toolbarDefaultItemIdentifiers(toolbar)
+        return status.passwordRequest == nil ? items + [Self.passwordRequest] : items
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         var items: [NSToolbarItem.Identifier] = [.flexibleSpace]
+        if status.passwordRequest != nil { items += [Self.passwordRequest, .space] }
         if networkAvailable { items += [Self.copyClipboard, Self.clipboard, .space] }
         items.append(Self.shortcutCapture)
         if networkAvailable { items += [.space, Self.network] }
         return items + [.space, Self.shutdown]
     }
 
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarAllowedItemIdentifiers(toolbar)
+    func updatePasswordRequest() {
+        guard let toolbar else { return }
+        if renderedPasswordRequest != status.passwordRequest {
+            if let index = toolbar.items.firstIndex(where: { $0.itemIdentifier == Self.passwordRequest }) {
+                if toolbar.items.dropFirst(index + 1).first?.itemIdentifier == .space {
+                    toolbar.removeItem(at: index + 1)
+                }
+                toolbar.removeItem(at: index)
+            }
+            passwordRequestItem = nil
+            renderedPasswordRequest = nil
+            if status.passwordRequest != nil {
+                toolbar.insertItem(withItemIdentifier: Self.passwordRequest, at: 1)
+                toolbar.insertItem(withItemIdentifier: .space, at: 2)
+            }
+        }
+        if let passwordRequestItem { updatePasswordRequest(passwordRequestItem) }
     }
 
     func setClipboardBusy(_ busy: Bool) {
@@ -197,6 +214,13 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         item.target = self
         item.autovalidates = false
         switch identifier {
+        case Self.passwordRequest:
+            guard let request = status.passwordRequest else { return nil }
+            configurePasswordRequest(item)
+            if flag {
+                passwordRequestItem = item
+                renderedPasswordRequest = request
+            }
         case Self.shortcutCapture:
             item.label = "Capture System Shortcuts"
             item.paletteLabel = item.label
@@ -265,6 +289,53 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     @objc private func sendMacClipboard() { sendClipboard() }
 
     @objc private func copyGuestClipboard() { receiveClipboard() }
+
+    @objc private func openPasswordApproval(_ sender: NSObject) {
+        guard let item = passwordRequestItem, let request = renderedPasswordRequest,
+            request == status.passwordRequest, !status.authenticatingPasswordRequest
+        else { return }
+        if sender !== item.view {
+            guard let generation = (sender as? NSMenuItem)?.representedObject as? UUID,
+                generation == item.menuFormRepresentation?.representedObject as? UUID
+            else { return }
+        }
+        approvePasswordRequest(request)
+    }
+
+    private func configurePasswordRequest(_ item: NSToolbarItem) {
+        item.label = "Approve Password Request…"
+        item.paletteLabel = item.label
+        item.toolTip = "Open Mac authentication for this VM’s password request."
+        item.visibilityPriority = .high
+        item.image = NSImage(systemSymbolName: "key.fill", accessibilityDescription: item.label)
+        let button = NSButton()
+        button.bezelStyle = .push
+        button.title = item.label
+        button.imagePosition = .imageLeading
+        button.image = item.image
+        button.target = self
+        button.action = #selector(openPasswordApproval)
+        button.toolTip = item.toolTip
+        button.setAccessibilityLabel(item.label)
+        button.setAccessibilityHelp(item.toolTip)
+        button.sizeToFit()
+        item.view = button
+        let menuItem = NSMenuItem(title: item.label, action: #selector(openPasswordApproval), keyEquivalent: "")
+        menuItem.target = self
+        menuItem.representedObject = UUID()
+        item.menuFormRepresentation = menuItem
+        updatePasswordRequest(item)
+    }
+
+    private func updatePasswordRequest(_ item: NSToolbarItem) {
+        let enabled = !status.authenticatingPasswordRequest
+        item.isEnabled = enabled
+        item.menuFormRepresentation?.isEnabled = enabled
+        if let button = item.view as? NSButton {
+            button.isEnabled = enabled
+            button.bezelColor = enabled ? .controlAccentColor : nil
+        }
+    }
 
     private func updateShortcutCapture(_ item: NSToolbarItem) {
         let captures = status.capturesSystemShortcuts
