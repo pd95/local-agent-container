@@ -121,7 +121,10 @@ Use **Guest Administrator** in a VM or base revision to remember credentials
 manually, update them, or forget the saved entry. **Show Password…** requires
 authentication on the Mac. Recording an existing password does not change or
 verify it in the guest. Entries belong to individual VMs and exact base revisions.
-Renaming and restoring an item from Finder Trash keep its saved entry.
+Renaming keeps the saved entry. Deleting a VM or base in Manager forgets the
+saved entries for the items moved to Finder Trash. If you put the files back,
+you can save the guest password again from **Guest Administrator**.
+A Finder copy of the same library shares those Keychain entries.
 
 In an ordinary VM, open AgentVM-Guest and choose **Request Saved Administrator
 Password…**. Click **Approve Password Request…** in the console toolbar.
@@ -161,10 +164,11 @@ Set `AGENTVM_STATE_DIR` to use a specific library for a separate run. This
 setting takes precedence over the saved location. `agentctl vm --help`
 lists the available operations.
 
-Use **Delete** in **More Actions** for a stopped VM or a base revision.
-Manager asks for confirmation and moves the item to Finder
-Trash. Its files still use disk space until the Trash is emptied. Finish any
-active operations and remove dependent clones before moving their base to Trash.
+Use **Delete** in **More Actions** for a stopped VM or base. Deleting the
+current base moves its full revision history to Finder Trash. From a previous
+revision’s details, **Delete** moves that revision alone. Finish active
+operations and remove dependent clones before deleting their base. Trashed
+files still use disk space until Finder Trash is emptied.
 Control-click a VM or base in the sidebar to use its actions directly.
 
 ## Installer discovery

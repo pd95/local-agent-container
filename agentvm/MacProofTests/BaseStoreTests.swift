@@ -147,7 +147,10 @@ struct BaseStoreTests {
             try original.recordCleanShutdown(bootID: UUID())
             let base = try store.save(source: original.record, name: "Reusable")
             let refresh = try makeRefresh(of: base, in: library)
-            let trash = VMLibraryTrash(library: library, moveToTrash: { _ in Issue.record("Unexpected removal") })
+            let trash = VMLibraryTrash(library: library) { _ in
+                Issue.record("Unexpected removal")
+                return nil
+            }
             let removal = try trash.candidate(for: .base(base))
             #expect(throws: AgentVMError.self) { try trash.move(removal) }
             #expect(throws: AgentVMError.self) { try store.saveRevision(source: refresh.record, replacing: base) }

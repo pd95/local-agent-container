@@ -253,7 +253,10 @@ struct VMSavedSetupLiveProofTests {
     private func cleanup(_ runtime: VMRuntime, identity: VMBaseTest.Directory) async throws {
         try #require(try VMBaseTest.Directory.identity(at: runtime.directory) == identity)
         try await stop(runtime)
-        let trash = VMLibraryTrash(library: runtime.library) { try FileManager.default.removeItem(at: $0) }
+        let trash = VMLibraryTrash(library: runtime.library) {
+            try FileManager.default.removeItem(at: $0)
+            return nil
+        }
         let candidate = try trash.candidate(for: .vm(runtime.record))
         guard case .vm(_, let candidateIdentity) = candidate.selection else {
             throw AgentVMError("The saved setup proof does not identify a VM.")

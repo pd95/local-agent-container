@@ -31,14 +31,22 @@ final class ManagerModel {
     private(set) var cancelling = false
     private(set) var activeAttempt: UUID?
     private(set) var administratorRevision = 0
+    private var pendingTrashCredentials: [VMLibraryTrash.CredentialRetry] = []
+    private(set) var retryingTrashCredentials = false
     var selection: UUID?
     var notice: String?
 
     @ObservationIgnored private var restore: VMRestore?
 
+    var trashCredentialRetries: [VMLibraryTrash.CredentialRetry] {
+        guard !pendingTrashCredentials.isEmpty, let identity = try? VMBaseTest.Directory.identity(at: library.root)
+        else { return [] }
+        return pendingTrashCredentials.filter { $0.libraryDirectory == identity }
+    }
+
     var hasOwnedOperations: Bool {
         activeAttempt != nil || !starting.isEmpty || !savingBases.isEmpty || !cloningBases.isEmpty
-            || !cloningVMs.isEmpty || !activeTests.isEmpty || !trashing.isEmpty
+            || !cloningVMs.isEmpty || !activeTests.isEmpty || !trashing.isEmpty || retryingTrashCredentials
     }
 
     var currentBases: [VMBaseRevision] { VMBaseStore.currentRevisions(in: bases) }
@@ -259,8 +267,8 @@ final class ManagerModel {
     private func saveAdministrator(for record: VMRecord, password: String) {
         guard let username = record.guestAccount?.username else { return }
         do {
-            let target = try VMAdministratorKeychain.Subject(vm: record).target(in: library)
-            try VMAdministratorKeychain(target: target).save(.init(username: username, password: password))
+            try VMAdministratorKeychain.Subject(vm: record).save(
+                .init(username: username, password: password), in: library, matching: record)
             administratorRevision += 1
         } catch {
             notice = "Could not remember the guest password. \(error.localizedDescription)"
@@ -537,12 +545,44 @@ final class ManagerModel {
             reload()
         }
         let trash = VMLibraryTrash(library: library)
-        do {
-            try await Task.detached { try trash.move(item) }.value
-            notice = "Moved \(item.displayName) to Finder Trash. The files use disk space until the Trash is emptied."
-        } catch {
-            notice = error.localizedDescription
+        let report = await Task.detached { trash.moveAndForget(item) }.value
+        pendingTrashCredentials.append(contentsOf: report.credentialRetries)
+        let moved = "Moved \(item.displayName) to Finder Trash. The files use disk space until the Trash is emptied."
+        let issues = report.credentialFailures
+        var message = report.moveFailure ?? moved
+        if !issues.isEmpty {
+            message += " Could not forget saved credentials for \(issues.joined(separator: " "))"
         }
+        notice = message
+        administratorRevision += 1
+    }
+
+    func retryTrashCredentialCleanup(_ confirmed: [VMLibraryTrash.CredentialRetry]) async {
+        let pending = trashCredentialRetries.filter { confirmed.contains($0) }
+        guard !retryingTrashCredentials, !pending.isEmpty else { return }
+        retryingTrashCredentials = true
+        defer { retryingTrashCredentials = false }
+        pendingTrashCredentials.removeAll { pending.contains($0) }
+        let trash = VMLibraryTrash(library: library)
+        let result = await Task.detached {
+            var remaining: [VMLibraryTrash.CredentialRetry] = []
+            var issues: [String] = []
+            for retry in pending {
+                do {
+                    try trash.retryCredentialCleanup(retry)
+                } catch {
+                    if !(error is VMLibraryTrash.CredentialRetryFailure) { remaining.append(retry) }
+                    issues.append("“\(retry.subject.name)” — \(error.localizedDescription)")
+                }
+            }
+            return (remaining, issues)
+        }.value
+        pendingTrashCredentials.append(contentsOf: result.0)
+        notice =
+            result.1.isEmpty
+            ? "Removed the saved credentials from the Mac Keychain."
+            : "Could not forget saved credentials for \(result.1.joined(separator: " "))"
+        administratorRevision += 1
     }
 
     func request(_ request: VMRuntime.Request, for record: VMRecord) {

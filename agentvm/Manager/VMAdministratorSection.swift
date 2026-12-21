@@ -54,7 +54,7 @@ struct VMAdministratorSection: View {
             switch request.action {
             case .save:
                 VMAdministratorForm(name: subject.name, username: username ?? subject.suggestedUsername) { entry in
-                    try checkedStore(request.target).save(entry)
+                    try subject.save(entry, in: library, expectedTarget: request.target)
                 }
             case .show:
                 VMAdministratorDisclosure(name: subject.name) {

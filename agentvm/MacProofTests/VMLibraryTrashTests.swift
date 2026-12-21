@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import AgentVM
@@ -103,7 +105,7 @@ struct VMLibraryTrashTests {
             let current = try publishRevision(after: base, in: library)
             let interrupted = VMLibraryTrash(library: library) { url in
                 if url.lastPathComponent == current.id.uuidString { throw AgentVMError("Trash unavailable") }
-                try trash.moveToTrash(url)
+                return try trash.moveToTrash(url)
             }
             let confirmed = try interrupted.candidate(for: .base(current))
             let error = #expect(throws: AgentVMError.self) { try interrupted.move(confirmed) }
@@ -127,6 +129,169 @@ struct VMLibraryTrashTests {
             #expect(throws: AgentVMError.self) { try move(.base(current), with: trash) }
             #expect(Set(try VMBaseStore(library: library).revisions().map(\.id)) == [base.id, second.id, current.id])
         }
+    }
+
+    @Test func forgetsOnlyRevisionsConfirmedMovedToTrash() throws {
+        try withFixture { library, trash, base, _ in
+            let current = try publishRevision(after: base, in: library)
+            let interrupted = VMLibraryTrash(library: library) { url in
+                if url.lastPathComponent == current.id.uuidString { throw AgentVMError("Trash unavailable") }
+                return try trash.moveToTrash(url)
+            }
+            let candidate = try interrupted.candidate(for: .base(current))
+            var forgotten: [VMAdministratorKeychain.Target] = []
+            let result = interrupted.moveAndForget(candidate) { target in
+                #expect(FileManager.default.fileExists(atPath: trashedPath(base.id, in: library).path))
+                forgotten.append(target)
+            }
+            #expect(result.moveFailure != nil)
+            #expect(result.credentialFailures.isEmpty)
+            #expect(forgotten == [.baseRevision(base.id)])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func keychainFailureDoesNotStopTrashAndRetryRequiresTheOriginalTrashItem(_ putBack: Bool) throws {
+        try withFixture { library, trash, base, _ in
+            let current = try publishRevision(after: base, in: library)
+            let candidate = try trash.candidate(for: .base(current))
+            let result = trash.moveAndForget(candidate) { target in
+                if target == .baseRevision(base.id) { throw VMAdministratorKeychain.Failure.unavailable }
+            }
+            #expect(result.moveFailure == nil)
+            #expect(result.credentialFailures.count == 1)
+            let retry = try #require(result.credentialRetries.first)
+            #expect(retry.target == .baseRevision(base.id))
+            #expect(try VMBaseStore(library: library).revisions().isEmpty)
+            if putBack {
+                try FileManager.default.moveItem(at: trashedPath(base.id, in: library), to: retry.original)
+                #expect(throws: VMLibraryTrash.CredentialRetryFailure.self) {
+                    try trash.retryCredentialCleanup(retry) { _ in Issue.record("Credentials were forgotten") }
+                }
+            } else {
+                var forgotten: VMAdministratorKeychain.Target?
+                try trash.retryCredentialCleanup(retry) { forgotten = $0 }
+                #expect(forgotten == retry.target)
+            }
+        }
+    }
+
+    @Test func aVMWithUnreadableIdentityMovesToTrashWithoutGuessingItsCredentials() throws {
+        try withFixture { library, trash, _, source in
+            let candidate = try trash.candidate(for: .vm(source))
+            let report = trash.moveAndForget(candidate) { _ in Issue.record("Credentials were guessed") }
+            #expect(report.moveFailure == nil)
+            #expect(report.credentialFailures.count == 1)
+            #expect(report.credentialRetries.isEmpty)
+            #expect(try library.records().isEmpty)
+            #expect(FileManager.default.fileExists(atPath: trashedPath(source.id, in: library).path))
+        }
+    }
+
+    @Test func doesNotSaveAdministratorCredentialsWhileTrashOwnsTheLibrary() throws {
+        try withFixture { library, _, base, _ in
+            let lock = try VMFileLock(at: library.root.appending(path: "publish.lock"))
+            defer { lock.release() }
+            #expect(throws: AgentVMError.self) {
+                try VMAdministratorKeychain.Subject(base: base).save(
+                    .init(username: "proof", password: "disposable"), in: library)
+            }
+        }
+    }
+
+    @Test func refusesToResolveCredentialsInADifferentDirectoryThanTheOneApproved() throws {
+        try withFixture { library, _, base, source in
+            try VMHardware.newIdentity().write(to: library.instance(source.id))
+            let otherDirectory = VMBaseStore(library: library).directory(base.id)
+            let otherIdentity = try #require(try VMBaseTest.Directory.identity(at: otherDirectory))
+            let subject = VMAdministratorKeychain.Subject(vm: source)
+            #expect(throws: VMAdministratorKeychain.Failure.self) {
+                _ = try subject.target(in: library, directoryIdentity: otherIdentity)
+            }
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func forgetsOnlyDeletedVMAndBaseRevisionCredentialsInMacKeychain() throws {
+        try #require(VMAdministratorKeychain.accessGroup != nil)
+        try withFixture { library, trash, base, source in
+            let current = try publishRevision(after: base, in: library)
+            let identity = VMHardware.newIdentity()
+            try identity.write(to: library.instance(source.id))
+            let vmTarget = try VMAdministratorKeychain.Subject(vm: source).target(in: library)
+            let targets: [VMAdministratorKeychain.Target] = [
+                vmTarget, .baseRevision(base.id), .baseRevision(current.id), .baseRevision(UUID()),
+            ]
+            let stores = targets.map(VMAdministratorKeychain.init(target:))
+            defer { for store in stores { try? store.forget() } }
+            for store in stores {
+                try store.save(.init(username: "trashproof", password: "disposable"))
+            }
+
+            let vm = trash.moveAndForget(try trash.candidate(for: .vm(source)))
+            #expect(vm.moveFailure == nil && vm.credentialFailures.isEmpty)
+            #expect(try stores[0].savedUsername() == nil)
+            #expect(try stores[1].savedUsername() != nil)
+            let family = trash.moveAndForget(try trash.candidate(for: .base(current)))
+            #expect(family.moveFailure == nil && family.credentialFailures.isEmpty)
+            #expect(try stores[1].savedUsername() == nil)
+            #expect(try stores[2].savedUsername() == nil)
+            #expect(try stores[3].savedUsername() != nil)
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func deletesTheWholeBaseFromManagerAndForgetsItsCredentials() async throws {
+        try #require(VMAdministratorKeychain.accessGroup != nil)
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appending(path: "avm-trash-ui-\(UUID().uuidString)")
+        let library = VMLibrary(root: folder)
+        defer { try? files.removeItem(at: folder) }
+        try library.prepare()
+        let name = "Base Trash Proof"
+        let first = VMBaseRevision(
+            id: UUID(), name: name, sourceVMID: UUID(), release: "27.3", build: "fixture",
+            diskGiB: 1, cpuCount: 2, memoryGiB: 4)
+        try write(first, in: library)
+        let second = try publishRevision(after: first, in: library)
+        let baseStore = VMBaseStore(library: library)
+        let finderTrash = try files.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: folder, create: true)
+        let destinations = try [first, second].map { revision in
+            let directory = baseStore.directory(revision.id)
+            let identity = try #require(try VMBaseTest.Directory.identity(at: directory))
+            let destination = finderTrash.appending(path: directory.lastPathComponent)
+            try #require(try VMBaseTest.Directory.identity(at: destination) == nil)
+            return (destination, identity)
+        }
+        defer {
+            for (destination, identity) in destinations
+            where (try? VMBaseTest.Directory.identity(at: destination)) == identity {
+                try? files.removeItem(at: destination)
+            }
+        }
+        let stores = [first, second].map { VMAdministratorKeychain(target: .baseRevision($0.id)) }
+        defer { for store in stores { try? store.forget() } }
+        for store in stores { try store.save(.init(username: "trashproof", password: "disposable")) }
+
+        let content = NSHostingController(rootView: ManagerView(library: library))
+        let window = NSWindow(contentViewController: content)
+        window.title = "AgentVM Base Trash Proof"
+        window.setContentSize(NSSize(width: 850, height: 610))
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        defer { window.close() }
+        let deadline = ContinuousClock.now + .seconds(90)
+        while ContinuousClock.now < deadline {
+            if try baseStore.revisions().isEmpty, try stores.allSatisfy({ try $0.savedUsername() == nil }) {
+                for (destination, identity) in destinations {
+                    try #require(try VMBaseTest.Directory.identity(at: destination) == identity)
+                    try files.removeItem(at: destination)
+                }
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The disposable base and its saved credentials were not removed through Manager.")
     }
 
     @Test func aTrashFailureLeavesTheItemInTheLibrary() throws {
@@ -196,10 +361,14 @@ struct VMLibraryTrashTests {
             id: UUID(), name: base.name, sourceVMID: source, release: base.release, build: base.build,
             diskGiB: base.diskGiB, cpuCount: base.cpuCount, memoryGiB: base.memoryGiB,
             lineage: .init(familyID: base.familyID, predecessorID: base.id, number: base.number + 1))
+        try write(revision, in: library)
+        return revision
+    }
+
+    private func write(_ revision: VMBaseRevision, in library: VMLibrary) throws {
         let directory = VMBaseStore(library: library).directory(revision.id)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         try library.write(revision, to: directory.appending(path: "base.json"))
-        return revision
     }
 
     private func withFixture(
@@ -212,15 +381,15 @@ struct VMLibraryTrashTests {
         let holding = folder.appending(path: "fixture-trash")
         try FileManager.default.createDirectory(at: holding, withIntermediateDirectories: false)
         let trash = VMLibraryTrash(library: library) { url in
-            try FileManager.default.moveItem(at: url, to: holding.appending(path: url.lastPathComponent))
+            let destination = holding.appending(path: url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: destination)
+            return destination
         }
         let source = try publishVM("Source", base: nil, in: library)
         let base = VMBaseRevision(
             id: UUID(), name: "Saved base", sourceVMID: source.id, release: "27.3", build: "fixture",
             diskGiB: 1, cpuCount: 2, memoryGiB: 4)
-        let directory = VMBaseStore(library: library).directory(base.id)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        try library.write(base, to: directory.appending(path: "base.json"))
+        try write(base, in: library)
         try test(library, trash, base, source)
     }
 

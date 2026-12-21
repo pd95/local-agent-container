@@ -62,6 +62,7 @@ struct ManagerView: View {
     @State private var choosingLibrary = false
     @State private var libraryToConfirm: VMLibrary.Selection?
     @State private var itemToTrash: VMLibraryTrash.Candidate?
+    @State private var credentialsToRetry: [VMLibraryTrash.CredentialRetry] = []
     @State private var forceStopTarget: ForceStopTarget?
     @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
     @State private var expandedSetupPlans: [UUID: UUID] = [:]
@@ -79,8 +80,12 @@ struct ManagerView: View {
     }
 
     var body: some View {
+        trashDialogs(libraryContent)
+    }
+
+    private var libraryContent: some View {
         @Bindable var model = model
-        NavigationSplitView {
+        return NavigationSplitView {
             List(selection: $model.selection) {
                 if !model.bases.isEmpty {
                     Section("Bases") {
@@ -249,22 +254,6 @@ struct ManagerView: View {
             Text("Changes made during this test will be deleted.")
         }
         .confirmationDialog(
-            "Delete \(itemToTrash?.displayName ?? "")?",
-            isPresented: Binding(get: { itemToTrash != nil }, set: { if !$0 { itemToTrash = nil } }),
-            titleVisibility: .visible, presenting: itemToTrash
-        ) { item in
-            Button("Move to Trash", role: .destructive) { Task { await model.moveToTrash(item) } }
-        } message: { item in
-            if item.revisionCount > 1 {
-                Text(
-                    "This moves all \(item.revisionCount) revisions to Finder Trash. "
-                        + "You can recover them until the Trash is emptied."
-                )
-            } else {
-                Text("You can recover it from Finder Trash until the Trash is emptied.")
-            }
-        }
-        .confirmationDialog(
             "Copy Codex data and saved sign-in?",
             isPresented: Binding(get: { codexExportToConfirm != nil }, set: { if !$0 { codexExportToConfirm = nil } }),
             titleVisibility: .visible, presenting: codexExportToConfirm
@@ -303,19 +292,64 @@ struct ManagerView: View {
             Text("This immediately powers off the VM. Unsaved changes in macOS may be lost.")
         }
         .safeAreaInset(edge: .bottom) {
-            if let notice = model.notice {
+            let retries = model.trashCredentialRetries
+            let reminder = retries.isEmpty ? nil : "Some saved credentials still need to be removed from Keychain."
+            if let notice = model.notice ?? reminder {
                 HStack {
                     Text(notice).font(.callout)
                     Spacer(minLength: 12)
-                    Button("Dismiss", systemImage: "xmark") { model.notice = nil }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
+                    if !retries.isEmpty {
+                        Button("Retry Keychain Cleanup") { credentialsToRetry = retries }
+                            .disabled(model.retryingTrashCredentials)
+                    }
+                    if model.notice != nil {
+                        Button("Dismiss", systemImage: "xmark") { model.notice = nil }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                    }
                 }
                 .padding(12)
                 .background(.regularMaterial)
             }
         }
         .task { await model.observeLibrary() }
+    }
+
+    private func trashDialogs(_ content: some View) -> some View {
+        content
+            .confirmationDialog(
+                "Delete \(itemToTrash?.displayName ?? "")?",
+                isPresented: Binding(get: { itemToTrash != nil }, set: { if !$0 { itemToTrash = nil } }),
+                titleVisibility: .visible, presenting: itemToTrash
+            ) { item in
+                Button("Move to Trash", role: .destructive) { Task { await model.moveToTrash(item) } }
+            } message: { item in
+                let files =
+                    item.revisionCount > 1
+                    ? "All \(item.revisionCount) revisions move to Finder Trash."
+                    : "You can recover the files from Finder Trash until it’s emptied."
+                let credentials =
+                    VMAdministratorKeychain.accessGroup == nil
+                    ? "This build can’t remove saved credentials from the Mac Keychain."
+                    : "AgentVM forgets saved administrator credentials. Save them again if you restore the files."
+                Text("\(files) \(credentials)")
+            }
+            .confirmationDialog(
+                "Forget Saved Credentials?",
+                isPresented: Binding(
+                    get: { !credentialsToRetry.isEmpty }, set: { if !$0 { credentialsToRetry = [] } }),
+                titleVisibility: .visible, presenting: credentialsToRetry
+            ) { targets in
+                Button("Forget Credentials", role: .destructive) {
+                    Task { await model.retryTrashCredentialCleanup(targets) }
+                }
+            } message: { targets in
+                let names = targets.map(\.subject.name).joined(separator: ", ")
+                Text(
+                    "This removes whatever is currently saved for \(names) from the Mac Keychain. "
+                        + "The files must still be in Finder Trash."
+                )
+            }
     }
 
     private var libraryFooter: some View {

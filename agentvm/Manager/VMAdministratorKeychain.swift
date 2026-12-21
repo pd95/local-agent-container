@@ -22,7 +22,7 @@ struct VMAdministratorKeychain {
         }
     }
 
-    enum Target: Hashable {
+    enum Target: Hashable, Sendable {
         case vm(UUID, machineIdentifier: String)
         case baseRevision(UUID)
 
@@ -49,8 +49,8 @@ struct VMAdministratorKeychain {
         }
     }
 
-    struct Subject: Hashable {
-        enum Item: Hashable {
+    struct Subject: Hashable, Sendable {
+        enum Item: Hashable, Sendable {
             case vm(UUID)
             case baseRevision(UUID)
         }
@@ -70,41 +70,63 @@ struct VMAdministratorKeychain {
             name = "\(base.name) · \(base.revisionTitle)"
         }
 
-        @MainActor
-        func target(in library: VMLibrary, matching expected: VMRecord? = nil) throws -> Target {
+        func target(
+            in library: VMLibrary, matching expected: VMRecord? = nil,
+            directoryIdentity: VMBaseTest.Directory? = nil
+        ) throws -> Target {
+            let directory =
+                switch item {
+                case .vm(let id): library.instance(id)
+                case .baseRevision(let id): VMBaseStore(library: library).directory(id)
+                }
+            try library.requireOwnedDirectory(directory.deletingLastPathComponent())
+            return try target(at: directory, matching: expected, directoryIdentity: directoryIdentity)
+        }
+
+        func target(
+            at directory: URL, matching expected: VMRecord? = nil, directoryIdentity: VMBaseTest.Directory? = nil
+        ) throws -> Target {
+            let parent = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard parent >= 0 else { throw Failure.changed }
+            defer { close(parent) }
+            var info = stat()
+            guard fstat(parent, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0,
+                directoryIdentity.map({ $0.device == info.st_dev && $0.inode == info.st_ino }) ?? true
+            else { throw Failure.changed }
             switch item {
             case .vm(let id):
-                let directory = library.instance(id)
-                try library.requireOwnedDirectory(directory.deletingLastPathComponent())
                 let record = try JSONDecoder().decode(
-                    VMRecord.self, from: readOwned("vm.json", in: directory, limit: 1024 * 1024))
+                    VMRecord.self, from: readOwned("vm.json", in: parent, limit: 1024 * 1024))
                 guard record.id == id, record.temporaryTest != true, expected.map({ $0 == record }) ?? true else {
                     throw AgentVMError("This VM is no longer available for saved credentials.")
                 }
-                let identity = try readOwned("identity", in: directory, limit: 4096)
+                let identity = try readOwned("identity", in: parent, limit: 4096)
                 return try .vm(id, machineIdentity: identity)
             case .baseRevision(let id):
-                let directory = VMBaseStore(library: library).directory(id)
-                try library.requireOwnedDirectory(directory.deletingLastPathComponent())
                 let revision = try JSONDecoder().decode(
-                    VMBaseRevision.self, from: readOwned("base.json", in: directory, limit: 65536))
+                    VMBaseRevision.self, from: readOwned("base.json", in: parent, limit: 65536))
                 guard revision.id == id else { throw Failure.changed }
                 return .baseRevision(id)
             }
         }
 
-        private func readOwned(_ name: String, in directory: URL, limit: Int) throws -> Data {
-            let parent = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard parent >= 0 else { throw Failure.changed }
-            defer { close(parent) }
-            var info = stat()
-            guard fstat(parent, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else {
-                throw Failure.changed
-            }
+        func save(
+            _ credential: Credential, in library: VMLibrary, matching expected: VMRecord? = nil,
+            expectedTarget: Target? = nil
+        ) throws {
+            let catalog = try VMFileLock(at: library.root.appending(path: "publish.lock"))
+            defer { catalog.release() }
+            let target = try target(in: library, matching: expected)
+            guard expectedTarget == nil || expectedTarget == target else { throw Failure.changed }
+            try VMAdministratorKeychain(target: target).save(credential)
+        }
+
+        private func readOwned(_ name: String, in parent: Int32, limit: Int) throws -> Data {
             let descriptor = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard descriptor >= 0 else { throw Failure.changed }
             let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             defer { try? input.close() }
+            var info = stat()
             guard fstat(descriptor, &info) == 0, info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFREG,
                 info.st_mode & 0o022 == 0, info.st_size > 0, info.st_size <= limit,
                 let data = try input.read(upToCount: limit + 1), data.count == info.st_size
@@ -119,7 +141,7 @@ struct VMAdministratorKeychain {
 
         var errorDescription: String? {
             switch self {
-            case .signing: "This AgentVM build needs Mac Keychain signing to save guest credentials."
+            case .signing: "This AgentVM build needs Mac Keychain signing to access saved guest credentials."
             case .unavailable: "Unlock the Mac Keychain and try again."
             case .missing: "This item has no saved administrator password."
             case .invalid: "The saved administrator entry is unreadable. Update it to continue."

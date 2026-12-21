@@ -2,6 +2,7 @@ import Foundation
 
 struct VMLibraryTrash: Sendable {
     enum BaseScope: Sendable { case family, revision }
+    private typealias DirectoryMove = (Item, URL, VMBaseTest.Directory) throws -> Void
 
     enum Item: Identifiable, Sendable {
         case vm(VMRecord)
@@ -57,9 +58,34 @@ struct VMLibraryTrash: Sendable {
         }
     }
 
+    struct CredentialRetry: Equatable, Sendable {
+        let subject: VMAdministratorKeychain.Subject
+        let target: VMAdministratorKeychain.Target
+        let original: URL
+        let trashLocation: URL
+        let directory: VMBaseTest.Directory
+        let libraryDirectory: VMBaseTest.Directory
+    }
+
+    enum CredentialRetryFailure: LocalizedError {
+        case itemChanged
+
+        var errorDescription: String? {
+            "The item is no longer at its verified location in Finder Trash. Its saved credentials were kept."
+        }
+    }
+
+    struct DeletionReport: Sendable {
+        var moveFailure: String?
+        var credentialFailures: [String] = []
+        var credentialRetries: [CredentialRetry] = []
+    }
+
     let library: VMLibrary
-    var moveToTrash: @Sendable (URL) throws -> Void = { url in
-        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    var moveToTrash: @Sendable (URL) throws -> URL? = { url in
+        var location: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &location)
+        return location as URL?
     }
 
     func candidate(for item: Item) throws -> Candidate {
@@ -79,16 +105,78 @@ struct VMLibraryTrash: Sendable {
     }
 
     func move(_ candidate: Candidate) throws {
+        try move(candidate) { _, directory, _ in _ = try moveToTrash(directory) }
+    }
+
+    func moveAndForget(
+        _ candidate: Candidate,
+        forget: (VMAdministratorKeychain.Target) throws -> Void = {
+            try VMAdministratorKeychain(target: $0).forget()
+        }
+    ) -> DeletionReport {
+        var report = DeletionReport()
+        do {
+            try move(candidate) { item, directory, identity in
+                let subject: VMAdministratorKeychain.Subject
+                let expected: VMRecord?
+                switch item {
+                case .vm(let vm): (subject, expected) = (.init(vm: vm), vm)
+                case .base(let base, _): (subject, expected) = (.init(base: base), nil)
+                }
+                let resolved = Result {
+                    try subject.target(in: library, matching: expected, directoryIdentity: identity)
+                }
+                try requireUnchanged(directory, identity: identity)
+                let trashLocation = try moveToTrash(directory)
+                do {
+                    try forget(resolved.get())
+                } catch {
+                    report.credentialFailures.append("“\(subject.name)” — \(error.localizedDescription)")
+                    if let target = try? resolved.get(), let trashLocation {
+                        report.credentialRetries.append(
+                            .init(
+                                subject: subject, target: target, original: directory, trashLocation: trashLocation,
+                                directory: identity, libraryDirectory: candidate.libraryDirectory))
+                    }
+                }
+            }
+        } catch {
+            report.moveFailure = error.localizedDescription
+        }
+        return report
+    }
+
+    func retryCredentialCleanup(
+        _ retry: CredentialRetry,
+        forget: (VMAdministratorKeychain.Target) throws -> Void = {
+            try VMAdministratorKeychain(target: $0).forget()
+        }
+    ) throws {
+        try requireLibrary(retry.libraryDirectory)
+        let catalog = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
+        defer { catalog.release() }
+        try requireLibrary(retry.libraryDirectory)
+        guard try VMBaseTest.Directory.identity(at: retry.original) == nil,
+            (try? VMBaseTest.Directory.identity(at: retry.trashLocation)) == retry.directory,
+            (try? retry.subject.target(at: retry.trashLocation, directoryIdentity: retry.directory)) == retry.target
+        else { throw CredentialRetryFailure.itemChanged }
+        try forget(retry.target)
+    }
+
+    private func move(_ candidate: Candidate, using operation: DirectoryMove) throws {
         try requireLibrary(candidate.libraryDirectory)
         switch candidate.selection {
         case .vm(let record, let identity):
-            try vm(record, identity: identity, root: candidate.libraryDirectory)
+            try vm(record, identity: identity, root: candidate.libraryDirectory, using: operation)
         case .base(let revision, let scope, let targets):
-            try base(revision, scope: scope, targets: targets, root: candidate.libraryDirectory)
+            try base(revision, scope: scope, targets: targets, root: candidate.libraryDirectory, using: operation)
         }
     }
 
-    private func vm(_ expected: VMRecord, identity: VMBaseTest.Directory, root: VMBaseTest.Directory) throws {
+    private func vm(
+        _ expected: VMRecord, identity: VMBaseTest.Directory, root: VMBaseTest.Directory,
+        using operation: DirectoryMove
+    ) throws {
         guard expected.temporaryTest != true else {
             throw AgentVMError("Discard a temporary test VM from its base’s Test Run controls.")
         }
@@ -117,11 +205,12 @@ struct VMLibraryTrash: Sendable {
             throw AgentVMError("Wait for the restore to finish before moving this VM to Trash.")
         }
         if migrationLease != nil { try migration.clearCaptureForDeletion() }
-        try moveToTrash(runtime.directory)
+        try operation(.vm(expected), runtime.directory, identity)
     }
 
     private func base(
-        _ expected: VMBaseRevision, scope: BaseScope, targets: [BaseTarget], root: VMBaseTest.Directory
+        _ expected: VMBaseRevision, scope: BaseScope, targets: [BaseTarget], root: VMBaseTest.Directory,
+        using operation: DirectoryMove
     ) throws {
         let store = VMBaseStore(library: library)
         let tests = VMBaseTestStore(library: library)
@@ -152,7 +241,7 @@ struct VMLibraryTrash: Sendable {
             }
         }
         try requireNoRefreshDependency(targets, records: records, revisions: revisions)
-        try moveBaseDirectories(targets, in: store)
+        try moveRevisions(targets, in: store, using: operation)
     }
 
     private func revisionsToTrash(
@@ -188,13 +277,13 @@ struct VMLibraryTrash: Sendable {
         }
     }
 
-    private func moveBaseDirectories(_ targets: [BaseTarget], in store: VMBaseStore) throws {
+    private func moveRevisions(_ targets: [BaseTarget], in store: VMBaseStore, using operation: DirectoryMove) throws {
         var moved = 0
         do {
             for target in targets {
                 let directory = store.directory(target.revision.id)
                 try requireUnchanged(directory, identity: target.directory)
-                try moveToTrash(directory)
+                try operation(.base(target.revision, scope: .revision), directory, target.directory)
                 moved += 1
             }
         } catch {
