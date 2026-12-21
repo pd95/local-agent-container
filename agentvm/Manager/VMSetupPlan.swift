@@ -5,10 +5,12 @@ struct VMSetupPlan: Codable, Equatable, Sendable {
     let id: UUID
     let installers: VMInstallerSelection?
     let sources: [URL: Source]
+    var reviewsUnattendedUse: Bool?
 
-    init(id: UUID, installers: VMInstallerSelection?) throws {
+    init(id: UUID, installers: VMInstallerSelection?, reviewsUnattendedUse: Bool? = nil) throws {
         self.id = id
         self.installers = installers
+        self.reviewsUnattendedUse = reviewsUnattendedUse
         var sources: [URL: Source] = [:]
         if let installers {
             for url in Array(installers.tools.values) + installers.additionalFiles {

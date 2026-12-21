@@ -8,6 +8,7 @@ struct GuestSetupNextStep: View {
     let markFilesDone: () -> Void
     let requestingRestart: Bool
     let opensAtLogin: Bool
+    let signsInAutomatically: Bool
     let restart: () -> Void
     let later: () -> Void
     let refresh: GuestRefreshPlan?
@@ -57,6 +58,8 @@ struct GuestSetupNextStep: View {
                 ProgressView("Waiting for Additional Files…")
             case .finishingGuestSetup:
                 ProgressView("Finishing Guest setup…")
+            case .unattendedUse:
+                EmptyView()
             case .restart:
                 Text(refresh == nil ? "Restart to Finish Setup" : "Restart to Verify Refresh").font(.headline)
                 if refresh == nil {
@@ -66,12 +69,8 @@ struct GuestSetupNextStep: View {
                 } else {
                     Text("When your changes are ready, restart the VM and check that they work.")
                 }
-                if !opensAtLogin {
-                    let signIn =
-                        refresh == nil
-                        ? "After restarting, sign in and open AgentVM-Guest to finish setup."
-                        : "After restarting, sign in and open AgentVM-Guest to continue the refresh."
-                    Text(signIn).foregroundStyle(.secondary)
+                if let restartLoginHint {
+                    Text(restartLoginHint).foregroundStyle(.secondary)
                 }
                 HStack {
                     Button("Restart VM", action: restart).buttonStyle(.borderedProminent)
@@ -103,5 +102,14 @@ struct GuestSetupNextStep: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var restartLoginHint: String? {
+        switch (signsInAutomatically, opensAtLogin) {
+        case (true, true): nil
+        case (true, false): "After restarting, open AgentVM-Guest."
+        case (false, true): "After restarting, sign in to this guest account."
+        case (false, false): "After restarting, sign in to this guest account and open AgentVM-Guest."
+        }
     }
 }

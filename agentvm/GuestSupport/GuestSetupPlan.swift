@@ -3,7 +3,7 @@ import Foundation
 struct GuestSetupPlan: Codable, Equatable, Sendable {
     enum Step: String, Codable, CaseIterable, Sendable {
         case restore, administrator, guest, commandLineTools, xcode, homebrew, codex, additionalFiles, restart
-        case finalizeRefresh
+        case finalizeRefresh, unattendedUse
 
         init(_ tool: GuestDeveloperTool) {
             switch tool {
@@ -26,6 +26,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
             case .additionalFiles: "Additional Files"
             case .restart: "Restart VM"
             case .finalizeRefresh: "Shut Down and Finalize"
+            case .unattendedUse: "Unattended Use"
             }
         }
 
@@ -74,6 +75,11 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
     var requiredNetworkOnNextStart: Bool?
     var refresh: GuestRefreshPlan?
     var offersAdministratorEnrollment: Bool?
+    var unattendedUse: UnattendedUse?
+
+    enum UnattendedUse: String, Codable, Sendable {
+        case pending, configured, keptCurrent
+    }
 
     struct Restart: Codable, Equatable, Sendable {
         var baselineGuestBoot: UUID?
@@ -84,10 +90,13 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
     struct RestartEvidence: Codable, Equatable, Sendable {
         let guestBoot: UUID
         let consoleUser: UInt32
+        var unattendedSettingsReady: Bool?
     }
 
     var setupStepsComplete: Bool { steps.allSatisfy { $0.status == .complete } }
-    var isComplete: Bool { refresh == nil && setupStepsComplete && restart?.verified != false }
+    var isComplete: Bool {
+        refresh == nil && setupStepsComplete && unattendedUse != .pending && restart?.verified != false
+    }
 
     var xcodeFirstLaunch: Entry? {
         if let xcode = refresh?.xcode {
@@ -104,14 +113,21 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
                 .init(id: .finalizeRefresh, status: .pending),
             ]
         }
-        guard let restart else { return steps }
-        return steps + [.init(id: .restart, status: restart.verified ? .complete : .pending)]
+        var entries = steps
+        if let unattendedUse {
+            entries.append(
+                .init(
+                    id: .unattendedUse, status: unattendedUse == .pending ? .pending : .complete,
+                    detail: unattendedUse == .keptCurrent ? "Used current settings" : nil))
+        }
+        if let restart { entries.append(.init(id: .restart, status: restart.verified ? .complete : .pending)) }
+        return entries
     }
 
     subscript(step: Step) -> Entry? { steps.first { $0.id == step } }
 
     struct Action: Codable, Equatable, Sendable {
-        enum Kind: String, Codable, Sendable { case additionalFilesDone, xcodeReady }
+        enum Kind: String, Codable, Sendable { case additionalFilesDone, xcodeReady, keepCurrentUnattendedSettings }
 
         let planID: UUID
         let bootID: UUID

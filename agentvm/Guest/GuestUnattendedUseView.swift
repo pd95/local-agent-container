@@ -3,6 +3,8 @@ import SwiftUI
 struct GuestUnattendedUseView: View {
     let settings: GuestSessionSettings
     let openSystemSettings: (GuestSessionSettings.SettingsPane?) -> Void
+    var keepCurrentSettings: (() -> Void)?
+    var saving = false
 
     var body: some View {
         VMStatusSection(title: "Unattended Use") {
@@ -15,15 +17,22 @@ struct GuestUnattendedUseView: View {
                 ready: settings.idleLockPassword == .never,
                 guidance: "In Lock Screen, set Require password after screen saver begins "
                     + "or display is turned off to Never.")
-            let panes = settings.settingsPanesToReview
-            ForEach(panes, id: \.self) { pane in
-                Button(pane.buttonTitle, systemImage: "gear") { openSystemSettings(pane) }
+            if settings.automaticLogin != .thisUser {
+                open(.usersAndGroups)
             }
-            if panes.isEmpty, settings.automaticLogin == .unavailable || settings.idleLockPassword == .unavailable {
-                Button("Open System Settings…", systemImage: "gear") { openSystemSettings(nil) }
+            if settings.idleLockPassword != .never {
+                open(.lockScreen)
+            }
+            if let keepCurrentSettings {
+                Button("Keep Current Settings", action: keepCurrentSettings)
+                    .disabled(saving)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func open(_ pane: GuestSessionSettings.SettingsPane) -> some View {
+        Button(pane.buttonTitle, systemImage: "gear") { openSystemSettings(pane) }
     }
 
     private func check(_ title: String, status: String, ready: Bool, guidance: String) -> some View {

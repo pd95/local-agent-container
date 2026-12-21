@@ -9,10 +9,14 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
     var additionalFilesBootID: UUID?
     var replacementMedia: VMSetupPlan?
     var restart: VMSetupRestart?
+    private(set) var unattendedUse: GuestSetupPlan.UnattendedUse?
+    private var hasUnattendedGuestSupport: Bool?
+    private var unattendedConsoleUser: UInt32?
     var steps: [GuestSetupPlan.Step: GuestSetupPlan.Entry]
 
     init(plan: VMSetupPlan, supportsGuest: Bool) {
         id = plan.id
+        if supportsGuest, plan.reviewsUnattendedUse == true { unattendedUse = .pending }
         var entries: [GuestSetupPlan.Step] = [.restore, .administrator]
         if supportsGuest { entries.append(.guest) }
         for tool in GuestDeveloperTool.allCases where plan.installers?.selectedTools.contains(tool) == true {
@@ -24,10 +28,12 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
     }
 
     func snapshot(bootID: UUID?, additionalFilesMounted: Bool = false) -> GuestSetupPlan {
-        .init(
+        var restartSnapshot = restart?.snapshot
+        if restartSnapshot?.baselineConsoleUser == nil { restartSnapshot?.baselineConsoleUser = unattendedConsoleUser }
+        return .init(
             id: id, bootID: bootID, steps: GuestSetupPlan.Step.allCases.compactMap { steps[$0] },
             additionalFilesMounted: additionalFilesMounted && bootID != nil && bootID == additionalFilesBootID,
-            toolJobID: lastToolJobID, restart: restart?.snapshot)
+            toolJobID: lastToolJobID, restart: restartSnapshot, unattendedUse: unattendedUse)
     }
 
     mutating func completeAccount(guest: Bool) {
@@ -36,8 +42,43 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
     }
 
     mutating func observeRestart(_ evidence: GuestSetupPlan.RestartEvidence) {
-        guard steps.values.allSatisfy({ $0.status == .complete }) else { return }
+        guard restart != nil, steps.values.allSatisfy({ $0.status == .complete }) else { return }
+        if let unattendedConsoleUser, unattendedConsoleUser != evidence.consoleUser { return }
+        if unattendedUse == .pending {
+            guard evidence.consoleUser != 0, evidence.unattendedSettingsReady == true else { return }
+            unattendedUse = .configured
+            unattendedConsoleUser = evidence.consoleUser
+        }
+        if unattendedUse == .configured, let baseline = restart?.baseline,
+            restart?.verifiedGuestBoot == nil, baseline.consoleUser == evidence.consoleUser,
+            baseline.guestBoot != evidence.guestBoot
+        {
+            guard let ready = evidence.unattendedSettingsReady else { return }
+            if !ready {
+                unattendedUse = .pending
+                restart = VMSetupRestart()
+                return
+            }
+        }
         restart?.observe(evidence)
+    }
+
+    mutating func observeUnattendedSupport(_ supported: Bool?) {
+        guard unattendedUse != nil else { return }
+        if supported == true {
+            hasUnattendedGuestSupport = true
+        } else if supported == false, hasUnattendedGuestSupport != true, unattendedUse == .pending {
+            keepCurrentUnattendedSettings()
+        }
+    }
+
+    mutating func keepCurrentUnattendedSettings(consoleUser: UInt32? = nil) {
+        guard unattendedUse != nil, let restart, restart.verifiedGuestBoot == nil,
+            unattendedConsoleUser == nil || unattendedConsoleUser == consoleUser,
+            steps.values.allSatisfy({ $0.status == .complete })
+        else { return }
+        unattendedConsoleUser = consoleUser
+        unattendedUse = .keptCurrent
     }
 
     mutating func interruptTools(currentBootID: UUID?) {

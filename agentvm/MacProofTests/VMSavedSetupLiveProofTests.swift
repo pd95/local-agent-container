@@ -21,6 +21,65 @@ struct VMSavedSetupLiveProofTests {
     private nonisolated static let prepareCue = workspace.appending(path: "prepare-saved-setup-proof")
     private nonisolated static let runCue = workspace.appending(path: "run-saved-setup-proof")
     private static let checkpointFile = workspace.appending(path: "saved-setup-proof.json")
+    private static let unattendedName = "AgentVM Proof — Unattended Use"
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func opensUnattendedSetupFromSavedSeed() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let account = VMGuestAccount(
+            fullName: "Unattended Use Proof", username: "unattendedproof", installGuestAutomatically: true)
+        let (work, leases) = try await seed.workingCopy(for: .unattendedSetup, guestAccount: account)
+        defer { for lease in leases.reversed() { lease.release() } }
+        let checkpoint = try #require(try work.reservation())
+        var record = try #require(try work.preparedVM(matching: checkpoint))
+        let source = VMRuntime(library: work.library, record: record)
+        let plan = try VMSetupPlan(id: record.id, installers: nil, reviewsUnattendedUse: true)
+        try #require(record.setupPlan == nil && record.supportsAgentVMGuest)
+        let locks = try source.lockStoppedRecord(busy: "The unattended setup proof VM is running.")
+        do {
+            defer { for lock in locks.reversed() { lock.release() } }
+            record.name = Self.unattendedName
+            record.networkOnStart = false
+            record.setupPlan = plan
+            var progress = VMSetupProgress(plan: plan, supportsGuest: true)
+            progress.restart = VMSetupRestart()
+            try work.library.write(progress, to: source.directory.appending(path: VMSetupProgress.filename))
+            try work.library.write(record, to: source.directory.appending(path: "vm.json"))
+        }
+        let runtime = VMRuntime(library: work.library, record: record)
+        let boot = try await runtime.startWithGuestSetup(
+            showConsole: true, offline: true, password: "agentvmtest1234"
+        ).boot
+        try #require(!boot.networkConnected)
+        try #require(try runtime.setupSnapshot(boot: boot).unattendedUse == .pending)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func verifiesRestartAfterUnattendedSetup() throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.unattendedSetup)
+        let checkpoint = try #require(try work.reservation())
+        let record = try #require(try work.preparedVM(matching: checkpoint))
+        let runtime = VMRuntime(library: work.library, record: record)
+        try #require(record.name == Self.unattendedName)
+        try #require(runtime.hasCleanShutdown())
+        let progress = try runtime.setupSnapshot(boot: nil)
+        try #require(progress.unattendedUse == .configured)
+        try #require(progress.restart?.verified == true && progress.isComplete)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func removesStoppedUnattendedSetupProof() throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.unattendedSetup)
+        let checkpoint = try #require(try work.reservation())
+        let record = try #require(try work.preparedVM(matching: checkpoint))
+        try #require(record.name == Self.unattendedName)
+        try work.removeVerifiedLibrary(matching: checkpoint)
+    }
 
     @Test(.enabled(if: FileManager.default.fileExists(atPath: VMSavedSetupLiveProofTests.prepareCue.path)))
     func preparesSavedSetupProofVM() async throws {
@@ -155,7 +214,7 @@ struct VMSavedSetupLiveProofTests {
 
         progress.title = "Checking the saved plan after reboot…"
         progress.restoreFraction = nil
-        progress.detail = "In the test guest, click Mark Files Done in AgentVM-Guest."
+        progress.detail = "In AgentVM-Guest, mark the files done and choose Keep Current Settings."
         let second = try await runtime.startWithGuestSetup(showConsole: true, offline: true).boot
         try #require(second.id != first.id && second.additionalInstallerFiles == true)
         try #require(try runtime.setupSnapshot(boot: second)[.additionalFiles]?.status == .pending)

@@ -6,6 +6,13 @@ struct GuestSessionSettings: Equatable, Sendable {
     var screenSaverStarts: Int?
     var displayTurnsOff: Int?
 
+    var unattendedReadiness: Bool? {
+        if automaticLogin == .thisUser, idleLockPassword == .never { return true }
+        if automaticLogin == .off || automaticLogin == .otherUser { return false }
+        if idleLockPassword != .never, idleLockPassword != .unavailable { return false }
+        return nil
+    }
+
     var settingsPanesToReview: [SettingsPane] {
         var panes: [SettingsPane] = []
         if automaticLogin == .off || automaticLogin == .otherUser { panes.append(.usersAndGroups) }

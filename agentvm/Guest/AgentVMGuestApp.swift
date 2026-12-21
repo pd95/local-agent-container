@@ -156,6 +156,7 @@ final class GuestAppState {
     private(set) var setupAction: GuestSetupPlan.Action?
     private(set) var refreshAction: GuestRefreshPlan.Action?
     private(set) var requestingRestart = false
+    private(set) var sessionSettings: GuestSessionSettings?
     var passwordRequestPresentation = 0
     let developerTools = GuestDeveloperToolsController()
     let passwordRequest = GuestPasswordRequestController()
@@ -165,6 +166,10 @@ final class GuestAppState {
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
     @ObservationIgnored private var presentedSetup = false
     @ObservationIgnored private let restartPresentation = GuestRestartPresentation()
+    @ObservationIgnored private var sessionSettingsGeneration = 0
+    @ObservationIgnored private var sessionSettingsValid = false
+    @ObservationIgnored private var nextSessionSettingsCheck = ContinuousClock.now
+    @ObservationIgnored private var unknownSessionSettingsReads = 0
     @ObservationIgnored private var nextXcodeCheck = ContinuousClock.now
     @ObservationIgnored private var xcodeCheck: Task<Void, Never>?
     @ObservationIgnored private var codexMigration: Task<Void, Never>?
@@ -182,6 +187,13 @@ final class GuestAppState {
     }
     var guestBoot: UUID? { GuestBoot.id }
     var consoleUser: UInt32? { GuestBoot.restartEvidence()?.consoleUser }
+    var needsUnattendedReviewAfterRestart: Bool {
+        guard let plan = setupPlan, plan.unattendedUse == .configured, let restart = plan.restart,
+            !restart.verified, let baseline = restart.baselineGuestBoot, let guestBoot, baseline != guestBoot,
+            let consoleUser, restart.baselineConsoleUser == consoleUser, let sessionSettings
+        else { return false }
+        return sessionSettings.unattendedReadiness == nil
+    }
     var opensSetupOnLaunch: Bool {
         setupPresentation.opensOnLaunch && (!isInstalled || !restartPresentation.suppressWelcome(guestBoot: guestBoot))
     }
@@ -212,10 +224,14 @@ final class GuestAppState {
                 let report = self?.developerTools.report
                 let action = self?.setupAction
                 let refresh = self?.refreshAction
+                let unattendedReadiness =
+                    self?.sessionSettingsValid == true ? self?.sessionSettings?.unattendedReadiness : nil
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
+                    var restartEvidence = GuestBoot.restartEvidence()
+                    restartEvidence?.unattendedSettingsReady = unattendedReadiness
                     let contact = GuestStatusWire.probeHost(
                         details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
-                        restartEvidence: GuestBoot.restartEvidence(), refreshAction: refresh)
+                        restartEvidence: restartEvidence, refreshAction: refresh)
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
@@ -226,7 +242,14 @@ final class GuestAppState {
                 if let plan = contact?.setupPlan {
                     updateSetupPlan(plan)
                     restartPresentation.update(plan)
-                    if restartPresentation.shouldOpenSetup(plan, guestBoot: guestBoot, consoleUser: consoleUser) {
+                    if plan.unattendedUse == .pending || plan.unattendedUse == .configured,
+                        plan.restart?.verified == false, .now >= nextSessionSettingsCheck
+                    {
+                        await refreshSessionSettings()
+                    }
+                    if (needsUnattendedReviewAfterRestart && unknownSessionSettingsReads >= 2)
+                        || restartPresentation.shouldOpenSetup(plan, guestBoot: guestBoot, consoleUser: consoleUser)
+                    {
                         presentSetupOnce(showJob)
                     }
                 }
@@ -302,11 +325,43 @@ final class GuestAppState {
         setupAction = .init(planID: setupPlan.id, bootID: bootID, kind: .additionalFilesDone)
     }
 
+    func refreshSessionSettings() async {
+        sessionSettingsGeneration += 1
+        let generation = sessionSettingsGeneration
+        nextSessionSettingsCheck = .now + .seconds(5)
+        let settings = await GuestSessionSettingsReader.read()
+        guard !Task.isCancelled, generation == sessionSettingsGeneration else { return }
+        sessionSettings = settings
+        sessionSettingsValid = true
+        unknownSessionSettingsReads = settings.unattendedReadiness == nil ? unknownSessionSettingsReads + 1 : 0
+    }
+
+    func willOpenSessionSettings() {
+        sessionSettingsGeneration += 1
+        sessionSettingsValid = false
+        nextSessionSettingsCheck = .now
+    }
+
+    func keepCurrentUnattendedSettings() {
+        guard connected, setupAction == nil, let setupPlan, let bootID = setupPlan.bootID,
+            setupPlan.setupStepsComplete, let consoleUser,
+            setupPlan.restart?.baselineConsoleUser.map({ $0 == consoleUser }) ?? true,
+            setupPlan.unattendedUse == .pending || needsUnattendedReviewAfterRestart
+        else { return }
+        setupAction = .init(planID: setupPlan.id, bootID: bootID, kind: .keepCurrentUnattendedSettings)
+    }
+
     private func updateSetupPlan(_ plan: GuestSetupPlan) {
         setupPlan = plan
         if let action = setupAction {
-            let step: GuestSetupPlan.Step = action.kind == .additionalFilesDone ? .additionalFiles : .xcode
-            if action.planID != plan.id || action.bootID != plan.bootID || plan[step]?.status == .complete {
+            let acknowledged: Bool
+            switch action.kind {
+            case .additionalFilesDone: acknowledged = plan[.additionalFiles]?.status == .complete
+            case .xcodeReady: acknowledged = plan[.xcode]?.status == .complete
+            case .keepCurrentUnattendedSettings:
+                acknowledged = plan.unattendedUse != .pending && !needsUnattendedReviewAfterRestart
+            }
+            if action.planID != plan.id || action.bootID != plan.bootID || acknowledged {
                 setupAction = nil
             }
         }

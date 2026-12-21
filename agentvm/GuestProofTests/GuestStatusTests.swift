@@ -248,6 +248,8 @@ struct GuestStatusTests {
         defer { for socket in sockets { close(socket) } }
         let bootID = UUID()
         let evidence = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        let evidenceWithSessionSettings = GuestSetupPlan.RestartEvidence(
+            guestBoot: evidence.guestBoot, consoleUser: evidence.consoleUser, unattendedSettingsReady: true)
         let plan = GuestSetupPlan(
             id: UUID(), bootID: bootID, steps: [], refresh: .init(restart: .init(verified: true)))
         let action = GuestRefreshPlan.Action(
@@ -259,7 +261,7 @@ struct GuestStatusTests {
         async let guest = GuestSocketIO.perform {
             GuestStatusWire.respondToHost(
                 on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil,
-                restartEvidence: evidence, refreshAction: action)
+                restartEvidence: evidenceWithSessionSettings, refreshAction: action)
         }
         let result = await (host, guest)
         #expect(result.0?.restartEvidence == evidence)
@@ -289,6 +291,32 @@ struct GuestStatusTests {
         let result = await (host, guest)
         #expect(result.0?.restartEvidence == evidence)
         #expect(result.0?.setupAction == action)
+        #expect(result.0?.supportsUnattendedUse == true)
+        #expect(result.1?.setupPlan == plan)
+    }
+
+    @Test(arguments: [false, true])
+    func sendsTheUnattendedSettingsChoiceOnlyForTheActivePlan(_ matchingPlan: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let bootID = UUID()
+        let plan = GuestSetupPlan(id: UUID(), bootID: bootID, steps: [], restart: .init(), unattendedUse: .pending)
+        let evidence = GuestSetupPlan.RestartEvidence(
+            guestBoot: UUID(), consoleUser: 501, unattendedSettingsReady: false)
+        let action = GuestSetupPlan.Action(
+            planID: matchingPlan ? plan.id : UUID(), bootID: bootID, kind: .keepCurrentUnattendedSettings)
+        let details = GuestDetails(
+            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
+            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil,
+                setupAction: action, restartEvidence: evidence)
+        }
+        let result = await (host, guest)
+        #expect(result.0?.setupAction == (matchingPlan ? action : nil))
+        #expect(result.0?.restartEvidence?.unattendedSettingsReady == false)
         #expect(result.1?.setupPlan == plan)
     }
 

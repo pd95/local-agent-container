@@ -51,6 +51,13 @@ struct VMSetupGuidanceTests {
         #expect(next?.detail == "Follow the macOS installer in the VM.")
     }
 
+    @Test func runningPlanShowsUnattendedUseBeforeRestart() {
+        let boot = VMBoot(id: UUID(), networkConnected: false)
+        let plan = GuestSetupPlan(id: UUID(), bootID: boot.id, steps: [], restart: .init(), unattendedUse: .pending)
+        let next = VMSetupGuidance.next(for: plan, boot: boot, record: record, canRetry: false)
+        #expect(next?.step == .unattendedUse)
+    }
+
     @Test func completedSetupHasNoNextAction() {
         let plan = GuestSetupPlan(id: UUID(), bootID: nil, steps: [.init(id: .restore, status: .complete)])
         #expect(VMSetupGuidance.next(for: plan, boot: nil, record: record, canRetry: true) == nil)

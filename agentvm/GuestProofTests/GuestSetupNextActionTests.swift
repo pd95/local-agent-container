@@ -60,6 +60,25 @@ struct GuestSetupNextActionTests {
         #expect(nextAction(for: complete) == nil)
     }
 
+    @Test func promptsForUnattendedUseBeforeRestartWithoutChangingTheSavedSteps() {
+        let plan = GuestSetupPlan(
+            id: UUID(), bootID: UUID(), steps: [.init(id: .guest, status: .complete)], restart: .init(),
+            unattendedUse: .pending)
+        #expect(nextAction(for: plan) == .unattendedUse)
+        #expect(plan.steps.map(\.id) == [.guest])
+        #expect(plan.checklist.map(\.id) == [.guest, .unattendedUse, .restart])
+
+        var kept = plan
+        kept.unattendedUse = .keptCurrent
+        let guestBoot = UUID()
+        kept.restart?.baselineGuestBoot = guestBoot
+        #expect(
+            kept.nextAction(
+                connected: true, additionalFilesAvailable: true, adHocInstallInProgress: false, guestBoot: guestBoot)
+                == .restart)
+        #expect(kept.checklist.first { $0.id == .unattendedUse }?.detail == "Used current settings")
+    }
+
     private func nextAction(
         for plan: GuestSetupPlan, connected: Bool = true, filesVisible: Bool = true,
         adHocInstallInProgress: Bool = false

@@ -50,7 +50,7 @@ struct GuestRestartPresentation {
             let deferred = Preference(planID: plan.id, baseline: guestBoot, deferred: true)
             return preference(for: Self.refreshKey) != deferred
         }
-        if !plan.setupStepsComplete { return true }
+        if !plan.setupStepsComplete || plan.unattendedUse == .pending { return true }
         guard let restart = plan.restart, !restart.verified else { return false }
         if let expected = restart.baselineConsoleUser, let consoleUser, expected != consoleUser { return true }
         guard let baseline = restart.baselineGuestBoot else { return false }

@@ -45,7 +45,7 @@ enum VMRestoreWorker {
             guestMajor: image.operatingSystemVersion.majorVersion, sharedFolders: shares ?? [])
         let setupPlan =
             if attempt.options.savesSetupPlan == true {
-                try VMSetupPlan(id: id, installers: attempt.options.installers)
+                try VMSetupPlan(id: id, installers: attempt.options.installers, reviewsUnattendedUse: true)
             } else { nil as VMSetupPlan? }
         guard !FileManager.default.fileExists(atPath: cancellation.path) else { throw CancellationError() }
         try FileManager.default.createDirectory(

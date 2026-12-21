@@ -7,7 +7,6 @@ struct GuestSetupView: View {
     let state: GuestAppState
     let close: () -> Void
     @State private var openAtLogin = false
-    @State private var sessionSettings = GuestSessionSettings()
     @State private var settingsRefresh = 0
     @State private var contentHeight: CGFloat = 440
     @State private var headerHeight: CGFloat = 64
@@ -47,8 +46,7 @@ struct GuestSetupView: View {
         .ignoresSafeArea(.container, edges: .top)
         .task(id: settingsRefresh) {
             guard state.isInstalled else { return }
-            let settings = await GuestSessionSettingsReader.read()
-            if !Task.isCancelled { sessionSettings = settings }
+            await state.refreshSessionSettings()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             settingsRefresh += 1
@@ -195,6 +193,7 @@ struct GuestSetupView: View {
 
     private var installedSetup: some View {
         let plan = state.setupPlan
+        let sessionSettings = state.sessionSettings ?? GuestSessionSettings()
         let report = state.developerTools.report
         let adHocJob = report.flatMap { plan?.toolJobID == $0.jobID ? nil : $0 }
         let nextAction = plan?.nextAction(
@@ -205,9 +204,11 @@ struct GuestSetupView: View {
         let showOptionalStep =
             showEnrollment && nextAction == .restart
             && deferredAdministratorPlan != plan?.id.uuidString
+        let reviewUnattendedUse = nextAction == .unattendedUse || state.needsUnattendedReviewAfterRestart
+        let showLegacyUnattendedUse = nextAction == .restart && plan?.refresh == nil && plan?.unattendedUse == nil
         return Group {
-            if nextAction == .restart && plan?.refresh == nil {
-                GuestUnattendedUseView(settings: sessionSettings, openSystemSettings: openSystemSettings)
+            if reviewUnattendedUse || showLegacyUnattendedUse {
+                unattendedUse(settings: sessionSettings, canKeepCurrentSettings: reviewUnattendedUse)
                 Divider()
             }
             if showOptionalStep, let plan {
@@ -220,12 +221,14 @@ struct GuestSetupView: View {
                 }
                 Divider()
             }
-            if let nextAction {
+            if let nextAction, !reviewUnattendedUse {
                 GuestSetupNextStep(
                     action: nextAction, confirmingFiles: state.setupAction != nil,
                     openXcode: openXcode, openFiles: state.openAdditionalFiles,
                     markFilesDone: state.markAdditionalFilesDone, requestingRestart: state.requestingRestart,
-                    opensAtLogin: state.loginStatus == .enabled, restart: requestRestart, later: deferRestart,
+                    opensAtLogin: state.loginStatus == .enabled,
+                    signsInAutomatically: sessionSettings.automaticLogin == .thisUser, restart: requestRestart,
+                    later: deferRestart,
                     refresh: plan?.refresh, sendingFinalize: state.refreshAction?.kind == .finalize,
                     finalize: state.finalizeRefresh)
                 Divider()
@@ -255,7 +258,7 @@ struct GuestSetupView: View {
             }
             Divider()
             GuestStatusOverview(
-                settings: sessionSettings, showUnattendedUse: nextAction != .restart || plan?.refresh != nil,
+                settings: sessionSettings, showUnattendedUse: !reviewUnattendedUse && !showLegacyUnattendedUse,
                 offersSettings: plan?.isComplete != false, guestBuild: state.builds.opened
             ) { pane in
                 openSystemSettings(pane)
@@ -270,6 +273,17 @@ struct GuestSetupView: View {
         }
     }
 
+    private func unattendedUse(
+        settings: GuestSessionSettings, canKeepCurrentSettings: Bool
+    ) -> GuestUnattendedUseView {
+        let offersKeepCurrentSettings = canKeepCurrentSettings && settings.unattendedReadiness != true
+        let keepCurrentSettings: (() -> Void)? =
+            offersKeepCurrentSettings ? { state.keepCurrentUnattendedSettings() } : nil
+        return GuestUnattendedUseView(
+            settings: settings, openSystemSettings: openSystemSettings, keepCurrentSettings: keepCurrentSettings,
+            saving: state.setupAction != nil)
+    }
+
     private func openXcode() {
         NSWorkspace.shared.open(GuestSetupXcode.application)
     }
@@ -279,6 +293,7 @@ struct GuestSetupView: View {
         guard let app = workspace.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") else {
             return
         }
+        state.willOpenSessionSettings()
         guard let url = pane?.url else {
             workspace.open(app)
             return

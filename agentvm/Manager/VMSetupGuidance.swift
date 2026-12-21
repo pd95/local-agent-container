@@ -67,6 +67,12 @@ struct VMSetupGuidance: Equatable {
                 title: "Continue Setup on the Next Start",
                 detail: online ? "Shut down and start connected." : "Shut down and start disconnected.")
         }
+        if plan.setupStepsComplete, plan.unattendedUse == .pending {
+            return .init(
+                title: "Review Unattended Use",
+                detail: "Open AgentVM-Guest to check automatic login and the Lock Screen password, "
+                    + "or keep the current settings.", step: .unattendedUse)
+        }
         if let restart = plan.restart, plan.setupStepsComplete, !restart.verified {
             if restart.baselineGuestBoot == nil {
                 return .init(

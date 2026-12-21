@@ -8,6 +8,7 @@ enum GuestStatusWire {
         var setupAction: GuestSetupPlan.Action?
         var restartEvidence: GuestSetupPlan.RestartEvidence?
         var refreshAction: GuestRefreshPlan.Action?
+        var supportsUnattendedUse: Bool?
     }
 
     // Keep the legacy action fields at the top level for older Manager versions.
@@ -17,6 +18,7 @@ enum GuestStatusWire {
         let kind: GuestSetupPlan.Action.Kind?
         let restartEvidence: GuestSetupPlan.RestartEvidence?
         let refreshAction: GuestRefreshPlan.Action?
+        let supportsUnattendedUse: Bool?
     }
 
     struct HostContact: Sendable {
@@ -108,6 +110,7 @@ enum GuestStatusWire {
                 let response = readSetup(SetupResponse.self, on: descriptor, deadline: deadline),
                 response.planID == setupPlan.id, response.bootID == bootID
             {
+                contact.supportsUnattendedUse = response.supportsUnattendedUse ?? false
                 if setupPlan.restart?.verified == false || setupPlan.refresh != nil {
                     contact.restartEvidence = response.restartEvidence
                 }
@@ -164,20 +167,31 @@ enum GuestStatusWire {
             let setup = readSetup(GuestSetupPlan.self, on: descriptor, deadline: responseDeadline),
             (next == message(.refreshRequest, nonce)) == (setup.refresh != nil)
         {
-            let action = setupAction.flatMap { action in
-                action.planID == setup.id && action.bootID == setup.bootID ? action : nil
-            }
-            let refresh: GuestRefreshPlan.Action? = refreshAction.flatMap { action in
-                guard setup.refresh != nil, action.planID == setup.id, action.bootID == setup.bootID,
-                    action.guest == restartEvidence
-                else { return nil }
+            let action: GuestSetupPlan.Action? = setupAction.flatMap { action in
+                guard action.planID == setup.id, action.bootID == setup.bootID else { return nil }
+                if action.kind == .keepCurrentUnattendedSettings,
+                    setup.unattendedUse != .pending, setup.unattendedUse != .configured
+                {
+                    return nil
+                }
                 return action
             }
             let sharesBootEvidence = setup.restart?.verified == false || setup.refresh != nil
+            var scopedEvidence = restartEvidence
+            if setup.unattendedUse == nil || setup.refresh != nil {
+                scopedEvidence?.unattendedSettingsReady = nil
+            }
+            let refresh: GuestRefreshPlan.Action? = refreshAction.flatMap { action in
+                guard setup.refresh != nil, action.planID == setup.id, action.bootID == setup.bootID,
+                    action.guest == scopedEvidence
+                else { return nil }
+                return action
+            }
             let response = setup.bootID.map {
                 SetupResponse(
                     planID: setup.id, bootID: $0, kind: setup.refresh == nil ? action?.kind : nil,
-                    restartEvidence: sharesBootEvidence ? restartEvidence : nil, refreshAction: refresh)
+                    restartEvidence: sharesBootEvidence ? scopedEvidence : nil, refreshAction: refresh,
+                    supportsUnattendedUse: true)
             }
             _ = sendSetup(response, kind: .setupResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
             return HostContact(setupPlan: setup)

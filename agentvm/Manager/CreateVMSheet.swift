@@ -182,7 +182,9 @@ struct CreateVMSheet: View {
                             : "Use the additional files in the VM, then mark the step done in AgentVM Manager."
                     )
                 }
-                if guest.major >= 15 { Text("Restart the VM to confirm AgentVM-Guest reconnects.") }
+                if guest.major >= 15 {
+                    Text("Review automatic login and idle locking in AgentVM-Guest, then restart the VM.")
+                }
             }
             .foregroundStyle(.secondary)
         }

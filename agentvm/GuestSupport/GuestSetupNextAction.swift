@@ -8,7 +8,7 @@ extension GuestSetupPlan {
         case startWithNetwork(Bool)
         case reconnect, approveInstallation, openXcode, additionalFiles
         case retryInManager, waitingForInstallation, waitingForFiles, finishingGuestSetup
-        case restart, verifyingRestart
+        case unattendedUse, restart, verifyingRestart
         case returnToSetupAccount
         case refreshToolsNeedAttention, finalizeRefresh, shuttingDownRefresh
     }
@@ -52,11 +52,14 @@ extension GuestSetupPlan {
         if filesPending && additionalFilesMounted && additionalFilesAvailable { return .additionalFiles }
         if steps.contains(where: { $0.status == .paused }) { return .retryInManager }
         if let requiredNetworkOnNextStart { return .startWithNetwork(requiredNetworkOnNextStart) }
-        if setupStepsComplete, let restart {
-            if let expected = restart.baselineConsoleUser, let consoleUser, expected != consoleUser {
+        if setupStepsComplete {
+            if let expected = restart?.baselineConsoleUser, let consoleUser, expected != consoleUser {
                 return .returnToSetupAccount
             }
-            return restart.baselineGuestBoot.map { $0 == guestBoot } == true ? .restart : .verifyingRestart
+            if unattendedUse == .pending { return .unattendedUse }
+            if let restart {
+                return restart.baselineGuestBoot.map { $0 == guestBoot } == true ? .restart : .verifyingRestart
+            }
         }
         let toolWaiting = GuestDeveloperTool.installationOrder.map(Step.init).contains {
             self[$0]?.status == .waitingForGuest || self[$0]?.status == .pending

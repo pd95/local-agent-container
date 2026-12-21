@@ -35,6 +35,7 @@ struct GuestSetupChecklist: View {
         case .guided(.finishOnlineCLT): .commandLineTools
         case .guided(.finishOnlineHomebrew): .homebrew
         case .guided(.additionalFiles): .additionalFiles
+        case .guided(.unattendedUse): .unattendedUse
         case .guided(.restart): .restart
         case .guided(.finalizeRefresh), .guided(.shuttingDownRefresh): .finalizeRefresh
         default: nil

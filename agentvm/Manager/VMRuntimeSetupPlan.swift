@@ -119,17 +119,30 @@ extension VMRuntime {
     }
 
     func recordSetupGuestContact(
-        _ action: GuestSetupPlan.Action?, restartEvidence: GuestSetupPlan.RestartEvidence?, boot: VMBoot
+        _ action: GuestSetupPlan.Action?, restartEvidence: GuestSetupPlan.RestartEvidence?,
+        supportsUnattendedUse: Bool? = nil, boot: VMBoot
     ) throws {
         guard let plan = record.setupPlan else { return }
         try updateSetupProgress { progress in
             progress.completeAccount(guest: true)
+            progress.observeUnattendedSupport(supportsUnattendedUse)
             if let action, action.planID == plan.id, action.bootID == boot.id {
                 switch action.kind {
                 case .additionalFilesDone:
                     if boot.additionalInstallerFiles == true { progress.completeAdditionalFiles(bootID: boot.id) }
                 case .xcodeReady:
                     if progress.steps[.xcode]?.status == .firstLaunch { progress.steps[.xcode]?.status = .complete }
+                case .keepCurrentUnattendedSettings:
+                    guard supportsUnattendedUse == true, let restartEvidence, restartEvidence.consoleUser != 0 else {
+                        break
+                    }
+                    let baseline = progress.restart?.baseline
+                    let reviewingRestart =
+                        progress.unattendedUse == .configured && baseline?.consoleUser == restartEvidence.consoleUser
+                        && baseline?.guestBoot != restartEvidence.guestBoot
+                    if progress.unattendedUse == .pending || reviewingRestart {
+                        progress.keepCurrentUnattendedSettings(consoleUser: restartEvidence.consoleUser)
+                    }
                 }
             }
             if let restartEvidence { progress.observeRestart(restartEvidence) }
