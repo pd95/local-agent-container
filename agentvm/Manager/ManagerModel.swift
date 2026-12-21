@@ -530,15 +530,16 @@ final class ManagerModel {
     }
 
     func moveToTrash(_ item: VMLibraryTrash.Candidate) async {
-        guard trashing.insert(item.id).inserted else { return }
+        guard trashing.isDisjoint(with: item.ids) else { return }
+        trashing.formUnion(item.ids)
         defer {
-            trashing.remove(item.id)
+            trashing.subtract(item.ids)
             reload()
         }
         let trash = VMLibraryTrash(library: library)
         do {
             try await Task.detached { try trash.move(item) }.value
-            notice = "Moved \(item.displayName) to Finder Trash. Its files use disk space until the Trash is emptied."
+            notice = "Moved \(item.displayName) to Finder Trash. The files use disk space until the Trash is emptied."
         } catch {
             notice = error.localizedDescription
         }

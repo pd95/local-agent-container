@@ -255,7 +255,10 @@ struct VMSavedSetupLiveProofTests {
         try await stop(runtime)
         let trash = VMLibraryTrash(library: runtime.library) { try FileManager.default.removeItem(at: $0) }
         let candidate = try trash.candidate(for: .vm(runtime.record))
-        try #require(candidate.directory == identity)
+        guard case .vm(_, let candidateIdentity) = candidate.selection else {
+            throw AgentVMError("The saved setup proof does not identify a VM.")
+        }
+        try #require(candidateIdentity == identity)
         try trash.move(candidate)
     }
 }

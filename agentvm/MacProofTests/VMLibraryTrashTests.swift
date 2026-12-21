@@ -52,6 +52,83 @@ struct VMLibraryTrashTests {
         }
     }
 
+    @Test func currentBaseMovesEveryRevisionButHistoricalSelectionMovesOnlyOne() throws {
+        try withFixture { library, trash, base, _ in
+            let second = try publishRevision(after: base, in: library)
+            let current = try publishRevision(after: second, in: library)
+            let store = VMBaseStore(library: library)
+            let old = try trash.candidate(for: .base(second, scope: .revision))
+            #expect(old.revisionCount == 1)
+            try trash.move(old)
+            #expect(Set(try store.revisions().map(\.id)) == [base.id, current.id])
+
+            let family = try trash.candidate(for: .base(current))
+            #expect(family.ids == [base.id, current.id])
+            try trash.move(family)
+            #expect(try store.revisions().isEmpty)
+            for id in [base.id, second.id, current.id] {
+                #expect(FileManager.default.fileExists(atPath: trashedPath(id, in: library).path))
+            }
+        }
+    }
+
+    @Test func aPinnedOlderRevisionBlocksTheWholeFamilyBeforeAnyMove() throws {
+        try withFixture { library, trash, base, _ in
+            let current = try publishRevision(after: base, in: library)
+            let clone = try publishVM("Older revision clone", base: base.id, in: library)
+            #expect(throws: AgentVMError.self) { try move(.base(current), with: trash) }
+            #expect(Set(try VMBaseStore(library: library).revisions().map(\.id)) == [base.id, current.id])
+            #expect(!FileManager.default.fileExists(atPath: trashedPath(current.id, in: library).path))
+            try move(.vm(clone), with: trash)
+            let lease = try VMFileLock(at: VMBaseStore(library: library).leaseURL(base.id))
+            defer { lease.release() }
+            #expect(throws: AgentVMError.self) { try move(.base(current), with: trash) }
+            #expect(Set(try VMBaseStore(library: library).revisions().map(\.id)) == [base.id, current.id])
+        }
+    }
+
+    @Test func rejectsTheConfirmedFamilyWhenANewerRevisionAppears() throws {
+        try withFixture { library, trash, base, _ in
+            let second = try publishRevision(after: base, in: library)
+            let confirmed = try trash.candidate(for: .base(second))
+            let current = try publishRevision(after: second, in: library)
+            #expect(throws: AgentVMError.self) { try trash.move(confirmed) }
+            #expect(Set(try VMBaseStore(library: library).revisions().map(\.id)) == [base.id, second.id, current.id])
+            #expect(!FileManager.default.fileExists(atPath: trashedPath(base.id, in: library).path))
+        }
+    }
+
+    @Test func aTrashErrorReportsPriorMovesAndLeavesTheCurrentRevisionAvailableForRetry() throws {
+        try withFixture { library, trash, base, _ in
+            let current = try publishRevision(after: base, in: library)
+            let interrupted = VMLibraryTrash(library: library) { url in
+                if url.lastPathComponent == current.id.uuidString { throw AgentVMError("Trash unavailable") }
+                try trash.moveToTrash(url)
+            }
+            let confirmed = try interrupted.candidate(for: .base(current))
+            let error = #expect(throws: AgentVMError.self) { try interrupted.move(confirmed) }
+            #expect(error?.localizedDescription.contains("Moved 1 of 2 revisions") == true)
+            #expect(error?.localizedDescription.contains("Still in the library: Revision 2") == true)
+            #expect(try VMBaseStore(library: library).currentRevisions() == [current])
+            #expect(FileManager.default.fileExists(atPath: trashedPath(base.id, in: library).path))
+            try move(.base(current), with: trash)
+            #expect(try VMBaseStore(library: library).revisions().isEmpty)
+        }
+    }
+
+    @Test func protectsARevisionThatStillProvesARefreshWasPublished() throws {
+        try withFixture { library, trash, base, _ in
+            var refresh = try publishVM("Finished refresh", base: nil, in: library)
+            refresh.refreshSourceRevisionID = base.id
+            try library.write(refresh, to: library.instance(refresh.id).appending(path: "vm.json"))
+            let second = try publishRevision(after: base, source: refresh.id, in: library)
+            let current = try publishRevision(after: second, in: library)
+            #expect(throws: AgentVMError.self) { try move(.base(second, scope: .revision), with: trash) }
+            #expect(throws: AgentVMError.self) { try move(.base(current), with: trash) }
+            #expect(Set(try VMBaseStore(library: library).revisions().map(\.id)) == [base.id, second.id, current.id])
+        }
+    }
+
     @Test func aTrashFailureLeavesTheItemInTheLibrary() throws {
         try withFixture { library, _, _, source in
             let unavailable = VMLibraryTrash(library: library) { _ in throw AgentVMError("Trash unavailable") }
@@ -106,6 +183,23 @@ struct VMLibraryTrashTests {
 
     private func move(_ item: VMLibraryTrash.Item, with trash: VMLibraryTrash) throws {
         try trash.move(trash.candidate(for: item))
+    }
+
+    private func trashedPath(_ id: UUID, in library: VMLibrary) -> URL {
+        library.root.appending(path: "fixture-trash/\(id.uuidString)")
+    }
+
+    private func publishRevision(after base: VMBaseRevision, source: UUID = UUID(), in library: VMLibrary) throws
+        -> VMBaseRevision
+    {
+        let revision = VMBaseRevision(
+            id: UUID(), name: base.name, sourceVMID: source, release: base.release, build: base.build,
+            diskGiB: base.diskGiB, cpuCount: base.cpuCount, memoryGiB: base.memoryGiB,
+            lineage: .init(familyID: base.familyID, predecessorID: base.id, number: base.number + 1))
+        let directory = VMBaseStore(library: library).directory(revision.id)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        try library.write(revision, to: directory.appending(path: "base.json"))
+        return revision
     }
 
     private func withFixture(

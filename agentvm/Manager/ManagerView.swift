@@ -254,8 +254,15 @@ struct ManagerView: View {
             titleVisibility: .visible, presenting: itemToTrash
         ) { item in
             Button("Move to Trash", role: .destructive) { Task { await model.moveToTrash(item) } }
-        } message: { _ in
-            Text("You can recover it from Finder Trash until the Trash is emptied.")
+        } message: { item in
+            if item.revisionCount > 1 {
+                Text(
+                    "This moves all \(item.revisionCount) revisions to Finder Trash. "
+                        + "You can recover them until the Trash is emptied."
+                )
+            } else {
+                Text("You can recover it from Finder Trash until the Trash is emptied.")
+            }
         }
         .confirmationDialog(
             "Copy Codex data and saved sign-in?",
@@ -884,8 +891,8 @@ struct ManagerView: View {
                     || model.cloningVMs.contains(record.id) || model.trashing.contains(record.id))
     }
 
-    private func deleteBaseButton(_ base: VMBaseRevision) -> some View {
-        deleteButton(.base(base))
+    private func deleteBaseButton(_ base: VMBaseRevision, isCurrent: Bool) -> some View {
+        deleteButton(.base(base, scope: isCurrent ? .family : .revision))
             .disabled(
                 model.cloningBases.contains(base.id) || model.activeTests.contains(base.id)
                     || model.baseTestLeases.contains(base.id) || model.trashing.contains(base.id))
@@ -1057,7 +1064,7 @@ struct ManagerView: View {
                         || model.baseTestLeases.contains(base.id) || model.trashing.contains(base.id))
             Divider()
         }
-        deleteBaseButton(base)
+        deleteBaseButton(base, isCurrent: isCurrent)
     }
 
     @ViewBuilder
