@@ -33,6 +33,56 @@ struct VMLibraryTrashTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func keepsAVMWhenAnotherVMUsesItsFolder(shareChild: Bool) throws {
+        try withFixture { library, trash, _, source in
+            let candidate = try trash.candidate(for: .vm(source))
+            let directory = library.instance(source.id)
+            try VMHardware.newIdentity().write(to: directory)
+            let shared = shareChild ? directory.appending(path: "Project") : directory
+            if shareChild { try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: false) }
+            let alias = library.root.appending(path: "Share alias")
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: shared)
+            let other = try publishVM("Other VM", base: nil, in: library)
+            let share = try VMSharedFolder(directory: alias, name: "Project Files")
+            try VMRuntime(library: library, record: other).updateSharedFolders([share], replacing: [])
+
+            let report = trash.moveAndForget(candidate) { _ in
+                Issue.record("Credentials were forgotten for a VM that could not be moved.")
+            }
+            #expect(report.moveFailure?.contains("“Other VM” shares “Project Files”") == true)
+            #expect(FileManager.default.fileExists(atPath: shared.path))
+            #expect(!FileManager.default.fileExists(atPath: trashedPath(source.id, in: library).path))
+        }
+    }
+
+    @Test func preflightsSharedFoldersForTheWholeBaseFamilyBeforeMovingAnyRevision() throws {
+        try withFixture { library, trash, base, source in
+            let current = try publishRevision(after: base, in: library)
+            let candidate = try trash.candidate(for: .base(current))
+            let store = VMBaseStore(library: library)
+            let folder = store.directory(current.id).appending(path: "Project")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let share = try VMSharedFolder(directory: folder)
+            let runtime = VMRuntime(library: library, record: source)
+            try runtime.updateSharedFolders([share], replacing: [])
+            let sharing = try #require(try library.records().first { $0.id == source.id })
+
+            #expect(throws: AgentVMError.self) { try trash.move(candidate) }
+            #expect(Set(try store.revisions().map(\.id)) == [base.id, current.id])
+            #expect(FileManager.default.fileExists(atPath: folder.path))
+            #expect(!FileManager.default.fileExists(atPath: trashedPath(base.id, in: library).path))
+
+            let sibling = library.basesDirectory.appending(path: "\(current.id.uuidString)-shared")
+            try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false)
+            let unrelated = try VMSharedFolder(directory: sibling)
+            try VMRuntime(library: library, record: sharing).updateSharedFolders([unrelated], replacing: [share])
+            try trash.move(candidate)
+            #expect(try store.revisions().isEmpty)
+            #expect(FileManager.default.fileExists(atPath: sibling.path))
+        }
+    }
+
     @Test func protectsABaseWithACloneLeaseOrUnfinishedTest() throws {
         try withFixture { library, trash, base, _ in
             let store = VMBaseStore(library: library)

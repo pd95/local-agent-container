@@ -172,12 +172,7 @@ struct VMLibraryTrash: Sendable {
         guard current == expected, runtime.hasCleanShutdown(bootID: bootID) else {
             throw AgentVMError("AgentVM kept the temporary VM because it could not verify this shutdown.")
         }
-        guard let path = VMSharedFolder.physicalDirectory(runtime.directory)?.path else {
-            throw AgentVMError("AgentVM kept the temporary VM because it could not verify its folder.")
-        }
-        let shares = try library.records().flatMap { $0.sharedFolders ?? [] }
-        guard !shares.contains(where: { $0.path == path || $0.path.hasPrefix(path + "/") })
-        else { throw AgentVMError("AgentVM kept the temporary VM because its folder contains a shared Mac folder.") }
+        try requireNoSharedFolder(in: runtime.directory, for: library.records())
         var report = DeletionReport()
         try moveAndForget(
             .vm(expected), from: runtime.directory, identity: identity, root: candidate.libraryDirectory,
@@ -277,12 +272,14 @@ struct VMLibraryTrash: Sendable {
         defer { catalog.release() }
         try requireLibrary(root)
         try requireUnchanged(runtime.directory, identity: identity)
-        guard try library.records().first(where: { $0.id == expected.id }) == expected else {
+        let records = try library.records()
+        guard records.first(where: { $0.id == expected.id }) == expected else {
             throw AgentVMError("This VM changed. Select it again before moving it to Trash.")
         }
         guard !VMFileLock.isHeld(at: library.attemptLock(expected.id)) else {
             throw AgentVMError("Wait for the restore to finish before moving this VM to Trash.")
         }
+        try requireNoSharedFolder(in: runtime.directory, for: records.filter { $0.id != expected.id })
         if migrationLease != nil { try migration.clearCaptureForDeletion() }
         try operation(.vm(expected), runtime.directory, identity)
     }
@@ -311,16 +308,31 @@ struct VMLibraryTrash: Sendable {
         let records = try library.records()
         for target in targets {
             let revision = target.revision
-            try requireUnchanged(store.directory(revision.id), identity: target.directory)
+            let directory = store.directory(revision.id)
+            try requireUnchanged(directory, identity: target.directory)
             if let journal = try tests.journal(revision.id), journal.phase != .passed {
                 throw AgentVMError("Finish or discard the Test Run for \(revision.revisionTitle) before deleting.")
             }
             if let dependent = records.first(where: { $0.baseRevisionID == revision.id }) {
                 throw AgentVMError("Move “\(dependent.name)” to Trash before deleting \(revision.revisionTitle).")
             }
+            try requireNoSharedFolder(in: directory, for: records)
         }
         try requireNoRefreshDependency(targets, records: records, revisions: revisions)
         try moveRevisions(targets, in: store, using: operation)
+    }
+
+    private func requireNoSharedFolder(in directory: URL, for records: [VMRecord]) throws {
+        guard let path = VMSharedFolder.physicalDirectory(directory)?.path else {
+            throw AgentVMError("Could not verify this item’s folder before moving it to Trash.")
+        }
+        for vm in records {
+            if let share = vm.sharedFolders?.first(where: { $0.path == path || $0.path.hasPrefix(path + "/") }) {
+                throw AgentVMError(
+                    "“\(vm.name)” shares “\(share.name)” from inside this item. "
+                        + "Change or remove that share before moving this item to Trash.")
+            }
+        }
     }
 
     private func revisionsToTrash(
