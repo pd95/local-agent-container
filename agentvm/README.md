@@ -452,3 +452,29 @@ Install AgentVM-Guest with **Open at login** in the provisioned source copy,
 then shut down from its Apple menu. The test uses that saved base, checks
 the temporary VM’s offline AgentVM-Guest connection and clean shutdown,
 and verifies removal while the source and base stay intact.
+
+To prove **Check Again** after a missing Guest connection, run the following
+`VMTestRunRecoveryProofTests` individually under **AgentVM Test Run Proof**.
+They copy the saved Prepare Proof seed into the regular library and use a
+synthetic account. The test base stays in that library.
+
+1. `preparesTheSavedSeedCopyInTheRegularLibrary()` prepares the named donor.
+2. `opensOnlyTheRecoveryDonorForLoginPreparation()` opens its Manager proof.
+   Start the donor and use **Stop Opening at Login** in the guest app’s menu.
+   Shut down normally, then close the donor Manager proof window.
+3. `savesThePreparedRecoveryBaseAndRemovesOnlyItsDonor()` saves the base and
+   removes the stopped donor.
+4. `verifiesCheckAgainReusesTheOriginalBootAndCleansUp()` opens the base in
+   Manager. Start **Test Run…** and wait for the failed Guest connection.
+   Open the installed guest app inside that test console. Wait for
+   `guestConnected` in `agentvm/.build/test-run-recovery-state.json`, then
+   choose **Check Again**. Confirm native shutdown and close the proof Manager
+   after **Last test passed**. The test checks that the original boot was used,
+   the test VM was removed, and the base and seed disks still match.
+
+If the proof window times out after recording the missing connection, run the
+last named test again. It opens the same test run from its saved observation.
+Inside the test guest, the installed app is in **Home → Applications**. If you
+open it before reopening the proof window, run
+`recordsGuestRecoveryOnTheEarlierObservedBoot()` first to verify the heartbeat
+and preserve the same-boot witness for **Check Again**.
