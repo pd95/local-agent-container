@@ -123,7 +123,7 @@ struct VMRuntime {
     }
 
     func updateSharedFolders(_ folders: [VMSharedFolder], replacing original: [VMSharedFolder]) throws {
-        try updateEditableSettings { updated in
+        try updateEditableSettings(lockCatalog: true) { updated in
             guard (updated.sharedFolders ?? []) == original else {
                 throw AgentVMError("Shared folders changed elsewhere. Cancel this draft to see the saved folders.")
             }
@@ -131,9 +131,11 @@ struct VMRuntime {
         }
     }
 
-    private func updateEditableSettings(_ update: (inout VMRecord) throws -> Void) throws {
+    private func updateEditableSettings(lockCatalog: Bool = false, _ update: (inout VMRecord) throws -> Void) throws {
         guard record.isCloneSource else { throw AgentVMError("Settings are available for ordinary VMs.") }
         try updateStoppedRecord(busy: "Shut down this VM before editing its settings.") {
+            let catalog = try lockCatalog ? VMFileLock(at: library.root.appending(path: "publish.lock")) : nil
+            defer { catalog?.release() }
             try requireGuestSetupComplete()
             var updated = record
             try update(&updated)
@@ -368,6 +370,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private let consoleStatus = VMConsoleStatus()
     private var machine: VZVirtualMachine?
     private var lock: VMFileLock?
+    private var temporaryCloneToRetire: VMLibraryTrash.Candidate?
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
     private var passwordRequests: GuestPasswordRequestListener?
@@ -857,6 +860,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if runtime.record.temporaryTest == true {
             try VMBaseTestStore(library: runtime.library).authorizeBoot(of: runtime.record, bootID: boot.id)
+        }
+        if runtime.record.temporaryClone == true {
+            let trash = VMLibraryTrash(library: runtime.library)
+            temporaryCloneToRetire = try trash.candidate(for: .vm(runtime.record))
         }
         try runtime.checkPrivateSetupBoot(privateNetworkProof, bootID: boot.id, provisioning: provisioning)
         try runtime.checkGuestAccountInput(provisioning)
@@ -1384,8 +1391,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             }
             machine?.delegate = nil
             machine = nil
-            retireDeveloperToolsMedia()
-            if lock != nil {
+            let ownsDirectory = lock.map { ownsShutdownDirectory(holding: $0) } ?? (temporaryCloneToRetire == nil)
+            if ownsDirectory { retireDeveloperToolsMedia() }
+            if let lock, ownsDirectory {
                 if cleanShutdown, !forceStopAttempted {
                     do {
                         try runtime.recordCleanShutdown(bootID: boot.id)
@@ -1404,6 +1412,17 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
                 try? FileManager.default.removeItem(at: runtime.statusFile)
                 try? FileManager.default.removeItem(at: runtime.session(boot.id))
+                if cleanShutdown, !forceStopAttempted, let candidate = temporaryCloneToRetire {
+                    do {
+                        let report = try VMLibraryTrash(library: runtime.library).retireTemporaryClone(
+                            candidate, after: boot.id, holding: lock)
+                        for failure in report?.credentialFailures ?? [] {
+                            NSLog("Could not forget saved credentials for temporary VM: %@", failure)
+                        }
+                    } catch {
+                        NSLog("Could not retire temporary VM: %@", error.localizedDescription)
+                    }
+                }
             }
             // Retain the runner and disk lease until the AppKit run loop returns.
             NSApp.stop(nil)
@@ -1413,6 +1432,17 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             {
                 NSApp.postEvent(wakeup, atStart: true)
             }
+        }
+    }
+
+    private func ownsShutdownDirectory(holding runnerLease: VMFileLock) -> Bool {
+        guard let candidate = temporaryCloneToRetire else { return true }
+        do {
+            try VMLibraryTrash(library: runtime.library).verifyRunningDirectory(candidate, holding: runnerLease)
+            return true
+        } catch {
+            NSLog("Could not verify the temporary VM’s shutdown directory: %@", error.localizedDescription)
+            return false
         }
     }
 }

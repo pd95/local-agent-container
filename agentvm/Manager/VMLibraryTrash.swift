@@ -117,33 +117,112 @@ struct VMLibraryTrash: Sendable {
         var report = DeletionReport()
         do {
             try move(candidate) { item, directory, identity in
-                let subject: VMAdministratorKeychain.Subject
-                let expected: VMRecord?
-                switch item {
-                case .vm(let vm): (subject, expected) = (.init(vm: vm), vm)
-                case .base(let base, _): (subject, expected) = (.init(base: base), nil)
-                }
-                let resolved = Result {
-                    try subject.target(in: library, matching: expected, directoryIdentity: identity)
-                }
-                try requireUnchanged(directory, identity: identity)
-                let trashLocation = try moveToTrash(directory)
-                do {
-                    try forget(resolved.get())
-                } catch {
-                    report.credentialFailures.append("“\(subject.name)” — \(error.localizedDescription)")
-                    if let target = try? resolved.get(), let trashLocation {
-                        report.credentialRetries.append(
-                            .init(
-                                subject: subject, target: target, original: directory, trashLocation: trashLocation,
-                                directory: identity, libraryDirectory: candidate.libraryDirectory))
-                    }
-                }
+                try moveAndForget(
+                    item, from: directory, identity: identity, root: candidate.libraryDirectory,
+                    report: &report, forget: forget)
             }
         } catch {
             report.moveFailure = error.localizedDescription
         }
         return report
+    }
+
+    func makePermanent(_ candidate: Candidate) throws {
+        guard case .vm(let expected, let identity) = candidate.selection, expected.temporaryClone == true else {
+            throw AgentVMError("Select a temporary VM to make permanent.")
+        }
+        let runtime = VMRuntime(library: library, record: expected)
+        try requireLibrary(candidate.libraryDirectory)
+        try requireUnchanged(runtime.directory, identity: identity)
+        let launch = try VMFileLock(at: runtime.directory.appending(path: "launch.lock"))
+        defer { launch.release() }
+        let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"))
+        defer { publish.release() }
+        try requireLibrary(candidate.libraryDirectory)
+        try requireUnchanged(runtime.directory, identity: identity)
+        let recordFile = runtime.directory.appending(path: "vm.json")
+        guard try library.read(VMRecord.self, from: recordFile) == expected else {
+            throw AgentVMError("The temporary VM changed. Select it again before making it permanent.")
+        }
+        var permanent = expected
+        permanent.temporaryClone = nil
+        try library.write(permanent, to: recordFile)
+    }
+
+    func retireTemporaryClone(
+        _ candidate: Candidate, after bootID: UUID, holding runnerLease: VMFileLock,
+        forget: (VMAdministratorKeychain.Target) throws -> Void = {
+            try VMAdministratorKeychain(target: $0).forget()
+        }
+    ) throws -> DeletionReport? {
+        guard case .vm(let expected, let identity) = candidate.selection,
+            expected.temporaryClone == true, expected.temporaryTest != true, expected.baseRevisionID != nil,
+            expected.refreshSourceRevisionID == nil, expected.upgradeSourceVMID == nil
+        else { return nil }
+        let runtime = VMRuntime(library: library, record: expected)
+        try verifyRunningDirectory(candidate, holding: runnerLease)
+        let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
+        defer { publish.release() }
+        try verifyRunningDirectory(candidate, holding: runnerLease)
+        let recordFile = runtime.directory.appending(path: "vm.json")
+        let current = try library.read(VMRecord.self, from: recordFile)
+        var permanent = expected
+        permanent.temporaryClone = nil
+        if current == permanent { return nil }
+        guard current == expected, runtime.hasCleanShutdown(bootID: bootID) else {
+            throw AgentVMError("AgentVM kept the temporary VM because it could not verify this shutdown.")
+        }
+        guard let path = VMSharedFolder.physicalDirectory(runtime.directory)?.path else {
+            throw AgentVMError("AgentVM kept the temporary VM because it could not verify its folder.")
+        }
+        let shares = try library.records().flatMap { $0.sharedFolders ?? [] }
+        guard !shares.contains(where: { $0.path == path || $0.path.hasPrefix(path + "/") })
+        else { throw AgentVMError("AgentVM kept the temporary VM because its folder contains a shared Mac folder.") }
+        var report = DeletionReport()
+        try moveAndForget(
+            .vm(expected), from: runtime.directory, identity: identity, root: candidate.libraryDirectory,
+            report: &report, forget: forget)
+        return report
+    }
+
+    func verifyRunningDirectory(_ candidate: Candidate, holding runnerLease: VMFileLock) throws {
+        guard case .vm(let record, let identity) = candidate.selection else {
+            throw AgentVMError("AgentVM could not verify the VM directory.")
+        }
+        let runtime = VMRuntime(library: library, record: record)
+        try requireLibrary(candidate.libraryDirectory)
+        try requireUnchanged(runtime.directory, identity: identity)
+        guard runnerLease.holds(runtime.lock) else {
+            throw AgentVMError("AgentVM could not verify the temporary VM’s runner.")
+        }
+    }
+
+    private func moveAndForget(
+        _ item: Item, from directory: URL, identity: VMBaseTest.Directory, root: VMBaseTest.Directory,
+        report: inout DeletionReport, forget: (VMAdministratorKeychain.Target) throws -> Void
+    ) throws {
+        let subject: VMAdministratorKeychain.Subject
+        let expected: VMRecord?
+        switch item {
+        case .vm(let vm): (subject, expected) = (.init(vm: vm), vm)
+        case .base(let base, _): (subject, expected) = (.init(base: base), nil)
+        }
+        let resolved = Result {
+            try subject.target(in: library, matching: expected, directoryIdentity: identity)
+        }
+        try requireUnchanged(directory, identity: identity)
+        let trashLocation = try moveToTrash(directory)
+        do {
+            try forget(resolved.get())
+        } catch {
+            report.credentialFailures.append("“\(subject.name)” — \(error.localizedDescription)")
+            if let target = try? resolved.get(), let trashLocation {
+                report.credentialRetries.append(
+                    .init(
+                        subject: subject, target: target, original: directory, trashLocation: trashLocation,
+                        directory: identity, libraryDirectory: root))
+            }
+        }
     }
 
     func retryCredentialCleanup(

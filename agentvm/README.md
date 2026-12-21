@@ -53,6 +53,11 @@ forces a disconnected start for that boot. Both `create --ipsw` and `create --ba
 accept `--network connected` or `--network disconnected` to set the preference.
 Clones inherit guest settings, including any enabled Remote Login service.
 
+In Manager, select **Temporary VM** in **Clone…** to move the clone to Finder
+Trash after a clean guest shutdown. AgentVM then forgets any saved credentials
+for that clone. Use **Make Permanent** while the VM is running or stopped to
+keep it. A guest restart or Force Stop keeps the temporary clone in the library.
+
 Use **Refresh…** in **More Actions** on a current base revision to open a
 writable refresh VM.
 **Network on Startup** defaults to **Connected** so the VM can download updates.

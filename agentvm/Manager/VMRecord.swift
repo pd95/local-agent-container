@@ -18,6 +18,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var setupPlan: VMSetupPlan?
     var upgradeSourceVMID: UUID?
     var copyCodexOnUpgrade: Bool?
+    var temporaryClone: Bool?
 
     var connectsNetworkOnStart: Bool { networkOnStart != false }
 

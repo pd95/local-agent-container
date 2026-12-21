@@ -16,6 +16,7 @@ struct CloneVMSheet: View {
     @State private var networkOnStart: Bool
     @State private var sharedFolders: [VMSharedFolder] = []
     @State private var startAfterCloning = true
+    @State private var temporary = false
     @State private var creating = false
     @State private var problem: String?
 
@@ -66,12 +67,26 @@ struct CloneVMSheet: View {
             Form {
                 TextField("Name", text: $name, selection: $nameSelection, prompt: fromVM ? nil : Text("Automatic"))
                     .focused($nameFocused)
+                if !fromVM { Toggle("Temporary VM", isOn: $temporary) }
                 VMConfigurationFields(
                     bounds: resourceBounds, cpu: $cpuCount, memory: $memory, networkOnStart: $networkOnStart)
                 if fromVM { Toggle("Start after cloning", isOn: $startAfterCloning) }
             }
             .formStyle(.columns)
             .disabled(creating)
+            if temporary {
+                let credentials =
+                    VMAdministratorKeychain.accessGroup == nil
+                    ? "This build cannot remove saved credentials."
+                    : "AgentVM also forgets saved administrator credentials."
+                Text(
+                    "A clean shutdown moves this VM to Finder Trash. "
+                        + "Choose Make Permanent before shutting down to keep it. "
+                        + credentials
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            }
             Divider()
             VMSharedFoldersEditor(supported: supportsSharedFolders, folders: $sharedFolders)
                 .disabled(creating)
@@ -124,6 +139,7 @@ struct CloneVMSheet: View {
         options.cpuCount = Int(cpuCount) ?? 0
         options.memoryGiB = Int(memory) ?? 0
         options.networkOnStart = networkOnStart
+        options.temporary = temporary
         do {
             try resources.get().validate(cpu: options.cpuCount, memory: options.memoryGiB)
             options.sharedFolders = sharedFolders

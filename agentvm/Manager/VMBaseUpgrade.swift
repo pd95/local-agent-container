@@ -3,7 +3,7 @@ struct VMBaseUpgrade {
     let targets: [VMBaseRevision]
 
     init?(source: VMRecord, revisions: [VMBaseRevision]) {
-        guard source.isCloneSource,
+        guard source.isCloneSource, source.temporaryClone != true,
             let original = revisions.first(where: { $0.id == source.baseRevisionID })
         else { return nil }
         self.original = original

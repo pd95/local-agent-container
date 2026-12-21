@@ -82,11 +82,13 @@ struct VMCloneOfflineProofTests {
             #expect(!twinBoot.networkConnected && twinBoot.guestIsConnected())
         } catch {
             try await stopOwned(runners)
-            try work.removeDirectCloneWorkspace(matching: checkpoint, records: records, revisions: revisions)
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: revisions, workspace: .directClone)
             throw error
         }
         try await stopOwned(runners)
-        try work.removeDirectCloneWorkspace(matching: checkpoint, records: records, revisions: revisions)
+        try work.removeCloneWorkspace(
+            matching: checkpoint, records: records, revisions: revisions, workspace: .directClone)
     }
 
     private func clone(_ source: VMRecord, as name: String, with store: VMCloneStore) async throws -> VMRecord {

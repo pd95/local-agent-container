@@ -303,6 +303,140 @@ struct VMLibraryTrashTests {
         }
     }
 
+    @Test func makingARunningTemporaryClonePermanentPreservesItsFilesAndSettings() throws {
+        try withFixture { library, trash, base, _ in
+            let runtime = try temporaryClone(of: base, in: library)
+            let candidate = try trash.candidate(for: .vm(runtime.record))
+            let lease = try VMFileLock(at: runtime.lock)
+            defer { lease.release() }
+            let disk = runtime.directory.appending(path: "disk.asif")
+            let identity = try VMFileIdentity(of: disk)
+
+            try trash.makePermanent(candidate)
+            let saved = try library.read(VMRecord.self, from: runtime.directory.appending(path: "vm.json"))
+            var expected = runtime.record
+            expected.temporaryClone = nil
+            #expect(saved == expected)
+            let boot = UUID()
+            try runtime.recordCleanShutdown(bootID: boot)
+            let retired = try trash.retireTemporaryClone(candidate, after: boot, holding: lease) { _ in
+                Issue.record("The permanent VM's credentials were forgotten")
+            }
+            #expect(retired == nil)
+            #expect(try VMFileIdentity(of: disk) == identity)
+        }
+    }
+
+    @Test func temporaryCloneRetirementRequiresARealLeaseAndThisBootsCleanReceipt() throws {
+        try withFixture { library, trash, base, _ in
+            let runtime = try temporaryClone(of: base, in: library)
+            let candidate = try trash.candidate(for: .vm(runtime.record))
+            let wrong = try VMFileLock(at: library.root.appending(path: "wrong.lock"))
+            defer { wrong.release() }
+            let lease = try VMFileLock(at: runtime.lock)
+            defer { lease.release() }
+            let boot = UUID()
+            let target = try VMAdministratorKeychain.Subject(vm: runtime.record).target(in: library)
+            try runtime.recordCleanShutdown(bootID: UUID())
+            #expect(throws: AgentVMError.self) {
+                try trash.retireTemporaryClone(candidate, after: boot, holding: lease)
+            }
+            try runtime.recordCleanShutdown(bootID: boot)
+            #expect(throws: AgentVMError.self) {
+                try trash.retireTemporaryClone(candidate, after: boot, holding: wrong)
+            }
+            let failedMove = VMLibraryTrash(library: library) { _ in throw AgentVMError("Trash unavailable") }
+            #expect(throws: AgentVMError.self) {
+                try failedMove.retireTemporaryClone(candidate, after: boot, holding: lease) { _ in
+                    Issue.record("A credential was forgotten after the failed move")
+                }
+            }
+            #expect(try library.records().contains(runtime.record))
+
+            var forgotten: VMAdministratorKeychain.Target?
+            let retired = try trash.retireTemporaryClone(candidate, after: boot, holding: lease) {
+                #expect(FileManager.default.fileExists(atPath: trashedPath(runtime.record.id, in: library).path))
+                forgotten = $0
+            }
+            #expect(retired?.credentialFailures.isEmpty == true)
+            #expect(forgotten == target)
+            #expect(try !library.records().contains(runtime.record))
+            #expect(try VMBaseStore(library: library).revision(base.id) == base)
+        }
+    }
+
+    @Test func temporaryCloneRetirementRefusesAReplacedDirectory() throws {
+        try withFixture { library, trash, base, _ in
+            let runtime = try temporaryClone(of: base, in: library)
+            let candidate = try trash.candidate(for: .vm(runtime.record))
+            let moved = library.root.appending(path: "original")
+            let files = FileManager.default
+            try files.moveItem(at: runtime.directory, to: moved)
+            try files.copyItem(at: moved, to: runtime.directory)
+            let lease = try VMFileLock(at: runtime.lock)
+            defer { lease.release() }
+            let boot = UUID()
+            try runtime.recordCleanShutdown(bootID: boot)
+            #expect(throws: AgentVMError.self) {
+                try trash.retireTemporaryClone(candidate, after: boot, holding: lease) { _ in
+                    Issue.record("A credential was forgotten after replacement")
+                }
+            }
+            #expect(try library.records().contains(runtime.record))
+            #expect(files.fileExists(atPath: moved.path))
+        }
+    }
+
+    @Test func temporaryClonesRequirePromotionBeforeUpgrade() throws {
+        try withFixture { library, trash, base, _ in
+            let runtime = try temporaryClone(of: base, in: library)
+            let updated = try publishRevision(after: base, in: library)
+            #expect(VMBaseUpgrade(source: runtime.record, revisions: [base, updated]) == nil)
+            try trash.makePermanent(trash.candidate(for: .vm(runtime.record)))
+            let saved = try library.read(VMRecord.self, from: runtime.directory.appending(path: "vm.json"))
+            #expect(VMBaseUpgrade(source: saved, revisions: [base, updated])?.targets == [updated])
+        }
+    }
+
+    @Test func temporaryCloneRetirementKeepsAFolderSharedWithAnotherVM() throws {
+        try withFixture { library, trash, base, source in
+            let runtime = try temporaryClone(of: base, in: library)
+            let folder = runtime.directory.appending(path: "Shared with another VM")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            var updated = source
+            updated.sharedFolders = [try VMSharedFolder(directory: folder)]
+            try library.write(updated, to: library.instance(source.id).appending(path: "vm.json"))
+
+            let candidate = try trash.candidate(for: .vm(runtime.record))
+            let lease = try VMFileLock(at: runtime.lock)
+            defer { lease.release() }
+            let boot = UUID()
+            try runtime.recordCleanShutdown(bootID: boot)
+            #expect(throws: AgentVMError.self) {
+                try trash.retireTemporaryClone(candidate, after: boot, holding: lease) { _ in
+                    Issue.record("Credentials were forgotten for the retained VM")
+                }
+            }
+            #expect(FileManager.default.fileExists(atPath: folder.path))
+        }
+    }
+
+    @Test func savingASharedFolderCannotRaceWithTemporaryCloneRetirement() throws {
+        try withFixture { library, _, base, source in
+            let temporary = try temporaryClone(of: base, in: library)
+            let folder = temporary.directory.appending(path: "Project")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let share = try VMSharedFolder(directory: folder)
+            let runtime = VMRuntime(library: library, record: source)
+            let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"))
+            defer { publish.release() }
+            #expect(throws: AgentVMError.self) {
+                try runtime.updateSharedFolders([share], replacing: [])
+            }
+            #expect(try library.records().contains(source))
+        }
+    }
+
     @Test func requestsAFullRecaptureAndKeepsHostCodexPayloadOutOfTrash() throws {
         try withFixture { library, trash, base, source in
             var replacement = try publishVM("Replacement", base: base.id, in: library)
@@ -402,5 +536,17 @@ struct VMLibraryTrashTests {
                 id: id, name: name, release: "27.3", build: "fixture", diskGiB: 1, cpuCount: 2, memoryGiB: 4,
                 baseRevisionID: base),
             from: stage)
+    }
+
+    private func temporaryClone(of base: VMBaseRevision, in library: VMLibrary) throws -> VMRuntime {
+        var clone = try publishVM("Temporary clone", base: base.id, in: library)
+        clone.temporaryClone = true
+        let runtime = VMRuntime(library: library, record: clone)
+        try VMHardware.newIdentity().write(to: runtime.directory)
+        for file in ["hardware", "auxiliary", "disk.asif"] {
+            try Data(file.utf8).write(to: runtime.directory.appending(path: file))
+        }
+        try library.write(clone, to: runtime.directory.appending(path: "vm.json"))
+        return runtime
     }
 }

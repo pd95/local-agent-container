@@ -103,7 +103,7 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
         name.precomposedStringWithCanonicalMapping.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
     }
 
-    private static func physicalDirectory(_ folder: URL) -> URL? {
+    static func physicalDirectory(_ folder: URL) -> URL? {
         guard let path = realpath(folder.path, nil) else { return nil }
         defer { free(path) }
         return URL(filePath: String(cString: path), directoryHint: .isDirectory)

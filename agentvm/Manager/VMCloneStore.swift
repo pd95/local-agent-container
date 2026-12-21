@@ -9,6 +9,7 @@ struct VMCloneOptions: Sendable {
     var networkOnStart = false
     var sharedFolders: [VMSharedFolder] = []
     var copyCodexOnUpgrade = false
+    var temporary = false
 
     init(base: VMBaseRevision) {
         cpuCount = base.cpuCount
@@ -51,6 +52,9 @@ struct VMCloneStore: Sendable {
     ) async throws -> VMRecord {
         guard source.isCloneSource, source.baseRevisionID != nil else {
             throw AgentVMError("Choose a VM with a saved base to upgrade.")
+        }
+        guard source.temporaryClone != true else {
+            throw AgentVMError("Make this VM permanent before upgrading its base.")
         }
         if options.copyCodexOnUpgrade {
             guard source.supportsAgentVMGuest, (GuestMacOSVersion(target.release)?.major ?? 0) >= 15 else {
@@ -142,6 +146,7 @@ struct VMCloneStore: Sendable {
         }
         let name = try VMCreation.validatedName(requestedName, requiresName: upgradeSource != nil)
         let networkOnStart = testRunID == nil && options.networkOnStart
+        let temporary = options.temporary && testRunID == nil && !refreshing && upgradeSource == nil
         guard (testRunID == nil && !refreshing) || options.sharedFolders.isEmpty else {
             throw AgentVMError("Base refresh and Test Run do not use Mac shared folders.")
         }
@@ -173,7 +178,8 @@ struct VMCloneStore: Sendable {
             baseRevisionID: refreshing ? nil : base.id, networkOnStart: networkOnStart,
             temporaryTest: testRunID == nil ? nil : true, refreshSourceRevisionID: refreshing ? base.id : nil,
             sharedFolders: shares, upgradeSourceVMID: upgradeSource?.id,
-            copyCodexOnUpgrade: upgradeSource != nil && options.copyCodexOnUpgrade ? true : nil)
+            copyCodexOnUpgrade: upgradeSource != nil && options.copyCodexOnUpgrade ? true : nil,
+            temporaryClone: temporary ? true : nil)
         return try library.publish(record, from: stage)
     }
 

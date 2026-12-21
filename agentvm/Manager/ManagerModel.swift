@@ -382,6 +382,17 @@ final class ManagerModel {
         try await createFromBase(base) { try await $0.createVM(from: base, options: options) }
     }
 
+    func makePermanent(_ record: VMRecord) {
+        defer { reload() }
+        do {
+            let trash = VMLibraryTrash(library: library)
+            try trash.makePermanent(trash.candidate(for: .vm(record)))
+            notice = "“\(record.name)” is now permanent."
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
     func suggestedCloneName(for source: VMRecord) -> String {
         suggestedVMName("\(source.name) Copy", fallback: "VM Copy")
     }

@@ -241,6 +241,9 @@ struct VMLibrary: Sendable {
         guard !names.contains(canonicalName(name)) else {
             throw AgentVMError("A VM already uses the name “\(name)”.")
         }
+        if let shares = record.sharedFolders {
+            _ = try VMSharedFolder.validated(shares, supported: record.supportsSharedFolders)
+        }
         var published = record
         published.name = name
         if let plan = published.setupPlan {
@@ -365,6 +368,13 @@ final class VMFileLock {
         guard descriptor >= 0 else { return }
         close(descriptor)
         descriptor = -1
+    }
+
+    func holds(_ file: URL) -> Bool {
+        var held = stat()
+        var current = stat()
+        return descriptor >= 0 && fstat(descriptor, &held) == 0 && lstat(file.path, &current) == 0
+            && held.st_dev == current.st_dev && held.st_ino == current.st_ino
     }
 
     func childLease() throws -> FileHandle {

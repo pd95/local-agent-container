@@ -531,6 +531,12 @@ struct ManagerView: View {
                         moreActionsMenu { vmMoreActions(record, state: state) }
                     }
                 }
+                if record.temporaryClone == true {
+                    HStack {
+                        Text(temporaryCloneStatus(state)).foregroundStyle(.secondary)
+                        makePermanentButton(record, state: state)
+                    }
+                }
                 if !state.needsAutomaticSetup {
                     if let boot {
                         if let warning = boot.startupWarning { Text(warning).foregroundStyle(.secondary) }
@@ -827,7 +833,7 @@ struct ManagerView: View {
             Button("Clone…") { sheet = .cloneVM(record) }
                 .disabled(!state.canSave || state.needsAutomaticSetup || cloning || model.trashing.contains(record.id))
                 .help("Shut down this VM normally before cloning it.")
-            if record.baseRevisionID != nil {
+            if record.baseRevisionID != nil, record.temporaryClone != true {
                 let upgrade = VMBaseUpgrade(source: record, revisions: model.bases)
                 Button("Upgrade Base…") { sheet = .upgrade(record) }
                     .disabled(
@@ -861,10 +867,23 @@ struct ManagerView: View {
         let state = vmActionState(for: record)
         if !state.setupActive {
             vmPrimaryActions(record, state: state)
+            if record.temporaryClone == true { makePermanentButton(record, state: state) }
             refreshSaveActions(record, state: state)
             Divider()
         }
         vmMoreActions(record, state: state)
+    }
+
+    private func temporaryCloneStatus(_ state: VMActionState) -> String {
+        if state.boot == nil && state.clean && !state.starting {
+            return "Temporary VM · Still in the library after shutdown"
+        }
+        return "Temporary VM · A clean shutdown moves it to Finder Trash"
+    }
+
+    private func makePermanentButton(_ record: VMRecord, state: VMActionState) -> some View {
+        Button("Make Permanent") { model.makePermanent(record) }
+            .disabled(state.starting || state.boot?.shutdown != nil || model.trashing.contains(record.id))
     }
 
     private func canEditSettings(_ record: VMRecord, state: VMActionState) -> Bool {

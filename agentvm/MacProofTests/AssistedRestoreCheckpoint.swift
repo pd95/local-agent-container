@@ -52,6 +52,7 @@ struct AssistedRestoreCheckpoint {
         case unattendedSmoke = "unattended-smoke-work"
         case unattendedSetup = "unattended-setup-work"
         case directClone = "direct-clone-work"
+        case temporaryClone = "temporary-clone-work"
         case settings = "settings-work"
         case developerTools = "developer-tools-work"
         case developerToolsXcode = "developer-tools-xcode-work"
@@ -186,15 +187,16 @@ struct AssistedRestoreCheckpoint {
         try library.write(record, to: recordFile)
     }
 
-    func removeDirectCloneWorkspace(
-        matching checkpoint: Record, records: [VMRecord], revisions: [VMBaseRevision]
+    func removeCloneWorkspace(
+        matching checkpoint: Record, records: [VMRecord], revisions: [VMBaseRevision], workspace: Workspace
     ) throws {
-        guard library.root.lastPathComponent == Workspace.directClone.rawValue,
+        guard workspace == .directClone || workspace == .temporaryClone,
+            library.root.lastPathComponent == workspace.rawValue,
             let identity = checkpoint.machineIdentifier, records.contains(where: { $0.id == checkpoint.vmID })
-        else { throw AgentVMError("The direct clone workspace could not be identified for cleanup.") }
+        else { throw AgentVMError("The clone workspace could not be identified for cleanup.") }
         try retire(records: records, revisions: revisions) {
             guard try machineIdentifier(of: checkpoint.vmID) == identity else {
-                throw AgentVMError("The prepared VM identity changed before direct clone cleanup.")
+                throw AgentVMError("The prepared VM identity changed before clone cleanup.")
             }
         }
     }
