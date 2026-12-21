@@ -7,6 +7,8 @@ final class ManagerModel {
     private(set) var records: [VMRecord] = []
     private(set) var attempts: [VMCreationAttempt] = []
     private(set) var bases: [VMBaseRevision] = []
+    private(set) var vmCatalogReadable = false
+    private(set) var baseCatalogReadable = false
     private(set) var cleanVMs: Set<UUID> = []
     private(set) var startRequirements: [UUID: VMStartRequirement] = [:]
     private(set) var activeGuestSetups: Set<UUID> = []
@@ -73,6 +75,12 @@ final class ManagerModel {
 
     func reload() {
         progress = restore?.progress
+        var readVMs = false
+        var readBases = false
+        defer {
+            vmCatalogReadable = readVMs
+            baseCatalogReadable = readBases
+        }
         do {
             let savedAttempts = try library.attempts()
             let savedRecords = try library.records().filter { $0.temporaryTest != true }
@@ -80,6 +88,7 @@ final class ManagerModel {
             let catalog = Result { try store.revisions() }
             let knownRevisions = (try? catalog.get()) ?? []
             records = savedRecords.map { (try? store.recoverPublishedRefresh($0, in: knownRevisions)) ?? $0 }
+            readVMs = true
             let recordIDs = Set(records.map(\.id))
             attempts = savedAttempts.filter { !recordIDs.contains($0.id) }
             boots = Dictionary(
@@ -129,6 +138,7 @@ final class ManagerModel {
                         ? record.id : nil
                 })
             bases = try catalog.get()
+            readBases = true
             reloadBaseTests()
             let visible = records.map(\.id) + attempts.map(\.id) + bases.map(\.id)
             if let selection, !visible.contains(selection) { self.selection = nil }

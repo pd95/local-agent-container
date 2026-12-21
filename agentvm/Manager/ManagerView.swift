@@ -24,6 +24,7 @@ struct ManagerView: View {
     }
 
     private enum ManagerSheet: Identifiable {
+        case diskUsage
         case create(VMCreationAttempt?)
         case saveBase(VMRecord)
         case clone(VMBaseRevision)
@@ -38,6 +39,7 @@ struct ManagerView: View {
 
         var id: String {
             switch self {
+            case .diskUsage: "disk-usage"
             case .create(let attempt): "create-\(attempt?.id.uuidString ?? "new")"
             case .saveBase(let record): "save-\(record.id.uuidString)"
             case .clone(let base): "clone-\(base.id.uuidString)"
@@ -139,6 +141,13 @@ struct ManagerView: View {
         }
         .sheet(item: $sheet) { item in
             switch item {
+            case .diskUsage:
+                VMLibraryDiskUsageSheet(
+                    library: model.library,
+                    vmDisks: model.vmCatalogReadable ? Set(model.records.map { .vm($0.id) }) : nil,
+                    baseDisks: model.baseCatalogReadable ? Set(model.bases.map { .baseRevision($0.id) }) : nil
+                )
+                .id(model.library.root)
             case .create(let attempt):
                 CreateVMSheet(library: model.library, options: attempt?.options ?? VMCreation()) {
                     options, password, rememberAdministrator in
@@ -364,21 +373,22 @@ struct ManagerView: View {
             .accessibilityLabel("Show Library in Finder")
             .accessibilityValue(model.library.root.path)
             Spacer(minLength: 0)
-            if onLibraryChange != nil {
-                Menu("Library Options", systemImage: "ellipsis.circle") {
-                    Button("Show in Finder", action: openLibraryInFinder)
+            Menu("Library Options", systemImage: "ellipsis.circle") {
+                Button("Show in Finder", action: openLibraryInFinder)
+                Button("Disk Usage…") { sheet = .diskUsage }
+                if onLibraryChange != nil {
                     Button("Choose Library…") { choosingLibrary = true }
                         .disabled(model.hasOwnedOperations)
                 }
-                .labelStyle(.iconOnly)
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .fileDropTarget(enabled: !choosingLibrary && !model.hasOwnedOperations) {
-                    libraryPicked($0, confirmExisting: true)
-                }
-                .help("Drop an AgentVM library folder here.")
             }
+            .labelStyle(.iconOnly)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .fileDropTarget(enabled: onLibraryChange != nil && !choosingLibrary && !model.hasOwnedOperations) {
+                libraryPicked($0, confirmExisting: true)
+            }
+            .help(onLibraryChange == nil ? "Library options" : "Library options. Drop an AgentVM library folder here.")
         }
         .padding(12)
         .fileImporter(isPresented: $choosingLibrary, allowedContentTypes: [.folder]) { libraryPicked($0) }
@@ -496,7 +506,8 @@ struct ManagerView: View {
                     }
                     .id(record.id)
                 }
-                metadata("Disk Capacity", "\(record.diskGiB) GiB")
+                metadata("Guest Disk Capacity", "\(record.diskGiB) GiB")
+                diskUsage(.vm(record.id), bootID: boot?.id)
                 if let boot {
                     if state.setupActive, boot.privateSetupLeaseUntil != nil {
                         metadata("Network", "Private during setup")
@@ -1025,7 +1036,8 @@ struct ManagerView: View {
                 metadata(isCurrent ? "Current Revision" : "Previous Revision", base.revisionTitle)
                 metadata(base.lineage == nil ? "macOS" : "Restore Image", "\(base.release) (\(base.build))")
                 metadata("Resources", "\(base.cpuCount) vCPUs · \(base.memoryGiB) GiB RAM")
-                metadata("Disk Capacity", "\(base.diskGiB) GiB")
+                metadata("Guest Disk Capacity", "\(base.diskGiB) GiB")
+                diskUsage(.baseRevision(base.id))
             }
             HStack {
                 if isCurrent {
@@ -1209,6 +1221,15 @@ struct ManagerView: View {
         GridRow {
             Text(label).foregroundStyle(.secondary)
             Text(value)
+        }
+    }
+
+    private func diskUsage(_ target: VMDiskUsage.Target, bootID: UUID? = nil) -> some View {
+        GridRow {
+            Text("Disk Usage on Mac").foregroundStyle(.secondary)
+            VMDiskUsageValue(library: model.library, target: target, bootID: bootID)
+                .id(target)
+                .id(model.library.root)
         }
     }
 
