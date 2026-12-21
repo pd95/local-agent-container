@@ -49,7 +49,32 @@ struct VMCloneSettingsTests {
         #expect(refresh.sharedFolders == nil)
     }
 
-    private func makeSource(in library: VMLibrary) throws -> VMRecord {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "prepare"))
+    func clonedDescendantsInheritTheRefreshedGuestSystem() async throws {
+        let library = VMLibrary(root: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        try library.prepare()
+        let source = try makeSource(in: library, release: "14.6.1")
+        let bases = VMBaseStore(library: library)
+        let clones = VMCloneStore(library: library)
+        let base = try bases.save(source: source, name: "Sonoma")
+        let refresh = try await clones.createRefresh(from: base, networkOnStart: false)
+        let system = VMGuestSystem(release: "15.7.2", build: "24G325")
+        try VMRuntime(library: library, record: refresh).recordCleanShutdown(bootID: UUID(), guestSystem: system)
+        let revision = try bases.saveRevision(source: refresh, replacing: base)
+
+        var options = VMCloneOptions(base: revision)
+        options.name = "From the refreshed base"
+        let first = try await clones.createVM(from: revision, options: options)
+        #expect(first.release == "14.6.1" && first.guestSystem == system && first.supportsAgentVMGuest)
+        let firstRuntime = VMRuntime(library: library, record: first)
+        try firstRuntime.recordCleanShutdown(bootID: UUID())
+        options.name = "Descendant of the refreshed base"
+        let descendant = try await clones.createVM(from: first, options: options)
+        #expect(descendant.release == "14.6.1" && descendant.guestSystem == system && descendant.supportsAgentVMGuest)
+    }
+
+    private func makeSource(in library: VMLibrary, release: String? = nil) throws -> VMRecord {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
         let checkpoint = try #require(try seed.reservation())
@@ -72,7 +97,8 @@ struct VMCloneSettingsTests {
         let sourceShare = try VMSharedFolder(directory: folder)
         let source = try library.publish(
             VMRecord(
-                id: UUID(), name: "Clone Fixture", release: prepared.release, build: prepared.build, diskGiB: 1,
+                id: UUID(), name: "Clone Fixture", release: release ?? prepared.release, build: prepared.build,
+                diskGiB: 1,
                 cpuCount: prepared.cpuCount, memoryGiB: prepared.memoryGiB, minimumResources: prepared.minimumResources,
                 sharedFolders: [sourceShare]),
             from: stage)

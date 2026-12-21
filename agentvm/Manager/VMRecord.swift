@@ -19,6 +19,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var upgradeSourceVMID: UUID?
     var copyCodexOnUpgrade: Bool?
     var temporaryClone: Bool?
+    var guestSystem: VMGuestSystem?
 
     var connectsNetworkOnStart: Bool { networkOnStart != false }
 
@@ -26,9 +27,11 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
 
     var allowsInstallerMedia: Bool { temporaryTest != true }
 
-    var supportsSharedFolders: Bool { VMSharedFolder.supported(in: release) }
+    var guestVersion: GuestMacOSVersion? { guestSystem?.version ?? GuestMacOSVersion(release) }
 
-    var supportsAgentVMGuest: Bool { (GuestMacOSVersion(release)?.major ?? 0) >= 15 }
+    var supportsSharedFolders: Bool { (guestVersion?.major ?? 0) >= VMSharedFolder.minimumGuestMajor }
+
+    var supportsAgentVMGuest: Bool { (guestVersion?.major ?? 0) >= 15 }
 
     func resourceMinimum() throws -> VMResourceMinimum {
         if let minimumResources { return minimumResources }

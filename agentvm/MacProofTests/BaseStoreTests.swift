@@ -238,6 +238,71 @@ struct BaseStoreTests {
         #expect(try tests.journal(first.id) == nil)
     }
 
+    @MainActor @Test(arguments: [false, true])
+    func rejectsKnownPre15TestRunsBeforeChangingTheLibrary(hasPreviousRun: Bool) async throws {
+        let source = try makeSource(release: "14.6.1")
+        let library = source.library
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        try source.recordCleanShutdown(bootID: UUID())
+        let base = try VMBaseStore(library: library).save(source: source.record, name: "Sonoma")
+        let tests = VMBaseTestStore(library: library)
+        let journal = library.root.appending(path: "base-tests/\(base.id.uuidString).json")
+        if hasPreviousRun {
+            let lease = try tests.lockOperation(base.id)
+            defer { lease.release() }
+            let passed = VMBaseTest(baseID: base.id, vmID: UUID(), bootID: UUID(), phase: .passed)
+            try library.write(passed, to: journal)
+        }
+        let before = try? Data(contentsOf: journal)
+
+        let error = await #expect(throws: AgentVMError.self) { try await tests.run(base) }
+        #expect(error?.message == "Test Run requires macOS 15 or later. Its restore image is macOS 14.6.1.")
+        #expect((try? Data(contentsOf: journal)) == before)
+        #expect(try library.records() == [source.record])
+    }
+
+    @Test func refreshRecordsAnObservedSystemSeparatelyFromTheRestoreImage() throws {
+        let source = try makeSource(release: "14.6.1")
+        let library = source.library
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        try source.recordCleanShutdown(bootID: UUID())
+        let store = VMBaseStore(library: library)
+        let base = try store.save(source: source.record, name: "Sonoma")
+        let draft = try makeRefresh(of: base, in: library)
+        #expect(try draft.startRefreshRun(bootID: UUID(), installers: nil) != nil)
+        let observed = VMGuestSystem(release: "15.7.2", build: "24G325")
+        let boot = UUID()
+        try draft.recordCleanShutdown(bootID: boot, guestSystem: observed)
+        #expect(draft.verifiedShutdownSystem(bootID: boot) == observed)
+        #expect(draft.verifiedShutdownSystem(bootID: UUID()) == nil)
+        let revision = try store.saveRevision(source: draft.record, replacing: base)
+        #expect(revision.release == base.release && revision.build == base.build)
+        #expect(revision.guestSystem == observed && revision.guestVersion?.major == 15)
+        #expect(revision.testRunIneligibility == nil)
+        let completed = try #require(try library.records().first { $0.id == draft.record.id })
+        #expect(completed.refreshSourceRevisionID == nil && completed.supportsAgentVMGuest)
+        #expect(completed.guestSystem == observed)
+
+        var legacy = revision
+        legacy.guestSystem = nil
+        #expect(legacy.testRunIneligibility == nil)
+        #expect(base.testRunIneligibility != nil)
+    }
+
+    @Test func malformedSystemDoesNotInvalidateTheCleanShutdownReceipt() throws {
+        try withSource { source in
+            let boot = UUID()
+            try source.recordCleanShutdown(bootID: boot)
+            let receipt = source.directory.appending(path: "clean-shutdown.json")
+            let data = try Data(contentsOf: receipt)
+            var document = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            document["guestSystem"] = "malformed observation"
+            try JSONSerialization.data(withJSONObject: document).write(to: receipt, options: .atomic)
+            #expect(source.hasCleanShutdown(bootID: boot))
+            #expect(source.verifiedShutdownSystem(bootID: boot) == nil)
+        }
+    }
+
     private func makeRefresh(of base: VMBaseRevision, in library: VMLibrary) throws -> VMRuntime {
         let record = VMRecord(
             id: UUID(), name: "Refresh", release: base.release, build: base.build, diskGiB: base.diskGiB,
@@ -260,14 +325,14 @@ struct BaseStoreTests {
         try body(runtime)
     }
 
-    private func makeSource() throws -> VMRuntime {
+    private func makeSource(release: String = "27.3") throws -> VMRuntime {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "avm-base-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         let library = VMLibrary(root: root)
         try library.prepare()
         let vm = VMRecord(
-            id: UUID(), name: "Source", release: "27.3", build: "proof", diskGiB: 1, cpuCount: 4, memoryGiB: 8)
+            id: UUID(), name: "Source", release: release, build: "proof", diskGiB: 1, cpuCount: 4, memoryGiB: 8)
         let directory = library.instance(vm.id)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         try library.write(vm, to: directory.appending(path: "vm.json"))

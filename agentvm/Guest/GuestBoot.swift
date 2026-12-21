@@ -14,6 +14,6 @@ enum GuestBoot {
         let uid = geteuid()
         var console = stat()
         guard let id, uid != 0, stat("/dev/console", &console) == 0, console.st_uid == uid else { return nil }
-        return .init(guestBoot: id, consoleUser: uid)
+        return .init(guestBoot: id, consoleUser: uid, guestSystem: GuestDetailsReporter.system)
     }
 }

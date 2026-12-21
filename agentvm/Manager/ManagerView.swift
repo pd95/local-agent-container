@@ -201,7 +201,7 @@ struct ManagerView: View {
                     validate: VMBaseStore.validatedName
                 ) { try await model.rename(base, to: $0) }
             case .developerTools(let record):
-                if let guest = GuestMacOSVersion(record.release) {
+                if let guest = VMRuntime(library: model.library, record: record).guestVersion {
                     let target = try? VMAdministratorKeychain.Subject(vm: record).target(in: model.library)
                     let username = target.flatMap { try? VMAdministratorKeychain(target: $0).savedUsername() }
                     VMDeveloperToolsSheet(name: record.name, guest: guest, savedAdministrator: username) {
@@ -212,7 +212,7 @@ struct ManagerView: View {
                     }
                 }
             case .retrySetup(let record, let replacement):
-                if let guest = GuestMacOSVersion(record.release) {
+                if let guest = VMRuntime(library: model.library, record: record).guestVersion {
                     VMDeveloperToolsSheet(name: record.name, guest: guest, replacement: replacement) { installers, _ in
                         try model.retrySavedSetup(record, replacing: installers)
                     }
@@ -504,7 +504,9 @@ struct ManagerView: View {
                         }.buttonStyle(.link)
                     }
                 }
-                metadata("macOS", "\(record.release) (\(record.build))")
+                let system = VMRuntime(library: model.library, record: record).observedGuestSystem(boot: boot)
+                metadata("Last Observed macOS", system?.summary ?? "Unverified")
+                metadata("Restore Image", "\(record.release) (\(record.build))")
                 GridRow {
                     Text("Resources").foregroundStyle(.secondary)
                     VMResourceValues(record: record, editable: canEditHardware) { record, cpu, memory in
@@ -861,7 +863,7 @@ struct ManagerView: View {
             }
         }
         if record.allowsInstallerMedia {
-            let macOS = GuestMacOSVersion(record.release)?.major ?? 0
+            let macOS = VMRuntime(library: model.library, record: record).guestVersion?.major ?? 0
             if macOS >= VMSharedFolder.minimumGuestMajor {
                 let canInstall = canEditSettings(record, state: state) && state.requirement == .normal
                 Button(macOS >= 15 ? "Developer Tools…" : "Installer Files…") { sheet = .developerTools(record) }
@@ -933,10 +935,11 @@ struct ManagerView: View {
         guard let base else { return "The source revision is unavailable." }
         let isCurrent = model.currentBase(inFamilyOf: base) == base
         if let boot {
-            if record.supportsAgentVMGuest {
-                return boot.guestIsConnected()
-                    ? "Use the Refresh checklist in AgentVM-Guest or shut down normally to save your changes."
-                    : "Sign in and open AgentVM-Guest to continue the refresh."
+            if boot.guestIsConnected() {
+                return "Use the Refresh checklist in AgentVM-Guest or shut down normally to save your changes."
+            }
+            if ((boot.guestSystem?.version ?? record.guestVersion)?.major ?? 0) >= 15 {
+                return "Sign in and open AgentVM-Guest to continue the refresh."
             }
             return "Make your changes in macOS, then shut down to save them."
         }
@@ -1042,7 +1045,8 @@ struct ManagerView: View {
             Text(base.name).font(.title2.bold())
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                 metadata(isCurrent ? "Current Revision" : "Previous Revision", base.revisionTitle)
-                metadata(base.lineage == nil ? "macOS" : "Restore Image", "\(base.release) (\(base.build))")
+                metadata("Last Observed macOS", base.guestSystem?.summary ?? "Unverified")
+                metadata("Restore Image", "\(base.release) (\(base.build))")
                 metadata("Resources", "\(base.cpuCount) vCPUs · \(base.memoryGiB) GiB RAM")
                 metadata("Guest Disk Capacity", "\(base.diskGiB) GiB")
                 diskUsage(.baseRevision(base.id))
@@ -1067,6 +1071,9 @@ struct ManagerView: View {
                 }
             }
             if let test { baseTestDetail(test, base: base) }
+            if isCurrent, let reason = base.testRunIneligibility {
+                Text(reason).font(.callout).foregroundStyle(.secondary)
+            }
             if isCurrent, !previous.isEmpty {
                 DisclosureGroup("Previous Revisions") {
                     ForEach(previous) { revision in
@@ -1131,7 +1138,7 @@ struct ManagerView: View {
             }
             if canRunTest {
                 Button("Test Run…") { baseToTest = base }
-                    .disabled(model.activeTests.contains(base.id))
+                    .disabled(model.activeTests.contains(base.id) || base.testRunIneligibility != nil)
             }
             Button("Rename…") { sheet = .renameBase(base) }
                 .disabled(

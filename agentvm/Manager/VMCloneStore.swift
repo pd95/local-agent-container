@@ -57,7 +57,7 @@ struct VMCloneStore: Sendable {
             throw AgentVMError("Make this VM permanent before upgrading its base.")
         }
         if options.copyCodexOnUpgrade {
-            guard source.supportsAgentVMGuest, (GuestMacOSVersion(target.release)?.major ?? 0) >= 15 else {
+            guard source.supportsAgentVMGuest, (target.guestVersion?.major ?? 0) >= 15 else {
                 throw AgentVMError("Codex transfer requires AgentVM-Guest in both VMs.")
             }
         }
@@ -105,7 +105,8 @@ struct VMCloneStore: Sendable {
         let record = VMRecord(
             id: id, name: name, release: source.release, build: source.build, diskGiB: source.diskGiB,
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
-            baseRevisionID: source.baseRevisionID, networkOnStart: options.networkOnStart, sharedFolders: shares)
+            baseRevisionID: source.baseRevisionID, networkOnStart: options.networkOnStart, sharedFolders: shares,
+            guestSystem: runtime.verifiedShutdownSystem() ?? source.guestSystem)
         return try library.publish(record, from: stage)
     }
 
@@ -153,8 +154,7 @@ struct VMCloneStore: Sendable {
         try library.checkNameAvailability(name)
         let minimum = try base.resourceMinimum()
         try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
-        let shares = try VMSharedFolder.validated(
-            options.sharedFolders, supported: VMSharedFolder.supported(in: base.release))
+        let shares = try VMSharedFolder.validated(options.sharedFolders, supported: base.supportsSharedFolders)
         let stage = library.root.appending(path: ".cloning-\(id.uuidString)", directoryHint: .isDirectory)
         try registerStage(at: stage)
         defer { removeStage(at: stage) }
@@ -179,7 +179,7 @@ struct VMCloneStore: Sendable {
             temporaryTest: testRunID == nil ? nil : true, refreshSourceRevisionID: refreshing ? base.id : nil,
             sharedFolders: shares, upgradeSourceVMID: upgradeSource?.id,
             copyCodexOnUpgrade: upgradeSource != nil && options.copyCodexOnUpgrade ? true : nil,
-            temporaryClone: temporary ? true : nil)
+            temporaryClone: temporary ? true : nil, guestSystem: base.guestSystem)
         return try library.publish(record, from: stage)
     }
 

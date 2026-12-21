@@ -91,6 +91,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
         let guestBoot: UUID
         let consoleUser: UInt32
         var unattendedSettingsReady: Bool?
+        var guestSystem: VMGuestSystem?
     }
 
     var setupStepsComplete: Bool { steps.allSatisfy { $0.status == .complete } }
@@ -132,5 +133,15 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
         let planID: UUID
         let bootID: UUID
         let kind: Kind
+    }
+}
+
+extension GuestSetupPlan.RestartEvidence {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        guestBoot = try values.decode(UUID.self, forKey: .guestBoot)
+        consoleUser = try values.decode(UInt32.self, forKey: .consoleUser)
+        unattendedSettingsReady = try values.decodeIfPresent(Bool.self, forKey: .unattendedSettingsReady)
+        guestSystem = try? values.decode(VMGuestSystem.self, forKey: .guestSystem)
     }
 }

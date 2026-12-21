@@ -79,9 +79,7 @@ extension VMRuntime {
     }
 
     func readRefreshProgress() throws -> VMRefreshProgress? {
-        guard let predecessor = record.refreshSourceRevisionID, record.supportsAgentVMGuest,
-            record.temporaryTest != true
-        else { return nil }
+        guard let predecessor = record.refreshSourceRevisionID, record.temporaryTest != true else { return nil }
         var info = stat()
         if lstat(refreshProgressFile.path, &info) != 0, errno == ENOENT {
             return .init(vmID: record.id, predecessor: predecessor)

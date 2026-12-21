@@ -209,7 +209,7 @@ extension VMRuntime {
         let leases = try lockStoppedRecord(busy: "Shut down the VM to retry setup.")
         defer { for lease in leases.reversed() { lease.release() } }
         try selected.validate(
-            guestMajor: GuestMacOSVersion(record.release)?.major ?? 0, sharedFolders: record.sharedFolders ?? [])
+            guestMajor: guestVersion?.major ?? 0, sharedFolders: record.sharedFolders ?? [])
         try updateSetupProgress(reason: .retryRequested) { progress in
             reconcile(&progress, bootID: nil, recordingAt: .now)
             guard let media = progress.replacementMedia ?? record.setupPlan, let previous = media.installers else {

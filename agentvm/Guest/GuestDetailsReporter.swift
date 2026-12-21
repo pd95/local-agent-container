@@ -2,9 +2,13 @@ import Darwin
 import Foundation
 
 enum GuestDetailsReporter {
-    static func collect() -> GuestDetails {
+    static let system: VMGuestSystem = {
         let version = ProcessInfo.processInfo.operatingSystemVersion
-        let versionText = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+        return VMGuestSystem(
+            release: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", build: build())
+    }()
+
+    static func collect() -> GuestDetails {
         let volume = try? URL(filePath: "/", directoryHint: .isDirectory).resourceValues(forKeys: [
             .volumeAvailableCapacityKey
         ])
@@ -13,7 +17,7 @@ enum GuestDetailsReporter {
         let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].map { detect(URL(filePath: $0)) }
         let brewNotFound: GuestDetails.Tool = brew.contains(.unavailable) ? .unavailable : .notDetected
         return GuestDetails(
-            macOSVersion: versionText, macOSBuild: build(), availableBytes: availableBytes,
+            macOSVersion: system.release, macOSBuild: system.build, availableBytes: availableBytes,
             xcode: detect(xcodeURL, directory: true),
             commandLineTools: detect(URL(filePath: "/Library/Developer/CommandLineTools/usr/bin/clang")),
             homebrew: brew.contains(.detected) ? .detected : brewNotFound)

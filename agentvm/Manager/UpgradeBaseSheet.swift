@@ -102,10 +102,10 @@ struct UpgradeBaseSheet: View {
 
     private var target: VMBaseRevision? { upgrade.targets.first { $0.id == targetID } }
 
-    private var supportsSharedFolders: Bool? { target.map { VMSharedFolder.supported(in: $0.release) } }
+    private var supportsSharedFolders: Bool? { target?.supportsSharedFolders }
 
     private var canCopyCodex: Bool {
-        source.supportsAgentVMGuest && (target.flatMap { GuestMacOSVersion($0.release) }?.major ?? 0) >= 15
+        source.supportsAgentVMGuest && (target?.guestVersion?.major ?? 0) >= 15
     }
 
     private var bounds: VMResourceBounds? {
@@ -154,7 +154,8 @@ struct UpgradeBaseSheet: View {
     }
 
     private func baseDetail(_ base: VMBaseRevision) -> String {
-        "\(base.name) · \(base.revisionTitle) · macOS \(base.release)"
+        let system = base.guestSystem.map { "Last observed macOS \($0.summary)" } ?? "Restore Image \(base.release)"
+        return "\(base.name) · \(base.revisionTitle) · \(system)"
     }
 
     private func submit() async {

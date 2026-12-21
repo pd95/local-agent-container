@@ -20,10 +20,22 @@ struct VMBaseRevision: Codable, Equatable, Identifiable, Sendable {
     var minimumResources: VMResourceMinimum?
     var lineage: Lineage?
     var originRevisionID: UUID?
+    var guestSystem: VMGuestSystem?
 
     var familyID: UUID { lineage?.familyID ?? id }
     var number: Int { lineage?.number ?? 1 }
     var revisionTitle: String { "Revision \(number)" }
+    var guestVersion: GuestMacOSVersion? { guestSystem?.version ?? GuestMacOSVersion(release) }
+    var supportsSharedFolders: Bool { (guestVersion?.major ?? 0) >= VMSharedFolder.minimumGuestMajor }
+
+    var testRunIneligibility: String? {
+        let observed = guestSystem.flatMap { $0.version == nil ? nil : $0.release }
+        let knownRelease = observed ?? (lineage == nil && originRevisionID == nil ? release : nil)
+        guard let knownRelease, let version = GuestMacOSVersion(knownRelease), version.major < 15 else { return nil }
+        let detail =
+            observed == nil ? "Its restore image is macOS \(knownRelease)." : "Last observed macOS is \(knownRelease)."
+        return "Test Run requires macOS 15 or later. \(detail)"
+    }
 
     func resourceMinimum() throws -> VMResourceMinimum {
         guard let memory = UInt64(exactly: memoryGiB), memory <= UInt64.max / VMResourceBounds.gibibyte else {
@@ -239,7 +251,9 @@ struct VMBaseStore: Sendable {
             diskGiB: source.diskGiB, cpuCount: source.cpuCount, memoryGiB: source.memoryGiB,
             minimumResources: source.minimumResources,
             lineage: predecessor.map { .init(familyID: $0.familyID, predecessorID: $0.id, number: $0.number + 1) },
-            originRevisionID: predecessor == nil ? source.refreshSourceRevisionID : nil)
+            originRevisionID: predecessor == nil ? source.refreshSourceRevisionID : nil,
+            guestSystem: runtime.verifiedShutdownSystem()
+                ?? (source.refreshSourceRevisionID == nil ? source.guestSystem : nil))
         try library.write(saved, to: stage.appending(path: "base.json"))
 
         let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
@@ -283,6 +297,7 @@ struct VMBaseStore: Sendable {
     private func finishRefresh(_ source: VMRecord, published: VMBaseRevision) throws -> VMRecord {
         var completed = source
         completed.refreshSourceRevisionID = nil
+        completed.guestSystem = published.guestSystem
         do {
             try library.write(completed, to: library.instance(source.id).appending(path: "vm.json"))
         } catch {

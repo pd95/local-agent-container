@@ -18,6 +18,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var shutdown: Shutdown?
     var lastGuestContact: TimeInterval?
     var guestDetails: GuestDetails?
+    var guestSystem: VMGuestSystem?
     var guestSetupCompleted: Bool?
     var installerShare: InstallerShare?
     var additionalInstallerFiles: Bool?
@@ -270,7 +271,7 @@ struct VMRuntime {
         guard record.allowsInstallerMedia, try startRequirement() == requirement else {
             throw AgentVMError("The VM’s guest setup state changed before the installer share could be prepared.")
         }
-        try VMInstallerSelection.checkGuestSupport(GuestMacOSVersion(record.release)?.major ?? 0, automated: automated)
+        try VMInstallerSelection.checkGuestSupport(guestVersion?.major ?? 0, automated: automated)
         try VMSharedFolder.requireInstallerShareNameAvailable(in: record.sharedFolders ?? [])
         if requirement != .verifyGuestSetup { try requireGuestSetupComplete() }
     }
@@ -956,7 +957,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func recordRefreshGuestContact(_ contact: GuestStatusWire.Contact) {
-        guard var refresh = refreshRun, let evidence = contact.restartEvidence else { return }
+        guard var refresh = refreshRun, let evidence = contact.restartEvidence, evidence.consoleUser != 0
+        else { return }
+        if contact.refreshAction?.kind != .finalize {
+            boot.guestSystem = evidence.guestSystem.flatMap { $0.version == nil ? nil : $0 }
+        }
         let previous = refresh.progress
         let retryingRefresh = boot.shutdown == .forceAvailable && refresh.handledFinalizeID != nil
         let shouldFinalize = refresh.receive(
@@ -1403,7 +1408,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
                 if cleanShutdown, !forceStopAttempted {
                     do {
-                        try runtime.recordCleanShutdown(bootID: boot.id)
+                        try runtime.recordCleanShutdown(bootID: boot.id, guestSystem: boot.guestSystem)
                     } catch {
                         NSLog("Could not record the clean VM shutdown: %@", error.localizedDescription)
                     }

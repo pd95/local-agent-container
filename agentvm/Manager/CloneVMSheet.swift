@@ -22,7 +22,8 @@ struct CloneVMSheet: View {
 
     init(base: VMBaseRevision, create: @escaping (VMCloneOptions) async throws -> Void) {
         self.init(
-            sourceName: base.name, release: base.release, fromVM: false, defaults: .init(base: base),
+            sourceName: base.name, supportsSharedFolders: base.supportsSharedFolders,
+            fromVM: false, defaults: .init(base: base),
             minimum: base.resourceMinimum
         ) {
             options, _ in try await create(options)
@@ -33,19 +34,20 @@ struct CloneVMSheet: View {
         var options = VMCloneOptions(vm: vm)
         options.name = name
         self.init(
-            sourceName: vm.name, release: vm.release, fromVM: true, defaults: options, minimum: vm.resourceMinimum,
+            sourceName: vm.name, supportsSharedFolders: vm.supportsSharedFolders,
+            fromVM: true, defaults: options, minimum: vm.resourceMinimum,
             create: create)
     }
 
     private init(
-        sourceName: String, release: String, fromVM: Bool, defaults: VMCloneOptions,
+        sourceName: String, supportsSharedFolders: Bool, fromVM: Bool, defaults: VMCloneOptions,
         minimum: () throws -> VMResourceMinimum,
         create: @escaping (VMCloneOptions, Bool) async throws -> Void
     ) {
         self.sourceName = sourceName
         self.fromVM = fromVM
         self.defaults = defaults
-        supportsSharedFolders = VMSharedFolder.supported(in: release)
+        self.supportsSharedFolders = supportsSharedFolders
         self.create = create
         resources = Result { try VMResourceBounds.host(minimum: minimum()) }
         _name = State(initialValue: defaults.name)

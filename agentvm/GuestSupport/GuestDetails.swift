@@ -1,5 +1,19 @@
 import Foundation
 
+struct VMGuestSystem: Codable, Equatable, Sendable {
+    let release: String
+    let build: String?
+
+    var version: GuestMacOSVersion? {
+        guard GuestDetails.isVersionText(release), build.map(GuestDetails.isVersionText) ?? true,
+            let version = GuestMacOSVersion(release), version.major > 0
+        else { return nil }
+        return version
+    }
+
+    var summary: String { build.map { "\(release) (\($0))" } ?? release }
+}
+
 struct GuestDetails: Codable, Equatable, Sendable {
     enum Tool: String, Codable, Sendable {
         case detected, notDetected, unavailable

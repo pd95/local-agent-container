@@ -8,6 +8,20 @@ struct VMCleanShutdown: Codable, Equatable, Sendable {
     let disk: VMFileIdentity
     let hardware: VMFileIdentity
     let auxiliary: VMFileIdentity
+    var guestSystem: VMGuestSystem?
+}
+
+extension VMCleanShutdown {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        vmID = try values.decode(UUID.self, forKey: .vmID)
+        bootID = try values.decode(UUID.self, forKey: .bootID)
+        machineIdentifier = try values.decode(Data.self, forKey: .machineIdentifier)
+        disk = try values.decode(VMFileIdentity.self, forKey: .disk)
+        hardware = try values.decode(VMFileIdentity.self, forKey: .hardware)
+        auxiliary = try values.decode(VMFileIdentity.self, forKey: .auxiliary)
+        guestSystem = try? values.decode(VMGuestSystem.self, forKey: .guestSystem)
+    }
 }
 
 struct VMFileIdentity: Codable, Equatable, Sendable {
@@ -33,6 +47,13 @@ struct VMFileIdentity: Codable, Equatable, Sendable {
 extension VMRuntime {
     private var shutdownReceipt: URL { directory.appending(path: "clean-shutdown.json") }
 
+    func observedGuestSystem(boot: VMBoot? = nil) -> VMGuestSystem? {
+        let system = (boot ?? status())?.guestSystem ?? verifiedShutdownSystem() ?? record.guestSystem
+        return system.flatMap { $0.version == nil ? nil : $0 }
+    }
+
+    var guestVersion: GuestMacOSVersion? { observedGuestSystem()?.version ?? record.guestVersion }
+
     func clearCleanShutdown() throws {
         do {
             try FileManager.default.removeItem(at: shutdownReceipt)
@@ -41,24 +62,35 @@ extension VMRuntime {
         }
     }
 
-    func recordCleanShutdown(bootID: UUID) throws {
-        let receipt = try shutdownSnapshot(bootID: bootID)
+    func recordCleanShutdown(bootID: UUID, guestSystem: VMGuestSystem? = nil) throws {
+        let receipt = try shutdownSnapshot(bootID: bootID, guestSystem: guestSystem)
         try library.write(receipt, to: shutdownReceipt)
     }
 
     func hasCleanShutdown(bootID: UUID? = nil) -> Bool {
-        guard let receipt = try? library.read(VMCleanShutdown.self, from: shutdownReceipt) else { return false }
-        guard bootID == nil || receipt.bootID == bootID else { return false }
-        return (try? shutdownSnapshot(bootID: receipt.bootID)) == receipt
+        cleanShutdown(bootID: bootID) != nil
     }
 
-    private func shutdownSnapshot(bootID: UUID) throws -> VMCleanShutdown {
+    func verifiedShutdownSystem(bootID: UUID? = nil) -> VMGuestSystem? {
+        guard let system = cleanShutdown(bootID: bootID)?.guestSystem, system.version != nil else { return nil }
+        return system
+    }
+
+    private func cleanShutdown(bootID: UUID?) -> VMCleanShutdown? {
+        guard let receipt = try? library.read(VMCleanShutdown.self, from: shutdownReceipt),
+            bootID == nil || receipt.bootID == bootID,
+            (try? shutdownSnapshot(bootID: receipt.bootID, guestSystem: receipt.guestSystem)) == receipt
+        else { return nil }
+        return receipt
+    }
+
+    private func shutdownSnapshot(bootID: UUID, guestSystem: VMGuestSystem?) throws -> VMCleanShutdown {
         let identity = try Data(contentsOf: directory.appending(path: "identity"))
         guard !identity.isEmpty else { throw AgentVMError("The VM is missing its machine identity.") }
         let disk = try VMFileIdentity(of: directory.appending(path: "disk.asif"))
         return VMCleanShutdown(
             vmID: record.id, bootID: bootID, machineIdentifier: identity, disk: disk,
             hardware: try VMFileIdentity(of: directory.appending(path: "hardware")),
-            auxiliary: try VMFileIdentity(of: directory.appending(path: "auxiliary")))
+            auxiliary: try VMFileIdentity(of: directory.appending(path: "auxiliary")), guestSystem: guestSystem)
     }
 }
