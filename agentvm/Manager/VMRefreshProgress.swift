@@ -56,6 +56,12 @@ extension VMRuntime {
     private var refreshProgressFile: URL { directory.appending(path: "refresh-progress.json") }
 
     func startRefreshRun(bootID: UUID, installers: GuestDeveloperToolsJob?) throws -> VMRefreshRun? {
+        guard record.refreshSourceRevisionID != nil else { return nil }
+        if let bases = try? VMBaseStore(library: library).revisions(),
+            VMBaseStore.publishedRevision(from: record, in: bases) != nil
+        {
+            return nil
+        }
         guard var progress = try readRefreshProgress() else { return nil }
         let job = installers.flatMap { $0.selectedTools.isEmpty ? nil : $0 }
         if let job {

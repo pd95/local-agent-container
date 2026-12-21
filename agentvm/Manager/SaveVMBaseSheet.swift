@@ -17,9 +17,17 @@ struct SaveVMBaseSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Save as New Base").font(.title2.bold())
-            Text(
-                "The base captures the guest’s files, accounts, and settings. \(source.name) stays available as a VM."
-            )
+            if source.refreshSourceRevisionID == nil {
+                Text(
+                    "The base captures the guest’s files, accounts, and settings. "
+                        + "\(source.name) stays available as a VM."
+                )
+            } else {
+                Text(
+                    "Create a separate base at Revision 1. The original base keeps its current revision, "
+                        + "and \(source.name) stays available as a VM."
+                )
+            }
             TextField("Base Name", text: $name)
                 .disabled(saving)
             if saving {

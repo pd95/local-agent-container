@@ -19,6 +19,7 @@ struct VMBaseRevision: Codable, Equatable, Identifiable, Sendable {
     let memoryGiB: Int
     var minimumResources: VMResourceMinimum?
     var lineage: Lineage?
+    var originRevisionID: UUID?
 
     var familyID: UUID { lineage?.familyID ?? id }
     var number: Int { lineage?.number ?? 1 }
@@ -66,7 +67,10 @@ struct VMBaseStore: Sendable {
 
     static func publishedRevision(from draft: VMRecord, in revisions: [VMBaseRevision]) -> VMBaseRevision? {
         guard let predecessor = draft.refreshSourceRevisionID else { return nil }
-        return revisions.first { $0.sourceVMID == draft.id && $0.lineage?.predecessorID == predecessor }
+        return revisions.first {
+            let origin = $0.lineage?.predecessorID ?? $0.originRevisionID
+            return $0.sourceVMID == draft.id && origin == predecessor
+        }
     }
 
     func revision(_ id: UUID) throws -> VMBaseRevision {
@@ -90,6 +94,7 @@ struct VMBaseStore: Sendable {
             throw AgentVMError("Base revision \(id.uuidString) is missing from this library.")
         }
         guard revision.id == id else { throw AgentVMError("The base record does not match its revision directory.") }
+        guard revision.originRevisionID != id else { throw AgentVMError("The base has an invalid source revision.") }
         if let lineage = revision.lineage {
             guard lineage.number > 1, lineage.number < Int.max, lineage.familyID != id, lineage.predecessorID != id
             else {
@@ -165,10 +170,13 @@ struct VMBaseStore: Sendable {
     }
 
     func save(source: VMRecord, name enteredName: String) throws -> VMBaseRevision {
-        guard source.refreshSourceRevisionID == nil else {
-            throw AgentVMError("Use Save as New Revision for a refresh VM.")
+        let name = try Self.validatedName(enteredName)
+        if let origin = source.refreshSourceRevisionID {
+            let lease = try VMFileLock(at: leaseURL(origin))
+            defer { lease.release() }
+            return try save(source: source, name: name, predecessor: nil)
         }
-        return try save(source: source, name: checkedName(enteredName), predecessor: nil)
+        return try save(source: source, name: name, predecessor: nil)
     }
 
     func saveRevision(source: VMRecord, replacing expected: VMBaseRevision) throws -> VMBaseRevision {
@@ -192,21 +200,23 @@ struct VMBaseStore: Sendable {
     private func save(source: VMRecord, name: String, predecessor: VMBaseRevision?) throws -> VMBaseRevision {
         try library.prepare()
         let runtime = VMRuntime(library: library, record: source)
-        let launch = try VMFileLock(at: runtime.directory.appending(path: "launch.lock"))
-        defer { launch.release() }
-        guard !VMFileLock.isHeld(at: runtime.lock) else {
-            throw AgentVMError("Shut down the VM before saving it as a base.")
+        let sourceLeases = try runtime.lockStoppedRecord(busy: "Shut down the VM before saving it as a base.")
+        defer { for lease in sourceLeases.reversed() { lease.release() } }
+        if source.refreshSourceRevisionID != nil {
+            let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
+            defer { publish.release() }
+            try rejectPublishedRefresh(source)
         }
-        let runner = try VMFileLock(at: runtime.lock)
-        defer { runner.release() }
-        let current = try library.read(VMRecord.self, from: runtime.directory.appending(path: "vm.json"))
-        guard current == source else { throw AgentVMError("The source VM changed. Select it again.") }
         try runtime.requireGuestSetupComplete()
-        guard source.baseRevisionID == nil else {
+        guard source.baseRevisionID == nil, source.temporaryTest != true else {
             throw AgentVMError("Saving a base requires a VM restored directly from macOS installation media.")
         }
         guard runtime.hasCleanShutdown() else {
             throw AgentVMError("Start this VM and shut it down normally before saving it as a base.")
+        }
+        if predecessor == nil {
+            _ = try checkedName(name)
+            if let origin = source.refreshSourceRevisionID { _ = try snapshot(origin) }
         }
 
         let id = UUID()
@@ -228,32 +238,59 @@ struct VMBaseStore: Sendable {
             id: id, name: name, sourceVMID: source.id, release: source.release, build: source.build,
             diskGiB: source.diskGiB, cpuCount: source.cpuCount, memoryGiB: source.memoryGiB,
             minimumResources: source.minimumResources,
-            lineage: predecessor.map { .init(familyID: $0.familyID, predecessorID: $0.id, number: $0.number + 1) })
+            lineage: predecessor.map { .init(familyID: $0.familyID, predecessorID: $0.id, number: $0.number + 1) },
+            originRevisionID: predecessor == nil ? source.refreshSourceRevisionID : nil)
         try library.write(saved, to: stage.appending(path: "base.json"))
 
         let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
         defer { publish.release() }
+        try rejectPublishedRefresh(source)
         if let predecessor {
             guard try currentRevisions().contains(predecessor) else {
                 throw AgentVMError("The current base revision changed while AgentVM was saving the new revision.")
             }
         } else {
             _ = try checkedName(name)
+            if let origin = saved.originRevisionID { _ = try snapshot(origin) }
         }
         guard renamex_np(stage.path, directory(id).path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not publish the base: \(String(cString: strerror(errno)))")
         }
-        if predecessor != nil {
-            var completed = source
-            completed.refreshSourceRevisionID = nil
-            do {
-                try library.write(completed, to: runtime.directory.appending(path: "vm.json"))
-            } catch {
-                // The published revision still identifies the completed refresh if this write fails.
-                NSLog("Could not clear the refresh from VM %@: %@", source.id.uuidString, error.localizedDescription)
-            }
-        }
+        if source.refreshSourceRevisionID != nil { try finishRefresh(source, published: saved) }
         return saved
+    }
+
+    private func rejectPublishedRefresh(_ source: VMRecord) throws {
+        guard source.refreshSourceRevisionID != nil,
+            let published = try Self.publishedRevision(from: source, in: revisions())
+        else { return }
+        try finishRefresh(source, published: published)
+        throw AgentVMError("This refresh was already saved as “\(published.name)” \(published.revisionTitle).")
+    }
+
+    func recoverPublishedRefresh(_ source: VMRecord, in knownRevisions: [VMBaseRevision]) throws -> VMRecord {
+        guard Self.publishedRevision(from: source, in: knownRevisions) != nil else { return source }
+        let runtime = VMRuntime(library: library, record: source)
+        let leases = try runtime.lockStoppedRecord(busy: "Shut down the VM to finish saving the refresh.")
+        defer { for lease in leases.reversed() { lease.release() } }
+        let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"))
+        defer { publish.release() }
+        guard let published = try Self.publishedRevision(from: source, in: revisions()) else { return source }
+        return try finishRefresh(source, published: published)
+    }
+
+    @discardableResult
+    private func finishRefresh(_ source: VMRecord, published: VMBaseRevision) throws -> VMRecord {
+        var completed = source
+        completed.refreshSourceRevisionID = nil
+        do {
+            try library.write(completed, to: library.instance(source.id).appending(path: "vm.json"))
+        } catch {
+            throw AgentVMError(
+                "Saved “\(published.name)”, but could not finish updating the refresh VM. "
+                    + "AgentVM can finish this after the VM is stopped and its library is writable.")
+        }
+        return completed
     }
 
     private func copySnapshot(from source: URL, to stage: URL, diskGiB: Int) throws {

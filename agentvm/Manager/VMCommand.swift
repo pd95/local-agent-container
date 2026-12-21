@@ -44,8 +44,14 @@ enum VMCommand {
             }
             let name = options[1]
             let match = try library.records().first { $0.name == name && $0.temporaryTest != true }
-            guard let record = match else {
+            guard var record = match else {
                 throw AgentVMError("No VM named “\(name)”.")
+            }
+            if action == "start", record.refreshSourceRevisionID != nil {
+                let store = VMBaseStore(library: library)
+                if let revisions = try? store.revisions() {
+                    record = try store.recoverPublishedRefresh(record, in: revisions)
+                }
             }
             let runtime = VMRuntime(library: library, record: record)
             switch action {

@@ -40,6 +40,7 @@ struct AssistedRestoreCheckpoint {
         case guest = "guest-work"
         case base = "base-work"
         case baseRefresh = "base-refresh-work"
+        case baseFork = "base-fork-work"
         case testRun = "test-run-work"
         case account = "account-work"
         case remoteLogin = "remote-login-work"
@@ -278,10 +279,13 @@ struct AssistedRestoreCheckpoint {
     }
 
     func removeVerifiedRefresh(matching checkpoint: Record) throws {
-        guard library.root.lastPathComponent == Workspace.baseRefresh.rawValue,
+        let profile = library.root.lastPathComponent
+        let isFork = profile == Workspace.baseFork.rawValue
+        guard isFork || profile == Workspace.baseRefresh.rawValue,
             let proof = checkpoint.refreshProof, let original = proof.original, let current = proof.current,
             let existing = proof.existingClone, let new = proof.newClone, proof.verifiedPrevious,
-            original.sourceVMID == checkpoint.vmID, current.lineage?.predecessorID == original.id,
+            original.sourceVMID == checkpoint.vmID,
+            (isFork ? current.originRevisionID : current.lineage?.predecessorID) == original.id,
             existing.baseRevisionID == original.id, new.baseRevisionID == current.id
         else { throw AgentVMError("The refresh proof could not be identified for cleanup.") }
         let records = try library.records()

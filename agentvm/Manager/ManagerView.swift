@@ -578,18 +578,15 @@ struct ManagerView: View {
             }
             if pendingRefresh {
                 VStack(alignment: .leading, spacing: 8) {
-                    let ready =
-                        model.readyRefreshVMs.contains(record.id) && showsSaveRevision(for: record, state: state)
+                    let ready = model.readyRefreshVMs.contains(record.id)
                     Text(ready ? "Ready to Save" : "Refresh in progress").font(.headline)
                     Text(refreshInstructions(for: refreshBase, record: record, boot: boot))
                         .foregroundStyle(.secondary)
-                    if showsSaveRevision(for: record, state: state) {
-                        saveRevisionButton(record, enabled: state.canSave)
-                    }
+                    HStack { refreshSaveActions(record, state: state) }
                 }
             }
             if state.saving {
-                ProgressView(pendingRefresh ? "Saving revision…" : "Saving base…")
+                ProgressView("Saving base…")
             } else if boot == nil, state.canSaveBase, !state.clean, !state.starting,
                 !state.setupActive, !state.needsAutomaticSetup
             {
@@ -864,9 +861,7 @@ struct ManagerView: View {
         let state = vmActionState(for: record)
         if !state.setupActive {
             vmPrimaryActions(record, state: state)
-            if showsSaveRevision(for: record, state: state) {
-                saveRevisionButton(record, enabled: state.canSave)
-            }
+            refreshSaveActions(record, state: state)
             Divider()
         }
         vmMoreActions(record, state: state)
@@ -877,16 +872,19 @@ struct ManagerView: View {
             && !model.cloningVMs.contains(record.id) && !model.trashing.contains(record.id)
     }
 
-    private func showsSaveRevision(for record: VMRecord, state: VMActionState) -> Bool {
-        guard state.boot == nil, !state.setupActive, model.isRefreshPending(record),
-            let base = refreshPredecessor(for: record), model.currentBase(inFamilyOf: base) == base
-        else { return false }
-        return true
-    }
-
-    private func saveRevisionButton(_ record: VMRecord, enabled: Bool) -> some View {
-        Button("Save as New Revision…") { revisionToSave = record }
-            .disabled(!enabled)
+    @ViewBuilder
+    private func refreshSaveActions(_ record: VMRecord, state: VMActionState) -> some View {
+        if state.boot == nil, !state.setupActive, model.isRefreshPending(record),
+            let base = refreshPredecessor(for: record)
+        {
+            let enabled = state.canSave && !model.trashing.contains(record.id)
+            if model.currentBase(inFamilyOf: base) == base {
+                Button("Save as New Revision…") { revisionToSave = record }
+                    .disabled(!enabled)
+            }
+            Button("Save as New Base…") { sheet = .saveBase(record) }
+                .disabled(!enabled)
+        }
     }
 
     private func refreshPredecessor(for record: VMRecord) -> VMBaseRevision? {
@@ -895,17 +893,21 @@ struct ManagerView: View {
 
     private func refreshInstructions(for base: VMBaseRevision?, record: VMRecord, boot: VMBoot?) -> String {
         guard let base else { return "The source revision is unavailable." }
-        guard model.currentBase(inFamilyOf: base) == base else { return "The current base revision has changed." }
+        let isCurrent = model.currentBase(inFamilyOf: base) == base
         if let boot {
             if record.supportsAgentVMGuest {
                 return boot.guestIsConnected()
-                    ? "Use the Refresh checklist in AgentVM-Guest if available, or shut down normally to save a revision."
+                    ? "Use the Refresh checklist in AgentVM-Guest or shut down normally to save your changes."
                     : "Sign in and open AgentVM-Guest to continue the refresh."
             }
-            return "Make your changes in macOS, then shut down to save a new revision."
+            return "Make your changes in macOS, then shut down to save them."
         }
-        if model.cleanVMs.contains(record.id) { return "Save a new revision when your changes are ready." }
-        return "Start this VM and shut down macOS normally before saving a revision."
+        if model.cleanVMs.contains(record.id) {
+            return isCurrent
+                ? "Save a new revision or create a separate base when your changes are ready."
+                : "This base has a newer revision. You can save these changes as a separate base."
+        }
+        return "Start this VM and shut down macOS normally before saving your changes."
     }
 
     private func saveRevision(from record: VMRecord, replacing base: VMBaseRevision) async {

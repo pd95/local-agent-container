@@ -60,10 +60,11 @@ Choose **Disconnected** for an offline refresh. On a stopped draft, use
 **Developer Tools…** to start it with selected installers. In AgentVM-Guest,
 use the **Refresh** checklist to restart and then choose
 **Shut Down and Finalize**. Confirm the native macOS prompt if shown. You can
-also shut down the VM normally. In Manager, choose **Save as New Revision…**.
-The working VM stays in your library. **Clone…** and
-`agentctl vm create --base NAME` now use the new current revision, and existing
-VMs keep their exact original disk dependency. Use **Previous Revisions** to
+also shut down the VM normally. In Manager, choose **Save as New Revision…**
+to update the original base or **Save as New Base…** to publish the refresh
+under a separate name at Revision 1. The working VM stays in your library.
+**Clone…** and `agentctl vm create --base NAME` use the current revision of the
+chosen base, and existing VMs keep their exact original disk dependency. Use **Previous Revisions** to
 inspect older revisions. The restore image shown for the base describes where
 it originated. On that base, choose **Start Refresh VM** to resume a stopped
 draft with its saved network setting, or **Open Refresh VM** to bring up a
@@ -432,6 +433,12 @@ The source and the original clone first show folder `1`. The refresh VM
 changes it to `2`. After publication, the same original clone still shows `1`
 and a new clone shows `2`. Publish the refresh in the proof Manager with
 **Save as New Revision…**. The last pass removes the disposable library.
+
+Run `BaseRefreshProofTests/verifiesSeparateBaseKeepsOriginalCurrentAndExistingClonePinned()`
+in the same scheme for the separate-base path. Choose **Save as New Base…**
+after shutting down the refresh VM. The proof checks that the original base
+is still current, the new base starts at Revision 1, and both clones boot
+with their expected Desktop folder.
 
 Use **AgentVM Test Run Proof** and
 `RestoreTests/verifiesTheSavedBaseAndRemovesItsTestVM()` to exercise **Test Run…**.

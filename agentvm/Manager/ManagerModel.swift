@@ -76,7 +76,10 @@ final class ManagerModel {
         do {
             let savedAttempts = try library.attempts()
             let savedRecords = try library.records().filter { $0.temporaryTest != true }
-            records = savedRecords
+            let store = VMBaseStore(library: library)
+            let catalog = Result { try store.revisions() }
+            let knownRevisions = (try? catalog.get()) ?? []
+            records = savedRecords.map { (try? store.recoverPublishedRefresh($0, in: knownRevisions)) ?? $0 }
             let recordIDs = Set(records.map(\.id))
             attempts = savedAttempts.filter { !recordIDs.contains($0.id) }
             boots = Dictionary(
@@ -125,7 +128,7 @@ final class ManagerModel {
                     return runtime.automaticSetupAccount != nil && VMFileLock.isHeld(at: runtime.privateSetupLock)
                         ? record.id : nil
                 })
-            bases = try VMBaseStore(library: library).revisions()
+            bases = try catalog.get()
             reloadBaseTests()
             let visible = records.map(\.id) + attempts.map(\.id) + bases.map(\.id)
             if let selection, !visible.contains(selection) { self.selection = nil }

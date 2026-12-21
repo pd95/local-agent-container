@@ -128,7 +128,8 @@ enum AgentVMEntry {
                     throw AgentVMError("This proof must leave guest Remote Login off.")
                 }
                 try requireOwnedProofWorkspace(
-                    record, in: library, offline: offline, allowed: ["base-work", "base-refresh-work", "test-run-work"])
+                    record, in: library, offline: offline,
+                    allowed: ["base-work", "base-refresh-work", "base-fork-work", "test-run-work"])
             }
         #else
             throw AgentVMError("Initial guest account settings are available in the Debug proof build.")

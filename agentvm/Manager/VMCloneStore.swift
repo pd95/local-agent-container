@@ -115,7 +115,8 @@ struct VMCloneStore: Sendable {
         let lease = try VMFileLock(at: bases.leaseURL(selected.id))
         defer { lease.release() }
         let base = try bases.revision(selected.id)
-        guard try bases.currentRevisions().contains(selected) else {
+        let revisions = try bases.revisions()
+        guard VMBaseStore.currentRevisions(in: revisions).contains(selected) else {
             throw AgentVMError("Select the current base revision and try again.")
         }
         let originalLeases: [VMFileLock] =
@@ -125,7 +126,11 @@ struct VMCloneStore: Sendable {
         var requestedName = testRunID == nil ? options.name : "Test VM \(id.uuidString)"
         if refreshing {
             let records = try library.records()
-            guard !records.contains(where: { $0.refreshSourceRevisionID == base.id }) else {
+            let draft = records.first {
+                guard $0.refreshSourceRevisionID == base.id else { return false }
+                return VMBaseStore.publishedRevision(from: $0, in: revisions) == nil
+            }
+            guard draft == nil else {
                 throw AgentVMError("Open the existing refresh VM for this base.")
             }
             let label = "\(base.name) Refresh \(base.number + 1)"

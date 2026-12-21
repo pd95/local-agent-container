@@ -118,7 +118,6 @@ struct BaseStoreTests {
             try VMCloneStore.createOverlay(at: oldOverlay, baseDisk: firstDisk, capacity: base.diskGiB)
             let refresh = try makeRefresh(of: base, in: library)
             try refresh.recordCleanShutdown(bootID: UUID())
-            #expect(throws: AgentVMError.self) { try store.save(source: refresh.record, name: "Bypass") }
 
             let next = try store.saveRevision(source: refresh.record, replacing: base)
             #expect(next.name == base.name)
@@ -137,6 +136,63 @@ struct BaseStoreTests {
             let current = try VMCloneStore.openStack(at: newOverlay, baseDisk: newDisk)
             #expect(previous.size == current.size)
             #expect(throws: AgentVMError.self) { try store.saveRevision(source: refresh.record, replacing: base) }
+        }
+    }
+
+    @Test func savesARefreshOfAHistoricalRevisionAsANewIndependentBase() throws {
+        try withSource { original in
+            let library = original.library
+            let store = VMBaseStore(library: library)
+            try original.recordCleanShutdown(bootID: UUID())
+            let base = try store.save(source: original.record, name: "Original")
+            let revisionDraft = try makeRefresh(of: base, in: library)
+            try revisionDraft.recordCleanShutdown(bootID: UUID())
+            let current = try store.saveRevision(source: revisionDraft.record, replacing: base)
+
+            let forkDraft = try makeRefresh(of: base, in: library)
+            #expect(throws: AgentVMError.self) { try store.save(source: forkDraft.record, name: "Fork") }
+            try forkDraft.recordCleanShutdown(bootID: UUID())
+            #expect(throws: AgentVMError.self) { try store.saveRevision(source: forkDraft.record, replacing: base) }
+            let fork = try store.save(source: forkDraft.record, name: "Fork")
+            #expect(fork.number == 1 && fork.familyID == fork.id && fork.lineage == nil)
+            #expect(fork.originRevisionID == base.id && fork.sourceVMID == forkDraft.record.id)
+            #expect(try store.currentRevisions().map(\.id) == [fork.id, current.id])
+            let completed = try #require(try library.records().first { $0.id == forkDraft.record.id })
+            #expect(completed.isCloneSource && completed.baseRevisionID == nil)
+
+            let fakeTrash = library.root.appending(path: "trashed-origin")
+            let trash = VMLibraryTrash(library: library) { source in
+                try FileManager.default.moveItem(at: source, to: fakeTrash)
+                return fakeTrash
+            }
+            try trash.move(trash.candidate(for: .base(base, scope: .revision)))
+            #expect(try store.revision(fork.id) == fork)
+            let forkDisk = store.directory(fork.id).appending(path: "disk.asif")
+            #expect(try DiskImage(opening: .open(url: forkDisk, mode: .readOnly)).size == (1 << 30))
+        }
+    }
+
+    @Test func publishedForkRepairsAnInterruptedRefreshInsteadOfSavingItTwice() throws {
+        try withSource { original in
+            let library = original.library
+            let store = VMBaseStore(library: library)
+            try original.recordCleanShutdown(bootID: UUID())
+            let base = try store.save(source: original.record, name: "Original")
+            let draft = try makeRefresh(of: base, in: library)
+            try draft.recordCleanShutdown(bootID: UUID())
+            let fork = try store.save(source: draft.record, name: "Fork")
+            let recordFile = draft.directory.appending(path: "vm.json")
+
+            try library.write(draft.record, to: recordFile)
+            let revisions = try store.revisions()
+            #expect(VMBaseStore.publishedRevision(from: draft.record, in: revisions) == fork)
+            let recovered = try store.recoverPublishedRefresh(draft.record, in: revisions)
+            #expect(recovered.isCloneSource)
+
+            try library.write(draft.record, to: recordFile)
+            #expect(throws: AgentVMError.self) { try store.save(source: draft.record, name: "Duplicate") }
+            #expect(try library.read(VMRecord.self, from: recordFile) == recovered)
+            #expect(try store.revisions() == revisions)
         }
     }
 
