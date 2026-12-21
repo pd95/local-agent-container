@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 @MainActor
 final class VMConsolePlacement: NSObject, NSWindowDelegate {
@@ -17,6 +18,27 @@ final class VMConsolePlacement: NSObject, NSWindowDelegate {
         self.onClose = onClose
     }
 
+    static func makeWindow<Content: View>(rootView: Content) -> NSWindow {
+        let bounds = CGRect(origin: .zero, size: preferredContentSize)
+        let window = NSWindow(
+            contentRect: bounds, styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        let container = NSView(frame: bounds)
+        let host = NSHostingView(rootView: rootView)
+        host.sizingOptions = []
+        host.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            host.topAnchor.constraint(equalTo: container.topAnchor),
+            host.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+        window.contentView = container
+        window.isReleasedWhenClosed = false
+        return window
+    }
+
     private var storage: URL { runtime.directory.appending(path: "console-window.json") }
 
     func restore(on window: NSWindow, visibleFrames: [CGRect] = NSScreen.screens.map(\.visibleFrame)) {
@@ -24,8 +46,8 @@ final class VMConsolePlacement: NSObject, NSWindowDelegate {
         if saved.map(Self.usable) != true { window.center() }
         let proposed = saved.flatMap { Self.usable($0) ? $0 : nil } ?? window.frame
         if let display = Self.destination(for: proposed, on: visibleFrames) {
-            setMinimumSize(of: window, on: display)
-            let frame = Self.fit(proposed, to: display, minimumFrameSize: minimumFrameSize(of: window))
+            window.contentMinSize = minimumContentSize(of: window, on: display)
+            let frame = Self.fit(proposed, to: display, minimumFrameSize: minimumFrameSize(of: window, on: display))
             window.setFrame(frame, display: false)
         } else {
             window.contentMinSize = Self.preferredContentSize
@@ -65,15 +87,17 @@ final class VMConsolePlacement: NSObject, NSWindowDelegate {
             width: width, height: height)
     }
 
-    private func setMinimumSize(of window: NSWindow, on display: CGRect) {
+    private func minimumContentSize(of window: NSWindow, on display: CGRect?) -> CGSize {
+        guard let display else { return Self.preferredContentSize }
         let available = window.contentRect(forFrameRect: display).size
-        window.contentMinSize = CGSize(
+        return CGSize(
             width: min(Self.preferredContentSize.width, available.width),
             height: min(Self.preferredContentSize.height, available.height))
     }
 
-    private func minimumFrameSize(of window: NSWindow) -> CGSize {
-        window.frameRect(forContentRect: CGRect(origin: .zero, size: window.contentMinSize)).size
+    private func minimumFrameSize(of window: NSWindow, on display: CGRect?) -> CGSize {
+        let content = minimumContentSize(of: window, on: display)
+        return window.frameRect(forContentRect: CGRect(origin: .zero, size: content)).size
     }
 
     private nonisolated static func usable(_ frame: CGRect) -> Bool {
@@ -86,16 +110,26 @@ final class VMConsolePlacement: NSObject, NSWindowDelegate {
         recordFrame(of: notification.object as? NSWindow)
     }
 
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard sender === window, isWindowed(sender) else { return frameSize }
+        let minimum = minimumFrameSize(of: sender, on: (sender.screen ?? NSScreen.main)?.visibleFrame)
+        return CGSize(width: max(frameSize.width, minimum.width), height: max(frameSize.height, minimum.height))
+    }
+
     func windowDidResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === self.window else { return }
         if !scheduleMinimumAdjustment(for: window) { recordFrame(of: window) }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        windowDidResize(notification)
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === self.window,
             let frame = window.screen?.visibleFrame
         else { return }
-        setMinimumSize(of: window, on: frame)
+        window.contentMinSize = minimumContentSize(of: window, on: frame)
         _ = scheduleMinimumAdjustment(for: window)
     }
 
@@ -163,23 +197,26 @@ final class VMConsolePlacement: NSObject, NSWindowDelegate {
         }
     }
 
-    private func belowMinimum(_ window: NSWindow) -> Bool {
-        let minimum = minimumFrameSize(of: window)
-        return !transitioning && !window.isMiniaturized && !window.styleMask.contains(.fullScreen)
-            && (window.frame.width < minimum.width || window.frame.height < minimum.height)
+    private func isWindowed(_ window: NSWindow) -> Bool {
+        !transitioning && !window.isMiniaturized && !window.styleMask.contains(.fullScreen)
+    }
+
+    private func belowMinimum(_ window: NSWindow, on display: CGRect?) -> Bool {
+        let minimum = minimumFrameSize(of: window, on: display)
+        return isWindowed(window) && (window.frame.width < minimum.width || window.frame.height < minimum.height)
     }
 
     private func scheduleMinimumAdjustment(for window: NSWindow) -> Bool {
-        guard belowMinimum(window) else { return false }
-        if minimumAdjustmentScheduled { return true }
+        guard belowMinimum(window, on: window.screen?.visibleFrame) else { return false }
+        if window.inLiveResize || minimumAdjustmentScheduled { return true }
         minimumAdjustmentScheduled = true
         Task { @MainActor [weak self, weak window] in
             guard let self else { return }
             minimumAdjustmentScheduled = false
-            guard let window, window === self.window, belowMinimum(window),
-                let display = window.screen?.visibleFrame
+            guard let window, window === self.window, !window.inLiveResize,
+                let display = window.screen?.visibleFrame, belowMinimum(window, on: display)
             else { return }
-            let frame = Self.fit(window.frame, to: display, minimumFrameSize: minimumFrameSize(of: window))
+            let frame = Self.fit(window.frame, to: display, minimumFrameSize: minimumFrameSize(of: window, on: display))
             if frame != window.frame { window.setFrame(frame, display: true) }
         }
         return true

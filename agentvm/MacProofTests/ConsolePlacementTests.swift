@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import AgentVM
@@ -63,6 +64,44 @@ struct ConsolePlacementTests {
         #expect(VMConsoleDisplayView.desktopSize(for: large) == large)
         #expect(VMConsoleDisplayView.desktopSize(for: invalidAspect) == minimum)
         #expect(VMConsoleDisplayView.desktopSize(for: .zero) == nil)
+    }
+
+    @Test func hostedConsoleClampsTheNativeResizeProposal() throws {
+        try withLibrary { library in
+            let runtime = try makeRuntime(library)
+            let placement = VMConsolePlacement(runtime: runtime)
+            let window = VMConsolePlacement.makeWindow(rootView: Color.clear)
+            window.toolbar = NSToolbar(identifier: .init(UUID().uuidString))
+            window.toolbarStyle = .unified
+            placement.restore(on: window)
+            window.orderBack(nil)
+            defer { window.close() }
+            window.contentView?.layoutSubtreeIfNeeded()
+            let display = try #require(window.screen?.visibleFrame)
+            let available = window.contentRect(forFrameRect: display).size
+            let minimum = CGSize(width: min(1152, available.width), height: min(720, available.height))
+            let minimumFrame = window.frameRect(forContentRect: CGRect(origin: .zero, size: minimum)).size
+            #expect(window.styleMask.contains(.resizable))
+            #expect(window.delegate === placement)
+            #expect(window.contentMinSize == minimum)
+
+            window.contentMinSize = .zero
+            let tiny = CGSize(width: 97, height: 89)
+            let wide = CGSize(width: minimumFrame.width + 50, height: 89)
+            let tall = CGSize(width: 97, height: minimumFrame.height + 50)
+            let larger = CGSize(width: wide.width, height: tall.height)
+            let delegate = try #require(window.delegate)
+            #expect(delegate.windowWillResize?(window, to: tiny) == minimumFrame)
+            let clampedWide = CGSize(width: wide.width, height: minimumFrame.height)
+            let clampedTall = CGSize(width: minimumFrame.width, height: tall.height)
+            #expect(delegate.windowWillResize?(window, to: wide) == clampedWide)
+            #expect(delegate.windowWillResize?(window, to: tall) == clampedTall)
+            #expect(delegate.windowWillResize?(window, to: larger) == larger)
+
+            placement.windowWillEnterFullScreen(
+                Notification(name: NSWindow.willEnterFullScreenNotification, object: window))
+            #expect(delegate.windowWillResize?(window, to: tiny) == tiny)
+        }
     }
 
     @Test func remembersSeparateFramesAcrossConsoleWindows() throws {
