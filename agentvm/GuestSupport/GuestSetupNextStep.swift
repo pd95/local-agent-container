@@ -12,6 +12,7 @@ struct GuestSetupNextStep: View {
     let restart: () -> Void
     let later: () -> Void
     let refresh: GuestRefreshPlan?
+    let openSoftwareUpdate: () -> Void
     let sendingFinalize: Bool
     let finalize: () -> Void
 
@@ -68,6 +69,12 @@ struct GuestSetupNextStep: View {
                         .foregroundStyle(.secondary)
                 } else {
                     Text("When your changes are ready, restart the VM and check that they work.")
+                    Button(
+                        GuestSessionSettings.SettingsPane.softwareUpdate.buttonTitle, systemImage: "gear",
+                        action: openSoftwareUpdate
+                    )
+                    .help("System Settings → General → Software Update")
+                    .disabled(requestingRestart)
                 }
                 if let restartLoginHint {
                     Text(restartLoginHint).foregroundStyle(.secondary)

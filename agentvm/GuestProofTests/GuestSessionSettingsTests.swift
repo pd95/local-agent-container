@@ -55,5 +55,8 @@ struct GuestSessionSettingsTests {
         #expect(
             GuestSessionSettings.SettingsPane.lockScreen.url?.absoluteString
                 == "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension")
+        #expect(
+            GuestSessionSettings.SettingsPane.softwareUpdate.url?.absoluteString
+                == "x-apple.systempreferences:com.apple.Software-Update-Settings.extension")
     }
 }

@@ -63,7 +63,8 @@ writable refresh VM.
 **Network on Startup** defaults to **Connected** so the VM can download updates.
 Choose **Disconnected** for an offline refresh. On a stopped draft, use
 **Developer Tools…** to start it with selected installers. In AgentVM-Guest,
-use the **Refresh** checklist to restart and then choose
+the **Refresh** checklist can open **Software Update** in the guest’s System
+Settings. When your changes are ready, restart and then choose
 **Shut Down and Finalize**. Confirm the native macOS prompt if shown. You can
 also shut down the VM normally. In Manager, choose **Save as New Revision…**
 to update the original base or **Save as New Base…** to publish the refresh

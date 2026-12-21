@@ -41,6 +41,7 @@ struct AssistedRestoreCheckpoint {
         case base = "base-work"
         case baseRefresh = "base-refresh-work"
         case baseFork = "base-fork-work"
+        case refreshUpdate = "refresh-update-work"
         case testRun = "test-run-work"
         case account = "account-work"
         case remoteLogin = "remote-login-work"
@@ -211,6 +212,20 @@ struct AssistedRestoreCheckpoint {
             guard try machineIdentifier(of: checkpoint.vmID) == identity else {
                 throw AgentVMError("The prepared VM identity changed before unattended proof cleanup.")
             }
+        }
+    }
+
+    func removeRefreshUpdateWorkspace(
+        matching checkpoint: Record, source: VMRecord, draft: VMRecord, base: VMBaseRevision, bootID: UUID
+    ) throws {
+        guard library.root.lastPathComponent == Workspace.refreshUpdate.rawValue,
+            let identity = checkpoint.machineIdentifier, source.id == checkpoint.vmID,
+            base.sourceVMID == source.id, draft.refreshSourceRevisionID == base.id
+        else { throw AgentVMError("The Software Update proof workspace could not be identified for cleanup.") }
+        try retire(records: [source, draft], revisions: [base]) {
+            guard try machineIdentifier(of: source.id) == identity,
+                VMRuntime(library: library, record: draft).hasCleanShutdown(bootID: bootID)
+            else { throw AgentVMError("The Software Update proof does not have a verified clean shutdown.") }
         }
     }
 

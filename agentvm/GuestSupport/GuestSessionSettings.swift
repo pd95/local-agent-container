@@ -23,6 +23,7 @@ struct GuestSessionSettings: Equatable, Sendable {
     enum SettingsPane: String, Hashable, Sendable {
         case usersAndGroups = "com.apple.Users-Groups-Settings.extension"
         case lockScreen = "com.apple.Lock-Screen-Settings.extension"
+        case softwareUpdate = "com.apple.Software-Update-Settings.extension"
 
         var url: URL? { URL(string: "x-apple.systempreferences:\(rawValue)") }
 
@@ -30,6 +31,7 @@ struct GuestSessionSettings: Equatable, Sendable {
             switch self {
             case .usersAndGroups: "Open Users & Groups…"
             case .lockScreen: "Open Lock Screen Settings…"
+            case .softwareUpdate: "Open Software Update…"
             }
         }
     }

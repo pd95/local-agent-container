@@ -229,7 +229,8 @@ struct GuestSetupView: View {
                     opensAtLogin: state.loginStatus == .enabled,
                     signsInAutomatically: sessionSettings.automaticLogin == .thisUser, restart: requestRestart,
                     later: deferRestart,
-                    refresh: plan?.refresh, sendingFinalize: state.refreshAction?.kind == .finalize,
+                    refresh: plan?.refresh, openSoftwareUpdate: { openSystemSettings(.softwareUpdate) },
+                    sendingFinalize: state.refreshAction?.kind == .finalize,
                     finalize: state.finalizeRefresh)
                 Divider()
             }
