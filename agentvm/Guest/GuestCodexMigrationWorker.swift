@@ -18,31 +18,19 @@ enum GuestCodexMigrationWorker {
             (try? GuestDeveloperToolsJob.verifyInstallerMount(at: data)) != nil,
             (try? GuestDeveloperToolsJob.verifyInstallerMount(at: result)) != nil
         else { return false }
-        let claim = result.appending(path: GuestCodexMigration.claimName)
-        let descriptor = open(claim.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { return errno == EEXIST }
-        close(descriptor)
-        let outcome: GuestCodexMigration.Outcome
-        do {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return GuestCodexMigration.performRequest(request, in: home, writingTo: result) {
+            mountedRequest(request) == request
+        } work: {
             let files = GuestCodexMigrationFiles(
-                home: FileManager.default.homeDirectoryForCurrentUser.appending(path: ".codex"),
+                home: home.appending(path: ".codex"),
                 payload: data.appending(path: GuestCodexMigration.payloadName), request: request,
                 requireQuiescence: requireClosedCodex, requireTargetSignedOut: requireTargetSignedOut)
             switch request.role {
             case .export: try files.export()
             case .import: try files.importData()
             }
-            outcome = .complete
-        } catch let failure as GuestCodexMigration.Failure {
-            outcome = failure.outcome
-        } catch {
-            outcome = .failed
         }
-        guard mountedRequest(request) == request else { return true }
-        try? GuestCodexMigration.write(
-            GuestCodexMigration.Receipt(request: request, outcome: outcome),
-            to: result.appending(path: GuestCodexMigration.receiptName))
-        return true
     }
 
     private static func requireTargetSignedOut() throws {

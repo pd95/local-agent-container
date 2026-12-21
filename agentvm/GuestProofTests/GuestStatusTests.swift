@@ -25,13 +25,13 @@ struct GuestStatusTests {
         #expect(results.1)
     }
 
-    @Test(arguments: [true, false])
-    func advertisesOnlyFullHomeMigrationJobsOverTheGuestConnection(fullHome: Bool) async throws {
+    @Test(arguments: [0, 1, 2])
+    func advertisesOnlyFullHomeMigrationJobsOverTheGuestConnection(kind: Int) async throws {
         let sockets = try makeSocketPair()
         defer { for socket in sockets { close(socket) } }
         let job = GuestCodexMigration.Request(
             id: UUID(), replacement: UUID(), boot: UUID(), role: .import,
-            format: fullHome ? GuestCodexMigration.currentFormat : nil)
+            format: kind == 0 ? nil : GuestCodexMigration.currentFormat, recoveryVersion: kind == 2 ? 1 : nil)
         async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], codexMigration: job) }
         async let guest = GuestSocketIO.perform {
             GuestStatusWire.respondToHost(
@@ -45,7 +45,7 @@ struct GuestStatusTests {
         }
         let (connected, contact) = await (host, guest)
         #expect(connected != nil)
-        #expect(contact?.codexMigration == (fullHome ? job : nil))
+        #expect(contact?.codexMigration == (kind == 0 ? nil : job))
     }
 
     @Test func requestsGuestDetailsAfterTheHeartbeat() async throws {

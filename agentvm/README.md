@@ -154,6 +154,8 @@ folder, including settings, conversations, and file-based sign-in in `auth.json`
 The replacement keeps its installed Codex packages. Keychain sign-in stays with
 its VM. A replacement with existing conversations or a different sign-in is
 protected. Sign out of a different account in the replacement before retrying.
+After import, the previous replacement Codex folder stays in a hidden
+`.agentvm-codex-import-…` folder in the same guest home.
 Use the same shared project paths when resuming. Paths to files outside the
 Codex folder keep their original values. Sign in again if Codex prompts for it.
 

@@ -13,6 +13,7 @@ struct GuestCodexMigrationFiles {
         let replacement: UUID
         let home: String
         let entries: [Entry]
+        var exportID: UUID?
     }
 
     private struct Entry: Codable {
@@ -47,6 +48,15 @@ struct GuestCodexMigrationFiles {
         let originalRoot: FileObject?
         var format: Int? = GuestCodexMigration.currentFormat
         var retiredOriginal = false
+        var request: GuestCodexMigration.Request?
+        var captureID: UUID?
+        var publishedRoot: FileObject?
+    }
+
+    private struct ImportStaging: Codable {
+        let request: GuestCodexMigration.Request
+        let operation: UUID
+        var identity: FileObject?
     }
 
     private static let rolloutFolders = ["sessions", "archived_sessions"]
@@ -62,12 +72,21 @@ struct GuestCodexMigrationFiles {
     let request: GuestCodexMigration.Request
     var requireQuiescence: () throws -> Void = {}
     var requireTargetSignedOut: () throws -> Void = {}
+    var didPublishImport: () throws -> Void = {}
 
     func export() throws {
+        if try kind(payload) != nil {
+            let saved = try readManifest()
+            guard request.canRecover, saved.exportID == request.id, saved.replacement == request.replacement,
+                saved.home == home.path
+            else { throw GuestCodexMigration.Failure(.oldCapture) }
+            return
+        }
         try requireQuiescence()
         guard try kind(home) == S_IFDIR else { throw GuestCodexMigration.Failure(.noCodexHome) }
         let before = try directoryIdentities(home, excluding: Self.excluded)
         let output = payload.deletingLastPathComponent().appending(path: "export-\(request.id)")
+        if request.canRecover, try kind(output) == S_IFDIR { try FileManager.default.removeItem(at: output) }
         try GuestCodexMigration.makeDirectory(output)
         defer { try? FileManager.default.removeItem(at: output) }
         var entries: [Entry] = []
@@ -99,7 +118,7 @@ struct GuestCodexMigrationFiles {
         else { throw GuestCodexMigration.Failure(.codexOpen) }
         let manifest = Manifest(
             format: GuestCodexMigration.currentFormat, replacement: request.replacement, home: home.path,
-            entries: entries)
+            entries: entries, exportID: request.id)
         let encoded = try JSONEncoder().encode(manifest)
         guard encoded.count <= Self.manifestLimit else { throw GuestCodexMigration.Failure(.unsupportedHistory) }
         try encoded.write(to: output.appending(path: Self.manifestName), options: .atomic)
@@ -108,19 +127,20 @@ struct GuestCodexMigrationFiles {
 
     func importData() throws {
         let marker = home.appending(path: Self.markerName)
-        try requireQuiescence()
         if let previous = try? GuestCodexMigration.read(ImportMarker.self, at: marker),
             previous.replacement == request.replacement, previous.format == GuestCodexMigration.currentFormat
         {
-            try retireOriginal(previous, marker: marker)
+            if request.canRecover {
+                try verifyCommittedImport(previous)
+            } else {
+                try retireOriginal(previous, marker: marker)
+            }
+            discardImportIntent()
             return
         }
-        guard try kind(payload) == S_IFDIR else { throw GuestCodexMigration.Failure(.failed) }
-        let manifest = try GuestCodexMigration.read(
-            Manifest.self, at: payload.appending(path: Self.manifestName), limit: Self.manifestLimit)
-        guard manifest.format == GuestCodexMigration.currentFormat, manifest.replacement == request.replacement else {
-            throw GuestCodexMigration.Failure(.oldCapture)
-        }
+        try requireQuiescence()
+        let manifest = try readManifest()
+        guard manifest.replacement == request.replacement else { throw GuestCodexMigration.Failure(.oldCapture) }
         guard manifest.home == home.path else { throw GuestCodexMigration.Failure(.differentAccount) }
         try validate(manifest.entries)
         let homeKind = try kind(home)
@@ -135,18 +155,21 @@ struct GuestCodexMigrationFiles {
         }
         try requireEmptyHistory(targetIdentity)
 
-        let staging = importDirectory(request.id)
-        try GuestCodexMigration.makeDirectory(staging)
+        let operation = try prepareImportStaging()
+        let staging = importDirectory(operation)
         var published = false
-        defer { if !published { try? FileManager.default.removeItem(at: staging) } }
+        defer {
+            if !published, (try? FileManager.default.removeItem(at: staging)) != nil { discardImportIntent() }
+        }
         if targetIdentity["packages"] != nil {
             try clonePackageEntry(home.appending(path: "packages"), to: staging.appending(path: "packages"))
         }
         try assemble(manifest.entries, in: staging)
         let receipt = ImportMarker(
-            replacement: request.replacement, operation: request.id,
+            replacement: request.replacement, operation: operation,
             originalIdentity: try identityDigest(targetIdentity),
-            originalRoot: targetIdentity[""]?.object)
+            originalRoot: targetIdentity[""]?.object, request: request, captureID: manifest.exportID,
+            publishedRoot: try localIdentity(staging).object)
         try GuestCodexMigration.write(receipt, to: staging.appending(path: Self.markerName))
         try requireQuiescence()
         try requireCompatibleSignIn(entries: manifest.entries, target: targetIdentity)
@@ -155,12 +178,82 @@ struct GuestCodexMigrationFiles {
         guard current == targetIdentity else {
             throw GuestCodexMigration.Failure(.codexOpen)
         }
-        let operation = targetIdentity[""] == nil ? RENAME_EXCL : RENAME_SWAP
-        guard renamex_np(staging.path, home.path, UInt32(operation)) == 0 else {
+        let flags = targetIdentity[""] == nil ? RENAME_EXCL : RENAME_SWAP
+        guard renamex_np(staging.path, home.path, UInt32(flags)) == 0 else {
             throw GuestCodexMigration.Failure(.failed)
         }
         published = true
-        try retireOriginal(receipt, marker: marker)
+        try didPublishImport()
+        if !request.canRecover { try retireOriginal(receipt, marker: marker) }
+        discardImportIntent()
+    }
+
+    private func verifyCommittedImport(_ marker: ImportMarker) throws {
+        let current = try localIdentity(home)
+        guard current.mode & S_IFMT == S_IFDIR, current.object.user == geteuid(),
+            current.object == marker.publishedRoot
+        else { throw GuestCodexMigration.Failure(.preservedTarget) }
+        if marker.request == request { return }
+        // A retry after the VM stops can use a new request for the same captured data.
+        guard let captureID = marker.captureID, let manifest = try? readManifest(),
+            manifest.exportID == captureID, manifest.replacement == request.replacement, manifest.home == home.path
+        else { throw GuestCodexMigration.Failure(.preservedTarget) }
+    }
+
+    private func readManifest() throws -> Manifest {
+        guard try kind(payload) == S_IFDIR else { throw GuestCodexMigration.Failure(.failed) }
+        let manifest = try GuestCodexMigration.read(
+            Manifest.self, at: payload.appending(path: Self.manifestName), limit: Self.manifestLimit)
+        guard manifest.format == GuestCodexMigration.currentFormat else {
+            throw GuestCodexMigration.Failure(.oldCapture)
+        }
+        return manifest
+    }
+
+    private var importIntent: URL {
+        home.deletingLastPathComponent().appending(path: ".agentvm-codex-stage-\(request.id).json")
+    }
+
+    private func discardImportIntent() {
+        if request.canRecover { try? FileManager.default.removeItem(at: importIntent) }
+    }
+
+    private func prepareImportStaging() throws -> UUID {
+        guard request.canRecover else {
+            try GuestCodexMigration.makeDirectory(importDirectory(request.id))
+            return request.id
+        }
+        var intent: ImportStaging
+        if try kind(importIntent) == nil {
+            intent = ImportStaging(request: request, operation: UUID())
+            try GuestCodexMigration.write(intent, to: importIntent)
+        } else {
+            intent = try GuestCodexMigration.read(ImportStaging.self, at: importIntent)
+            guard intent.request == request else { throw GuestCodexMigration.Failure(.preservedTarget) }
+        }
+        let staging = importDirectory(intent.operation)
+        if try kind(staging) != nil {
+            let current = try localIdentity(staging)
+            guard current.mode & S_IFMT == S_IFDIR, current.object.user == geteuid() else {
+                throw GuestCodexMigration.Failure(.preservedTarget)
+            }
+            let children = try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
+            guard intent.identity == current.object || (intent.identity == nil && children.isEmpty) else {
+                // After a swap this pathname may contain the replacement's original home. Preserve it.
+                throw GuestCodexMigration.Failure(.preservedTarget)
+            }
+            for child in children { try FileManager.default.removeItem(at: child) }
+        } else {
+            // Reserve the new directory before giving it any contents.
+            if intent.identity != nil {
+                intent.identity = nil
+                try GuestCodexMigration.write(intent, to: importIntent)
+            }
+            try GuestCodexMigration.makeDirectory(staging)
+        }
+        intent.identity = try localIdentity(staging).object
+        try GuestCodexMigration.write(intent, to: importIntent)
+        return intent.operation
     }
 
     private func importDirectory(_ operation: UUID) -> URL {

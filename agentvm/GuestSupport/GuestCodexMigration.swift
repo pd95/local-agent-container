@@ -35,6 +35,9 @@ enum GuestCodexMigration {
         let boot: UUID
         let role: Role
         var format: Int? = GuestCodexMigration.currentFormat
+        var recoveryVersion: Int?
+
+        var canRecover: Bool { recoveryVersion == 1 }
     }
 
     struct Receipt: Codable, Equatable, Sendable {
@@ -85,5 +88,67 @@ enum GuestCodexMigration {
     static func makeDirectory(_ url: URL) throws {
         try FileManager.default.createDirectory(
             at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    }
+
+    static func performRequest(
+        _ request: Request, in home: URL, writingTo results: URL,
+        stillMounted: () -> Bool, work: () throws -> Void
+    ) -> Bool {
+        let lock = home.appending(path: ".agentvm-codex-transfer.lock")
+        let descriptor = open(lock.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+            info.st_mode & 0o077 == 0, info.st_nlink == 1, flock(descriptor, LOCK_EX | LOCK_NB) == 0, stillMounted()
+        else { return false }
+
+        let receiptFile = results.appending(path: receiptName)
+        if let receipt = try? read(Receipt.self, at: receiptFile), receipt.request == request { return true }
+        if request.canRecover {
+            guard admitRecovery(in: results, user: geteuid()) else { return false }
+        } else {
+            // Legacy hosts and workers use a one-shot claim. Only a recoverable request can adopt interrupted work.
+            let claim = results.appending(path: claimName)
+            let fd = open(claim.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return false }
+            close(fd)
+        }
+
+        let saved = home.appending(path: ".agentvm-codex-transfer-result.json")
+        do {
+            let receipt: Receipt
+            if request.canRecover, let previous = try? read(Receipt.self, at: saved), previous.request == request {
+                receipt = previous
+            } else {
+                let outcome: Outcome
+                do {
+                    try work()
+                    outcome = .complete
+                } catch let failure as Failure {
+                    outcome = failure.outcome
+                } catch {
+                    outcome = .failed
+                }
+                receipt = Receipt(request: request, outcome: outcome)
+                if request.canRecover { try write(receipt, to: saved) }
+            }
+            guard stillMounted() else { return false }
+            try write(receipt, to: receiptFile)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func admitRecovery(in results: URL, user: uid_t) -> Bool {
+        // The link's value binds this result share to the first console account without following the link.
+        let claim = results.appending(path: claimName)
+        let owner = "uid-\(user)"
+        if symlink(owner, claim.path) == 0 { return true }
+        guard errno == EEXIST else { return false }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let count = bytes.withUnsafeMutableBytes { readlink(claim.path, $0.baseAddress, $0.count) }
+        return count == owner.utf8.count && bytes.prefix(count).elementsEqual(owner.utf8)
     }
 }

@@ -597,34 +597,37 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func advanceCodexMigration(on machine: VZVirtualMachine) {
         if let job = codexMigration {
-            var outcome: GuestCodexMigration.Outcome?
-            do { outcome = try job.result() } catch { outcome = .failed }
-            if let deadline = codexMigrationConnectionDeadline, .now >= deadline, !job.isClaimed {
-                outcome = .guestUnavailable
+            let update = job.update(deadline: codexMigrationConnectionDeadline) {
+                GuestSetupShare.unmountCodexMigration(job, from: machine)
             }
-            guard let outcome else { return }
-            GuestSetupShare.unmountCodexMigration(job, from: machine)
-            codexMigration = nil
-            codexMigrationConnectionDeadline = nil
-            try? job.finish(outcome)
+            switch update {
+            case .finished:
+                codexMigration = nil
+                codexMigrationConnectionDeadline = nil
+            case .waitingForGuest:
+                codexMigrationConnectionDeadline = nil
+                return
+            case .working:
+                return
+            }
         }
         let command = runtime.session(boot.id).appending(path: VMCodexMigration.command)
         guard FileManager.default.fileExists(atPath: command.path) else { return }
-        defer { try? FileManager.default.removeItem(at: command) }
         guard let request = try? GuestCodexMigration.read(GuestCodexMigration.Request.self, at: command),
             let job = try? VMCodexMigration.Job.accept(request, runtime: runtime, boot: boot)
         else { return }
         guard privateNetworkProof == nil, runtime.record.isCloneSource, developerToolsJob == nil else {
-            try? job.finish(.failed)
+            try? job.rejectAdmission(consuming: command)
             return
         }
         do {
             try GuestSetupShare.mountCodexMigration(job, on: machine)
             codexMigration = job
             codexMigrationConnectionDeadline = .now + .seconds(60)
+            try? job.consumeCommand(at: command)
         } catch {
             GuestSetupShare.unmountCodexMigration(job, from: machine)
-            try? job.finish(.failed)
+            try? job.rejectAdmission(consuming: command)
         }
     }
 

@@ -661,6 +661,11 @@ struct ManagerView: View {
                 ProgressView(role == .export ? "Copying Codex data…" : "Importing Codex data…")
                 Text("Sign in and open the current AgentVM-Guest in the \(name). Keep Codex closed while copying.")
                     .foregroundStyle(.secondary)
+            case .waitingForGuest(let role):
+                let name = role == .export ? "original VM" : "replacement VM"
+                Text("Waiting for the Codex transfer")
+                Text("Open the current AgentVM-Guest in the \(name) to resume this transfer. Keep Codex closed.")
+                    .foregroundStyle(.secondary)
             case .complete:
                 Label("Codex data copied", systemImage: "checkmark.circle.fill")
                 Text("Restart this VM, then resume a conversation from its shared project. Sign in to Codex if needed.")

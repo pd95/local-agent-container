@@ -53,6 +53,7 @@ enum GuestStatusWire {
         case refreshRequest
         case codexMigrationRequest  // Legacy scoped transfer. Whole-home consent uses a separate opcode.
         case codexFullHomeRequest
+        case recoverableCodexRequest
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -93,7 +94,8 @@ enum GuestStatusWire {
         if requestDetails { return contact }
         if let codexMigration, codexMigration.format == GuestCodexMigration.currentFormat {
             _ = sendSetup(
-                codexMigration, kind: .codexFullHomeRequest, on: descriptor, nonce: bytes,
+                codexMigration, kind: codexMigration.canRecover ? .recoverableCodexRequest : .codexFullHomeRequest,
+                on: descriptor, nonce: bytes,
                 deadline: ContinuousClock.now + .seconds(1))
         } else if let setupPlan, let bootID = setupPlan.bootID {
             let deadline = ContinuousClock.now + .seconds(1)
@@ -158,9 +160,11 @@ enum GuestStatusWire {
         let setupRequests: [Message] = [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest, .refreshRequest]
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
-        } else if next == message(.codexFullHomeRequest, nonce),
+        } else if next == message(.codexFullHomeRequest, nonce) || next == message(.recoverableCodexRequest, nonce),
             let request = readSetup(GuestCodexMigration.Request.self, on: descriptor, deadline: responseDeadline),
-            request.format == GuestCodexMigration.currentFormat
+            request.format == GuestCodexMigration.currentFormat,
+            request.recoveryVersion == nil || request.canRecover,
+            request.canRecover == (next == message(.recoverableCodexRequest, nonce))
         {
             return HostContact(codexMigration: request)
         } else if setupRequests.contains(where: { next == message($0, nonce) }),

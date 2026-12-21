@@ -4,6 +4,85 @@ import Testing
 @testable import AgentVM
 
 struct VMBaseUpgradeTests {
+    @Test func delayedCodexTransferKeepsItsJobUntilAnExactReceiptAndJournalCommit() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let library = VMLibrary(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try library.prepare()
+        let original = vm(pinnedTo: revision(named: "Original base"))
+        var replacement = vm(pinnedTo: revision(named: "New base"))
+        replacement.name = "Replacement"
+        replacement.upgradeSourceVMID = original.id
+        replacement.copyCodexOnUpgrade = true
+        for record in [original, replacement] {
+            let directory = library.instance(record.id)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try library.write(record, to: directory.appending(path: "vm.json"))
+        }
+        let runtime = VMRuntime(library: library, record: original)
+        let boot = VMBoot(id: UUID(), networkConnected: false)
+        let session = runtime.session(boot.id)
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
+        let leases = try [VMFileLock(at: runtime.lock), VMFileLock(at: session.appending(path: "session.lock"))]
+        defer { for lease in leases { lease.release() } }
+        try library.write(boot, to: runtime.statusFile)
+        let migration = VMCodexMigration(library: library, replacement: replacement)
+        try migration.queue(.export, on: runtime, boot: boot)
+        let command = session.appending(path: VMCodexMigration.command)
+        let stale = try GuestCodexMigration.read(GuestCodexMigration.Request.self, at: command)
+        try VMCodexMigration.Job.accept(stale, runtime: runtime, boot: boot).finish(.failed)
+        let commandLease = try VMFileLock(at: session.appending(path: "codex-command.lock"))
+        #expect(throws: (any Error).self) { try migration.queue(.export, on: runtime, boot: boot) }
+        #expect(try GuestCodexMigration.read(GuestCodexMigration.Request.self, at: command) == stale)
+        let previous = migration.phase(records: [original, replacement], boots: [original.id: boot])
+        #expect(previous == .pending(.export, .failed))
+        commandLease.release()
+
+        try migration.queue(.export, on: runtime, boot: boot)
+        let request = try GuestCodexMigration.read(GuestCodexMigration.Request.self, at: command)
+        #expect(request.id != stale.id)
+        #expect(request.canRecover)
+        let job = try VMCodexMigration.Job.accept(request, runtime: runtime, boot: boot)
+        let queuing = try VMFileLock(at: migration.lock)
+        #expect(throws: (any Error).self) { try job.rejectAdmission(consuming: command) }
+        queuing.release()
+        #expect(FileManager.default.fileExists(atPath: command.path))
+        let receipt = job.results.appending(path: GuestCodexMigration.receiptName)
+        try Data().write(to: job.results.appending(path: GuestCodexMigration.claimName))
+        try Data("unreadable response".utf8).write(to: receipt)
+        var unmounts = 0
+
+        #expect(job.update(deadline: .now) { unmounts += 1 } == .waitingForGuest)
+        let waiting = migration.phase(records: [original, replacement], boots: [original.id: boot])
+        #expect(waiting == .waitingForGuest(.export))
+        #expect(throws: AgentVMError.self) { try migration.skip() }
+        #expect(throws: AgentVMError.self) { try migration.queue(.export, on: runtime, boot: boot) }
+        #expect(FileManager.default.fileExists(atPath: job.data.path))
+        #expect(unmounts == 0)
+
+        try GuestCodexMigration.write(GuestCodexMigration.Receipt(request: request, outcome: .complete), to: receipt)
+        let payload = job.data.appending(path: GuestCodexMigration.payloadName)
+        #expect(job.update(deadline: nil) { unmounts += 1 } == .working)
+        try GuestCodexMigration.makeDirectory(payload)
+        let catalog = try VMFileLock(at: migration.lock)
+        #expect(job.update(deadline: nil) { unmounts += 1 } == .working)
+        catalog.release()
+        #expect(unmounts == 0)
+
+        let finished = job.update(deadline: nil) {
+            unmounts += 1
+            #expect(FileManager.default.fileExists(atPath: receipt.path))
+        }
+        #expect(finished == .finished && unmounts == 1)
+        #expect(!FileManager.default.fileExists(atPath: job.directory.path))
+        #expect(FileManager.default.fileExists(atPath: payload.path))
+        #expect(FileManager.default.fileExists(atPath: command.path))
+        #expect(throws: AgentVMError.self) { try VMCodexMigration.Job.accept(request, runtime: runtime, boot: boot) }
+        #expect(!FileManager.default.fileExists(atPath: command.path))
+        let next = migration.phase(records: [original, replacement], boots: [original.id: boot])
+        #expect(next == .pending(.import, nil))
+    }
+
     @Test func choosesCurrentRevisionsAndPrefersThePinnedFamily() throws {
         let first = revision(named: "Work")
         let second = revision(named: "Work", after: first)

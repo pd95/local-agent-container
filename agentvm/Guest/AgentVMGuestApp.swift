@@ -273,7 +273,7 @@ final class GuestAppState {
         else { return }
         codexMigration = Task { [weak self] in
             let claimed = await Task.detached(priority: .userInitiated) { GuestCodexMigrationWorker.run(request) }.value
-            if claimed { self?.handledCodexMigration = request.id }
+            if claimed, !request.canRecover { self?.handledCodexMigration = request.id }
             self?.codexMigration = nil
         }
     }

@@ -6,6 +6,153 @@ import Testing
 @testable import AgentVM
 
 struct GuestCodexMigrationTests {
+    @Test func resumesAnExportAndUsesItsPublishedPayloadWithoutRepeatingTheCopy() throws {
+        try withDirectory { root in
+            let home = root.appending(path: ".codex")
+            let payload = root.appending(path: "payload")
+            let request = GuestCodexMigration.Request(
+                id: UUID(), replacement: UUID(), boot: UUID(), role: .export, recoveryVersion: 1)
+            let staged = root.appending(path: "export-\(request.id)")
+            try put("partial", in: staged.appending(path: "file-0"))
+            try put("original settings", in: home.appending(path: "config.toml"))
+            var files = GuestCodexMigrationFiles(home: home, payload: payload, request: request)
+            try files.export()
+            let published = payload.appending(path: "file-0")
+            #expect(try string(at: published) == "original settings")
+            #expect(!FileManager.default.fileExists(atPath: staged.path))
+            try put("new source settings", in: home.appending(path: "config.toml"))
+            files.requireQuiescence = { throw GuestCodexMigration.Failure(.codexOpen) }
+
+            try files.export()
+            #expect(try string(at: published) == "original settings")
+            #expect(try string(at: home.appending(path: "config.toml")) == "new source settings")
+        }
+    }
+
+    @Test func recoversAnImportInterruptedAfterTheSwapWithoutReassemblingOrSwappingAgain() throws {
+        try withDirectory { root in
+            let home = root.appending(path: ".codex")
+            let original = root.appending(path: "source/.codex")
+            let payload = root.appending(path: "payload")
+            let replacement = UUID()
+            try put("source settings", in: original.appending(path: "config.toml"))
+            try put("replacement settings", in: home.appending(path: "config.toml"))
+            let export = worker(role: .export, home: home, payload: payload, replacement: replacement)
+            // The two accounts have the same absolute home path in the two VMs.
+            try FileManager.default.moveItem(at: home, to: root.appending(path: "replacement-home"))
+            try FileManager.default.moveItem(at: original, to: home)
+            try export.export()
+            try FileManager.default.moveItem(at: home, to: original)
+            try FileManager.default.moveItem(at: root.appending(path: "replacement-home"), to: home)
+            let request = GuestCodexMigration.Request(
+                id: UUID(), replacement: replacement, boot: UUID(), role: .import, recoveryVersion: 1)
+            var importer = GuestCodexMigrationFiles(home: home, payload: payload, request: request)
+            importer.didPublishImport = { throw GuestCodexMigration.Failure(.failed) }
+            #expect(throws: GuestCodexMigration.Failure.self) { try importer.importData() }
+            #expect(try string(at: home.appending(path: "config.toml")) == "source settings")
+            let backup = try #require(
+                try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                    .first { $0.lastPathComponent.hasPrefix(".agentvm-codex-import-") })
+            #expect(try string(at: backup.appending(path: "config.toml")) == "replacement settings")
+            try put("edited after swap", in: home.appending(path: "config.toml"))
+            try FileManager.default.removeItem(at: payload)
+
+            let reopened = GuestCodexMigrationFiles(home: home, payload: payload, request: request)
+            try reopened.importData()
+            #expect(try string(at: home.appending(path: "config.toml")) == "edited after swap")
+            #expect(try string(at: original.appending(path: "config.toml")) == "source settings")
+            #expect(try string(at: backup.appending(path: "config.toml")) == "replacement settings")
+            let unrelated = GuestCodexMigration.Request(
+                id: UUID(), replacement: replacement, boot: request.boot, role: .import, recoveryVersion: 1)
+            let wrongImport = GuestCodexMigrationFiles(home: home, payload: payload, request: unrelated)
+            let error = #expect(throws: GuestCodexMigration.Failure.self) { try wrongImport.importData() }
+            #expect(error?.outcome == .preservedTarget)
+            #expect(try string(at: backup.appending(path: "config.toml")) == "replacement settings")
+        }
+    }
+
+    @Test func rebuildsTheOwnedStageWhenAnImportWasInterruptedBeforeTheSwap() throws {
+        try withDirectory { root in
+            let home = root.appending(path: ".codex")
+            let settings = home.appending(path: "config.toml")
+            let payload = root.appending(path: "payload")
+            let paused = root.appending(path: "paused-stage")
+            let replacement = UUID()
+            try put("source settings", in: settings)
+            try worker(role: .export, home: home, payload: payload, replacement: replacement).export()
+            try put("replacement settings", in: settings)
+            let request = GuestCodexMigration.Request(
+                id: UUID(), replacement: replacement, boot: UUID(), role: .import, recoveryVersion: 1)
+            var importer = GuestCodexMigrationFiles(home: home, payload: payload, request: request)
+            var staged: URL?
+            importer.requireQuiescence = {
+                let directories = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                let candidate = directories.first { $0.lastPathComponent.hasPrefix(".agentvm-codex-import-") }
+                if let directory = candidate {
+                    try FileManager.default.moveItem(at: directory, to: paused)
+                    staged = directory
+                    throw GuestCodexMigration.Failure(.failed)
+                }
+            }
+            #expect(throws: GuestCodexMigration.Failure.self) { try importer.importData() }
+            let interrupted = try #require(staged)
+            try FileManager.default.moveItem(at: paused, to: interrupted)
+            #expect(try string(at: settings) == "replacement settings")
+
+            try GuestCodexMigrationFiles(home: home, payload: payload, request: request).importData()
+            #expect(try string(at: settings) == "source settings")
+            #expect(try string(at: interrupted.appending(path: "config.toml")) == "replacement settings")
+        }
+    }
+
+    @Test func retriesReceiptPublicationWithTheSavedOutcomeAndExcludesASecondWorker() throws {
+        try withDirectory { root in
+            let results = root.appending(path: "result")
+            try GuestCodexMigration.makeDirectory(results)
+            let sharedReceipt = results.appending(path: GuestCodexMigration.receiptName)
+            try GuestCodexMigration.makeDirectory(sharedReceipt)
+            let request = GuestCodexMigration.Request(
+                id: UUID(), replacement: UUID(), boot: UUID(), role: .import, recoveryVersion: 1)
+
+            let first = GuestCodexMigration.performRequest(request, in: root, writingTo: results) {
+                true
+            } work: {
+                let concurrent = GuestCodexMigration.performRequest(request, in: root, writingTo: results) {
+                    true
+                } work: {
+                    Issue.record("A second worker acquired the guest home while the first held it.")
+                }
+                #expect(!concurrent)
+            }
+            #expect(!first)
+            try FileManager.default.removeItem(at: sharedReceipt)
+            let resumed = GuestCodexMigration.performRequest(request, in: root, writingTo: results) {
+                true
+            } work: {
+                Issue.record("Retrying a receipt repeated the guest work.")
+            }
+            #expect(resumed)
+            let receipt = try GuestCodexMigration.read(GuestCodexMigration.Receipt.self, at: sharedReceipt)
+            #expect(receipt.request == request && receipt.outcome == .complete)
+            try Data("damaged receipt".utf8).write(to: sharedReceipt)
+            let repaired = GuestCodexMigration.performRequest(request, in: root, writingTo: results) {
+                true
+            } work: {
+                Issue.record("Repairing a shared receipt repeated the guest work.")
+            }
+            #expect(repaired)
+            #expect(try GuestCodexMigration.read(GuestCodexMigration.Receipt.self, at: sharedReceipt) == receipt)
+        }
+    }
+
+    @Test func onlyTheFirstGuestAccountCanResumeAnAdmittedJob() throws {
+        try withDirectory { results in
+            #expect(GuestCodexMigration.admitRecovery(in: results, user: 501))
+            #expect(!GuestCodexMigration.admitRecovery(in: results, user: 502))
+            #expect(GuestCodexMigration.admitRecovery(in: results, user: 501))
+        }
+    }
+
     @Test func copiesTheWholeHomeAndFileSignInWhileKeepingReplacementPackages() throws {
         try withDirectory { root in
             let home = root.appending(path: ".codex")
