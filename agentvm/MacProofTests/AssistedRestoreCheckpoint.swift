@@ -52,6 +52,7 @@ struct AssistedRestoreCheckpoint {
         case forceStop = "force-stop-work"
         case unattendedSmoke = "unattended-smoke-work"
         case unattendedSetup = "unattended-setup-work"
+        case setupDetails = "setup-details-work"
         case directClone = "direct-clone-work"
         case temporaryClone = "temporary-clone-work"
         case settings = "settings-work"

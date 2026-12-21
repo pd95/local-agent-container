@@ -13,6 +13,7 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
     private var hasUnattendedGuestSupport: Bool?
     private var unattendedConsoleUser: UInt32?
     var steps: [GuestSetupPlan.Step: GuestSetupPlan.Entry]
+    var history: VMSetupHistory?
 
     init(plan: VMSetupPlan, supportsGuest: Bool) {
         id = plan.id
@@ -25,6 +26,23 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
         if plan.installers?.additionalFiles.isEmpty == false { entries.append(.additionalFiles) }
         steps = Dictionary(uniqueKeysWithValues: entries.map { ($0, .init(id: $0, status: .pending)) })
         steps[.restore]?.status = .complete
+    }
+
+    mutating func recordRestore(at date: Date) {
+        var history = history ?? VMSetupHistory()
+        history.record(.restore, event: .init(status: .complete, date: date))
+        self.history = history
+    }
+
+    mutating func recordHistory(since previous: Self, at date: Date, reason: VMSetupHistory.Reason? = nil) {
+        let before = previous.snapshot(bootID: nil).checklist
+        let after = snapshot(bootID: nil).checklist
+        var history = history ?? VMSetupHistory()
+        for step in after where before.first(where: { $0.id == step.id })?.status != step.status {
+            let detail = step.status == .paused || (step.status == .pending && reason == .retryRequested) ? reason : nil
+            history.record(step.id, event: .init(status: step.status, date: date, reason: detail))
+        }
+        if !history.isEmpty { self.history = history }
     }
 
     func snapshot(bootID: UUID?, additionalFilesMounted: Bool = false) -> GuestSetupPlan {

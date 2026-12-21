@@ -36,6 +36,7 @@ struct ManagerView: View {
         case renameBase(VMBaseRevision)
         case developerTools(VMRecord)
         case retrySetup(VMRecord, VMInstallerSelection)
+        case setupDetails(VMRecord)
 
         var id: String {
             switch self {
@@ -51,6 +52,7 @@ struct ManagerView: View {
             case .renameBase(let base): "rename-base-\(base.id.uuidString)"
             case .developerTools(let record): "developer-tools-\(record.id.uuidString)"
             case .retrySetup(let record, _): "retry-setup-\(record.id.uuidString)"
+            case .setupDetails(let record): "setup-details-\(record.id.uuidString)"
             }
         }
     }
@@ -214,6 +216,10 @@ struct ManagerView: View {
                     VMDeveloperToolsSheet(name: record.name, guest: guest, replacement: replacement) { installers, _ in
                         try model.retrySavedSetup(record, replacing: installers)
                     }
+                }
+            case .setupDetails(let record):
+                if let plan = model.setupPlans[record.id] {
+                    VMSetupDetailsSheet(library: model.library, record: record, plan: plan)
                 }
             }
         }
@@ -744,6 +750,8 @@ struct ManagerView: View {
                 }
                 setupPlanActions(for: record, plan: plan, boot: boot, canRetry: canRetry)
                 GuestSetupChecklist(plan: plan, presentation: .manager(next: guidance?.step, isRunning: boot != nil))
+                Button("View Setup Details…") { sheet = .setupDetails(record) }
+                    .buttonStyle(.link)
             }
             .frame(maxWidth: 420, alignment: .leading)
         } else {

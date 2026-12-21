@@ -156,17 +156,24 @@ struct VMDeveloperToolsRun: Sendable {
     }
 
     static func readStatus(in runtime: VMRuntime) -> GuestDeveloperToolsReport? {
-        let location = runtime.directory.appending(path: "developer-tools-status.json")
-        guard let (file, size) = try? GuestDeveloperToolsJob.openFile(location) else { return nil }
-        defer { try? file.close() }
-        guard size <= 4096, let data = try? file.read(upToCount: 4097), data.count <= 4096,
-            let report = try? JSONDecoder().decode(GuestDeveloperToolsReport.self, from: data), report.isValid
-        else { return nil }
+        guard let report = readPersistedStatus(in: runtime) else { return nil }
         if !report.phase.isFinished, runtime.status()?.id != report.jobID {
             var interrupted = report
             interrupted.phase = .interrupted
             return interrupted
         }
+        return report
+    }
+
+    static func readPersistedStatus(in runtime: VMRuntime) -> GuestDeveloperToolsReport? {
+        let location = runtime.directory.appending(path: "developer-tools-status.json")
+        guard let (file, size) = try? GuestDeveloperToolsJob.openFile(location) else { return nil }
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0,
+            size <= 4096, let data = try? file.read(upToCount: 4097), data.count <= 4096,
+            let report = try? JSONDecoder().decode(GuestDeveloperToolsReport.self, from: data), report.isValid
+        else { return nil }
         return report
     }
 }

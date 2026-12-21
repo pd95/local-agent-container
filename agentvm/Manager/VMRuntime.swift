@@ -1394,6 +1394,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let ownsDirectory = lock.map { ownsShutdownDirectory(holding: $0) } ?? (temporaryCloneToRetire == nil)
             if ownsDirectory { retireDeveloperToolsMedia() }
             if let lock, ownsDirectory {
+                if runtime.record.setupPlan != nil, lock.holds(runtime.lock) {
+                    do {
+                        try runtime.recordSetupBootEnded(boot.id)
+                    } catch {
+                        NSLog("Could not record the end of VM setup: %@", error.localizedDescription)
+                    }
+                }
                 if cleanShutdown, !forceStopAttempted {
                     do {
                         try runtime.recordCleanShutdown(bootID: boot.id)

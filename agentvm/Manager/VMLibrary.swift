@@ -249,6 +249,7 @@ struct VMLibrary: Sendable {
         if let plan = published.setupPlan {
             var progress = VMSetupProgress(plan: plan, supportsGuest: published.supportsAgentVMGuest)
             if published.supportsAgentVMGuest { progress.restart = VMSetupRestart() }
+            progress.recordRestore(at: .now)
             try write(progress, to: stage.appending(path: VMSetupProgress.filename))
         }
         try write(published, to: stage.appending(path: "vm.json"))

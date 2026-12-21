@@ -23,6 +23,113 @@ struct VMSetupProgressTests {
         #expect(state[.restore]?.status == .complete)
         #expect(state[.administrator]?.status == .pending)
         #expect(state[.guest]?.status == .pending)
+        #expect(try VMRuntime(library: library, record: reopened).setupHistory()?[.restore]?.latest.status == .complete)
+    }
+
+    @Test func keepsTheLastFailureThroughRetryWithoutCopyingInstallerOutput() throws {
+        let (plan, selection) = try fixture()
+        var progress = VMSetupProgress(plan: plan, supportsGuest: true)
+        let boot = UUID()
+        progress.claim(selection, bootID: boot)
+        let claimed = progress
+        let marker = "synthetic output marker"
+        progress.record(.init(jobID: UUID(), phase: .failed, results: [.init(tool: .xcode, failure: marker)]))
+        let failedAt = Date(timeIntervalSince1970: 100)
+        progress.recordHistory(since: claimed, at: failedAt, reason: .installationFailed)
+        #expect(progress.history == nil)
+        progress.record(.init(jobID: boot, phase: .failed, results: [.init(tool: .xcode, failure: marker)]))
+        progress.recordHistory(since: claimed, at: failedAt, reason: .installationFailed)
+        let failure = try #require(progress.history?[.xcode]?.latest)
+        #expect(failure.status == .paused && failure.date == failedAt)
+        let serialized = try JSONEncoder().encode(progress.history)
+        #expect(!String(decoding: serialized, as: UTF8.self).contains(marker))
+
+        let failed = progress
+        progress.retryPaused()
+        progress.recordHistory(since: failed, at: failedAt + 1, reason: .retryRequested)
+        let retryBoot = UUID()
+        progress.claim(selection, bootID: retryBoot)
+        let retry = progress
+        progress.record(.init(jobID: retryBoot, phase: .complete, results: [.init(tool: .xcode, version: "27.3")]))
+        progress.recordHistory(since: retry, at: failedAt + 2)
+        progress.recordHistory(since: retry, at: failedAt + 3)
+        let reopened = try JSONDecoder().decode(VMSetupProgress.self, from: JSONEncoder().encode(progress))
+        #expect(reopened.history?[.xcode]?.latest.status == .complete)
+        #expect(reopened.history?[.xcode]?.latest.date == failedAt + 2)
+        #expect(reopened.history?[.xcode]?.previousFailure == failure)
+    }
+
+    @Test func readsLegacyProgressAndIgnoresMalformedOptionalHistory() throws {
+        let (plan, _) = try fixture()
+        let progress = VMSetupProgress(plan: plan, supportsGuest: true)
+        let bytes = try JSONEncoder().encode(progress)
+        let legacy = try JSONDecoder().decode(VMSetupProgress.self, from: bytes)
+        #expect(legacy.history == nil && legacy.steps == progress.steps)
+        var json = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        json["history"] = "corrupted history"
+        let corrupt = try JSONSerialization.data(withJSONObject: json)
+        let recovered = try JSONDecoder().decode(VMSetupProgress.self, from: corrupt)
+        #expect(recovered.history?.isEmpty == true && recovered.steps == progress.steps)
+    }
+
+    @Test(arguments: [true, false])
+    func reconcilesOnlyTheMatchingTerminalReportWhenSetupBootEnds(matching: Bool) throws {
+        let (plan, selection) = try fixture()
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let library = VMLibrary(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try library.prepare()
+        let stage = root.appending(path: "fixture")
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        let record = try library.publish(
+            VMRecord(
+                id: UUID(), name: "Setup end proof", release: "27.3", build: "26C62", diskGiB: 80, cpuCount: 4,
+                memoryGiB: 8, setupPlan: plan), from: stage)
+        let runtime = VMRuntime(library: library, record: record)
+        let boot = UUID()
+        var progress = VMSetupProgress(plan: plan, supportsGuest: true)
+        progress.claim(selection, bootID: boot)
+        try library.write(progress, to: runtime.directory.appending(path: VMSetupProgress.filename))
+        let report = GuestDeveloperToolsReport(
+            jobID: matching ? boot : UUID(), phase: .complete, results: [.init(tool: .xcode, version: "27.3")])
+        let run = VMDeveloperToolsRun(runtime: runtime, id: report.jobID)
+        try run.write(report)
+        try FileManager.default.setAttributes([.posixPermissions: 0o622], ofItemAtPath: run.statusFile.path)
+        #expect(VMDeveloperToolsRun.readPersistedStatus(in: runtime) == nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: run.statusFile.path)
+
+        try runtime.recordSetupBootEnded(UUID())
+        #expect(try runtime.setupHistory() == nil)
+        try runtime.recordSetupBootEnded(boot)
+        let saved = try runtime.setupHistory()?[.xcode]?.latest
+        #expect(saved?.status == (matching ? .complete : .paused))
+        #expect(saved?.reason == (matching ? nil : .installationInterrupted))
+        try runtime.recordSetupBootEnded(boot)
+        #expect(try runtime.setupHistory()?[.xcode]?.latest == saved)
+    }
+
+    @Test func retrySavesAnInterruptedAttemptBeforeResettingTheStep() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let library = VMLibrary(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try library.prepare()
+        let stage = root.appending(path: "fixture")
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        let selection = VMInstallerSelection(tools: [:], additionalFiles: [], onlineTools: [.commandLineTools])
+        let plan = try VMSetupPlan(id: UUID(), installers: selection)
+        let record = try library.publish(
+            VMRecord(
+                id: UUID(), name: "Retry proof", release: "27.3", build: "26C62", diskGiB: 80,
+                cpuCount: 4, memoryGiB: 8, setupPlan: plan), from: stage)
+        let runtime = VMRuntime(library: library, record: record)
+        var progress = VMSetupProgress(plan: plan, supportsGuest: true)
+        progress.claim(selection, bootID: UUID())
+        try library.write(progress, to: runtime.directory.appending(path: VMSetupProgress.filename))
+
+        try runtime.retrySavedSetup(replacing: selection)
+        let history = try #require(try runtime.setupHistory()?[.commandLineTools])
+        #expect(history.latest.status == .pending && history.latest.reason == .retryRequested)
+        #expect(history.previousFailure?.reason == .installationInterrupted)
     }
 
     @Test func preservesVerifiedToolsAndPausesOnlyUnfinishedWorkAfterRestart() throws {

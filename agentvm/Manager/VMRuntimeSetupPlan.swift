@@ -24,17 +24,29 @@ extension VMRuntime {
     }
 
     // Launch/runner leases precede this lock. Never call into a launch or wait for a runner while holding it.
-    private func updateSetupProgress(_ update: (inout VMSetupProgress) throws -> Void) throws {
+    private func updateSetupProgress(
+        reason: VMSetupHistory.Reason? = nil, _ update: (inout VMSetupProgress) throws -> Void
+    ) throws {
         let lock = try VMFileLock(at: directory.appending(path: "setup-progress.lock"), wait: true)
         defer { lock.release() }
         let original = try readSetupProgress()
         var progress = original
         try update(&progress)
         if progress != original {
-            let encoded = try JSONEncoder().encode(progress)
+            progress.recordHistory(since: original, at: .now, reason: reason)
+            let encoder = JSONEncoder()
+            var encoded = try encoder.encode(progress)
+            if encoded.count > setupProgressLimit, progress.history != nil {
+                progress.history = nil
+                encoded = try encoder.encode(progress)
+            }
             guard encoded.count <= setupProgressLimit else { throw AgentVMError("Too many saved installer files.") }
             try encoded.write(to: setupProgressFile, options: .atomic)
         }
+    }
+
+    func setupHistory() throws -> VMSetupHistory? {
+        try readSetupProgress().history
     }
 
     func setupSnapshot(boot: VMBoot?) throws -> GuestSetupPlan {
@@ -61,11 +73,29 @@ extension VMRuntime {
         return snapshot
     }
 
-    private func reconcile(_ progress: inout VMSetupProgress, bootID: UUID?) {
-        if progress.toolBootID != nil, let report = VMDeveloperToolsRun.readStatus(in: self), report.phase.isFinished {
+    private func reconcile(_ progress: inout VMSetupProgress, bootID: UUID?, recordingAt time: Date? = nil) {
+        if let job = progress.toolBootID, let report = VMDeveloperToolsRun.readPersistedStatus(in: self),
+            report.jobID == job, report.phase.isFinished
+        {
+            let beforeReport = progress
             progress.record(report)
+            if let time {
+                progress.recordHistory(since: beforeReport, at: time, reason: .init(report: report))
+            }
         }
+        let beforeInterruption = progress
         progress.interruptTools(currentBootID: bootID)
+        if let time {
+            progress.recordHistory(since: beforeInterruption, at: time, reason: .installationInterrupted)
+        }
+    }
+
+    func recordSetupBootEnded(_ bootID: UUID) throws {
+        guard record.setupPlan != nil else { return }
+        try updateSetupProgress { progress in
+            guard progress.toolBootID == bootID else { return }
+            reconcile(&progress, bootID: nil, recordingAt: .now)
+        }
     }
 
     @MainActor
@@ -75,7 +105,7 @@ extension VMRuntime {
         guard let plan = record.setupPlan, plan.installers != nil else { return nil }
         let progress: VMSetupProgress
         do {
-            try updateSetupProgress { reconcile(&$0, bootID: nil) }
+            try updateSetupProgress { reconcile(&$0, bootID: nil, recordingAt: .now) }
             progress = try readSetupProgress()
         } catch {
             NSLog("Could not recover saved setup progress: %@", error.localizedDescription)
@@ -97,7 +127,7 @@ extension VMRuntime {
             throw CancellationError()
         } catch {
             try? staged?.remove()
-            try? updateSetupProgress { $0.pauseMedia(selection) }
+            try? updateSetupProgress(reason: .savedMediaUnavailable) { $0.pauseMedia(selection) }
             NSLog("Could not stage saved setup media: %@", error.localizedDescription)
             return nil
         }
@@ -105,12 +135,12 @@ extension VMRuntime {
 
     func saveSetupToolProgress(_ report: GuestDeveloperToolsReport) throws {
         guard record.setupPlan != nil else { return }
-        try updateSetupProgress { $0.record(report) }
+        try updateSetupProgress(reason: .init(report: report)) { $0.record(report) }
     }
 
     func saveSetupShareFailure(bootID: UUID) throws {
         guard record.setupPlan != nil else { return }
-        try updateSetupProgress { progress in
+        try updateSetupProgress(reason: .installerShareUnavailable) { progress in
             guard progress.additionalFilesBootID == bootID, progress.steps[.additionalFiles]?.status == .pending
             else { return }
             progress.steps[.additionalFiles]?.status = .paused
@@ -180,8 +210,8 @@ extension VMRuntime {
         defer { for lease in leases.reversed() { lease.release() } }
         try selected.validate(
             guestMajor: GuestMacOSVersion(record.release)?.major ?? 0, sharedFolders: record.sharedFolders ?? [])
-        try updateSetupProgress { progress in
-            reconcile(&progress, bootID: nil)
+        try updateSetupProgress(reason: .retryRequested) { progress in
+            reconcile(&progress, bootID: nil, recordingAt: .now)
             guard let media = progress.replacementMedia ?? record.setupPlan, let previous = media.installers else {
                 throw AgentVMError("Saved setup media is unavailable.")
             }
