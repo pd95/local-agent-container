@@ -1,28 +1,74 @@
 # AgentVM
 
-AgentVM runs persistent macOS virtual machines on Apple silicon. Open
-`AgentVM.xcodeproj` on a Mac running macOS 27 or later, then run the **AgentVM**
-scheme in Xcode. The Manager opens on its local library.
+AgentVM runs local macOS virtual machines on an Apple silicon Mac running
+macOS 27 or later. The project was tested with Xcode 27.3. The companion
+AgentVM-Guest app runs on macOS 15 or later inside the VM.
 
-Choose **Create VM…**, pick an existing macOS restore image, and review the
-name and resources. Manager opens the console when the restored VM starts.
-The **Restore Image** menu lists compatible, cached downloads and includes
-**Choose Local IPSW…** for an existing file. Open **Restore Images…** to check
-Apple's latest compatible release for this Mac and download it to the
-AgentVM library's `installers` folder. Download progress and cancellation are
-in that sheet. Choose the cached image in Create VM once it is ready.
-For macOS 27 or later, **Guest Setup** can create the initial administrator on
-the first startup. Choose **Install AgentVM-Guest automatically** to turn on
-automatic sign-in and have AgentVM-Guest open at login. AgentVM uses temporary
-SSH on a private network, verifies that SSH is off after a restart, and opens
-the console with networking disconnected. To connect, shut down, set **Network
-on Startup** to **Connected** in Manager, then start the VM. While a VM is
-stopped, its startup preference is editable in Manager. A VM that starts
-connected can disconnect and reconnect from the console during that boot.
-**Enable Remote Login (SSH)** is available as a separate
-choice for ongoing SSH access. Sign in with the new account, or
-use macOS Setup Assistant when creating the administrator manually. Closing a console
-keeps the VM running. Use **Shut Down** or shut down inside macOS when done.
+## Quick start
+
+1. Open `agentvm/AgentVM.xcodeproj` in Xcode. Select **AgentVM** on **My Mac**
+   and run it. Manager opens your local library.
+2. Choose **Create VM…**. Select a cached image or use **Choose Local IPSW…**.
+   For a listed image marked **Download**, select it and click **Download &
+   Continue**. If you need to find an image first, open **Restore Images…**.
+3. Set the name, disk size, CPU, memory, startup networking, and any shared
+   folders. Use **Guest Setup** to configure the initial administrator on a
+   macOS 27 or later image.
+4. Select any [developer tools and installer files](#developer-tools-and-installer-files)
+   you want during setup, then create the VM. Manager opens its console after
+   the restore and startup.
+
+## Finish guest setup
+
+On a macOS 27 or later image, **Install AgentVM-Guest automatically** sets up
+automatic sign-in and opens AgentVM-Guest at login. AgentVM uses temporary SSH
+on a private link and verifies that Remote Login is off after a reboot. The
+first verified session opens with networking disconnected. If Guest asks for
+a connected start to install tools, shut down, select **Connected** under
+**Network on Startup**, then start again. Choose **Enable Remote Login (SSH)**
+during creation if you want ongoing SSH access instead of automatic Guest
+installation.
+
+If you create the administrator manually, finish macOS Setup Assistant and
+sign in. On macOS 15 or later, open **My Shared Files → AgentVM Setup →
+AgentVM-Guest** in guest Finder. Choose **Install & Connect**. Enable **Open at
+login** if you want Guest to reconnect automatically after signing in.
+
+Follow the next action at the top of AgentVM-Guest. Finish any selected tool
+installations and use **Mark Files Done** after using additional files. Under
+**Unattended Use**, Guest checks automatic login and whether the idle lock
+requires a password. Use the links to open **Users & Groups** or **Lock Screen**,
+or choose **Keep Current Settings** if you want to keep your preferences.
+With a [Keychain-enabled build](#guest-administrator-passwords), Guest can
+validate a manually created administrator’s password locally. Choose **Save
+Password…** in Guest and approve **Authenticate and Save** on the Mac, or
+choose **Skip for Now**.
+
+At **Restart to Finish Setup**, choose **Restart VM** or restart normally
+inside macOS. **Later** lets you finish configuring Finder, the Dock, and System
+Settings first. Sign in to the same guest account after restart. Once Guest
+reconnects and setup is complete, its window stays closed at subsequent logins.
+Use the Guest menu bar item to reopen it. Manager shows the Guest connection
+independently of the VM’s network setting.
+
+## Manage a VM
+
+Select a stopped VM and click its CPU or memory value to open **Hardware
+Settings**. For a guest running macOS 13 or later, edit **Shared Folders** in
+the VM details, choose **Read Only** or **Read & Write**, and click **Apply**.
+Click a folder’s source path to open it in Finder. A running VM shows its saved
+configuration and uses it for that boot.
+
+Set **Network on Startup** before starting the VM. A VM that starts connected
+can disconnect and reconnect using the console toolbar. To connect a VM that
+started disconnected, shut it down, change the saved startup setting, and
+start it again.
+
+Closing the console keeps the VM running. Use **Shut Down** or shut down inside
+macOS and confirm in the console if the guest prompts you. **Force Stop…**
+becomes available if the guest does not shut down promptly. It can lose unsaved
+guest work.
+
 Each VM remembers its console’s windowed position and size between boots.
 If a display is disconnected, AgentVM opens the console on an available screen.
 System shortcuts stay on the Mac by default. Click the keyboard icon in the
@@ -36,6 +82,14 @@ the transfer, AgentVM keeps the newer contents. The signed-in guest needs the
 current AgentVM-Guest app running. This works with VM networking disconnected.
 To update, open AgentVM-Guest from **My Shared Files → AgentVM Setup** and
 choose **Replace & Connect** when the builds differ.
+
+Use **More Actions** or Control-click the VM’s sidebar row for **Rename…** and
+**Clone…**. You can clone a stopped VM and start its copy in one step with
+**Clone and Start**.
+
+## Bases and revisions
+
+### Save and clone a base
 
 To capture a restored VM as a base, shut down macOS normally in the guest
 and choose **Save as New Base…** from **More Actions**. The base captures the
@@ -58,6 +112,8 @@ Trash after a clean guest shutdown. AgentVM then forgets any saved credentials
 for that clone. Use **Make Permanent** while the VM is running or stopped to
 keep it. A guest restart or Force Stop keeps the temporary clone in the library.
 
+### Refresh a base
+
 Use **Refresh…** in **More Actions** on a current base revision to open a
 writable refresh VM.
 **Network on Startup** defaults to **Connected** so the VM can download updates.
@@ -70,12 +126,14 @@ also shut down the VM normally. In Manager, choose **Save as New Revision…**
 to update the original base or **Save as New Base…** to publish the refresh
 under a separate name at Revision 1. The working VM stays in your library.
 **Clone…** and `agentctl vm create --base NAME` use the current revision of the
-chosen base, and existing VMs keep their exact original disk dependency. Use **Previous Revisions** to
-inspect older revisions. The restore image shown for the base describes where
-it originated. On that base, choose **Start Refresh VM** to resume a stopped
-draft with its saved network setting, or **Open Refresh VM** to bring up a
-running draft's console. Select the draft in the sidebar to review its settings
-while stopped.
+chosen base. Existing VMs keep their original base revision. Use **Previous
+Revisions** to inspect older revisions. The restore image shown for the base
+describes where it originated. On that base, choose **Start Refresh VM** to
+resume a stopped draft with its saved network setting, or **Open Refresh VM**
+to bring up a running draft’s console. Select the draft in the sidebar to
+review its settings while stopped.
+
+### Upgrade a VM to a newer base
 
 On a stopped VM with a saved base, choose **Upgrade Base…** in **More Actions**.
 Select a newer revision or a different base, review the carried-over CPU,
@@ -99,6 +157,8 @@ protected. Sign out of a different account in the replacement before retrying.
 Use the same shared project paths when resuming. Paths to files outside the
 Codex folder keep their original values. Sign in again if Codex prompts for it.
 
+### Test a base
+
 On a saved base, choose **Test Run…** in **More Actions** to check that macOS
 starts and AgentVM-Guest connects while networking is disconnected. AgentVM
 requests a clean shutdown and removes the temporary VM after a pass. If Guest
@@ -109,6 +169,13 @@ After a pass, open **Guest Details** to see the macOS version and build,
 free storage, and tools detected at standard installation paths inside the
 test VM. Older AgentVM-Guest versions can still pass with details unavailable.
 The CLI uses `agentctl vm base test --name BASE` with the same test controls.
+
+## Command line
+
+Build the **AgentVM** scheme in Xcode, then run `./agentctl vm --help` from the
+repository root. If you use a build in a different location, set
+`AGENTVM_RUNNER` to the built AgentVM executable. Use `./agentctl` in the
+examples if `agentctl` is outside your `PATH`.
 
 With a macOS 27 or later IPSW, the CLI accepts `--guest-user NAME` and
 `--password-stdin` on `agentctl vm create --ipsw FILE`. Supply the password
@@ -121,6 +188,8 @@ request. If startup needs a retry, use **Finish Guest Setup…** in Manager or
 Once automatic setup has turned off SSH, **Finish Verification** or
 `agentctl vm start --name NAME` resumes without the password. If AgentVM cannot
 verify SSH retirement, the guest stays isolated.
+
+## Guest administrator passwords
 
 In a Keychain-enabled build, **Remember guest administrator in Mac Keychain**
 can save the credentials entered for Create VM or a successful setup retry.
@@ -152,12 +221,7 @@ CODE_SIGN_IDENTITY = Apple Development
 CODE_SIGN_STYLE = Automatic
 ```
 
-In Finder in the VM, open **My Shared Files → AgentVM Setup → AgentVM-Guest**.
-Choose **Install & Connect** to install the menu bar app for the guest user.
-The installed app opens its window until initial setup reaches AgentVM.
-Closing the window keeps the app running. Use **Open AgentVM-Guest…** in its
-menu to see connection details again. Opening at login is optional.
-Manager shows AgentVM-Guest’s connection independently of the VM’s network setting.
+## Library and disk usage
 
 Manager and `agentctl vm` use `~/Library/Application Support/AgentVM` by
 default. Click the library path in Manager to open it in Finder. Use **Choose
@@ -171,6 +235,10 @@ Set `AGENTVM_STATE_DIR` to use a specific library for a separate run. This
 setting takes precedence over the saved location. `agentctl vm --help`
 lists the available operations.
 
+Use **Disk Usage…** in Library Options to see allocated space for VM and base
+revision disk images. Shared APFS blocks can affect how much space is reclaimed
+when an item is deleted.
+
 Use **Delete** in **More Actions** for a stopped VM or base. Deleting the
 current base moves its full revision history to Finder Trash. From a previous
 revision’s details, **Delete** moves that revision alone. Finish active
@@ -178,18 +246,19 @@ operations and remove dependent clones before deleting their base. Trashed
 files still use disk space until Finder Trash is emptied.
 Control-click a VM or base in the sidebar to use its actions directly.
 
-## Installer discovery
+## Restore images
 
 Manager uses `VZMacOSRestoreImage.latestSupported` to discover a compatible
-macOS version and its build. It starts the IPSW download after confirmation
-and publishes the file to the local cache after Virtualization confirms the
+macOS version and its build. Choose **Check for Latest** to look up that image,
+then click its cloud icon to download it. Manager caches the IPSW under
+`installers` in the library after Virtualization confirms the
 downloaded image's build and host compatibility. Cancelling preserves the
 previously selected image. [Apple's restore image documentation](https://developer.apple.com/documentation/virtualization/vzmacosrestoreimage/latestsupported)
 
 In **Restore Images**, use **Load Version List** to fetch the virtual Mac
 catalog from IPSW.me. AgentVM remembers the last successful list and shows
-one latest listed release per macOS major alongside every cached image.
-Use **Check for Latest** to ask Apple which latest image this Mac supports.
+the latest listed release per macOS major, previously booted builds in the
+catalog, and cached images.
 Links from IPSW.me must use Apple's CDN, including any redirects. AgentVM
 verifies the exact version, build, and host compatibility before caching them.
 [IPSW.me virtual Mac catalog](https://ipsw.me/VirtualMac2,1/)
@@ -204,6 +273,10 @@ Control-click a cached image in **Restore Images** to move that installer to
 the Finder Trash. AgentVM blocks removal while a restore is using the image.
 The **on disk** value describes file allocation. Shared APFS blocks can affect
 the space reclaimed when the trash is emptied.
+
+## Developer tools and installer files
+
+### Install from Manager
 
 On a stopped VM running macOS 15 or later, choose **Developer Tools…** from
 **More Actions**. Select local Apple installers for Xcode, Command Line Tools,
@@ -244,6 +317,8 @@ even if `~/.local/bin` is missing from your PATH. Use the same picker with a
 newer archive to update. The release archive contains the standalone CLI.
 Sign-in and use of online services require a connection.
 
+### Share additional files
+
 Enable **Additional Files** and choose **Add Files or Folders…** to share items
 for manual use. Find them under
 **My Shared Files → AgentVM Installers → Additional Files** until the VM shuts
@@ -260,11 +335,13 @@ Additional files are available in Finder as soon as the share is mounted.
 You can drop files and folders from Finder on the corresponding picker controls.
 Drop each installer on its tool row and put manual files in **Additional Files**.
 
+### Install manually in Guest
+
 In the installed **AgentVM-Guest** window, use **Developer Tools** to choose a
 local Xcode `.xip` or `.aea`, or a Command Line Tools `.dmg` or `.pkg`. macOS
 opens the selected file. Finish in Archive Utility or Installer as directed,
 then choose **Check Installation**. Copy Xcode archives from read-only shares
-to guest Downloads before expanding them. AgentVM-Guest requires macOS 15 or later.
+to guest Downloads before expanding them.
 
 Manager’s **Browse Apple Downloads** opens the relevant Apple download search
 in your browser. AgentVM-Guest uses the [public release list](https://xcodereleases.com/api/1/released.json)
@@ -273,208 +350,7 @@ support ranges. Xcode archive links go to Apple. For Command Line Tools, the
 sheet opens Apple's filtered download list, where you can check package requirements.
 [Apple's Xcode system requirements](https://developer.apple.com/xcode/system-requirements)
 
-## Swift style
+## Developer testing
 
-Use the formatter included with Xcode. Both commands use the same project
-configuration and cover the Manager and its Mac proofs.
-
-```bash
-bash agentvm/swift-style.sh format
-bash agentvm/swift-style.sh lint
-```
-
-Xcode builds run strict linting. Swift 6 concurrency checking and Swift
-warnings-as-errors apply to the project.
-
-## Mac proofs
-
-Use **AgentVM Mac Proofs** on **My Mac** for the unattended fixture tests.
-For a real restore and restart, use these focused tests in Xcode.
-
-With a Keychain-enabled build and the Mac unlocked, run these tests individually
-in **AgentVM Keychain Proof**. They use synthetic entries for one VM and two
-base revisions in an owned proof library.
-
-1. Run `VMAdministratorKeychainTests/savesVMAndBaseRevisionPasswordsBeforeRebuild()`.
-2. Choose **Product → Clean Build Folder** and rebuild with the same signing team.
-3. Run `readsRenamedVMAndExactBaseRevisionPasswordsAfterRebuild()`.
-4. Run `removesTheIsolatedKeychainProof()` to remove all proof entries and files.
-
-In the same scheme, run `VMDeveloperToolsProofTests/preparesGuestForSavedAdministratorCLT()`
-and then `installsAndCompilesCLTWithTheSavedAdministrator()`. The first test
-prepares a copy of the reusable restore seed. The second verifies offline
-installation and compiles and runs a program in the guest without typing the
-synthetic guest password. The cached Apple installer stays on the Mac.
-
-To verify an image already on disk, select **AgentVM Cached Restore Proof**
-and run `CachedRestoreProofTests/preparesNextCachedImage()` individually. It
-uses the newest compatible cached build without a boot record on this Mac.
-Switch to **AgentVM Cached Boot Proof** and run `bootsPreparedCachedImage()`.
-Once Setup Assistant is visible,
-save the console evidence and write the version and build (for example,
-`27.3 26C62`), followed by a newline, to `setup-assistant-<boot ID>` in
-the active `agentvm/.build/cached-restore-proof-*` directory. Its `proof-status`
-file gives the boot ID. The test stops the runner, records the observed boot,
-and removes the disposable VM. To abandon a failed or prepared VM, run
-`discardsPreparedCachedImage()` in **AgentVM Cached Restore Cleanup**.
-The installer in the configured library is reused in place.
-
-Use **AgentVM Sonoma Restore Proof** to run `SonomaRestoreProofTests/downloadsSonoma()`
-and then `restoresAndBootsSonoma()`. These download and boot macOS 14.6.1 build
-23G93 in a disposable library. Once Setup Assistant is visible, save the
-console evidence and write `14.6.1 23G93` followed by a newline to
-`setup-assistant-<boot ID>` in the active `agentvm/.build/sonoma-proof-*`
-directory. Its `proof-status` file gives the boot ID. The test stops the
-runner and removes the proof library on success.
-
-For older releases, use **AgentVM Legacy Restore Proof**. Run the named
-`downloadsVentura()`, `restoresVentura()`, and `bootsVentura()` tests in order
-for macOS 13.6 build 22G120. Use the three corresponding Monterey tests for
-macOS 12.6 build 21G115. For each visible Setup Assistant, follow the same
-boot ID confirmation procedure in the `ventura-proof-*` or `monterey-proof-*`
-library, using that release's version and build in the evidence file. A
-failed observation keeps the stopped proof VM for a cold-boot retry. Use
-**AgentVM Legacy Restore Cleanup** to run `discardsVentura()` or
-`discardsMonterey()` after the final failed observation and remove that VM
-and its downloaded installer.
-
-To check installer discovery against Apple, run
-`VMRestoreImageCacheTests/findsLatestCompatibleImageAndDownloadsSmallAppleFile()`
-in **AgentVM Prepare Proof**. It fetches restore image metadata and checks the
-HTTPS transfer with a small Apple file.
-
-1. Select **AgentVM Prepare Proof** and run `RestoreTests/preparesVMForAssistedRestart()`.
-   Its progress window opens at the start of the restore. You can leave this
-   test running while away from the Mac. The restored VM stays stopped as a
-   reusable seed. Subsequent runs reuse it and copy just the disk and platform
-   files into a disposable proof workspace.
-2. When ready, select **AgentVM Assisted Proof** and run
-   `RestoreTests/verifiesPreparedVMAtSetupAssistant()`. On each boot, wait for
-   macOS Setup Assistant, click inside the guest, press Command-Q, and choose
-   **Shut Down**. The progress window shows the five-minute deadline for each boot.
-
-Point `AGENTVM_PROOF_IPSW` at a local restore image in the scheme’s Test
-environment if the proof does not find the cached macOS 27.3 installer in the
-reference checkout. Verification checks clean runner exit on both boots and
-removes the working copy on success. An unsuccessful verification keeps the
-working copy available for retry.
-
-**AgentVM SSH Bootstrap Proof** runs
-`SSHBootstrapTests/identifiesAndDetachesAHostOnlyConnection()` with the stopped
-seed. It uses a disposable copy, verifies a fresh DHCP lease and a reply on
-the host-only interface, and checks automatic detach during the same VM boot.
-Remote Login stays off during this network check. macOS may ask for Local
-Network permission on the host. The guest requires no interaction.
-
-In the same scheme, run `SSHBootstrapTests/installsGuestAndProvesSSHRetiredAfterColdBoot()`
-to verify unattended AgentVM-Guest installation on macOS 27. The disposable
-copy gets a private network and Remote Login for setup, then the guest turns
-Remote Login off and shuts down. The test checks that SSH refuses connections
-after cleanup and again after a cold boot, when AgentVM-Guest must reconnect.
-A passing run removes the working copy and keeps the restored seed for later
-tests.
-
-**AgentVM Automatic Setup Proof** runs
-`SSHBootstrapTests/resumesAutomaticSetupWithoutPasswordAfterRetirement()`.
-It checks automatic setup on an opted-in VM record, then resumes cold-boot
-verification without the password or the first boot's temporary shutdown
-record. The test removes its disposable copy after verifying that SSH is off
-and the private network is detached.
-The Debug proof also sends synthetic text from a private Mac pasteboard to
-the offline guest, copies it back, and compares the result.
-
-In the same scheme, run `RestoreTests/createsAndStartsWithAutomaticGuestSetupFromRestoreImage()`
-to verify restore and automatic setup through the Manager startup path in a
-fresh disposable library. It uses the configured or cached installer and
-requires no guest interaction.
-
-Run the named `VMDeveloperToolsProofTests` individually under the same scheme.
-For Xcode, run `preparesGuestForXcodeInstallation()` and then
-`installsAndVerifiesXcodeThroughManagerInAnOfflineGuest()`. The first test
-prepares a disposable copy of the saved seed and retires temporary SSH. The
-second boots that copy offline and removes it when the proof ends. For Command
-Line Tools, run `installsAndCompilesWithCLTThroughManagerInAnOfflineGuest()`.
-In **AgentVM Installer Proof**, start the installation from **Developer Tools…**
-using the named local Xcode 27.3 or Command Line Tools 27.3 artifact. Approve
-the native prompt with the disposable guest account. The CLT proof requires a
-matching package receipt and a successful compile, link, and execution. The
-Xcode proof checks the installed version, build, and first-launch status.
-
-Use **AgentVM Account Proof** to run
-`RestoreTests/provisionsGuestAccountWithAndWithoutRemoteLogin()`. The test uses
-two copies of the prepared VM and opens **AgentVM Proof Manager** for each.
-Choose **Finish Guest Setup…**, enter a guest password locally, and sign in
-as `agentvmproof`. Verify Remote Login under **System Settings → General →
-Sharing**, first off and then on as directed by the progress window. Shut down
-from the guest after each check. Successful runs keep the seed and remove the copies.
-
-To verify AgentVM-Guest on a prepared VM, select **AgentVM Guest Proof** and
-run `RestoreTests/installsGuestAppAndReconnectsOffline()`. Complete Setup
-Assistant, install AgentVM-Guest with **Open at login** selected, and shut
-down from the guest after **AgentVM Proof Manager** reports **Connected** for
-AgentVM-Guest and **Disconnected** for Network. On boot two, sign in to the same
-guest account, wait for it to reconnect, and shut down again. Both boots keep
-VM networking disconnected. A resumed fixture with AgentVM-Guest already
-installed verifies reconnection.
-
-For the base workflow, prepare a stopped VM as above and run
-`RestoreTests/savesBaseAndBootsPersistentClone()` under **AgentVM Base Proof**.
-On the source copy, macOS 27 first-boot provisioning creates a proof account
-and enables automatic login. Install AgentVM-Guest with **Open at login**,
-create a Desktop folder named
-`Base proof marker` in the source, then shut down from the guest’s Apple menu.
-In the clone, sign in to the same account, confirm the inherited folder,
-rename it to `Clone only`, and shut down again. The test checks offline
-reconnection and compares the source, base, and overlay files. The proof
-workspace is removed on success and retained for retry on failure.
-
-Select **AgentVM Base Refresh Proof** and run
-`BaseRefreshProofTests/verifiesPublicationKeepsExistingClonePinned()` five
-times, using the same saved seed. Each invocation starts one guest in a
-disposable library. The test writes the console PID, expected marker, and
-instruction to `agentvm/.build/base-refresh-proof-state.json`. Capture the
-Desktop evidence and write the observed folder name followed by a newline to
-`agentvm/.build/base-refresh-observed-<boot ID>` before shutting down normally.
-The source and the original clone first show folder `1`. The refresh VM
-changes it to `2`. After publication, the same original clone still shows `1`
-and a new clone shows `2`. Publish the refresh in the proof Manager with
-**Save as New Revision…**. The last pass removes the disposable library.
-
-Run `BaseRefreshProofTests/verifiesSeparateBaseKeepsOriginalCurrentAndExistingClonePinned()`
-in the same scheme for the separate-base path. Choose **Save as New Base…**
-after shutting down the refresh VM. The proof checks that the original base
-is still current, the new base starts at Revision 1, and both clones boot
-with their expected Desktop folder.
-
-Use **AgentVM Test Run Proof** and
-`RestoreTests/verifiesTheSavedBaseAndRemovesItsTestVM()` to exercise **Test Run…**.
-Install AgentVM-Guest with **Open at login** in the provisioned source copy,
-then shut down from its Apple menu. The test uses that saved base, checks
-the temporary VM’s offline AgentVM-Guest connection and clean shutdown,
-and verifies removal while the source and base stay intact.
-
-To prove **Check Again** after a missing Guest connection, run the following
-`VMTestRunRecoveryProofTests` individually under **AgentVM Test Run Proof**.
-They copy the saved Prepare Proof seed into the regular library and use a
-synthetic account. The test base stays in that library.
-
-1. `preparesTheSavedSeedCopyInTheRegularLibrary()` prepares the named donor.
-2. `opensOnlyTheRecoveryDonorForLoginPreparation()` opens its Manager proof.
-   Start the donor and use **Stop Opening at Login** in the guest app’s menu.
-   Shut down normally, then close the donor Manager proof window.
-3. `savesThePreparedRecoveryBaseAndRemovesOnlyItsDonor()` saves the base and
-   removes the stopped donor.
-4. `verifiesCheckAgainReusesTheOriginalBootAndCleansUp()` opens the base in
-   Manager. Start **Test Run…** and wait for the failed Guest connection.
-   Open the installed guest app inside that test console. Wait for
-   `guestConnected` in `agentvm/.build/test-run-recovery-state.json`, then
-   choose **Check Again**. Confirm native shutdown and close the proof Manager
-   after **Last test passed**. The test checks that the original boot was used,
-   the test VM was removed, and the base and seed disks still match.
-
-If the proof window times out after recording the missing connection, run the
-last named test again. It opens the same test run from its saved observation.
-Inside the test guest, the installed app is in **Home → Applications**. If you
-open it before reopening the proof window, run
-`recordsGuestRecoveryOnTheEarlierObservedBoot()` first to verify the heartbeat
-and preserve the same-boot witness for **Check Again**.
+See [AgentVM testing](TESTING.md) for Swift formatting and linting, the default
+Mac test suite, and the opt-in live proofs.
