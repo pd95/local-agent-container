@@ -42,7 +42,7 @@ struct VMGuestPasswordCopyProofTests {
         let runtime = VMRuntime(library: work.library, record: clone)
         let saved = try VMAdministratorKeychain.Subject(vm: clone).target(in: work.library)
         let credential = try VMAdministratorKeychain.Credential(
-            username: account.username, password: VMDeveloperToolsProofTests.savedAdministratorProofPassword)
+            username: account.username, password: VMDeveloperToolsProofTests.passwordCopyProofPassword)
         try VMAdministratorKeychain(target: saved).save(credential)
         try await bootAndWait(runtime)
     }

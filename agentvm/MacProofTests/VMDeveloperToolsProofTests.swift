@@ -42,6 +42,7 @@ struct VMDeveloperToolsProofTests {
     }
 
     static let savedAdministratorProofPassword = "AgentVM-proof-!$'\"\\-CLT"
+    static let passwordCopyProofPassword = "agentvmproof1234"
 
     private func prepareSavedAdministratorGuest(in workspace: AssistedRestoreCheckpoint.Workspace) async throws {
         let seed = try AssistedRestoreCheckpoint()
@@ -51,7 +52,8 @@ struct VMDeveloperToolsProofTests {
         let checkpoint = try #require(try work.reservation())
         let source = try #require(try work.preparedVM(matching: checkpoint))
         let runtime = VMRuntime(library: work.library, record: source)
-        let password = Self.savedAdministratorProofPassword
+        let password =
+            workspace == .passwordCopy ? Self.passwordCopyProofPassword : Self.savedAdministratorProofPassword
         do {
             try await prepareGuest(runtime, password: password)
             try requireCleanRetirement(runtime)
