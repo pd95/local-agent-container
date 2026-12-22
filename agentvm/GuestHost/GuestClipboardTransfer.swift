@@ -73,7 +73,8 @@ enum GuestClipboardTransfer {
     private static func transfer<Value: Sendable>(
         on device: VZVirtioSocketDevice, operation: @escaping @Sendable (Int32) -> Value
     ) async throws -> Value {
-        let connection = try await ConnectionAttempt.connect(device, until: .now + .seconds(3))
+        let connection = try await GuestVirtioConnection.connect(
+            device, port: GuestClipboardWire.port, until: .now + .seconds(3))
         defer { connection.socket.close() }
         try Task.checkCancellation()
         let descriptor = connection.socket.fileDescriptor
@@ -81,54 +82,54 @@ enum GuestClipboardTransfer {
         try Task.checkCancellation()
         return result
     }
+}
 
+@MainActor
+final class GuestVirtioConnection {
     @MainActor
-    private struct Connection {
+    struct Handle {
         let socket: VZVirtioSocketConnection
     }
 
-    @MainActor
-    private final class ConnectionAttempt {
-        private var continuation: CheckedContinuation<Connection, any Error>?
-        private var timeout: Task<Void, Never>?
+    private var continuation: CheckedContinuation<Handle, any Error>?
+    private var timeout: Task<Void, Never>?
 
-        static func connect(_ device: VZVirtioSocketDevice, until deadline: ContinuousClock.Instant) async throws
-            -> Connection
-        {
-            let attempt = ConnectionAttempt()
-            let unavailable = AgentVMError("Sign in to the VM and open the current version of AgentVM-Guest.")
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    attempt.continuation = continuation
-                    if Task.isCancelled {
-                        attempt.finish(.failure(CancellationError()))
-                        return
-                    }
-                    attempt.timeout = Task {
-                        do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-                        attempt.finish(.failure(unavailable))
-                    }
-                    device.connect(toPort: GuestClipboardWire.port) { result in
-                        // This VM uses Virtualization's default main queue.
-                        MainActor.assumeIsolated {
-                            attempt.finish(result.map { Connection(socket: $0) }.mapError { _ in unavailable })
-                        }
+    static func connect(
+        _ device: VZVirtioSocketDevice, port: UInt32, until deadline: ContinuousClock.Instant
+    ) async throws -> Handle {
+        let attempt = GuestVirtioConnection()
+        let unavailable = AgentVMError("Sign in to the VM and open the current version of AgentVM-Guest.")
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                attempt.continuation = continuation
+                if Task.isCancelled {
+                    attempt.finish(.failure(CancellationError()))
+                    return
+                }
+                attempt.timeout = Task {
+                    do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                    attempt.finish(.failure(unavailable))
+                }
+                device.connect(toPort: port) { result in
+                    // This VM uses Virtualization's default main queue.
+                    MainActor.assumeIsolated {
+                        attempt.finish(result.map { Handle(socket: $0) }.mapError { _ in unavailable })
                     }
                 }
-            } onCancel: {
-                Task { @MainActor in attempt.finish(.failure(CancellationError())) }
             }
+        } onCancel: {
+            Task { @MainActor in attempt.finish(.failure(CancellationError())) }
         }
+    }
 
-        private func finish(_ result: Result<Connection, any Error>) {
-            guard let continuation else {
-                if case .success(let connection) = result { connection.socket.close() }
-                return
-            }
-            self.continuation = nil
-            timeout?.cancel()
-            timeout = nil
-            continuation.resume(with: result)
+    private func finish(_ result: Result<Handle, any Error>) {
+        guard let continuation else {
+            if case .success(let connection) = result { connection.socket.close() }
+            return
         }
+        self.continuation = nil
+        timeout?.cancel()
+        timeout = nil
+        continuation.resume(with: result)
     }
 }

@@ -26,11 +26,13 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private let setupPlan: () -> GuestSetupPlan?
     private let codexMigration: () -> GuestCodexMigration.Request?
     private let observesSystem: () -> Bool
+    private let requestsExec: () -> Bool
     private let homebrewJob: Bool
     private let onlineJob: Bool
     private let codexArchiveJob: Bool
     private var requestsDetails: Bool
     private var prefersSetupPlan = true
+    private var prefersExec = true
     private var systemPolling = GuestSystemPolling()
     var developerToolsID: UUID?
     private var activeConnection: VZVirtioSocketConnection?
@@ -41,6 +43,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         codexArchiveJob: Bool = false,
         codexMigration: @escaping () -> GuestCodexMigration.Request? = { nil },
         observesSystem: @escaping () -> Bool = { false },
+        requestsExec: @escaping () -> Bool = { false },
         onContact: @escaping (GuestStatusWire.Contact) -> Void
     ) {
         self.onContact = onContact
@@ -49,6 +52,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         self.setupPlan = setupPlan
         self.codexMigration = codexMigration
         self.observesSystem = observesSystem
+        self.requestsExec = requestsExec
         self.homebrewJob = homebrewJob
         self.onlineJob = onlineJob
         self.codexArchiveJob = codexArchiveJob
@@ -76,6 +80,9 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         let sample = systemPolling.requestsSample(
             at: .now, available: !request && migration == nil && observesSystem(),
             hasFeatureFrame: plan != nil || jobID != nil)
+        let canRequestExec = !request && !sample && migration == nil && jobID == nil && requestsExec()
+        let exec = canRequestExec && (plan == nil || prefersExec)
+        if canRequestExec, plan != nil { prefersExec.toggle() }
         if jobID != nil, !request, !sample { prefersSetupPlan.toggle() }
         Task {
             defer {
@@ -87,7 +94,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
                 return GuestStatusWire.checkGuest(
                     on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan,
                     homebrewJob: homebrewJob, onlineJob: onlineJob, codexArchiveJob: codexArchiveJob,
-                    codexMigration: migration, requestSystem: sample)
+                    codexMigration: migration, requestSystem: sample, requestExec: exec)
             }
             if let verified {
                 requestsDetails = false

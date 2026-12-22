@@ -30,16 +30,12 @@ enum VMCommand {
             try await base(options, library: library)
         case "create":
             try await create(options, library: library)
-        case "start", "status", "stop", "console":
+        case "start", "status", "stop", "console", "exec":
             guard options.count >= 2, options[0] == "--name" else {
                 throw AgentVMError("Use \(action) --name NAME.")
             }
             let extra = options.dropFirst(2)
-            let startFlags = Set(extra)
-            let validStartFlags =
-                action == "start" && startFlags.count == extra.count
-                && startFlags.isSubset(of: ["--no-network", "--password-stdin"])
-            guard extra.isEmpty || validStartFlags else {
+            guard extra.isEmpty || action == "start" || action == "exec" else {
                 throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
             }
             let name = options[1]
@@ -56,17 +52,27 @@ enum VMCommand {
             let runtime = VMRuntime(library: library, record: record)
             switch action {
             case "start":
+                let flags = try VMStartFlags(extra)
                 var password: String?
-                if startFlags.contains("--password-stdin") {
+                if flags.password {
                     guard try runtime.startRequirement().needsPassword, runtime.status() == nil else {
                         throw AgentVMError("This VM is not waiting for guest account setup.")
                     }
                     password = try readGuestPassword()
                 }
                 let started = try await runtime.startWithGuestSetup(
-                    showConsole: true, offline: startFlags.contains("--no-network") ? true : nil, password: password
+                    showConsole: !flags.headless, offline: flags.offline ? true : nil, password: password,
+                    guestCommands: flags.guestCommands, requiresGuestCommands: flags.wait
                 ) { print($0.rawValue) }
                 if let warning = started.boot.startupWarning { print(warning) }
+                if flags.wait {
+                    try await VMGuestCommandClient.wait(for: runtime, boot: started.boot, seconds: flags.timeout)
+                }
+            case "exec":
+                let request = try GuestExecRequest(extra)
+                guard let boot = runtime.status() else { throw AgentVMError("Start the selected VM first.") }
+                let status = try await VMGuestCommandClient.run(request, in: runtime, boot: boot)
+                exit(status)
             case "status":
                 if let boot = runtime.status() {
                     let network =
@@ -74,6 +80,7 @@ enum VMCommand {
                         ? "private during setup" : (boot.networkConnected ? "connected" : "disconnected")
                     print("VM: running\nNetwork: \(network)")
                     print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
+                    print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
                 } else {
                     print(VMFileLock.isHeld(at: runtime.lock) ? "VM: starting or stopping" : "VM: stopped")
                 }
@@ -194,11 +201,15 @@ enum VMCommand {
             settings.cpuCount = options.cpuCount ?? settings.cpuCount
             settings.memoryGiB = options.memoryGiB ?? settings.memoryGiB
             settings.networkOnStart = options.networkOnStart ?? settings.networkOnStart
+            settings.guestCommandsOnStart = options.guestCommands == true
             let record = try await VMCloneStore(library: library).createVM(from: base, options: settings)
             print("Created VM \(record.name) (stopped)")
             return
         }
 
+        guard options.guestCommands == nil else {
+            throw AgentVMError("Use --exec with --base, or configure guest commands after initial setup.")
+        }
         if options.installGuest, options.enableSSH {
             throw AgentVMError("Choose automatic guest installation or permanent Remote Login.")
         }
@@ -258,6 +269,7 @@ enum VMCommand {
         var cpuCount: Int?
         var memoryGiB: Int?
         var networkOnStart: Bool?
+        var guestCommands: Bool?
         var guestUser: String?
         var guestFullName: String?
         var passwordFromInput = false
@@ -300,6 +312,11 @@ enum VMCommand {
                     throw AgentVMError("Use --network connected or --network disconnected.")
                 }
                 settings.networkOnStart = value == "connected"
+            case "--exec":
+                guard settings.guestCommands == nil, value == "enabled" || value == "disabled" else {
+                    throw AgentVMError("Use --exec enabled or --exec disabled once.")
+                }
+                settings.guestCommands = value == "enabled"
             default: throw AgentVMError("Unknown creation option “\(flag)”.")
             }
         }
@@ -333,5 +350,43 @@ enum VMCommand {
             throw AgentVMError("Enter a positive whole number for \(flag).")
         }
         return number
+    }
+}
+
+struct VMStartFlags {
+    var headless = false
+    var offline = false
+    var password = false
+    var guestCommands: Bool?
+    var wait = false
+    var timeout = 120
+
+    init(_ arguments: ArraySlice<String>) throws {
+        var remaining = arguments
+        var seen = Set<String>()
+        while let option = remaining.popFirst() {
+            guard seen.insert(option).inserted else { throw AgentVMError("Specify \(option) only once.") }
+            switch option {
+            case "--headless": headless = true
+            case "--no-network": offline = true
+            case "--password-stdin": password = true
+            case "--allow-exec", "--no-exec":
+                guard guestCommands == nil else { throw AgentVMError("Choose --allow-exec or --no-exec.") }
+                guestCommands = option == "--allow-exec"
+            case "--wait-for-guest": wait = true
+            case "--guest-timeout":
+                guard let value = remaining.popFirst(), let seconds = Int(value), (1...3600).contains(seconds) else {
+                    throw AgentVMError("Use a guest timeout of 1 to 3600 seconds.")
+                }
+                timeout = seconds
+            default: throw AgentVMError("Unknown start option “\(option)”. See agentctl vm --help.")
+            }
+        }
+        guard wait || !seen.contains("--guest-timeout") else {
+            throw AgentVMError("--guest-timeout requires --wait-for-guest.")
+        }
+        guard !wait || guestCommands != false else {
+            throw AgentVMError("--wait-for-guest requires guest command access.")
+        }
     }
 }

@@ -1,0 +1,135 @@
+import AppKit
+import Darwin
+import Dispatch
+
+@MainActor
+final class GuestExecService: NSObject {
+    private let listener: any DispatchSourceRead
+    private let executable: String
+    private var appSession = UUID()
+    private var clients = Set<Int32>()
+    private var workers: [Int32: Process] = [:]
+    private var sessionActive = true
+
+    var session: GuestExecWire.Session? {
+        guard sessionActive, let boot = GuestBoot.id, let consoleUser = GuestBoot.consoleUser else {
+            cancelClients()
+            return nil
+        }
+        return .init(
+            version: GuestExecWire.version, guestBoot: boot, effectiveUser: consoleUser,
+            appSession: appSession)
+    }
+
+    init?(executable: URL?) {
+        guard GuestInstall.isInstalled, geteuid() != 0, let executable else { return nil }
+        self.executable = executable.path
+        let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return nil }
+        var address = sockaddr_vm()
+        address.svm_len = UInt8(MemoryLayout<sockaddr_vm>.size)
+        address.svm_family = sa_family_t(AF_VSOCK)
+        address.svm_cid = UInt32.max
+        address.svm_port = GuestExecWire.port
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_vm>.size))
+            }
+        }
+        guard bound == 0, listen(descriptor, 4) == 0, GuestSocketIO.prepare(descriptor),
+            fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0
+        else {
+            close(descriptor)
+            return nil
+        }
+        listener = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: .main)
+        super.init()
+        listener.setCancelHandler { close(descriptor) }
+        listener.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.accept(from: descriptor) }
+        }
+        listener.resume()
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(
+            self, selector: #selector(sessionChanged(_:)), name: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil)
+        center.addObserver(
+            self, selector: #selector(sessionChanged(_:)), name: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil)
+    }
+
+    deinit { listener.cancel() }
+
+    @objc private func sessionChanged(_ notification: Notification) {
+        sessionActive = notification.name == NSWorkspace.sessionDidBecomeActiveNotification
+        if !sessionActive {
+            cancelClients()
+            appSession = UUID()
+        }
+    }
+
+    func cancelClients() {
+        for descriptor in clients { GuestExecWire.stop(descriptor) }
+    }
+
+    private func accept(from listener: Int32) {
+        var peer = sockaddr_vm()
+        let size = socklen_t(MemoryLayout<sockaddr_vm>.size)
+        var length = size
+        let descriptor = withUnsafeMutablePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(listener, $0, &length) }
+        }
+        guard descriptor >= 0 else { return }
+        guard clients.count < 5, GuestClipboardWire.isHost(peer, length: length), let session,
+            GuestSocketIO.prepare(descriptor), fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0
+        else {
+            close(descriptor)
+            return
+        }
+        clients.insert(descriptor)
+        Task {
+            let command = await GuestSocketIO.perform {
+                let deadline = ContinuousClock.now + .seconds(3)
+                guard GuestSocketIO.writeMessage(session, on: descriptor, deadline: deadline) else {
+                    return nil as GuestExecWire.Command?
+                }
+                return GuestSocketIO.readMessage(
+                    GuestExecWire.Command.self, on: descriptor, deadline: deadline, limit: GuestExecWire.chunkSize)
+            }
+            guard let command, command.isValid, self.session == session else {
+                finished(descriptor)
+                return
+            }
+            do {
+                try startWorker(command, on: descriptor)
+            } catch {
+                await GuestSocketIO.perform {
+                    let diagnostic = "Could not launch the guest command worker."
+                    try? GuestExecWire.send(.failure, Array(diagnostic.utf8), to: descriptor)
+                }
+                finished(descriptor)
+            }
+        }
+    }
+
+    private func startWorker(_ command: GuestExecWire.Command, on descriptor: Int32) throws {
+        let worker = Process()
+        worker.executableURL = URL(filePath: executable)
+        let encoded = try JSONEncoder().encode(command).base64EncodedString()
+        worker.arguments = [GuestExecProcess.workerArgument, encoded]
+        worker.standardInput = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        worker.standardOutput = FileHandle.nullDevice
+        worker.standardError = FileHandle.nullDevice
+        worker.terminationHandler = { [weak self] _ in
+            Task { @MainActor in self?.finished(descriptor) }
+        }
+        try worker.run()
+        workers[descriptor] = worker
+    }
+
+    private func finished(_ descriptor: Int32) {
+        workers.removeValue(forKey: descriptor)
+        clients.remove(descriptor)
+        close(descriptor)
+    }
+}

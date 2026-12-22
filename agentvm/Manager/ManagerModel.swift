@@ -561,6 +561,15 @@ final class ManagerModel {
         reload()
     }
 
+    func setGuestCommandsOnStart(_ enabled: Bool, for record: VMRecord) {
+        do {
+            try VMRuntime(library: library, record: record).setGuestCommandsOnStart(enabled)
+        } catch {
+            notice = error.localizedDescription
+        }
+        reload()
+    }
+
     func moveToTrash(_ item: VMLibraryTrash.Candidate) async {
         guard trashing.isDisjoint(with: item.ids) else { return }
         trashing.formUnion(item.ids)

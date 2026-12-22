@@ -10,10 +10,14 @@ enum GuestBoot {
         return UUID(uuidString: value)
     }()
 
-    static func restartEvidence() -> GuestSetupPlan.RestartEvidence? {
+    static var consoleUser: UInt32? {
         let uid = geteuid()
         var console = stat()
-        guard let id, uid != 0, stat("/dev/console", &console) == 0, console.st_uid == uid else { return nil }
-        return .init(guestBoot: id, consoleUser: uid, guestSystem: GuestDetailsReporter.system)
+        return uid != 0 && stat("/dev/console", &console) == 0 && console.st_uid == uid ? uid : nil
+    }
+
+    static func restartEvidence() -> GuestSetupPlan.RestartEvidence? {
+        guard let id, let consoleUser else { return nil }
+        return .init(guestBoot: id, consoleUser: consoleUser, guestSystem: GuestDetailsReporter.system)
     }
 }

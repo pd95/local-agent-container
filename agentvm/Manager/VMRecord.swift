@@ -11,6 +11,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var minimumResources: VMResourceMinimum?
     var baseRevisionID: UUID?
     var networkOnStart: Bool?
+    var guestCommandsOnStart: Bool?
     var guestAccount: VMGuestAccount?
     var temporaryTest: Bool?
     var refreshSourceRevisionID: UUID?
@@ -22,6 +23,8 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var guestSystem: VMGuestSystem?
 
     var connectsNetworkOnStart: Bool { networkOnStart != false }
+
+    var allowsGuestCommandsOnStart: Bool { guestCommandsOnStart == true }
 
     var isCloneSource: Bool { temporaryTest != true && refreshSourceRevisionID == nil }
 

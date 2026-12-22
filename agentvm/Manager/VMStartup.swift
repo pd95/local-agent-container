@@ -34,15 +34,20 @@ extension VMRuntime {
     func startWithGuestSetup(
         showConsole: Bool, offline: Bool? = nil, password: String? = nil,
         installers: VMInstallerSelection? = nil,
+        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false,
         progress: (VMGuestSetupCoordinator.Phase) -> Void = { _ in }
     ) async throws -> VMStartup {
         let requirement = try startRequirement()
+        if requirement != .normal, !showConsole || guestCommands == true || requiresGuestCommands {
+            throw AgentVMError("Finish guest setup with the console before using headless start or guest commands.")
+        }
         let resumeSetupPlan = installers == nil && record.setupPlan != nil
         switch requirement {
         case .normal, .guestPassword:
             let boot = try await start(
                 showConsole: showConsole, offline: offline, password: password, installers: installers,
-                resumeSetupPlan: resumeSetupPlan)
+                resumeSetupPlan: resumeSetupPlan, guestCommands: guestCommands,
+                requiresGuestCommands: requiresGuestCommands)
             return VMStartup(boot: boot)
         case .automaticPassword, .verifyGuestSetup:
             let runner = try await VMGuestSetupCoordinator(runtime: self).runAutomaticSetup(

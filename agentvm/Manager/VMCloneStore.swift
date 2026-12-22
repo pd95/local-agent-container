@@ -7,6 +7,7 @@ struct VMCloneOptions: Sendable {
     var cpuCount: Int
     var memoryGiB: Int
     var networkOnStart = false
+    var guestCommandsOnStart = false
     var sharedFolders: [VMSharedFolder] = []
     var copyCodexOnUpgrade = false
     var temporary = false
@@ -148,6 +149,7 @@ struct VMCloneStore: Sendable {
         }
         let name = try VMCreation.validatedName(requestedName, requiresName: upgradeSource != nil)
         let networkOnStart = testRunID == nil && options.networkOnStart
+        let guestCommands = !refreshing && testRunID == nil && upgradeSource == nil && options.guestCommandsOnStart
         let temporary = options.temporary && testRunID == nil && !refreshing && upgradeSource == nil
         guard (testRunID == nil && !refreshing) || options.sharedFolders.isEmpty else {
             throw AgentVMError("Base refresh and Test Run do not use Mac shared folders.")
@@ -177,6 +179,7 @@ struct VMCloneStore: Sendable {
             id: id, name: name, release: base.release, build: base.build, diskGiB: base.diskGiB,
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
             baseRevisionID: refreshing ? nil : base.id, networkOnStart: networkOnStart,
+            guestCommandsOnStart: guestCommands ? true : nil,
             temporaryTest: testRunID == nil ? nil : true, refreshSourceRevisionID: refreshing ? base.id : nil,
             sharedFolders: shares, upgradeSourceVMID: upgradeSource?.id,
             copyCodexOnUpgrade: upgradeSource != nil && options.copyCodexOnUpgrade ? true : nil,
