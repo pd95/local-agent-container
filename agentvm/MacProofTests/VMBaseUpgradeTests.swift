@@ -81,6 +81,27 @@ struct VMBaseUpgradeTests {
         #expect(!FileManager.default.fileExists(atPath: command.path))
         let next = migration.phase(records: [original, replacement], boots: [original.id: boot])
         #expect(next == .pending(.import, nil))
+
+        let destination = VMRuntime(library: library, record: replacement)
+        func queueImportOnNewBoot() throws -> GuestCodexMigration.Request {
+            let boot = VMBoot(id: UUID(), networkConnected: false)
+            let session = destination.session(boot.id)
+            try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
+            let runner = try VMFileLock(at: destination.lock)
+            defer { runner.release() }
+            let active = try VMFileLock(at: session.appending(path: "session.lock"))
+            defer { active.release() }
+            try library.write(boot, to: destination.statusFile)
+            try migration.queue(.import, on: destination, boot: boot)
+            return try GuestCodexMigration.read(
+                GuestCodexMigration.Request.self, at: session.appending(path: VMCodexMigration.command))
+        }
+        let firstImport = try queueImportOnNewBoot()
+        let secondImport = try queueImportOnNewBoot()
+        let thirdImport = try queueImportOnNewBoot()
+        #expect(secondImport.id != firstImport.id && secondImport.boot != firstImport.boot)
+        #expect(secondImport.importOrigin == firstImport.stagingOrigin)
+        #expect(thirdImport.importOrigin == firstImport.stagingOrigin)
     }
 
     @Test func choosesCurrentRevisionsAndPrefersThePinnedFamily() throws {

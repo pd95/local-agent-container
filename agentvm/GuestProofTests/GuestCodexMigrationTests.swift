@@ -71,7 +71,8 @@ struct GuestCodexMigrationTests {
         }
     }
 
-    @Test func rebuildsTheOwnedStageWhenAnImportWasInterruptedBeforeTheSwap() throws {
+    @Test(arguments: [0, 1, 2, 3])
+    func rebuildsOnlyTheOwnedStageWhenAnImportWasInterruptedBeforeTheSwap(scenario: Int) throws {
         try withDirectory { root in
             let home = root.appending(path: ".codex")
             let settings = home.appending(path: "config.toml")
@@ -79,8 +80,10 @@ struct GuestCodexMigrationTests {
             let paused = root.appending(path: "paused-stage")
             let replacement = UUID()
             try put("source settings", in: settings)
+            try put("synthetic auth", in: home.appending(path: "auth.json"))
             try worker(role: .export, home: home, payload: payload, replacement: replacement).export()
             try put("replacement settings", in: settings)
+            try FileManager.default.removeItem(at: home.appending(path: "auth.json"))
             let request = GuestCodexMigration.Request(
                 id: UUID(), replacement: replacement, boot: UUID(), role: .import, recoveryVersion: 1)
             var importer = GuestCodexMigrationFiles(home: home, payload: payload, request: request)
@@ -99,9 +102,52 @@ struct GuestCodexMigrationTests {
             try FileManager.default.moveItem(at: paused, to: interrupted)
             #expect(try string(at: settings) == "replacement settings")
 
-            try GuestCodexMigrationFiles(home: home, payload: payload, request: request).importData()
+            var retry = request
+            if scenario != 0 {
+                // Match the intent shipped before a capture ID was stored beside the staging identity.
+                let intent = root.appending(path: ".agentvm-codex-stage-\(request.id).json")
+                let data = try Data(contentsOf: intent)
+                var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                legacy.removeValue(forKey: "captureID")
+                try JSONSerialization.data(withJSONObject: legacy).write(to: intent, options: .atomic)
+                retry = .init(
+                    id: UUID(), replacement: replacement, boot: UUID(), role: .import, recoveryVersion: 2,
+                    importOrigin: request.stagingOrigin)
+            }
+            if scenario >= 2 {
+                if scenario == 2 {
+                    try FileManager.default.moveItem(at: interrupted, to: paused)
+                } else {
+                    try #require(chmod(interrupted.path, 0o770) == 0)
+                }
+                let unrelated = interrupted.appending(path: "keep-me")
+                try put("unrelated directory", in: unrelated)
+                let attempt = GuestCodexMigrationFiles(home: home, payload: payload, request: retry)
+                let problem = #expect(throws: GuestCodexMigration.Failure.self) { try attempt.importData() }
+                #expect(problem?.outcome == .preservedTarget)
+                #expect(try string(at: unrelated) == "unrelated directory")
+                #expect(try string(at: settings) == "replacement settings")
+                return
+            }
+            if scenario == 1 {
+                var retrying = GuestCodexMigrationFiles(home: home, payload: payload, request: retry)
+                var checks = 0
+                retrying.requireQuiescence = {
+                    checks += 1
+                    if checks == 2 { try importer.requireQuiescence() }
+                }
+                #expect(throws: GuestCodexMigration.Failure.self) { try retrying.importData() }
+                try FileManager.default.moveItem(at: paused, to: interrupted)
+                retry = .init(
+                    id: UUID(), replacement: replacement, boot: UUID(), role: .import, recoveryVersion: 2,
+                    importOrigin: request.stagingOrigin)
+            }
+
+            try GuestCodexMigrationFiles(home: home, payload: payload, request: retry).importData()
             #expect(try string(at: settings) == "source settings")
+            #expect(try string(at: home.appending(path: "auth.json")) == "synthetic auth")
             #expect(try string(at: interrupted.appending(path: "config.toml")) == "replacement settings")
+            #expect(!FileManager.default.fileExists(atPath: interrupted.appending(path: "auth.json").path))
         }
     }
 

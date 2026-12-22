@@ -156,6 +156,9 @@ its VM. A replacement with existing conversations or a different sign-in is
 protected. Sign out of a different account in the replacement before retrying.
 After import, the previous replacement Codex folder stays in a hidden
 `.agentvm-codex-import-…` folder in the same guest home.
+If AgentVM cannot verify an interrupted import, keep the hidden folders. The
+matching `.agentvm-codex-stage-…` file identifies the import folder by its
+`operation` value. Check that folder for files you need before making changes.
 Use the same shared project paths when resuming. Paths to files outside the
 Codex folder keep their original values. Sign in again if Codex prompts for it.
 

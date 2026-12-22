@@ -90,8 +90,10 @@ struct VMCodexMigration {
             try library.requireOwnedDirectory(capture.appending(path: GuestCodexMigration.payloadName))
         }
         try protectCaptureFromBackup()
+        let importOrigin = role == .import && journal.request?.role == .import ? journal.request?.stagingOrigin : nil
         let request = GuestCodexMigration.Request(
-            id: UUID(), replacement: replacement.id, boot: boot.id, role: role, recoveryVersion: 1)
+            id: UUID(), replacement: replacement.id, boot: boot.id, role: role,
+            recoveryVersion: role == .import ? 2 : 1, importOrigin: importOrigin)
         let job = Job(migration: self, request: request)
         try job.prepare()
         journal.request = request

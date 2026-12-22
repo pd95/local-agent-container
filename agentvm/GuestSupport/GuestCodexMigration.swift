@@ -21,7 +21,7 @@ enum GuestCodexMigration {
             case .unsupportedHistory: "AgentVM could not copy this Codex folder safely. The original is available."
             case .guestUnavailable: "Open the current AgentVM-Guest in the VM and try again."
             case .preservedTarget:
-                "The previous Codex data was kept in a hidden .agentvm-codex-import folder in the guest’s home."
+                "AgentVM kept the Codex folders. Check the hidden .agentvm-codex-import folder in the guest’s home."
             case .existingSignIn: "The replacement has a different Codex sign-in. Sign out there before importing."
             case .oldCapture: "Copy Codex data from the original again to include its full folder and saved sign-in."
             case .failed: "Codex data could not be copied. Try again from Manager."
@@ -30,14 +30,24 @@ enum GuestCodexMigration {
     }
 
     struct Request: Codable, Equatable, Sendable {
+        struct ImportOrigin: Codable, Equatable, Sendable {
+            let id: UUID
+            let boot: UUID
+        }
+
         let id: UUID
         let replacement: UUID
         let boot: UUID
         let role: Role
         var format: Int? = GuestCodexMigration.currentFormat
         var recoveryVersion: Int?
+        var importOrigin: ImportOrigin?
 
-        var canRecover: Bool { recoveryVersion == 1 }
+        var canRecover: Bool {
+            recoveryVersion == 1 || (recoveryVersion == 2 && role == .import)
+        }
+
+        var stagingOrigin: ImportOrigin { importOrigin ?? .init(id: id, boot: boot) }
     }
 
     struct Receipt: Codable, Equatable, Sendable {

@@ -57,6 +57,7 @@ struct GuestCodexMigrationFiles {
         let request: GuestCodexMigration.Request
         let operation: UUID
         var identity: FileObject?
+        var captureID: UUID?
     }
 
     private static let rolloutFolders = ["sessions", "archived_sessions"]
@@ -135,7 +136,7 @@ struct GuestCodexMigrationFiles {
             } else {
                 try retireOriginal(previous, marker: marker)
             }
-            discardImportIntent()
+            discardImportIntent(operation: previous.operation)
             return
         }
         try requireQuiescence()
@@ -155,11 +156,13 @@ struct GuestCodexMigrationFiles {
         }
         try requireEmptyHistory(targetIdentity)
 
-        let operation = try prepareImportStaging()
+        let operation = try prepareImportStaging(captureID: manifest.exportID)
         let staging = importDirectory(operation)
         var published = false
         defer {
-            if !published, (try? FileManager.default.removeItem(at: staging)) != nil { discardImportIntent() }
+            if !published, (try? FileManager.default.removeItem(at: staging)) != nil {
+                discardImportIntent(operation: operation)
+            }
         }
         if targetIdentity["packages"] != nil {
             try clonePackageEntry(home.appending(path: "packages"), to: staging.appending(path: "packages"))
@@ -185,7 +188,7 @@ struct GuestCodexMigrationFiles {
         published = true
         try didPublishImport()
         if !request.canRecover { try retireOriginal(receipt, marker: marker) }
-        discardImportIntent()
+        discardImportIntent(operation: operation)
     }
 
     private func verifyCommittedImport(_ marker: ImportMarker) throws {
@@ -211,36 +214,66 @@ struct GuestCodexMigrationFiles {
     }
 
     private var importIntent: URL {
-        home.deletingLastPathComponent().appending(path: ".agentvm-codex-stage-\(request.id).json")
+        home.deletingLastPathComponent().appending(path: ".agentvm-codex-stage-\(request.stagingOrigin.id).json")
     }
 
-    private func discardImportIntent() {
-        if request.canRecover { try? FileManager.default.removeItem(at: importIntent) }
+    private func readImportIntent() throws -> ImportStaging {
+        guard let (file, size) = try? GuestDeveloperToolsJob.openFile(importIntent) else {
+            throw GuestCodexMigration.Failure(.preservedTarget)
+        }
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0, info.st_uid == geteuid(), info.st_nlink == 1,
+            info.st_mode & 0o022 == 0, size <= 4096, let data = try file.read(upToCount: 4097), data.count == size,
+            let saved = try? JSONDecoder().decode(ImportStaging.self, from: data),
+            saved.request.canRecover, saved.request.format == GuestCodexMigration.currentFormat,
+            saved.request.role == .import, saved.request.replacement == request.replacement,
+            saved.request.stagingOrigin == request.stagingOrigin
+        else { throw GuestCodexMigration.Failure(.preservedTarget) }
+        return saved
     }
 
-    private func prepareImportStaging() throws -> UUID {
+    private func discardImportIntent(operation: UUID) {
+        guard request.canRecover, (try? readImportIntent().operation) == operation else { return }
+        try? FileManager.default.removeItem(at: importIntent)
+    }
+
+    private func prepareImportStaging(captureID: UUID?) throws -> UUID {
         guard request.canRecover else {
             try GuestCodexMigration.makeDirectory(importDirectory(request.id))
             return request.id
         }
         var intent: ImportStaging
         if try kind(importIntent) == nil {
-            intent = ImportStaging(request: request, operation: UUID())
+            intent = ImportStaging(request: request, operation: UUID(), captureID: captureID)
             try GuestCodexMigration.write(intent, to: importIntent)
         } else {
-            intent = try GuestCodexMigration.read(ImportStaging.self, at: importIntent)
-            guard intent.request == request else { throw GuestCodexMigration.Failure(.preservedTarget) }
+            intent = try readImportIntent()
+            guard intent.request == request || captureID != nil,
+                intent.captureID == nil || intent.captureID == captureID
+            else { throw GuestCodexMigration.Failure(.preservedTarget) }
         }
         let staging = importDirectory(intent.operation)
         if try kind(staging) != nil {
             let current = try localIdentity(staging)
-            guard current.mode & S_IFMT == S_IFDIR, current.object.user == geteuid() else {
+            guard current.mode & S_IFMT == S_IFDIR, current.mode & 0o077 == 0, current.object.user == geteuid() else {
                 throw GuestCodexMigration.Failure(.preservedTarget)
             }
             let children = try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
             guard intent.identity == current.object || (intent.identity == nil && children.isEmpty) else {
                 // After a swap this pathname may contain the replacement's original home. Preserve it.
                 throw GuestCodexMigration.Failure(.preservedTarget)
+            }
+            let marker = staging.appending(path: Self.markerName)
+            if try kind(marker) != nil {
+                guard let staged = try? GuestCodexMigration.read(ImportMarker.self, at: marker),
+                    staged.captureID == captureID, staged.operation == intent.operation,
+                    staged.publishedRoot == current.object, staged.replacement == request.replacement
+                else { throw GuestCodexMigration.Failure(.preservedTarget) }
+            }
+            if intent.captureID == nil, captureID != nil {
+                intent.captureID = captureID
+                try GuestCodexMigration.write(intent, to: importIntent)
             }
             for child in children { try FileManager.default.removeItem(at: child) }
         } else {
@@ -252,6 +285,7 @@ struct GuestCodexMigrationFiles {
             try GuestCodexMigration.makeDirectory(staging)
         }
         intent.identity = try localIdentity(staging).object
+        intent.captureID = captureID
         try GuestCodexMigration.write(intent, to: importIntent)
         return intent.operation
     }
