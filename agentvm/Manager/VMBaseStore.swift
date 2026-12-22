@@ -252,8 +252,7 @@ struct VMBaseStore: Sendable {
             minimumResources: source.minimumResources,
             lineage: predecessor.map { .init(familyID: $0.familyID, predecessorID: $0.id, number: $0.number + 1) },
             originRevisionID: predecessor == nil ? source.refreshSourceRevisionID : nil,
-            guestSystem: runtime.verifiedShutdownSystem()
-                ?? (source.refreshSourceRevisionID == nil ? source.guestSystem : nil))
+            guestSystem: runtime.lastObservedShutdownSystem() ?? source.guestSystem)
         try library.write(saved, to: stage.appending(path: "base.json"))
 
         let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)

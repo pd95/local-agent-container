@@ -1,8 +1,21 @@
+import Foundation
 import Testing
 
 @testable import AgentVM
 
 struct VMResourceBoundsTests {
+    @MainActor @Test(arguments: [-1, 0, Int.max])
+    func invalidSavedMemoryFailsBeforeOpeningHardware(memory: Int) throws {
+        let bounds = try VMResourceBounds.host()
+        let location = URL(filePath: "/nonexistent-agentvm-hardware-\(UUID())")
+        let error = #expect(throws: AgentVMError.self) {
+            try VMHardware.configuration(
+                directory: location, cpuCount: bounds.cpuCount.lowerBound, memoryGiB: memory,
+                networkConnected: false, offersGuestSetup: false, baseDisk: nil)
+        }
+        #expect(error?.message.contains("GiB of memory") == true)
+    }
+
     @Test func acceptsOnlyWholeGiBWithinBothLimits() throws {
         let bounds = try VMResourceBounds(
             minimum: VMResourceMinimum(cpuCount: 2, memoryBytes: (4 << 30) + 1),

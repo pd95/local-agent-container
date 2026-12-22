@@ -8,6 +8,43 @@ import Virtualization
 @MainActor
 struct VMCloneSettingsTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "prepare"))
+    func startupPreflightPreservesACleanDiskUntilBootIsAttempted() async throws {
+        let library = VMLibrary(root: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        try library.prepare()
+        let record = try makeSource(in: library)
+        let runtime = VMRuntime(library: library, record: record)
+        let share = try #require(record.sharedFolders?.first)
+        try FileManager.default.removeItem(at: URL(filePath: share.path))
+        let runner = VMRunner(
+            runtime: runtime, bootID: UUID(), showOnStart: false, connected: false, provisioning: nil,
+            privateNetworkProof: nil)
+        let preflight = await #expect(throws: AgentVMError.self) {
+            _ = try await runner.startOnce { _, _ in Issue.record("Startup reached an unavailable share.") }
+        }
+        #expect(preflight?.message.contains("unavailable") == true)
+        #expect(runtime.hasCleanShutdown())
+        try runtime.updateSharedFolders([], replacing: [share])
+        let saved = try #require(try library.records().first { $0.id == record.id })
+        #expect(try VMBaseStore(library: library).save(source: saved, name: "After preflight").sourceVMID == saved.id)
+
+        let edited = VMRuntime(library: library, record: saved)
+        let next = VMRunner(
+            runtime: edited, bootID: UUID(), showOnStart: false, connected: false, provisioning: nil,
+            privateNetworkProof: nil)
+        var attempted = false
+        await #expect(throws: (any Error).self) {
+            _ = try await next.startOnce { _, _ in
+                attempted = true
+                #expect(!edited.hasCleanShutdown())
+                throw AgentVMError("Simulated interrupted startup.")
+            }
+        }
+        #expect(attempted)
+        #expect(!edited.hasCleanShutdown())
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "prepare"))
     func persistsExplicitFolderGrantsForBothCloneRoutes() async throws {
         let root = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
@@ -62,10 +99,19 @@ struct VMCloneSettingsTests {
         let system = VMGuestSystem(release: "15.7.2", build: "24G325")
         try VMRuntime(library: library, record: refresh).recordCleanShutdown(bootID: UUID(), guestSystem: system)
         let revision = try bases.saveRevision(source: refresh, replacing: base)
+        let silent = try await clones.createRefresh(from: revision, networkOnStart: false)
+        let silentRuntime = VMRuntime(library: library, record: silent)
+        try silentRuntime.recordCleanShutdown(bootID: UUID())
+        #expect(silentRuntime.verifiedShutdownSystem() == nil)
+        let latest = try bases.saveRevision(source: silent, replacing: revision)
+        let completed = try #require(try library.records().first { $0.id == silent.id })
+        #expect(completed.guestSystem == system && completed.supportsAgentVMGuest)
+        #expect(latest.number == 3 && latest.release == "14.6.1" && latest.guestSystem == system)
+        #expect(latest.testRunIneligibility == nil)
 
-        var options = VMCloneOptions(base: revision)
+        var options = VMCloneOptions(base: latest)
         options.name = "From the refreshed base"
-        let first = try await clones.createVM(from: revision, options: options)
+        let first = try await clones.createVM(from: latest, options: options)
         #expect(first.release == "14.6.1" && first.guestSystem == system && first.supportsAgentVMGuest)
         let firstRuntime = VMRuntime(library: library, record: first)
         try firstRuntime.recordCleanShutdown(bootID: UUID())

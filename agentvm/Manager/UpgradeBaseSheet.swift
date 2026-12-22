@@ -3,6 +3,7 @@ import SwiftUI
 struct UpgradeBaseSheet: View {
     let source: VMRecord
     let upgrade: VMBaseUpgrade
+    let sourceSupportsGuest: Bool
     let create: (VMBaseRevision, VMCloneOptions) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -17,11 +18,12 @@ struct UpgradeBaseSheet: View {
     @State private var problem: String?
 
     init(
-        source: VMRecord, upgrade: VMBaseUpgrade, name: String,
+        source: VMRecord, upgrade: VMBaseUpgrade, name: String, sourceSupportsGuest: Bool,
         create: @escaping (VMBaseRevision, VMCloneOptions) async throws -> Void
     ) {
         self.source = source
         self.upgrade = upgrade
+        self.sourceSupportsGuest = sourceSupportsGuest
         self.create = create
         let defaults = VMCloneOptions(upgrading: source)
         _targetID = State(initialValue: upgrade.targets.first?.id)
@@ -105,7 +107,7 @@ struct UpgradeBaseSheet: View {
     private var supportsSharedFolders: Bool? { target?.supportsSharedFolders }
 
     private var canCopyCodex: Bool {
-        source.supportsAgentVMGuest && (target?.guestVersion?.major ?? 0) >= 15
+        sourceSupportsGuest && (target?.guestVersion?.major ?? 0) >= 15
     }
 
     private var bounds: VMResourceBounds? {

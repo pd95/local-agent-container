@@ -9,6 +9,7 @@ enum GuestStatusWire {
         var restartEvidence: GuestSetupPlan.RestartEvidence?
         var refreshAction: GuestRefreshPlan.Action?
         var supportsUnattendedUse: Bool?
+        var guestSystem: VMGuestSystem?
     }
 
     // Keep the legacy action fields at the top level for older Manager versions.
@@ -54,6 +55,8 @@ enum GuestStatusWire {
         case codexMigrationRequest  // Legacy scoped transfer. Whole-home consent uses a separate opcode.
         case codexFullHomeRequest
         case recoverableCodexRequest
+        case systemRequest
+        case systemResponse
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -80,7 +83,8 @@ enum GuestStatusWire {
     static func checkGuest(
         on descriptor: Int32, requestDetails: Bool = false, developerToolsID: UUID? = nil,
         setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false,
-        codexArchiveJob: Bool = false, codexMigration: GuestCodexMigration.Request? = nil, nonce: UUID = UUID()
+        codexArchiveJob: Bool = false, codexMigration: GuestCodexMigration.Request? = nil,
+        requestSystem: Bool = false, nonce: UUID = UUID()
     ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
@@ -92,6 +96,16 @@ enum GuestStatusWire {
         else { return nil }
         var contact = Contact(details: requestDetails ? readDetails(on: descriptor, nonce: bytes) : nil)
         if requestDetails { return contact }
+        if requestSystem {
+            let deadline = ContinuousClock.now + .seconds(1)
+            if GuestSocketIO.write(message(.systemRequest, bytes), on: descriptor, deadline: deadline),
+                GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.systemResponse, bytes),
+                let system = readSetup(VMGuestSystem.self, on: descriptor, deadline: deadline), system.version != nil
+            {
+                contact.guestSystem = system
+            }
+            return contact
+        }
         if let codexMigration, codexMigration.format == GuestCodexMigration.currentFormat {
             _ = sendSetup(
                 codexMigration, kind: codexMigration.canRecover ? .recoverableCodexRequest : .codexFullHomeRequest,
@@ -160,6 +174,10 @@ enum GuestStatusWire {
         let setupRequests: [Message] = [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest, .refreshRequest]
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
+        } else if next == message(.systemRequest, nonce), let system = restartEvidence?.guestSystem,
+            system.version != nil
+        {
+            _ = sendSetup(system, kind: .systemResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
         } else if next == message(.codexFullHomeRequest, nonce) || next == message(.recoverableCodexRequest, nonce),
             let request = readSetup(GuestCodexMigration.Request.self, on: descriptor, deadline: responseDeadline),
             request.format == GuestCodexMigration.currentFormat,

@@ -5,6 +5,41 @@ import Testing
 @testable import AgentVM
 
 struct GuestStatusTests {
+    @Test(arguments: ["15.7.2", "malformed", ""])
+    func ordinaryHeartbeatCanReportTheSystemWithoutCollectingGuestDetails(release: String) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let system = VMGuestSystem(release: release, build: "24G325")
+        let evidence = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501, guestSystem: system)
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], requestSystem: true) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1),
+                details: {
+                    Issue.record("System sampling must not collect the guest inventory.")
+                    return .init(
+                        macOSVersion: release, macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
+                        commandLineTools: .unavailable, homebrew: .unavailable)
+                },
+                developerTools: nil, restartEvidence: release.isEmpty ? nil : evidence)
+        }
+        let (contact, _) = await (host, guest)
+        #expect(contact != nil)
+        #expect(contact?.guestSystem == (release == "15.7.2" ? system : nil))
+    }
+
+    @Test func systemPollingYieldsToFirstFeatureFrameAndThrottlesAttempts() {
+        var polling = GuestSystemPolling()
+        let start = ContinuousClock.now
+        let firstFeatureFrame = polling.requestsSample(at: start, available: true, hasFeatureFrame: true)
+        let firstSample = polling.requestsSample(at: start + .seconds(1), available: true, hasFeatureFrame: true)
+        let tooEarly = polling.requestsSample(at: start + .seconds(15), available: true, hasFeatureFrame: false)
+        let unavailable = polling.requestsSample(at: start + .seconds(16), available: false, hasFeatureFrame: false)
+        let secondSample = polling.requestsSample(at: start + .seconds(16), available: true, hasFeatureFrame: true)
+        let results = [firstFeatureFrame, firstSample, tooEarly, unavailable, secondSample]
+        #expect(results == [false, true, false, false, true])
+    }
+
     @Test func expiresGuestStatusIndependentlyOfNetworking() {
         let boot = VMBoot(id: UUID(), networkConnected: false, lastGuestContact: 100)
         #expect(boot.guestIsConnected(at: 101))

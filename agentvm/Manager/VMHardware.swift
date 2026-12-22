@@ -76,6 +76,7 @@ enum VMHardware {
         sharedFolders: [VMSharedFolder] = [],
         developerTools: URL? = nil
     ) throws -> VZVirtualMachineConfiguration {
+        try VMResourceBounds.host().validate(cpu: cpuCount, memory: memoryGiB)
         guard
             let hardware = VZMacHardwareModel(
                 dataRepresentation: try Data(contentsOf: directory.appending(path: "hardware"))),
@@ -103,14 +104,11 @@ enum VMHardware {
         } else if networkConnected {
             network.attachment = VZNATNetworkDeviceAttachment()
         }
-        let disk = try bootDisk(at: directory.appending(path: "disk.asif"), baseDisk: baseDisk)
-        let attachment = try VZDiskImageStorageDeviceAttachment(diskImage: disk)
         let configuration = VZVirtualMachineConfiguration()
         configuration.platform = platform
         configuration.bootLoader = VZMacOSBootLoader()
         configuration.cpuCount = cpuCount
         configuration.memorySize = UInt64(memoryGiB) << 30
-        configuration.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
         configuration.graphicsDevices = [display]
         configuration.keyboards = [VZUSBKeyboardConfiguration()]
         configuration.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
@@ -120,6 +118,9 @@ enum VMHardware {
                 to: configuration, privateResult: privateResult, sharedFolders: sharedFolders,
                 developerTools: developerTools)
         }
+        let disk = try bootDisk(at: directory.appending(path: "disk.asif"), baseDisk: baseDisk)
+        let attachment = try VZDiskImageStorageDeviceAttachment(diskImage: disk)
+        configuration.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
         do {
             try configuration.validate()
         } catch {

@@ -171,7 +171,11 @@ struct ManagerView: View {
                 }
             case .upgrade(let source):
                 if let upgrade = VMBaseUpgrade(source: source, revisions: model.bases) {
-                    UpgradeBaseSheet(source: source, upgrade: upgrade, name: model.suggestedUpgradeName(for: source)) {
+                    let runtime = VMRuntime(library: model.library, record: source)
+                    UpgradeBaseSheet(
+                        source: source, upgrade: upgrade, name: model.suggestedUpgradeName(for: source),
+                        sourceSupportsGuest: (runtime.guestVersion?.major ?? 0) >= 15
+                    ) {
                         target, options in
                         try await model.prepareUpgrade(from: source, to: target, options: options)
                     }

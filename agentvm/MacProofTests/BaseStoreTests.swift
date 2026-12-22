@@ -289,6 +289,21 @@ struct BaseStoreTests {
         #expect(base.testRunIneligibility != nil)
     }
 
+    @Test func initialBaseUsesAnOrdinaryVMsLastObservedUpgrade() throws {
+        let source = try makeSource(release: "14.6.1")
+        defer { try? FileManager.default.removeItem(at: source.library.root) }
+        let system = VMGuestSystem(release: "15.7.2", build: "24G325")
+        try source.recordCleanShutdown(bootID: UUID(), guestSystem: system)
+        let previous = try #require(source.lastObservedShutdownSystem())
+        try source.clearCleanShutdown()
+        try source.recordCleanShutdown(bootID: UUID(), previousGuestSystem: previous)
+
+        #expect(source.verifiedShutdownSystem() == nil)
+        #expect(source.guestVersion?.major == 15)
+        let base = try VMBaseStore(library: source.library).save(source: source.record, name: "Upgraded")
+        #expect(base.release == "14.6.1" && base.guestSystem == system && base.testRunIneligibility == nil)
+    }
+
     @Test func malformedSystemDoesNotInvalidateTheCleanShutdownReceipt() throws {
         try withSource { source in
             let boot = UUID()

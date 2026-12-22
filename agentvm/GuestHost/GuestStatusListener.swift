@@ -2,6 +2,22 @@ import Darwin
 import Foundation
 import Virtualization
 
+struct GuestSystemPolling {
+    private var next: ContinuousClock.Instant?
+
+    mutating func requestsSample(at now: ContinuousClock.Instant, available: Bool, hasFeatureFrame: Bool) -> Bool {
+        guard available else { return false }
+        if let next {
+            guard now >= next else { return false }
+        } else if hasFeatureFrame {
+            next = now + .seconds(1)
+            return false
+        }
+        next = now + .seconds(15)
+        return true
+    }
+}
+
 // Virtualization dispatches the delegate on the VM's main queue.
 @MainActor
 final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListenerDelegate {
@@ -9,11 +25,13 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private let onContact: (GuestStatusWire.Contact) -> Void
     private let setupPlan: () -> GuestSetupPlan?
     private let codexMigration: () -> GuestCodexMigration.Request?
+    private let observesSystem: () -> Bool
     private let homebrewJob: Bool
     private let onlineJob: Bool
     private let codexArchiveJob: Bool
     private var requestsDetails: Bool
     private var prefersSetupPlan = true
+    private var systemPolling = GuestSystemPolling()
     var developerToolsID: UUID?
     private var activeConnection: VZVirtioSocketConnection?
 
@@ -22,6 +40,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         setupPlan: @escaping () -> GuestSetupPlan? = { nil }, homebrewJob: Bool = false, onlineJob: Bool = false,
         codexArchiveJob: Bool = false,
         codexMigration: @escaping () -> GuestCodexMigration.Request? = { nil },
+        observesSystem: @escaping () -> Bool = { false },
         onContact: @escaping (GuestStatusWire.Contact) -> Void
     ) {
         self.onContact = onContact
@@ -29,6 +48,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         self.developerToolsID = developerToolsID
         self.setupPlan = setupPlan
         self.codexMigration = codexMigration
+        self.observesSystem = observesSystem
         self.homebrewJob = homebrewJob
         self.onlineJob = onlineJob
         self.codexArchiveJob = codexArchiveJob
@@ -53,7 +73,10 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         let codexArchiveJob = self.codexArchiveJob
         let migration = codexMigration()
         let plan = jobID == nil || prefersSetupPlan ? setupPlan() : nil
-        if jobID != nil, !request { prefersSetupPlan.toggle() }
+        let sample = systemPolling.requestsSample(
+            at: .now, available: !request && migration == nil && observesSystem(),
+            hasFeatureFrame: plan != nil || jobID != nil)
+        if jobID != nil, !request, !sample { prefersSetupPlan.toggle() }
         Task {
             defer {
                 activeConnection?.close()
@@ -64,7 +87,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
                 return GuestStatusWire.checkGuest(
                     on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan,
                     homebrewJob: homebrewJob, onlineJob: onlineJob, codexArchiveJob: codexArchiveJob,
-                    codexMigration: migration)
+                    codexMigration: migration, requestSystem: sample)
             }
             if let verified {
                 requestsDetails = false

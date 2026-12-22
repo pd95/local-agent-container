@@ -56,11 +56,6 @@ struct VMCloneStore: Sendable {
         guard source.temporaryClone != true else {
             throw AgentVMError("Make this VM permanent before upgrading its base.")
         }
-        if options.copyCodexOnUpgrade {
-            guard source.supportsAgentVMGuest, (target.guestVersion?.major ?? 0) >= 15 else {
-                throw AgentVMError("Codex transfer requires AgentVM-Guest in both VMs.")
-            }
-        }
         return try await create(from: target, options: options, upgradeSource: source)
     }
 
@@ -106,7 +101,7 @@ struct VMCloneStore: Sendable {
             id: id, name: name, release: source.release, build: source.build, diskGiB: source.diskGiB,
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
             baseRevisionID: source.baseRevisionID, networkOnStart: options.networkOnStart, sharedFolders: shares,
-            guestSystem: runtime.verifiedShutdownSystem() ?? source.guestSystem)
+            guestSystem: runtime.lastObservedShutdownSystem() ?? source.guestSystem)
         return try library.publish(record, from: stage)
     }
 
@@ -127,6 +122,12 @@ struct VMCloneStore: Sendable {
         let originalLeases: [VMFileLock] =
             if let upgradeSource { try lockUpgradeSource(upgradeSource, for: base, in: bases) } else { [] }
         defer { for lease in originalLeases.reversed() { lease.release() } }
+        if let upgradeSource, options.copyCodexOnUpgrade {
+            let sourceVersion = VMRuntime(library: library, record: upgradeSource).guestVersion
+            guard (sourceVersion?.major ?? 0) >= 15, (base.guestVersion?.major ?? 0) >= 15 else {
+                throw AgentVMError("Codex transfer requires AgentVM-Guest in both VMs.")
+            }
+        }
         let id = testRunID ?? UUID()
         var requestedName = testRunID == nil ? options.name : "Test VM \(id.uuidString)"
         if refreshing {

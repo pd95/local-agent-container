@@ -19,6 +19,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var lastGuestContact: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSystem: VMGuestSystem?
+    var previousGuestSystem: VMGuestSystem?
     var guestSetupCompleted: Bool?
     var installerShare: InstallerShare?
     var additionalInstallerFiles: Bool?
@@ -544,6 +545,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 onlineJob: developerToolsJob?.needsNetwork == true,
                 codexArchiveJob: developerToolsJob?.codexArchive != nil,
                 codexMigration: { [weak self] in self?.codexMigration?.request },
+                observesSystem: { [weak self] in
+                    guard let self else { return false }
+                    return isOrdinarySession && refreshRun == nil
+                },
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
         }
         cltGrant = nil
@@ -798,7 +803,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
-    private func startOnce() async throws -> VZVirtualMachine {
+    typealias StartMachine = @MainActor (VZVirtualMachine, VZMacOSVirtualMachineStartOptions) async throws -> Void
+
+    func startOnce(start: StartMachine = { try await $0.start(options: $1) }) async throws -> VZVirtualMachine {
+        if let observed = runtime.lastObservedShutdownSystem() { boot.previousGuestSystem = observed }
         let baseDisk = try runtime.record.baseRevisionID.map { id in
             let store = VMBaseStore(library: runtime.library)
             _ = try store.snapshot(id)
@@ -830,8 +838,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         } else {
             options = VZMacOSVirtualMachineStartOptions()
         }
+        try Task.checkCancellation()
+        // Once Virtualization attempts the boot, the disk and auxiliary storage may have changed.
+        try runtime.clearCleanShutdown()
         do {
-            try await candidate.start(options: options)
+            try await start(candidate, options)
         } catch {
             throw StartFailure(underlying: error as NSError)
         }
@@ -876,7 +887,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if privateNetworkProof != nil { try FileManager.default.removeItem(at: runtime.privateSetupTicket) }
         lock = lease
-        try runtime.clearCleanShutdown()
         if FileManager.default.fileExists(atPath: runtime.statusFile.path) {
             try FileManager.default.removeItem(at: runtime.statusFile)
         }
@@ -890,6 +900,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard !finishing, machine?.state == .running else { return }
         boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
         if let details = contact.details { boot.guestDetails = details }
+        if let system = contact.guestSystem { boot.guestSystem = system }
         if let report = contact.developerTools { recordDeveloperTools(report) }
         if isOrdinarySession, runtime.record.setupPlan != nil {
             do {
@@ -962,8 +973,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func recordRefreshGuestContact(_ contact: GuestStatusWire.Contact) {
         guard var refresh = refreshRun, let evidence = contact.restartEvidence, evidence.consoleUser != 0
         else { return }
-        if contact.refreshAction?.kind != .finalize {
-            boot.guestSystem = evidence.guestSystem.flatMap { $0.version == nil ? nil : $0 }
+        if contact.refreshAction?.kind != .finalize, let system = evidence.guestSystem, system.version != nil {
+            boot.guestSystem = system
         }
         let previous = refresh.progress
         let retryingRefresh = boot.shutdown == .forceAvailable && refresh.handledFinalizeID != nil
@@ -1411,7 +1422,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
                 if cleanShutdown, !forceStopAttempted {
                     do {
-                        try runtime.recordCleanShutdown(bootID: boot.id, guestSystem: boot.guestSystem)
+                        try runtime.recordCleanShutdown(
+                            bootID: boot.id, guestSystem: boot.guestSystem,
+                            previousGuestSystem: boot.previousGuestSystem)
                     } catch {
                         NSLog("Could not record the clean VM shutdown: %@", error.localizedDescription)
                     }
