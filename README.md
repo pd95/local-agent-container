@@ -19,6 +19,8 @@ The main entry point is `agentctl`, which manages:
 - runtime credentials stored through macOS Keychain
 - optional host MCP servers, feature packs, and container lifecycle
 
+For macOS virtual machines on Apple silicon, see [AgentVM](agentvm/README.md).
+
 ## Prerequisites
 
 You need:

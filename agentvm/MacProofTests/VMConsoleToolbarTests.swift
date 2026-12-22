@@ -1,0 +1,128 @@
+import AppKit
+import Testing
+import Virtualization
+
+@testable import AgentVM
+
+@MainActor
+struct VMConsoleToolbarTests {
+    @Test func togglesShortcutCaptureWithoutNetworkingAndKeepsItWhenTheToolbarRebuilds() throws {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 820, height: 560),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let status = VMConsoleStatus()
+        let toolbar = VMConsoleToolbar(
+            status: status, networkConnected: false, networkAvailable: false, networkCanConnectLive: false,
+            stop: {}, changeNetwork: { _ in }, sendClipboard: {}, receiveClipboard: {},
+            approvePasswordRequest: { _ in })
+        toolbar.attach(to: window)
+        let display = VZVirtualMachineView()
+        let initial = try #require(captureItem(in: window)?.view as? NSButton)
+        VMConsole.applyShortcutCapture(status.capturesSystemShortcuts, to: display)
+        #expect(!display.capturesSystemKeys)
+        #expect(initial.state == .off)
+        #expect(initial.toolTip?.contains("stay on this Mac") == true)
+
+        initial.performClick(nil)
+        VMConsole.applyShortcutCapture(status.capturesSystemShortcuts, to: display)
+        #expect(display.capturesSystemKeys)
+        #expect(initial.state == .on)
+        #expect(initial.toolTip?.contains("go to the VM") == true)
+
+        toolbar.allowNetworkChanges(on: window)
+        let rebuiltItem = try #require(captureItem(in: window))
+        let rebuilt = try #require(rebuiltItem.view as? NSButton)
+        let overflow = try #require(rebuiltItem.menuFormRepresentation)
+        #expect(rebuilt !== initial)
+        #expect(rebuilt.state == .on)
+        #expect(overflow.state == .on)
+        let overflowAction = try #require(overflow.action)
+        #expect(NSApp.sendAction(overflowAction, to: overflow.target, from: overflow))
+        VMConsole.applyShortcutCapture(status.capturesSystemShortcuts, to: display)
+        #expect(!display.capturesSystemKeys)
+        #expect(rebuilt.state == .off)
+        #expect(overflow.state == .off)
+    }
+
+    @Test func approvesOnlyTheCurrentPasswordRequestFromItsOwnToolbarOrOverflow() throws {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 820, height: 560),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let status = VMConsoleStatus()
+        var approvals: [GuestPasswordRequestWire.Identity] = []
+        let toolbar = VMConsoleToolbar(
+            status: status, networkConnected: false, networkAvailable: false, networkCanConnectLive: false,
+            stop: {}, changeNetwork: { _ in }, sendClipboard: {}, receiveClipboard: {},
+            approvePasswordRequest: { approvals.append($0) })
+        toolbar.attach(to: window)
+        let windowToolbar = try #require(window.toolbar)
+        #expect(passwordItem(in: window) == nil)
+        #expect(!windowToolbar.autosavesConfiguration)
+
+        let boot = UUID()
+        let earlier = GuestPasswordRequestWire.Identity(id: UUID(), boot: boot, userID: 501, username: "proof")
+        let current = GuestPasswordRequestWire.Identity(id: UUID(), boot: boot, userID: 501, username: "proof")
+        status.passwordRequest = earlier
+        toolbar.updatePasswordRequest()
+        let first = try #require(passwordItem(in: window))
+        let oldButton = try #require(first.view as? NSButton)
+        let oldOverflow = try #require(first.menuFormRepresentation)
+        let action = try #require(oldButton.action)
+        #expect(first.label == "Approve Password Request…")
+        #expect(oldButton.title == first.label)
+        #expect(oldButton.imagePosition == .imageLeading)
+        #expect(oldButton.bezelColor == .controlAccentColor)
+        #expect(windowToolbar.items.dropFirst().first === first)
+
+        status.passwordRequest = current
+        toolbar.updatePasswordRequest()
+        let currentButton = try #require(passwordItem(in: window)?.view as? NSButton)
+        #expect(currentButton !== oldButton)
+        NSApp.sendAction(action, to: oldButton.target, from: oldButton)
+        NSApp.sendAction(action, to: oldOverflow.target, from: oldOverflow)
+        #expect(approvals.isEmpty)
+
+        currentButton.performClick(nil)
+        #expect(approvals == [current])
+        status.authenticatingPasswordRequest = true
+        toolbar.updatePasswordRequest()
+        #expect(!currentButton.isEnabled)
+        #expect(currentButton.title == first.label)
+        #expect(currentButton.bezelColor == nil)
+        NSApp.sendAction(action, to: currentButton.target, from: currentButton)
+        #expect(approvals == [current])
+
+        toolbar.allowNetworkChanges(on: window)
+        let rebuilt = try #require(passwordItem(in: window))
+        let rebuiltButton = try #require(rebuilt.view as? NSButton)
+        #expect(rebuiltButton !== currentButton)
+        #expect(!rebuiltButton.isEnabled)
+        status.authenticatingPasswordRequest = false
+        toolbar.updatePasswordRequest()
+        let overflow = try #require(rebuilt.menuFormRepresentation?.copy() as? NSMenuItem)
+        NSApp.sendAction(action, to: currentButton.target, from: currentButton)
+        #expect(approvals == [current])
+        NSApp.sendAction(action, to: overflow.target, from: overflow)
+        #expect(approvals == [current, current])
+
+        let pendingItemCount = try #require(window.toolbar?.items.count)
+        status.passwordRequest = nil
+        toolbar.updatePasswordRequest()
+        #expect(passwordItem(in: window) == nil)
+        NSApp.sendAction(action, to: overflow.target, from: overflow)
+        #expect(approvals == [current, current])
+        #expect(window.toolbar?.items.count == pendingItemCount - 2)
+    }
+
+    private func passwordItem(in window: NSWindow) -> NSToolbarItem? {
+        window.toolbar?.items.first { $0.itemIdentifier.rawValue == "ApprovePasswordRequest" }
+    }
+
+    private func captureItem(in window: NSWindow) -> NSToolbarItem? {
+        window.toolbar?.items.first { $0.label == "Capture System Shortcuts" }
+    }
+}

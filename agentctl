@@ -2683,6 +2683,7 @@ Commands:
   restart    Restart a container
   rm         Remove a container
   ls         List containers
+  vm         Create and manage local macOS virtual machines
   images     List local agent images or prune old timestamp tags
 
 Run "$CLI_NAME <command> --help" for command-specific options.
@@ -13637,6 +13638,7 @@ case "$cmd" in
   su-exec) shift; su_exec_cmd "$@" ;;
   start|stop|restart|rm) shift; simple_name_cmd "$cmd" "$@" ;;
   ls) shift; ls_cmd "$@" ;;
+  vm) shift; exec "$BASH" "$SCRIPT_DIR/agentvm/cli.sh" "$@" ;;
   images) shift; images_cmd "$@" ;;
   --help|-h|help|"") usage ;;
   *) die "Unknown command: $cmd" ;;

@@ -1,0 +1,320 @@
+import Darwin
+import Foundation
+
+enum GuestStatusWire {
+    struct Contact: Equatable, Sendable {
+        let details: GuestDetails?
+        var developerTools: GuestDeveloperToolsReport?
+        var setupAction: GuestSetupPlan.Action?
+        var restartEvidence: GuestSetupPlan.RestartEvidence?
+        var refreshAction: GuestRefreshPlan.Action?
+        var supportsUnattendedUse: Bool?
+        var guestSystem: VMGuestSystem?
+    }
+
+    // Keep the legacy action fields at the top level for older Manager versions.
+    private struct SetupResponse: Codable {
+        let planID: UUID
+        let bootID: UUID
+        let kind: GuestSetupPlan.Action.Kind?
+        let restartEvidence: GuestSetupPlan.RestartEvidence?
+        let refreshAction: GuestRefreshPlan.Action?
+        let supportsUnattendedUse: Bool?
+    }
+
+    struct HostContact: Sendable {
+        var developerToolsID: UUID?
+        var setupPlan: GuestSetupPlan?
+        var codexMigration: GuestCodexMigration.Request?
+    }
+
+    static let port: UInt32 = 51793
+    static let leaseDuration: TimeInterval = 5
+    private static let detailsMaximumBytes = 1024
+    private static let jobReportMaximumBytes = 2048
+    private static let setupMaximumBytes = 4096
+
+    private enum Message: UInt8 {
+        case challenge = 1
+        case reply
+        case acknowledgement
+        case detailsRequest
+        case detailsResponse
+        // Guests using the previous media name can still complete the normal heartbeat.
+        case developerToolsRequest = 8
+        case developerToolsResponse
+        case setupRequest
+        case setupResponse
+        // An older Guest still replies to the heartbeat, but will ignore plans and jobs it cannot decode.
+        case homebrewSetupRequest
+        case homebrewDeveloperToolsRequest
+        case onlineSetupRequest
+        case onlineDeveloperToolsRequest
+        case codexArchiveDeveloperToolsRequest
+        case refreshRequest
+        case codexMigrationRequest  // Legacy scoped transfer. Whole-home consent uses a separate opcode.
+        case codexFullHomeRequest
+        case recoverableCodexRequest
+        case systemRequest
+        case systemResponse
+    }
+
+    static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
+        await GuestSocketIO.perform(operation)
+    }
+
+    static func probeHost(
+        details: @escaping () -> GuestDetails, developerTools: GuestDeveloperToolsReport?,
+        setupAction: GuestSetupPlan.Action? = nil, restartEvidence: GuestSetupPlan.RestartEvidence? = nil,
+        refreshAction: GuestRefreshPlan.Action? = nil
+    ) -> HostContact? {
+        let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        let deadline = ContinuousClock.now + .seconds(1)
+        guard GuestSocketIO.prepare(descriptor), GuestSocketIO.connectToHost(descriptor, port: port, deadline: deadline)
+        else { return nil }
+        return respondToHost(
+            on: descriptor, deadline: deadline, details: details,
+            developerTools: developerTools, setupAction: setupAction, restartEvidence: restartEvidence,
+            refreshAction: refreshAction)
+    }
+
+    static func checkGuest(
+        on descriptor: Int32, requestDetails: Bool = false, developerToolsID: UUID? = nil,
+        setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false,
+        codexArchiveJob: Bool = false, codexMigration: GuestCodexMigration.Request? = nil,
+        requestSystem: Bool = false, nonce: UUID = UUID()
+    ) -> Contact? {
+        let deadline = ContinuousClock.now + .seconds(1)
+        var uuid = nonce.uuid
+        let bytes = withUnsafeBytes(of: &uuid) { Array($0) }
+        guard GuestSocketIO.prepare(descriptor),
+            GuestSocketIO.write(message(.challenge, bytes), on: descriptor, deadline: deadline),
+            GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.reply, bytes),
+            GuestSocketIO.write(message(.acknowledgement, bytes), on: descriptor, deadline: deadline)
+        else { return nil }
+        var contact = Contact(details: requestDetails ? readDetails(on: descriptor, nonce: bytes) : nil)
+        if requestDetails { return contact }
+        if requestSystem {
+            let deadline = ContinuousClock.now + .seconds(1)
+            if GuestSocketIO.write(message(.systemRequest, bytes), on: descriptor, deadline: deadline),
+                GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.systemResponse, bytes),
+                let system = readSetup(VMGuestSystem.self, on: descriptor, deadline: deadline), system.version != nil
+            {
+                contact.guestSystem = system
+            }
+            return contact
+        }
+        if let codexMigration, codexMigration.format == GuestCodexMigration.currentFormat {
+            _ = sendSetup(
+                codexMigration, kind: codexMigration.canRecover ? .recoverableCodexRequest : .codexFullHomeRequest,
+                on: descriptor, nonce: bytes,
+                deadline: ContinuousClock.now + .seconds(1))
+        } else if let setupPlan, let bootID = setupPlan.bootID {
+            let deadline = ContinuousClock.now + .seconds(1)
+            let kind: Message
+            if setupPlan.refresh != nil {
+                kind = .refreshRequest
+            } else if setupPlan.onlineTools?.isEmpty == false || setupPlan[.codex] != nil {
+                kind = .onlineSetupRequest
+            } else {
+                kind = setupPlan[.homebrew] == nil ? .setupRequest : .homebrewSetupRequest
+            }
+            if sendSetup(setupPlan, kind: kind, on: descriptor, nonce: bytes, deadline: deadline),
+                GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.setupResponse, bytes),
+                let response = readSetup(SetupResponse.self, on: descriptor, deadline: deadline),
+                response.planID == setupPlan.id, response.bootID == bootID
+            {
+                contact.supportsUnattendedUse = response.supportsUnattendedUse ?? false
+                if setupPlan.restart?.verified == false || setupPlan.refresh != nil {
+                    contact.restartEvidence = response.restartEvidence
+                }
+                if setupPlan.refresh != nil {
+                    contact.refreshAction = response.refreshAction
+                } else {
+                    contact.setupAction = response.kind.map { .init(planID: response.planID, bootID: bootID, kind: $0) }
+                }
+            }
+        } else if let developerToolsID {
+            let kind: Message
+            if codexArchiveJob {
+                kind = .codexArchiveDeveloperToolsRequest
+            } else if onlineJob {
+                kind = .onlineDeveloperToolsRequest
+            } else {
+                kind = homebrewJob ? .homebrewDeveloperToolsRequest : .developerToolsRequest
+            }
+            contact.developerTools = readDeveloperTools(on: descriptor, nonce: bytes, id: developerToolsID, kind: kind)
+        }
+        return contact
+    }
+
+    static func respond(
+        on descriptor: Int32, deadline: ContinuousClock.Instant, details: (() -> GuestDetails)? = nil
+    ) -> Bool {
+        guard let nonce = handshake(on: descriptor, deadline: deadline) else { return false }
+        if let details {
+            let deadline = ContinuousClock.now + .seconds(1)
+            if GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.detailsRequest, nonce) {
+                sendDetails(on: descriptor, nonce: nonce, collect: details)
+            }
+        }
+        return true
+    }
+
+    static func respondToHost(
+        on descriptor: Int32, deadline: ContinuousClock.Instant, details: () -> GuestDetails,
+        developerTools: GuestDeveloperToolsReport?, setupAction: GuestSetupPlan.Action? = nil,
+        restartEvidence: GuestSetupPlan.RestartEvidence? = nil, refreshAction: GuestRefreshPlan.Action? = nil
+    ) -> HostContact? {
+        guard let nonce = handshake(on: descriptor, deadline: deadline) else { return nil }
+        let responseDeadline = ContinuousClock.now + .seconds(1)
+        let next = GuestSocketIO.read(count: 20, on: descriptor, deadline: responseDeadline)
+        let setupRequests: [Message] = [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest, .refreshRequest]
+        if next == message(.detailsRequest, nonce) {
+            sendDetails(on: descriptor, nonce: nonce, collect: details)
+        } else if next == message(.systemRequest, nonce), let system = restartEvidence?.guestSystem,
+            system.version != nil
+        {
+            _ = sendSetup(system, kind: .systemResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
+        } else if next == message(.codexFullHomeRequest, nonce) || next == message(.recoverableCodexRequest, nonce),
+            let request = readSetup(GuestCodexMigration.Request.self, on: descriptor, deadline: responseDeadline),
+            request.format == GuestCodexMigration.currentFormat,
+            request.recoveryVersion == nil || request.canRecover,
+            request.canRecover == (next == message(.recoverableCodexRequest, nonce))
+        {
+            return HostContact(codexMigration: request)
+        } else if setupRequests.contains(where: { next == message($0, nonce) }),
+            let setup = readSetup(GuestSetupPlan.self, on: descriptor, deadline: responseDeadline),
+            (next == message(.refreshRequest, nonce)) == (setup.refresh != nil)
+        {
+            let action: GuestSetupPlan.Action? = setupAction.flatMap { action in
+                guard action.planID == setup.id, action.bootID == setup.bootID else { return nil }
+                if action.kind == .keepCurrentUnattendedSettings,
+                    setup.unattendedUse != .pending, setup.unattendedUse != .configured
+                {
+                    return nil
+                }
+                return action
+            }
+            let sharesBootEvidence = setup.restart?.verified == false || setup.refresh != nil
+            var scopedEvidence = restartEvidence
+            if setup.unattendedUse == nil || setup.refresh != nil {
+                scopedEvidence?.unattendedSettingsReady = nil
+            }
+            let refresh: GuestRefreshPlan.Action? = refreshAction.flatMap { action in
+                guard setup.refresh != nil, action.planID == setup.id, action.bootID == setup.bootID,
+                    action.guest == scopedEvidence
+                else { return nil }
+                return action
+            }
+            let response = setup.bootID.map {
+                SetupResponse(
+                    planID: setup.id, bootID: $0, kind: setup.refresh == nil ? action?.kind : nil,
+                    restartEvidence: sharesBootEvidence ? scopedEvidence : nil, refreshAction: refresh,
+                    supportsUnattendedUse: true)
+            }
+            _ = sendSetup(response, kind: .setupResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
+            return HostContact(setupPlan: setup)
+        } else if [
+            .developerToolsRequest, .homebrewDeveloperToolsRequest, .onlineDeveloperToolsRequest,
+            .codexArchiveDeveloperToolsRequest,
+        ].contains(where: { next == message($0, nonce) }),
+            let encodedID = GuestSocketIO.read(count: 36, on: descriptor, deadline: responseDeadline),
+            let id = UUID(uuidString: String(decoding: encodedID, as: UTF8.self))
+        {
+            let body = developerTools.flatMap { report in
+                report.jobID == id && report.isValid ? try? JSONEncoder().encode(report) : nil
+            }
+            let payload = (body?.count ?? 0) <= jobReportMaximumBytes ? body ?? Data() : Data()
+            let length = [UInt8(payload.count >> 8), UInt8(truncatingIfNeeded: payload.count)]
+            let response = message(.developerToolsResponse, nonce) + length + Array(payload)
+            guard GuestSocketIO.write(response, on: descriptor, deadline: responseDeadline) else {
+                return HostContact()
+            }
+            return HostContact(developerToolsID: id)
+        }
+        return HostContact()
+    }
+
+    private static func readSetup<Value: Decodable>(
+        _ type: Value.Type, on descriptor: Int32, deadline: ContinuousClock.Instant
+    ) -> Value? {
+        guard let length = GuestSocketIO.read(count: 2, on: descriptor, deadline: deadline) else { return nil }
+        let size = Int(length[0]) << 8 | Int(length[1])
+        guard (1...setupMaximumBytes).contains(size),
+            let body = GuestSocketIO.read(count: size, on: descriptor, deadline: deadline)
+        else { return nil }
+        return try? JSONDecoder().decode(type, from: Data(body))
+    }
+
+    private static func sendSetup(
+        _ value: some Encodable, kind: Message, on descriptor: Int32, nonce: [UInt8],
+        deadline: ContinuousClock.Instant
+    ) -> Bool {
+        guard let body = try? JSONEncoder().encode(value), body.count <= setupMaximumBytes else { return false }
+        let length = [UInt8(body.count >> 8), UInt8(truncatingIfNeeded: body.count)]
+        return GuestSocketIO.write(message(kind, nonce) + length + Array(body), on: descriptor, deadline: deadline)
+    }
+
+    private static func handshake(on descriptor: Int32, deadline: ContinuousClock.Instant) -> [UInt8]? {
+        guard GuestSocketIO.prepare(descriptor),
+            let challenge = GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline)
+        else { return nil }
+        let nonce = Array(challenge.dropFirst(4))
+        guard challenge == message(.challenge, nonce),
+            GuestSocketIO.write(message(.reply, nonce), on: descriptor, deadline: deadline),
+            GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.acknowledgement, nonce)
+        else { return nil }
+        return nonce
+    }
+
+    private static func readDeveloperTools(
+        on descriptor: Int32, nonce: [UInt8], id: UUID, kind: Message
+    ) -> GuestDeveloperToolsReport? {
+        let deadline = ContinuousClock.now + .seconds(1)
+        let request = message(kind, nonce) + Array(id.uuidString.utf8)
+        guard GuestSocketIO.write(request, on: descriptor, deadline: deadline),
+            let header = GuestSocketIO.read(count: 22, on: descriptor, deadline: deadline),
+            Array(header.prefix(20)) == message(.developerToolsResponse, nonce)
+        else { return nil }
+        let length = Int(header[20]) << 8 | Int(header[21])
+        guard (1...jobReportMaximumBytes).contains(length),
+            let body = GuestSocketIO.read(count: length, on: descriptor, deadline: deadline),
+            let report = try? JSONDecoder().decode(GuestDeveloperToolsReport.self, from: Data(body)),
+            report.jobID == id, report.isValid
+        else { return nil }
+        return report
+    }
+
+    private static func readDetails(on descriptor: Int32, nonce: [UInt8]) -> GuestDetails? {
+        let deadline = ContinuousClock.now + .seconds(1)
+        guard GuestSocketIO.write(message(.detailsRequest, nonce), on: descriptor, deadline: deadline),
+            let header = GuestSocketIO.read(count: 22, on: descriptor, deadline: deadline),
+            Array(header.prefix(20)) == message(.detailsResponse, nonce)
+        else { return nil }
+        let length = Int(header[20]) << 8 | Int(header[21])
+        guard (1...detailsMaximumBytes).contains(length),
+            let body = GuestSocketIO.read(count: length, on: descriptor, deadline: deadline),
+            let report = try? JSONDecoder().decode(GuestDetails.self, from: Data(body)), report.isValid
+        else { return nil }
+        return report
+    }
+
+    private static func sendDetails(on descriptor: Int32, nonce: [UInt8], collect: () -> GuestDetails) {
+        let deadline = ContinuousClock.now + .seconds(1)
+        let report = collect()
+        guard report.isValid, let body = try? JSONEncoder().encode(report), body.count <= detailsMaximumBytes else {
+            return
+        }
+        let length = [UInt8(body.count >> 8), UInt8(truncatingIfNeeded: body.count)]
+        let response = message(.detailsResponse, nonce) + length + Array(body)
+        _ = GuestSocketIO.write(response, on: descriptor, deadline: deadline)
+    }
+
+    private static func message(_ kind: Message, _ nonce: [UInt8]) -> [UInt8] {
+        [0x41, 0x56, 1, kind.rawValue] + nonce
+    }
+
+}

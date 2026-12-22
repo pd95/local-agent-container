@@ -1,0 +1,1476 @@
+import AppKit
+import Darwin
+import Foundation
+import SwiftUI
+import Virtualization
+
+struct VMBoot: Codable, Equatable, Sendable {
+    enum Shutdown: String, Codable, Sendable {
+        case waiting, forceAvailable, forcing
+    }
+
+    enum InstallerShare: String, Codable, Sendable {
+        case pending, attached, unavailable
+    }
+
+    let id: UUID
+    var networkConnected: Bool
+    var shutdown: Shutdown?
+    var lastGuestContact: TimeInterval?
+    var guestDetails: GuestDetails?
+    var guestSystem: VMGuestSystem?
+    var previousGuestSystem: VMGuestSystem?
+    var guestSetupCompleted: Bool?
+    var installerShare: InstallerShare?
+    var additionalInstallerFiles: Bool?
+    var startupWarning: String?
+    var privateSetupEndpoint: VMPrivateSetupEndpoint?
+    var privateSetupEnded: Bool?
+    var privateSetupError: String?
+    var privateSetupWaiting: String?
+    var privateSetupLeaseUntil: TimeInterval?
+    #if DEBUG
+        var clipboardProofPassed: Bool?
+        var connectivityProof: [GuestConnectivityProof]?
+        var connectivityProofError: String?
+    #endif
+
+    func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let lastGuestContact else { return false }
+        return (0...GuestStatusWire.leaseDuration).contains(uptime - lastGuestContact)
+    }
+
+    func hasVerifiedGuestSetup(_ journal: VMGuestSetupJournal?) -> Bool {
+        privateSetupEnded == true && journal?.provesCompletion == true && journal?.coldBootID == id
+    }
+}
+
+struct VMRuntime {
+    enum Request: String {
+        case console, stop, forceStop, detachPrivateSetup
+        #if DEBUG
+            case clipboardProof, connectivityProof
+        #endif
+    }
+
+    let library: VMLibrary
+    let record: VMRecord
+
+    var directory: URL { library.instance(record.id) }
+    var lock: URL { directory.appending(path: "runner.lock") }
+    var stateLock: URL { directory.appending(path: "runner-state.lock") }
+    var statusFile: URL { directory.appending(path: "boot.json") }
+    var logFile: URL { directory.appending(path: "startup.log") }
+    var guestSetupReceipt: URL { directory.appending(path: "guest-setup-complete") }
+
+    func session(_ id: UUID) -> URL {
+        directory.appending(path: "boot-\(id.uuidString)", directoryHint: .isDirectory)
+    }
+
+    func status(atUptime uptime: TimeInterval? = nil) -> VMBoot? {
+        guard let snapshotLock = try? VMFileLock(at: stateLock, wait: true) else { return nil }
+        defer { snapshotLock.release() }
+        guard VMFileLock.isHeld(at: lock) else { return nil }
+        guard var boot = try? library.read(VMBoot.self, from: statusFile),
+            VMFileLock.isHeld(at: session(boot.id).appending(path: "session.lock"))
+        else { return nil }
+        let observedUptime = uptime ?? ProcessInfo.processInfo.systemUptime
+        if !boot.guestIsConnected(at: observedUptime) { boot.lastGuestContact = nil }
+        return boot
+    }
+
+    func request(_ request: Request, boot: VMBoot) throws {
+        guard VMFileLock.isHeld(at: session(boot.id).appending(path: "session.lock")) else {
+            throw AgentVMError("This VM session has ended.")
+        }
+        try Data().write(to: session(boot.id).appending(path: request.rawValue), options: .atomic)
+    }
+
+    func setNetworkOnStart(_ connected: Bool) throws {
+        guard record.temporaryTest != true else {
+            throw AgentVMError("Base Test Runs always start with networking disconnected.")
+        }
+        try updateStoppedRecord(busy: "Shut down this VM before changing its startup network.") {
+            var updated = record
+            updated.networkOnStart = connected
+            try library.write(updated, to: directory.appending(path: "vm.json"))
+        }
+    }
+
+    func rename(_ enteredName: String) throws {
+        guard record.temporaryTest != true else { throw AgentVMError("Temporary test VMs cannot be renamed.") }
+        let name = try VMCreation.validatedName(enteredName, requiresName: true)
+        try updateStoppedRecord(busy: "Shut down this VM before renaming it.") {
+            let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
+            defer { publish.release() }
+            guard !VMFileLock.isHeld(at: library.attemptLock(record.id)) else {
+                throw AgentVMError("Wait for the restore to finish before renaming this VM.")
+            }
+            try library.checkNameAvailability(name, excluding: record.id)
+            var updated = record
+            updated.name = name
+            try library.write(updated, to: directory.appending(path: "vm.json"))
+        }
+    }
+
+    @MainActor
+    func updateResources(cpuCount: Int, memoryGiB: Int) throws {
+        try updateEditableSettings { updated in
+            let minimum = try record.resourceMinimum()
+            try VMResourceBounds.host(minimum: minimum).validate(cpu: cpuCount, memory: memoryGiB)
+            updated.cpuCount = cpuCount
+            updated.memoryGiB = memoryGiB
+            updated.minimumResources = minimum
+        }
+    }
+
+    func updateSharedFolders(_ folders: [VMSharedFolder], replacing original: [VMSharedFolder]) throws {
+        try updateEditableSettings(lockCatalog: true) { updated in
+            guard (updated.sharedFolders ?? []) == original else {
+                throw AgentVMError("Shared folders changed elsewhere. Cancel this draft to see the saved folders.")
+            }
+            updated.sharedFolders = try VMSharedFolder.validated(folders, supported: record.supportsSharedFolders)
+        }
+    }
+
+    private func updateEditableSettings(lockCatalog: Bool = false, _ update: (inout VMRecord) throws -> Void) throws {
+        guard record.isCloneSource else { throw AgentVMError("Settings are available for ordinary VMs.") }
+        try updateStoppedRecord(busy: "Shut down this VM before editing its settings.") {
+            let catalog = try lockCatalog ? VMFileLock(at: library.root.appending(path: "publish.lock")) : nil
+            defer { catalog?.release() }
+            try requireGuestSetupComplete()
+            var updated = record
+            try update(&updated)
+            try library.write(updated, to: directory.appending(path: "vm.json"))
+        }
+    }
+
+    func sharedFoldersAtStartup(privateSetup: Bool) -> [VMSharedFolder] {
+        guard !privateSetup, record.temporaryTest != true, record.supportsSharedFolders else { return [] }
+        return record.sharedFolders ?? []
+    }
+
+    private func updateStoppedRecord(busy: String, update: () throws -> Void) throws {
+        let leases = try lockStoppedRecord(busy: busy)
+        defer { for lease in leases.reversed() { lease.release() } }
+        try update()
+    }
+
+    func lockStoppedRecord(busy: String) throws -> [VMFileLock] {
+        try library.requireOwnedDirectory(directory)
+        let setup = try VMFileLock(at: privateSetupLock)
+        let launch = try VMFileLock(at: directory.appending(path: "launch.lock"))
+        guard !VMFileLock.isHeld(at: lock) else {
+            throw AgentVMError(busy)
+        }
+        let runner = try VMFileLock(at: lock)
+        try requireCurrentRecord()
+        return [setup, launch, runner]
+    }
+
+    private func requireCurrentRecord() throws {
+        guard try library.read(VMRecord.self, from: directory.appending(path: "vm.json")) == record else {
+            throw AgentVMError("This VM’s settings changed. Select it again to continue.")
+        }
+    }
+
+    @MainActor
+    @discardableResult
+    func start(
+        showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
+        installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false,
+        savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Credential)? = nil
+    ) async throws -> VMBoot {
+        let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
+        defer { launchLock.release() }
+        try requireCurrentRecord()
+        try checkPrivateSetupBoot(nil, bootID: bootID, provisioning: nil)
+        if let running = status() {
+            guard password == nil, installers == nil else { throw AgentVMError("This VM is already running.") }
+            guard offline != true || !running.networkConnected else {
+                throw AgentVMError("Shut down the running VM before starting it without networking.")
+            }
+            if showConsole { try request(.console, boot: running) }
+            return running
+        }
+        guard !VMFileLock.isHeld(at: lock) else {
+            throw AgentVMError("The VM is starting or stopping. Try again in a moment.")
+        }
+        let provisioning = password.map { VMGuestProvisioning(password: $0) }
+        guard savedAdministrator == nil || (provisioning == nil && installers?.isLocalCLTOnly == true) else {
+            throw AgentVMError("Use the saved administrator for a standalone local Command Line Tools installation.")
+        }
+        try checkGuestAccountInput(provisioning)
+        let networkConnected = !(offline ?? !record.connectsNetworkOnStart)
+        let toolsRun: VMDeveloperToolsRun.Staged?
+        if let installers {
+            guard !installers.needsNetwork || (networkConnected && !installers.needsOfflineBoot) else {
+                throw AgentVMError("Online tools need a connected boot. Install the local Homebrew package separately.")
+            }
+            toolsRun = try await stageInstallers(
+                installers, bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword,
+                usesSavedAdministrator: savedAdministrator != nil)
+        } else if resumeSetupPlan {
+            toolsRun = try await stageSavedSetup(
+                bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword,
+                networkConnected: networkConnected)
+        } else {
+            toolsRun = nil
+        }
+        var process: Process?
+        do {
+            try Task.checkCancellation()
+            let grant: GuestCLTAuthorization.Grant?
+            if let (target, credential) = savedAdministrator, let toolsRun {
+                let subject = VMAdministratorKeychain.Subject(vm: record)
+                guard case .vm(record.id, let machineIdentifier) = target, try subject.target(in: library) == target
+                else {
+                    throw VMAdministratorKeychain.Failure.changed
+                }
+                let manifest = try GuestDeveloperToolsJob.read(from: toolsRun.run.directory, id: bootID)
+                grant = .init(
+                    vm: record.id, machineIdentifier: machineIdentifier,
+                    request: .init(job: bootID, manifestDigest: manifest.digest, username: credential.username),
+                    password: credential.password)
+            } else {
+                grant = nil
+            }
+            let runner = try spawn(
+                bootID: bootID, showConsole: showConsole, offline: offline, provisioning: provisioning,
+                developerTools: toolsRun != nil, cltAuthorization: grant)
+            process = runner
+            return try await waitForBoot(runner, id: bootID)
+        } catch {
+            if process?.isRunning != true, let toolsRun {
+                try? toolsRun.remove()
+            }
+            throw error
+        }
+    }
+
+    @MainActor
+    func stageInstallers(
+        _ installers: VMInstallerSelection, bootID: UUID, requirement: VMStartRequirement,
+        usesSavedAdministrator: Bool = false
+    ) async throws -> VMDeveloperToolsRun.Staged {
+        try checkInstallerStartup(automated: !installers.selectedTools.isEmpty, requirement: requirement)
+        let run = VMDeveloperToolsRun(runtime: self, id: bootID)
+        let preparation = Task.detached(priority: .userInitiated) {
+            try run.prepare(
+                installers.tools, additionalFiles: installers.additionalFiles,
+                onlineTools: installers.requestedOnlineTools, usesSavedAdministrator: usesSavedAdministrator)
+        }
+        let identity = try await withTaskCancellationHandler {
+            try await preparation.value
+        } onCancel: {
+            preparation.cancel()
+        }
+        return .init(run: run, identity: identity)
+    }
+
+    func checkInstallerStartup(automated: Bool, requirement: VMStartRequirement) throws {
+        guard record.allowsInstallerMedia, try startRequirement() == requirement else {
+            throw AgentVMError("The VM’s guest setup state changed before the installer share could be prepared.")
+        }
+        try VMInstallerSelection.checkGuestSupport(guestVersion?.major ?? 0, automated: automated)
+        try VMSharedFolder.requireInstallerShareNameAvailable(in: record.sharedFolders ?? [])
+        if requirement != .verifyGuestSetup { try requireGuestSetupComplete() }
+    }
+
+    @MainActor
+    func spawn(
+        bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil,
+        privateNetworkProof: VMPrivateSetupProof? = nil, developerTools: Bool = false,
+        cltAuthorization: GuestCLTAuthorization.Grant? = nil
+    ) throws -> Process {
+        guard let executable = Bundle.main.executableURL else {
+            throw AgentVMError("Could not locate the AgentVM executable.")
+        }
+        let process = Process()
+        process.executableURL = executable
+        let startsOffline =
+            privateNetworkProof != nil || record.temporaryTest == true
+            || (offline ?? !record.connectsNetworkOnStart)
+        process.arguments = [
+            "--run-vm", library.root.path, record.id.uuidString, bootID.uuidString,
+            showConsole ? "console" : "hidden", startsOffline ? "offline" : "online",
+        ]
+        if let privateNetworkProof { process.arguments?.append(privateNetworkProof.rawValue) }
+        if developerTools { process.arguments?.append("developer-tools") }
+        try Data().write(to: logFile, options: .atomic)
+        let log = try FileHandle(forWritingTo: logFile)
+        defer { try? log.close() }
+        let payload: Data?
+        if let provisioning {
+            process.arguments?.append("provision")
+            payload = try JSONEncoder().encode(provisioning)
+        } else if let cltAuthorization {
+            process.arguments?.append("authorize-clt")
+            payload = try JSONEncoder().encode(cltAuthorization)
+        } else {
+            payload = nil
+        }
+        let input = payload.map { _ in Pipe() }
+        if let input, let payload {
+            guard payload.count <= GuestCLTAuthorization.maximumBytes else {
+                throw AgentVMError("The guest account settings are too large.")
+            }
+            process.standardInput = input.fileHandleForReading
+            try input.fileHandleForWriting.write(contentsOf: payload)
+            try input.fileHandleForWriting.close()
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
+        process.standardOutput = log
+        process.standardError = log
+        process.environment = runnerEnvironment()
+        defer { try? input?.fileHandleForReading.close() }
+        try process.run()
+        return process
+    }
+
+    @MainActor
+    func waitForBoot(_ process: Process, id: UUID) async throws -> VMBoot {
+        let deadline = ContinuousClock.now + .seconds(55)
+        while process.isRunning, ContinuousClock.now < deadline {
+            if let boot = status(), boot.id == id { return boot }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        if process.isRunning {
+            throw AgentVMError("The VM has not finished starting. Check its console or startup log.")
+        }
+        let diagnostic = try? String(contentsOf: logFile, encoding: .utf8)
+        throw AgentVMError(
+            diagnostic?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "The VM could not start.")
+    }
+}
+
+func runnerEnvironment() -> [String: String] {
+    ProcessInfo.processInfo.environment.filter { key, _ in
+        !key.hasPrefix("XCTest") && key != "DYLD_INSERT_LIBRARIES"
+    }
+}
+
+extension String {
+    fileprivate var nonEmpty: String? { isEmpty ? nil : self }
+}
+
+@MainActor
+final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate {
+    private struct StartFailure: Error {
+        let underlying: NSError
+    }
+
+    private let runtime: VMRuntime
+    private var boot: VMBoot
+    private let showOnStart: Bool
+    private let privateNetworkProof: VMPrivateSetupProof?
+    private var provisioning: VMGuestProvisioning?
+    private var window: NSWindow?
+    private var consoleToolbar: VMConsoleToolbar?
+    private var consolePlacement: VMConsolePlacement?
+    private let consoleStatus = VMConsoleStatus()
+    private var machine: VZVirtualMachine?
+    private var lock: VMFileLock?
+    private var temporaryCloneToRetire: VMLibraryTrash.Candidate?
+    private var sessionLock: VMFileLock?
+    private var guestStatus: GuestStatusListener?
+    private var passwordRequests: GuestPasswordRequestListener?
+    private var administratorEnrollment: GuestAdministratorEnrollmentListener?
+    private var runningAdministratorTarget: VMAdministratorKeychain.Target?
+    private var cltGrant: GuestCLTAuthorization.Grant?
+    private var cltAuthorization: GuestCLTAuthorizationListener?
+    private let startsDeveloperTools: Bool
+    private var developerToolsRun: VMDeveloperToolsRun?
+    private var developerToolsIdentity: VMDeveloperToolsRun.MediaIdentity?
+    private var developerToolsJob: GuestDeveloperToolsJob?
+    private var developerToolsReport: GuestDeveloperToolsReport?
+    private var codexMigration: VMCodexMigration.Job?
+    private var codexMigrationConnectionDeadline: ContinuousClock.Instant?
+    private var refreshRun: VMRefreshRun?
+    private var work: Task<Void, Never>?
+    private var clipboardWork: Task<Void, Never>?
+    private var networkChange: Task<Void, Never>?
+    private var forceStopWork: Task<Void, Never>?
+    private var forceStopDeadline: ContinuousClock.Instant?
+    private var forceStopAttempted = false
+    private var bootNetworkAttachment: VZNATNetworkDeviceAttachment?
+    private var finishing = false
+    private var privateSetupNetwork: VMPrivateSetupNetwork?
+    private var privateSetupCandidate: VZVirtualMachine?
+    private var privateSetupDeadline: ContinuousClock.Instant?
+    private var privateSetupWatchdog: Task<Void, Never>?
+    private var verifiedNetworkAvailable = false
+    private(set) var exitCode: Int32 = EXIT_FAILURE
+
+    init(
+        runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?,
+        privateNetworkProof: VMPrivateSetupProof?, developerTools: Bool = false,
+        cltGrant: GuestCLTAuthorization.Grant? = nil
+    ) {
+        self.runtime = runtime
+        boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
+        self.showOnStart = showOnStart
+        self.provisioning = provisioning
+        self.privateNetworkProof = privateNetworkProof
+        startsDeveloperTools = developerTools
+        self.cltGrant = cltGrant
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        work = Task {
+            do {
+                try await run()
+            } catch {
+                FileHandle.standardError.write(Data("\(error as NSError)\n".utf8))
+                finish(exitCode: EXIT_FAILURE)
+            }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard machine?.canRequestStop == true else { return lock == nil ? .terminateNow : .terminateCancel }
+        requestStop()
+        return .terminateCancel
+    }
+
+    nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        let stopped = ObjectIdentifier(virtualMachine)
+        Task { @MainActor in
+            guard machine.map(ObjectIdentifier.init) == stopped else { return }
+            finish(exitCode: EXIT_SUCCESS, cleanShutdown: machine?.state == .stopped)
+        }
+    }
+
+    nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: any Error) {
+        let stopped = ObjectIdentifier(virtualMachine)
+        FileHandle.standardError.write(Data("\(error as NSError)\n".utf8))
+        Task { @MainActor in
+            guard machine.map(ObjectIdentifier.init) == stopped else { return }
+            finish(exitCode: EXIT_FAILURE)
+        }
+    }
+
+    nonisolated func virtualMachine(
+        _ virtualMachine: VZVirtualMachine, networkDevice: VZNetworkDevice,
+        attachmentWasDisconnectedWithError error: any Error
+    ) {
+        let vmID = ObjectIdentifier(virtualMachine)
+        let deviceID = ObjectIdentifier(networkDevice)
+        let message = error.localizedDescription
+        Task { @MainActor in
+            guard machine.map(ObjectIdentifier.init) == vmID, let device = machine?.networkDevices.first,
+                ObjectIdentifier(device) == deviceID, isOrdinarySession,
+                bootNetworkAttachment != nil, device.attachment == nil, !finishing
+            else { return }
+            consoleStatus.networkHint = "The VM network disconnected. \(message)"
+            updateNetworkState(device, busy: networkChange != nil)
+        }
+    }
+
+    private func run() async throws {
+        try acquireRuntime()
+        if startsDeveloperTools {
+            let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
+            try runtime.library.requireOwnedDirectory(run.directory)
+            developerToolsIdentity = try run.mediaIdentity()
+            developerToolsRun = run
+            let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id)
+            let job = manifest.job
+            if cltGrant?.request.manifestDigest != manifest.digest || !job.isLocalCLTOnly
+                || job.usesSavedAdministrator != true
+            {
+                cltGrant = nil
+            }
+            let ordinary: VMStartRequirement = provisioning == nil ? .normal : .guestPassword
+            let requirement = privateNetworkProof == .verify ? .verifyGuestSetup : ordinary
+            try runtime.checkInstallerStartup(automated: !job.selectedTools.isEmpty, requirement: requirement)
+            guard !job.needsNetwork || (boot.networkConnected && privateNetworkProof == nil) else {
+                throw AgentVMError("Online installers need an ordinary connected VM boot.")
+            }
+            developerToolsJob = job
+            if job.includesHomebrew { boot.networkConnected = false }
+        }
+        loadRefreshRun()
+        try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
+        sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
+        if let proof = privateNetworkProof { try preparePrivateNetworkProof(proof) }
+        defer {
+            privateSetupWatchdog?.cancel()
+            if privateNetworkProof != nil, boot.privateSetupEnded != true { detachPrivateProofNetwork() }
+        }
+        let vm = try await startVirtualMachine()
+        guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
+        machine = vm
+        vm.delegate = self
+        if privateNetworkProof == nil {
+            if let job = developerToolsJob { didAttachInstallers(job) }
+            bootNetworkAttachment = vm.networkDevices.first?.attachment as? VZNATNetworkDeviceAttachment
+            boot.networkConnected = bootNetworkAttachment != nil
+        } else if developerToolsJob != nil {
+            boot.installerShare = .pending
+        }
+        let firstStartup = provisioning != nil && runtime.record.guestAccount != nil
+        if firstStartup {
+            do {
+                try runtime.recordFirstStartup(bootID: boot.id)
+            } catch {
+                boot.startupWarning = "The first startup record could not be saved. Keep the original guest password."
+                NSLog("%@", boot.startupWarning ?? "")
+            }
+        }
+        provisioning = nil
+        boot.guestSetupCompleted = FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path)
+        if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
+            listenForPasswordRequests(on: device)
+            listenForAdministratorEnrollment(on: device)
+            if let grant = cltGrant, isOrdinarySession, activeDeveloperToolsID == grant.request.job,
+                runningAdministratorTarget == .vm(runtime.record.id, machineIdentifier: grant.machineIdentifier)
+            {
+                let job = grant.request.job
+                let id = grant.machineIdentifier
+                let target = VMAdministratorKeychain.Target.vm(runtime.record.id, machineIdentifier: id)
+                cltAuthorization = GuestCLTAuthorizationListener(device: device, grant: grant) { [weak self] in
+                    guard let self else { return false }
+                    let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
+                    return !finishing && boot.shutdown == nil && activeDeveloperToolsID == job
+                        && (try? subject.target(in: runtime.library)) == target
+                }
+            }
+            guestStatus = GuestStatusListener(
+                device: device, requestsDetails: runtime.record.temporaryTest == true,
+                developerToolsID: activeDeveloperToolsID,
+                setupPlan: { [weak self] in self?.guestSetupSnapshot },
+                homebrewJob: developerToolsJob?.includesHomebrew == true,
+                onlineJob: developerToolsJob?.needsNetwork == true,
+                codexArchiveJob: developerToolsJob?.codexArchive != nil,
+                codexMigration: { [weak self] in self?.codexMigration?.request },
+                observesSystem: { [weak self] in
+                    guard let self else { return false }
+                    return isOrdinarySession && refreshRun == nil
+                },
+                onContact: { [weak self] contact in self?.recordGuestContact(contact) })
+        }
+        cltGrant = nil
+        var statusWarning: String?
+        do {
+            try publish()
+        } catch {
+            guard firstStartup else { throw error }
+            let warning = "The VM is running, but AgentVM could not save its startup status. Use the guest console."
+            statusWarning = warning
+            NSLog("%@", warning)
+        }
+        if showOnStart || statusWarning != nil { showConsole() }
+        if let statusWarning { present(AgentVMError(statusWarning)) }
+
+        let networkProbe = privateNetworkProof == nil ? nil : Task { await observePrivateNetworkProof() }
+        defer { networkProbe?.cancel() }
+        while !Task.isCancelled {
+            allowVerifiedNetworking()
+            advanceCodexMigration(on: vm)
+            if consume(.console) { showConsole() }
+            if consume(.stop) { requestStop() }
+            offerForceStopIfOverdue()
+            if consume(.forceStop) { forceStop() }
+            #if DEBUG
+                if consume(.clipboardProof), AgentVMEntry.permitsClipboardProof(in: runtime.library) {
+                    runClipboardProof()
+                }
+                if consume(.connectivityProof), AgentVMEntry.permitsClipboardProof(in: runtime.library) {
+                    runConnectivityProof()
+                }
+            #endif
+            if privateNetworkProof == .verify, runtime.automaticSetupAccount != nil,
+                consume(.detachPrivateSetup), boot.privateSetupEnded != true
+            {
+                detachPrivateProofNetwork()
+                if boot.privateSetupEnded == true { privateSetupWatchdog?.cancel() }
+                try publish()
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+            } catch is CancellationError {
+                return
+            }
+        }
+    }
+
+    private var isOrdinarySession: Bool {
+        runtime.record.temporaryTest != true && (privateNetworkProof == nil || verifiedNetworkAvailable)
+    }
+
+    private func advanceCodexMigration(on machine: VZVirtualMachine) {
+        if let job = codexMigration {
+            let update = job.update(deadline: codexMigrationConnectionDeadline) {
+                GuestSetupShare.unmountCodexMigration(job, from: machine)
+            }
+            switch update {
+            case .finished:
+                codexMigration = nil
+                codexMigrationConnectionDeadline = nil
+            case .waitingForGuest:
+                codexMigrationConnectionDeadline = nil
+                return
+            case .working:
+                return
+            }
+        }
+        let command = runtime.session(boot.id).appending(path: VMCodexMigration.command)
+        guard FileManager.default.fileExists(atPath: command.path) else { return }
+        guard let request = try? GuestCodexMigration.read(GuestCodexMigration.Request.self, at: command),
+            let job = try? VMCodexMigration.Job.accept(request, runtime: runtime, boot: boot)
+        else { return }
+        guard privateNetworkProof == nil, runtime.record.isCloneSource, developerToolsJob == nil else {
+            try? job.rejectAdmission(consuming: command)
+            return
+        }
+        do {
+            try GuestSetupShare.mountCodexMigration(job, on: machine)
+            codexMigration = job
+            codexMigrationConnectionDeadline = .now + .seconds(60)
+            try? job.consumeCommand(at: command)
+        } catch {
+            GuestSetupShare.unmountCodexMigration(job, from: machine)
+            try? job.rejectAdmission(consuming: command)
+        }
+    }
+
+    private var canChangeNetwork: Bool { isOrdinarySession && developerToolsJob?.includesHomebrew != true }
+
+    private func allowVerifiedNetworking() {
+        guard privateNetworkProof == .verify, !verifiedNetworkAvailable,
+            let device = machine?.networkDevices.first, device.attachment == nil,
+            boot.hasVerifiedGuestSetup(try? runtime.readGuestSetupJournal())
+        else { return }
+        verifiedNetworkAvailable = true
+        activateInstallersAfterGuestSetup()
+        if canChangeNetwork, let window { consoleToolbar?.allowNetworkChanges(on: window) }
+    }
+
+    private var activeDeveloperToolsID: UUID? {
+        guard boot.installerShare == .attached, let job = developerToolsJob, !job.selectedTools.isEmpty else {
+            return nil
+        }
+        return job.id
+    }
+
+    private var guestSetupSnapshot: GuestSetupPlan? {
+        guard isOrdinarySession else { return nil }
+        if let refreshRun { return refreshRun.snapshot(shutdown: boot.shutdown) }
+        guard runtime.record.setupPlan != nil else { return nil }
+        var plan = try? runtime.setupSnapshot(boot: boot)
+        if administratorEnrollment?.acceptsEnrollment == true, boot.shutdown == nil {
+            plan?.offersAdministratorEnrollment = true
+        }
+        return plan
+    }
+
+    private func loadRefreshRun() {
+        do {
+            refreshRun = try runtime.startRefreshRun(bootID: boot.id, installers: developerToolsJob)
+        } catch {
+            NSLog("Could not load refresh progress: %@", error.localizedDescription)
+        }
+    }
+
+    private func didAttachInstallers(_ job: GuestDeveloperToolsJob) {
+        boot.installerShare = .attached
+        boot.additionalInstallerFiles = job.hasAdditionalFiles
+    }
+
+    private func activateInstallersAfterGuestSetup() {
+        guard let job = developerToolsJob, let run = developerToolsRun, let machine else { return }
+        do {
+            guard job.selectedTools.isEmpty || guestStatus != nil else {
+                throw AgentVMError("The AgentVM-Guest connection is unavailable.")
+            }
+            try GuestSetupShare.addInstallers(run.directory, to: machine)
+            didAttachInstallers(job)
+            try publish()
+            guestStatus?.developerToolsID = activeDeveloperToolsID
+        } catch {
+            boot.installerShare = .unavailable
+            boot.additionalInstallerFiles = nil
+            boot.startupWarning = "\(error.localizedDescription) \(VMStartup.installerRetryHint)"
+            if job.hasAdditionalFiles == true { try? runtime.saveSetupShareFailure(bootID: boot.id) }
+            if !job.selectedTools.isEmpty {
+                let report = GuestDeveloperToolsReport(
+                    jobID: job.id, phase: .failed, message: "Could not attach AgentVM Installers.")
+                try? runtime.saveSetupToolProgress(report)
+                try? run.write(report)
+            }
+            try? publish()
+        }
+    }
+
+    private func preparePrivateNetworkProof(_ proof: VMPrivateSetupProof) throws {
+        let seconds = proof == .network ? 40 : 120
+        let expiry = ContinuousClock.now + .seconds(seconds)
+        boot.privateSetupLeaseUntil = ProcessInfo.processInfo.systemUptime + TimeInterval(seconds)
+        let stored = try String(contentsOf: runtime.directory.appending(path: "mac-address"), encoding: .utf8)
+        guard let address = VZMACAddress(string: stored) else {
+            throw AgentVMError("The proof VM’s network identity is invalid.")
+        }
+        privateSetupNetwork = try VMPrivateSetupNetwork(mac: address)
+        privateSetupDeadline = expiry
+        privateSetupWatchdog = Task {
+            do {
+                try await Task.sleep(until: expiry, clock: .continuous)
+            } catch {
+                return
+            }
+            guard machine != nil else {
+                FileHandle.standardError.write(Data("The private setup VM did not start before expiry.\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            boot.privateSetupError = boot.privateSetupError ?? boot.privateSetupWaiting
+            detachPrivateProofNetwork()
+            guard boot.privateSetupEnded == true else {
+                FileHandle.standardError.write(Data("Could not detach the expired private setup network.\n".utf8))
+                finish(exitCode: EXIT_FAILURE)
+                return
+            }
+            try? publish()
+        }
+    }
+
+    private func detachPrivateProofNetwork() {
+        guard let device = (machine ?? privateSetupCandidate)?.networkDevices.first else { return }
+        device.attachment = nil
+        guard device.attachment == nil else { return }
+        boot.privateSetupEnded = true
+        privateSetupNetwork = nil
+        privateSetupCandidate = nil
+        boot.privateSetupEndpoint = nil
+        boot.privateSetupWaiting = nil
+        boot.privateSetupLeaseUntil = nil
+    }
+
+    private func observePrivateNetworkProof() async {
+        guard let network = privateSetupNetwork, let expiry = privateSetupDeadline,
+            machine?.networkDevices.first?.attachment != nil
+        else {
+            boot.privateSetupError = "Virtualization did not attach the proof VM’s host-only interface."
+            try? publish()
+            return
+        }
+        do {
+            while ContinuousClock.now < expiry, !Task.isCancelled {
+                let discovery = try await network.findEndpoint(until: expiry)
+                guard !Task.isCancelled, privateSetupNetwork != nil, ContinuousClock.now < expiry else { return }
+                switch discovery {
+                case .waiting(let message):
+                    if boot.privateSetupWaiting != message {
+                        boot.privateSetupWaiting = message
+                        try publish()
+                    }
+                case .reachable(let endpoint):
+                    boot.privateSetupWaiting = nil
+                    boot.privateSetupEndpoint = endpoint
+                    try publish()
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, ContinuousClock.now < expiry else { return }
+            boot.privateSetupError = error.localizedDescription
+            try? publish()
+        }
+    }
+
+    private func startVirtualMachine() async throws -> VZVirtualMachine {
+        let deadline = ContinuousClock.now + .seconds(30)
+        var reported = false
+        while true {
+            do {
+                return try await startOnce()
+            } catch let failure as StartFailure {
+                let error = failure.underlying
+                let detail = provisioning == nil ? "\(error)" : "\(error.domain) (\(error.code))"
+                guard isTemporaryStartupContention(error), ContinuousClock.now < deadline else {
+                    throw AgentVMError("Virtualization failed to start the VM: \(detail)")
+                }
+                if !reported {
+                    NSLog("Waiting for Virtualization to release the VM's startup lock: %@", detail)
+                    reported = true
+                }
+                try await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    typealias StartMachine = @MainActor (VZVirtualMachine, VZMacOSVirtualMachineStartOptions) async throws -> Void
+
+    func startOnce(start: StartMachine = { try await $0.start(options: $1) }) async throws -> VZVirtualMachine {
+        if let observed = runtime.lastObservedShutdownSystem() { boot.previousGuestSystem = observed }
+        let baseDisk = try runtime.record.baseRevisionID.map { id in
+            let store = VMBaseStore(library: runtime.library)
+            _ = try store.snapshot(id)
+            return store.directory(id).appending(path: "disk.asif")
+        }
+        let privateNetwork = privateSetupNetwork?.attachment
+        let journal =
+            try runtime.automaticSetupAccount != nil && privateNetworkProof == .install
+            ? runtime.readGuestSetupJournal() : nil
+        let result = privateNetworkProof == .install ? runtime.privateSetupResult(for: journal) : nil
+        let configuration = try VMHardware.configuration(
+            directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
+            networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
+            privateNetwork: privateNetwork, privateResult: result,
+            sharedFolders: runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil),
+            developerTools: privateNetworkProof == nil ? developerToolsRun?.directory : nil)
+        if let platform = configuration.platform as? VZMacPlatformConfiguration {
+            runningAdministratorTarget = try .vm(
+                runtime.record.id, machineIdentity: platform.machineIdentifier.dataRepresentation)
+        }
+        let candidate = VZVirtualMachine(configuration: configuration, queue: .main)
+        if privateNetworkProof != nil { privateSetupCandidate = candidate }
+        let options: VZMacOSVirtualMachineStartOptions
+        if let provisioning, let account = runtime.record.guestAccount ?? provisioning.proofAccount {
+            let automaticSetup = privateNetworkProof == .install && runtime.automaticSetupAccount != nil
+            options = try account.startOptions(
+                password: provisioning.password, automaticLogin: automaticSetup || provisioning.proofAccount != nil,
+                temporaryRemoteLogin: automaticSetup)
+        } else {
+            options = VZMacOSVirtualMachineStartOptions()
+        }
+        try Task.checkCancellation()
+        // Once Virtualization attempts the boot, the disk and auxiliary storage may have changed.
+        try runtime.clearCleanShutdown()
+        do {
+            try await start(candidate, options)
+        } catch {
+            throw StartFailure(underlying: error as NSError)
+        }
+        return candidate
+    }
+
+    private func isTemporaryStartupContention(_ error: NSError) -> Bool {
+        guard error.domain == VZErrorDomain, error.code == VZError.Code.invalidVirtualMachineConfiguration.rawValue,
+            let cause = error.userInfo[NSUnderlyingErrorKey] as? NSError, cause.domain == NSPOSIXErrorDomain,
+            cause.code == Int(EAGAIN)
+        else {
+            return false
+        }
+        if let path = cause.userInfo[NSFilePathErrorKey] as? String {
+            let auxiliary = runtime.directory.appending(path: "auxiliary").resolvingSymlinksInPath()
+            return URL(filePath: path).resolvingSymlinksInPath().path == auxiliary.path
+        }
+        return true
+    }
+
+    private func acquireRuntime() throws {
+        try runtime.library.requireOwnedDirectory(runtime.directory)
+        let transition = try VMFileLock(at: runtime.stateLock, wait: true)
+        defer { transition.release() }
+        let lease = try VMFileLock(at: runtime.lock)
+        let recordFile = runtime.directory.appending(path: "vm.json")
+        _ = try VMFileIdentity(of: recordFile)
+        guard try runtime.library.read(VMRecord.self, from: recordFile) == runtime.record else {
+            throw AgentVMError("The saved VM record changed before startup.")
+        }
+        if runtime.record.temporaryTest == true {
+            try VMBaseTestStore(library: runtime.library).authorizeBoot(of: runtime.record, bootID: boot.id)
+        }
+        if runtime.record.temporaryClone == true {
+            let trash = VMLibraryTrash(library: runtime.library)
+            temporaryCloneToRetire = try trash.candidate(for: .vm(runtime.record))
+        }
+        try runtime.checkPrivateSetupBoot(privateNetworkProof, bootID: boot.id, provisioning: provisioning)
+        try runtime.checkGuestAccountInput(provisioning)
+        if privateNetworkProof == .install, runtime.automaticSetupAccount != nil {
+            try runtime.recordPrivateSetupClaim(bootID: boot.id)
+        }
+        if privateNetworkProof != nil { try FileManager.default.removeItem(at: runtime.privateSetupTicket) }
+        lock = lease
+        if FileManager.default.fileExists(atPath: runtime.statusFile.path) {
+            try FileManager.default.removeItem(at: runtime.statusFile)
+        }
+    }
+
+    private func publish() throws {
+        try runtime.library.write(boot, to: runtime.statusFile)
+    }
+
+    private func recordGuestContact(_ contact: GuestStatusWire.Contact) {
+        guard !finishing, machine?.state == .running else { return }
+        boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        if let details = contact.details { boot.guestDetails = details }
+        if let system = contact.guestSystem { boot.guestSystem = system }
+        if let report = contact.developerTools { recordDeveloperTools(report) }
+        if isOrdinarySession, runtime.record.setupPlan != nil {
+            do {
+                try runtime.recordSetupGuestContact(
+                    contact.setupAction, restartEvidence: contact.restartEvidence,
+                    supportsUnattendedUse: contact.supportsUnattendedUse, boot: boot)
+            } catch {
+                NSLog("Could not save setup plan progress: %@", error.localizedDescription)
+            }
+        }
+        if isOrdinarySession { recordRefreshGuestContact(contact) }
+        if boot.guestSetupCompleted != true {
+            do {
+                try Data().write(to: runtime.guestSetupReceipt, options: .atomic)
+                boot.guestSetupCompleted = true
+            } catch {
+                NSLog("Could not save guest setup progress: %@", error.localizedDescription)
+            }
+        }
+        do {
+            try publish()
+        } catch {
+            NSLog("Could not publish AgentVM-Guest status: %@", error.localizedDescription)
+        }
+    }
+
+    private func recordDeveloperTools(_ report: GuestDeveloperToolsReport) {
+        guard let job = developerToolsJob, let run = developerToolsRun, let machine,
+            report.jobID == activeDeveloperToolsID, developerToolsReport?.phase.isFinished != true,
+            report.usedSavedAdministrator != true || job.usesSavedAdministrator == true,
+            report != developerToolsReport
+        else { return }
+        let selected = job.selectedTools
+        let reported = Set(report.results.map(\.tool))
+        guard reported.isSubset(of: selected), report.phase != .complete || reported == selected,
+            report.currentTool.map(selected.contains) ?? true,
+            report.currentToolIsOnline != true || report.currentTool.map(job.requestedOnlineTools.contains) == true
+        else { return }
+        do {
+            try run.write(report)
+            do {
+                try runtime.saveSetupToolProgress(report)
+            } catch {
+                NSLog("Could not save setup tool progress: %@", error.localizedDescription)
+            }
+            developerToolsReport = report
+            recordRefreshTools(report)
+            if report.phase.isFinished, report.phase != .interrupted, boot.additionalInstallerFiles != true {
+                GuestSetupShare.removeDeveloperTools(from: machine)
+                retireDeveloperToolsMedia()
+            }
+        } catch {
+            NSLog("Could not save Developer Tools status: %@", error.localizedDescription)
+        }
+    }
+
+    private func recordRefreshTools(_ report: GuestDeveloperToolsReport) {
+        guard var refresh = refreshRun else { return }
+        let previous = refresh.progress
+        refresh.progress.recordTools(report)
+        guard refresh.progress != previous else { return }
+        do {
+            try runtime.writeRefreshProgress(refresh.progress)
+            refreshRun = refresh
+        } catch {
+            NSLog("Could not save refresh Developer Tools progress: %@", error.localizedDescription)
+        }
+    }
+
+    private func recordRefreshGuestContact(_ contact: GuestStatusWire.Contact) {
+        guard var refresh = refreshRun, let evidence = contact.restartEvidence, evidence.consoleUser != 0
+        else { return }
+        if contact.refreshAction?.kind != .finalize, let system = evidence.guestSystem, system.version != nil {
+            boot.guestSystem = system
+        }
+        let previous = refresh.progress
+        let retryingRefresh = boot.shutdown == .forceAvailable && refresh.handledFinalizeID != nil
+        let shouldFinalize = refresh.receive(
+            evidence, action: contact.refreshAction, canRequestShutdown: boot.shutdown == nil || retryingRefresh)
+        if refresh.progress != previous {
+            do {
+                try runtime.writeRefreshProgress(refresh.progress)
+            } catch {
+                refresh.progress = previous
+                NSLog("Could not save refresh progress: %@", error.localizedDescription)
+            }
+        }
+        if shouldFinalize, requestStop(retryingRefresh: retryingRefresh) {
+            refresh.trackShutdown(evidence, until: .now + .seconds(90))
+        }
+        refreshRun = refresh
+    }
+
+    private func retireDeveloperToolsMedia() {
+        guard let run = developerToolsRun, let identity = developerToolsIdentity else { return }
+        do {
+            try run.removeMedia(matching: identity)
+            developerToolsIdentity = nil
+        } catch {
+            NSLog("Could not remove the staged Developer Tools media: %@", error.localizedDescription)
+        }
+    }
+
+    private func consume(_ request: VMRuntime.Request) -> Bool {
+        let url = runtime.session(boot.id).appending(path: request.rawValue)
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    private func requestStop(retryingRefresh: Bool = false) -> Bool {
+        guard !finishing, boot.shutdown == nil || retryingRefresh && boot.shutdown == .forceAvailable else {
+            return false
+        }
+        guard let machine, machine.canRequestStop else {
+            shutdownRequestFailed(AgentVMError("macOS did not accept the shutdown request."))
+            return false
+        }
+        do {
+            try machine.requestStop()
+            if isOrdinarySession {
+                forceStopDeadline = .now + .seconds(15)
+                updateShutdown(.waiting, hint: "Shutdown requested. Confirm Shut Down in macOS if prompted.")
+            } else if runtime.record.temporaryTest == true {
+                consoleStatus.shutdownHint =
+                    "To finish the test, confirm Shut Down in macOS. If no prompt appears, choose Apple menu → Shut Down."
+            } else {
+                consoleStatus.shutdownHint =
+                    "Shutdown requested. Confirm Shut Down in macOS if prompted."
+            }
+        } catch {
+            shutdownRequestFailed(error)
+            return false
+        }
+        return true
+    }
+
+    private var canForceStop: Bool {
+        !finishing && isOrdinarySession && machine?.canStop == true
+    }
+
+    private func shutdownRequestFailed(_ error: any Error) {
+        showConsole()
+        if canForceStop {
+            updateShutdown(.forceAvailable, hint: "macOS did not accept the shutdown request.")
+        } else {
+            present(error)
+        }
+    }
+
+    private func offerForceStopIfOverdue() {
+        guard let deadline = forceStopDeadline, ContinuousClock.now >= deadline, canForceStop else { return }
+        forceStopDeadline = nil
+        updateShutdown(.forceAvailable, hint: "Still waiting for macOS. Confirm Shut Down in the guest if prompted.")
+    }
+
+    private func updateShutdown(_ state: VMBoot.Shutdown, hint: String) {
+        passwordRequests?.consoleClosed()
+        administratorEnrollment?.revoke()
+        boot.shutdown = state
+        consoleStatus.shutdownHint = hint
+        consoleStatus.canForceStop = state == .forceAvailable
+        do {
+            try publish()
+        } catch {
+            NSLog("Could not publish the VM shutdown status: %@", error.localizedDescription)
+        }
+    }
+
+    private func forceStop() {
+        guard boot.shutdown == .forceAvailable, canForceStop, let machine else { return }
+        forceStopAttempted = true
+        updateShutdown(.forcing, hint: "Force stopping the VM…")
+        forceStopWork = Task {
+            defer { forceStopWork = nil }
+            do {
+                try await machine.stop()
+                finish(exitCode: EXIT_SUCCESS)
+            } catch {
+                guard !finishing else { return }
+                if machine.state == .stopped {
+                    finish(exitCode: EXIT_FAILURE)
+                } else {
+                    updateShutdown(.forceAvailable, hint: "Force Stop failed. You can try again.")
+                    showConsole()
+                    present(error)
+                }
+            }
+        }
+    }
+
+    private func showConsole() {
+        guard let machine else { return }
+        if window == nil {
+            let toolbar = VMConsoleToolbar(
+                status: consoleStatus,
+                networkConnected: boot.networkConnected,
+                networkAvailable: canChangeNetwork,
+                networkCanConnectLive: bootNetworkAttachment != nil,
+                stop: { [weak self] in self?.requestStop() },
+                changeNetwork: { [weak self] connected in self?.changeNetwork(connected) },
+                sendClipboard: { [weak self] in self?.sendClipboard() },
+                receiveClipboard: { [weak self] in self?.copyClipboard() },
+                approvePasswordRequest: { [weak self] identity in
+                    guard let self, window?.isKeyWindow == true else { return }
+                    Task { await self.passwordRequests?.approve(identity) }
+                })
+            let content = VMConsoleContent(
+                machine: machine, status: consoleStatus, name: runtime.record.name,
+                approveAdministratorEnrollment: { [weak self] offer in
+                    guard let self, window?.isKeyWindow == true else { return }
+                    Task { await self.administratorEnrollment?.approve(offer) }
+                },
+                denyAdministratorEnrollment: { [weak self] offer in self?.administratorEnrollment?.deny(offer) },
+                forceStop: { [weak self] in self?.forceStop() })
+            let newWindow = VMConsolePlacement.makeWindow(rootView: content)
+            newWindow.title = "AgentVM — \(runtime.record.name)"
+            toolbar.attach(to: newWindow)
+            newWindow.setContentSize(VMConsolePlacement.preferredContentSize)
+            let placement = VMConsolePlacement(runtime: runtime) { [weak self] in
+                self?.passwordRequests?.consoleClosed()
+                self?.administratorEnrollment?.revoke()
+            }
+            placement.restore(on: newWindow)
+            window = newWindow
+            consoleToolbar = toolbar
+            consolePlacement = placement
+        }
+        NSApp.setActivationPolicy(.regular)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    private func listenForPasswordRequests(on device: VZVirtioSocketDevice) {
+        guard runtime.record.temporaryTest != true, privateNetworkProof == nil,
+            let target = runningAdministratorTarget, VMAdministratorKeychain.accessGroup != nil
+        else { return }
+        let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
+        passwordRequests = GuestPasswordRequestListener(
+            device: device, subject: subject, target: target, library: runtime.library,
+            bootIsCurrent: { [weak self] in
+                guard let self else { return false }
+                return !finishing && boot.shutdown == nil && boot.guestIsConnected() && machine?.state == .running
+            },
+            consoleIsVisible: { [weak self] in
+                guard let window = self?.window else { return false }
+                return window.isVisible && !window.isMiniaturized
+            },
+            onUpdate: { [weak self] request, authenticating in
+                self?.consoleStatus.passwordRequest = request
+                self?.consoleStatus.authenticatingPasswordRequest = authenticating
+                self?.consoleToolbar?.updatePasswordRequest()
+            })
+    }
+
+    private func listenForAdministratorEnrollment(on device: VZVirtioSocketDevice) {
+        guard privateNetworkProof == nil, runtime.record.temporaryTest != true, runtime.record.guestAccount == nil,
+            runtime.record.refreshSourceRevisionID == nil, runtime.record.supportsAgentVMGuest,
+            let plan = runtime.record.setupPlan, let target = runningAdministratorTarget,
+            VMAdministratorKeychain.accessGroup != nil
+        else { return }
+        let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
+        do {
+            guard try VMAdministratorKeychain(target: target).savedUsername() == nil else { return }
+        } catch { return }
+        administratorEnrollment = GuestAdministratorEnrollmentListener(
+            device: device, name: runtime.record.name,
+            keychain: { [weak self] offer in
+                guard let self, offer.plan == plan.id, offer.hostBoot == boot.id, !finishing, boot.shutdown == nil,
+                    boot.guestIsConnected(), machine?.state == .running,
+                    (try? subject.target(in: runtime.library, matching: runtime.record)) == target
+                else { return nil }
+                return VMAdministratorKeychain(target: target)
+            },
+            consoleIsVisible: { [weak self] in
+                guard let window = self?.window else { return false }
+                return window.isVisible && !window.isMiniaturized
+            },
+            update: { [weak self] offer, authenticating in
+                self?.consoleStatus.administratorEnrollment = offer
+                self?.consoleStatus.authenticatingAdministratorEnrollment = authenticating
+            })
+    }
+
+    private func sendClipboard() {
+        guard let device = availableClipboardDevice() else { return }
+        let text: String
+        do {
+            text = try GuestClipboardTransfer.clipboardText(from: .general)
+        } catch {
+            present(error)
+            return
+        }
+        performClipboardTransfer { try await GuestClipboardTransfer.send(text, to: device) }
+    }
+
+    private func copyClipboard() {
+        guard let device = availableClipboardDevice() else { return }
+        let pasteboard = NSPasteboard.general
+        let changeCount = pasteboard.changeCount
+        performClipboardTransfer {
+            try await GuestClipboardTransfer.copy(from: device, to: pasteboard, changeCount: changeCount)
+        }
+    }
+
+    private func availableClipboardDevice() -> VZVirtioSocketDevice? {
+        guard clipboardWork == nil else { return nil }
+        guard let device = clipboardDevice else {
+            present(AgentVMError("Sign in to the VM and open AgentVM-Guest to use clipboard transfer."))
+            return nil
+        }
+        return device
+    }
+
+    private func performClipboardTransfer(_ operation: @escaping @MainActor () async throws -> Void) {
+        consoleToolbar?.setClipboardBusy(true)
+        clipboardWork = Task {
+            defer {
+                clipboardWork = nil
+                consoleToolbar?.setClipboardBusy(false)
+            }
+            do {
+                try await operation()
+            } catch is CancellationError {
+                return
+            } catch {
+                present(error)
+            }
+        }
+    }
+
+    private var clipboardDevice: VZVirtioSocketDevice? {
+        guard !finishing, isOrdinarySession, boot.guestIsConnected(), machine?.state == .running else {
+            return nil
+        }
+        return machine?.socketDevices.first as? VZVirtioSocketDevice
+    }
+
+    #if DEBUG
+        private func runConnectivityProof() {
+            guard clipboardWork == nil, let device = clipboardDevice, boot.networkConnected,
+                machine?.networkDevices.count == 1
+            else { return }
+            clipboardWork = Task {
+                defer { clipboardWork = nil }
+                var phase = "Connected guest"
+                do {
+                    let address = try String(
+                        contentsOf: runtime.directory.appending(path: "mac-address"), encoding: .utf8)
+                    let before = try await waitForGuestHTTPS(mac: address, on: device)
+                    boot.connectivityProof = [before]
+                    phase = "Disconnected guest"
+                    changeNetwork(false)
+                    guard !boot.networkConnected else { throw AgentVMError("The runner did not disconnect NAT.") }
+                    let detached = try await GuestClipboardTransfer.connectivityProof(mac: address, on: device)
+                    boot.connectivityProof = [before, detached]
+                    let appleIP = before.transfer.remoteAddress
+                    let host = await GuestSocketIO.perform { GuestConnectivityProof.requestApple(pin: appleIP) }
+                    guard detached.connectionFailed, detached.pinnedAddress == appleIP,
+                        host?.reachedApple == true, host?.remoteAddress == appleIP, !boot.networkConnected
+                    else {
+                        throw AgentVMError(
+                            "Detached guest and host comparison failed. Guest: \(detached). "
+                                + "Host: \(String(describing: host)).")
+                    }
+                    phase = "Reconnected guest"
+                    changeNetwork(true)
+                    await networkChange?.value
+                    let after = try await waitForGuestHTTPS(mac: address, on: device)
+                    guard boot.networkConnected, after.pinnedAddress == appleIP,
+                        after.transfer.remoteAddress == appleIP,
+                        before.bootID == detached.bootID, before.bootID == after.bootID,
+                        before.interface == detached.interface, before.interface == after.interface
+                    else { throw AgentVMError("The guest boot, interface, or network verification state changed.") }
+                    boot.connectivityProof = [before, detached, after]
+                } catch {
+                    boot.connectivityProofError = "\(phase): \(error.localizedDescription)"
+                }
+                try? publish()
+            }
+        }
+
+        private func waitForGuestHTTPS(mac: String, on device: VZVirtioSocketDevice) async throws
+            -> GuestConnectivityProof
+        {
+            let deadline = ContinuousClock.now + .seconds(24)
+            var sample: GuestConnectivityProof?
+            repeat {
+                let current = try await GuestClipboardTransfer.connectivityProof(mac: mac, on: device)
+                if current.matchedCurrentMAC, current.transfer.reachedApple { return current }
+                sample = current
+                try await Task.sleep(for: .seconds(1))
+            } while ContinuousClock.now < deadline
+            let hint = consoleStatus.networkHint ?? ""
+            throw AgentVMError("Guest HTTPS did not connect: \(String(describing: sample?.transfer)). \(hint)")
+        }
+
+        private func runClipboardProof() {
+            guard clipboardWork == nil, let device = clipboardDevice, !boot.networkConnected else { return }
+            clipboardWork = Task {
+                defer { clipboardWork = nil }
+                let board = NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally() }
+                do {
+                    let text = "AgentVM clipboard proof \(UUID().uuidString)\nΩ 🌱"
+                    guard board.setString(text, forType: .string) else {
+                        throw AgentVMError("Could not write the private proof clipboard.")
+                    }
+                    let captured = try GuestClipboardTransfer.clipboardText(from: board)
+                    try await GuestClipboardTransfer.send(captured, to: device)
+                    board.clearContents()
+                    guard board.setString("Private Mac clipboard placeholder", forType: .string) else {
+                        throw AgentVMError("Could not prepare the private clipboard for the return transfer.")
+                    }
+                    try await GuestClipboardTransfer.copy(from: device, to: board, changeCount: board.changeCount)
+                    guard try GuestClipboardTransfer.clipboardText(from: board) == text else {
+                        throw AgentVMError("The offline clipboard round trip changed the test text.")
+                    }
+                    boot.clipboardProofPassed = true
+                } catch {
+                    boot.clipboardProofPassed = false
+                    NSLog("Offline clipboard proof failed: %@", error.localizedDescription)
+                }
+                try? publish()
+            }
+        }
+    #endif
+
+    private func changeNetwork(_ connected: Bool) {
+        guard canChangeNetwork, networkChange == nil, machine?.state == .running else { return }
+        guard let bootNetworkAttachment, let device = machine?.networkDevices.first else {
+            consoleStatus.networkHint =
+                "To connect networking, shut down this VM, choose Connected under Network on Startup in Manager, "
+                + "then start the VM again."
+            return
+        }
+        consoleStatus.networkHint = nil
+        consoleToolbar?.setNetwork(connected: boot.networkConnected, busy: true)
+        device.attachment = connected ? bootNetworkAttachment : nil
+        if !connected {
+            updateNetworkState(device, busy: false)
+            return
+        }
+        networkChange = Task {
+            defer { networkChange = nil }
+            do {
+                // A new attachment can be visible before Virtualization confirms the change.
+                try await Task.sleep(for: .seconds(1))
+            } catch { return }
+            guard !finishing else { return }
+            if device.attachment == nil, consoleStatus.networkHint == nil {
+                consoleStatus.networkHint = "Could not connect the VM network. Restart the VM to try again."
+            }
+            updateNetworkState(device, busy: false)
+        }
+    }
+
+    private func updateNetworkState(_ device: VZNetworkDevice, busy: Bool) {
+        boot.networkConnected = device.attachment is VZNATNetworkDeviceAttachment
+        consoleToolbar?.setNetwork(connected: boot.networkConnected, busy: busy)
+        do {
+            try publish()
+        } catch {
+            present(error)
+        }
+    }
+
+    private func present(_ error: any Error) {
+        guard let window else { return }
+        NSAlert(error: error).beginSheetModal(for: window)
+    }
+
+    private func finish(exitCode: Int32, cleanShutdown: Bool = false) {
+        guard !finishing else { return }
+        finishing = true
+        passwordRequests?.stop()
+        passwordRequests = nil
+        administratorEnrollment?.stop()
+        administratorEnrollment = nil
+        cltAuthorization?.invalidate()
+        cltAuthorization = nil
+        cltGrant = nil
+        self.exitCode = exitCode
+        work?.cancel()
+        networkChange?.cancel()
+        clipboardWork?.cancel()
+        let forceStopWork = self.forceStopWork
+        Task {
+            await work?.value
+            await forceStopWork?.value
+            consolePlacement?.flush()
+            window?.close()
+            window?.contentViewController = nil
+            window = nil
+            consoleToolbar = nil
+            consolePlacement = nil
+            guestStatus = nil
+            if let codexMigration, let machine {
+                GuestSetupShare.unmountCodexMigration(codexMigration, from: machine)
+                let result = (try? codexMigration.result()) ?? .failed
+                try? codexMigration.finish(result)
+                self.codexMigration = nil
+            }
+            machine?.delegate = nil
+            machine = nil
+            let ownsDirectory = lock.map { ownsShutdownDirectory(holding: $0) } ?? (temporaryCloneToRetire == nil)
+            if ownsDirectory { retireDeveloperToolsMedia() }
+            if let lock, ownsDirectory {
+                if runtime.record.setupPlan != nil, lock.holds(runtime.lock) {
+                    do {
+                        try runtime.recordSetupBootEnded(boot.id)
+                    } catch {
+                        NSLog("Could not record the end of VM setup: %@", error.localizedDescription)
+                    }
+                }
+                if cleanShutdown, !forceStopAttempted {
+                    do {
+                        try runtime.recordCleanShutdown(
+                            bootID: boot.id, guestSystem: boot.guestSystem,
+                            previousGuestSystem: boot.previousGuestSystem)
+                    } catch {
+                        NSLog("Could not record the clean VM shutdown: %@", error.localizedDescription)
+                    }
+                    if let refreshRun, refreshRun.canFinalizeCleanStop(), runtime.hasCleanShutdown(bootID: boot.id) {
+                        var progress = refreshRun.progress
+                        progress.finalizedBootID = boot.id
+                        do {
+                            try runtime.writeRefreshProgress(progress)
+                        } catch {
+                            NSLog("Could not save the finalized refresh: %@", error.localizedDescription)
+                        }
+                    }
+                }
+                try? FileManager.default.removeItem(at: runtime.statusFile)
+                try? FileManager.default.removeItem(at: runtime.session(boot.id))
+                if cleanShutdown, !forceStopAttempted, let candidate = temporaryCloneToRetire {
+                    do {
+                        let report = try VMLibraryTrash(library: runtime.library).retireTemporaryClone(
+                            candidate, after: boot.id, holding: lock)
+                        for failure in report?.credentialFailures ?? [] {
+                            NSLog("Could not forget saved credentials for temporary VM: %@", failure)
+                        }
+                    } catch {
+                        NSLog("Could not retire temporary VM: %@", error.localizedDescription)
+                    }
+                }
+            }
+            // Retain the runner and disk lease until the AppKit run loop returns.
+            NSApp.stop(nil)
+            if let wakeup = NSEvent.otherEvent(
+                with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                context: nil, subtype: 0, data1: 0, data2: 0)
+            {
+                NSApp.postEvent(wakeup, atStart: true)
+            }
+        }
+    }
+
+    private func ownsShutdownDirectory(holding runnerLease: VMFileLock) -> Bool {
+        guard let candidate = temporaryCloneToRetire else { return true }
+        do {
+            try VMLibraryTrash(library: runtime.library).verifyRunningDirectory(candidate, holding: runnerLease)
+            return true
+        } catch {
+            NSLog("Could not verify the temporary VM’s shutdown directory: %@", error.localizedDescription)
+            return false
+        }
+    }
+}

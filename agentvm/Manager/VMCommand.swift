@@ -1,0 +1,337 @@
+import AppKit
+import Darwin
+import Foundation
+import Virtualization
+
+@MainActor
+enum VMCommand {
+    static func run(_ arguments: [String]) async {
+        do {
+            try await execute(arguments)
+            exit(EXIT_SUCCESS)
+        } catch {
+            FileHandle.standardError.write(Data("AgentVM: \(error.localizedDescription)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    private static func execute(_ arguments: [String]) async throws {
+        let library = VMLibrary.configured()
+        guard VZVirtualMachine.isSupported else {
+            throw AgentVMError("This Mac cannot run AgentVM virtual machines.")
+        }
+        guard let action = arguments.first else { throw AgentVMError("Specify a VM command.") }
+        let options = Array(arguments.dropFirst())
+        switch action {
+        case "list":
+            guard options.isEmpty else { throw AgentVMError("The list command takes no options.") }
+            for record in try library.records() where record.temporaryTest != true { print(record.name) }
+        case "base":
+            try await base(options, library: library)
+        case "create":
+            try await create(options, library: library)
+        case "start", "status", "stop", "console":
+            guard options.count >= 2, options[0] == "--name" else {
+                throw AgentVMError("Use \(action) --name NAME.")
+            }
+            let extra = options.dropFirst(2)
+            let startFlags = Set(extra)
+            let validStartFlags =
+                action == "start" && startFlags.count == extra.count
+                && startFlags.isSubset(of: ["--no-network", "--password-stdin"])
+            guard extra.isEmpty || validStartFlags else {
+                throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
+            }
+            let name = options[1]
+            let match = try library.records().first { $0.name == name && $0.temporaryTest != true }
+            guard var record = match else {
+                throw AgentVMError("No VM named “\(name)”.")
+            }
+            if action == "start", record.refreshSourceRevisionID != nil {
+                let store = VMBaseStore(library: library)
+                if let revisions = try? store.revisions() {
+                    record = try store.recoverPublishedRefresh(record, in: revisions)
+                }
+            }
+            let runtime = VMRuntime(library: library, record: record)
+            switch action {
+            case "start":
+                var password: String?
+                if startFlags.contains("--password-stdin") {
+                    guard try runtime.startRequirement().needsPassword, runtime.status() == nil else {
+                        throw AgentVMError("This VM is not waiting for guest account setup.")
+                    }
+                    password = try readGuestPassword()
+                }
+                let started = try await runtime.startWithGuestSetup(
+                    showConsole: true, offline: startFlags.contains("--no-network") ? true : nil, password: password
+                ) { print($0.rawValue) }
+                if let warning = started.boot.startupWarning { print(warning) }
+            case "status":
+                if let boot = runtime.status() {
+                    let network =
+                        boot.privateSetupLeaseUntil != nil
+                        ? "private during setup" : (boot.networkConnected ? "connected" : "disconnected")
+                    print("VM: running\nNetwork: \(network)")
+                    print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
+                } else {
+                    print(VMFileLock.isHeld(at: runtime.lock) ? "VM: starting or stopping" : "VM: stopped")
+                }
+                if runtime.automaticSetupAccount != nil {
+                    print("Guest setup: \(automaticSetupStatus(runtime))")
+                }
+            case "stop":
+                guard let boot = runtime.status() else {
+                    guard !VMFileLock.isHeld(at: runtime.lock) else {
+                        throw AgentVMError("The VM is starting or stopping. Try again in a moment.")
+                    }
+                    print("VM: stopped")
+                    return
+                }
+                try runtime.request(.stop, boot: boot)
+                print("Guest shutdown requested. Use the console if macOS asks for confirmation.")
+            default:
+                guard let boot = runtime.status() else { throw AgentVMError("Start the VM first.") }
+                try runtime.request(.console, boot: boot)
+            }
+        default:
+            throw AgentVMError("Unknown VM command “\(action)”. See agentctl vm --help.")
+        }
+    }
+
+    private static func base(_ arguments: [String], library: VMLibrary) async throws {
+        let store = VMBaseStore(library: library)
+        if arguments == ["list"] {
+            for revision in try store.currentRevisions() { print(revision.name) }
+            return
+        }
+        if arguments.first == "test" {
+            try await baseTest(Array(arguments.dropFirst()), library: library)
+            return
+        }
+        guard arguments.count == 5, arguments[0] == "save", arguments[1] == "--vm", arguments[3] == "--name" else {
+            throw AgentVMError("Use vm base list or vm base save --vm NAME --name BASE.")
+        }
+        let sourceName = arguments[2]
+        let baseName = arguments[4]
+        let match = try library.records().first { $0.name == sourceName && $0.temporaryTest != true }
+        guard let source = match else {
+            throw AgentVMError("No VM named “\(sourceName)”.")
+        }
+        let saved = try await Task.detached(priority: .userInitiated) {
+            try store.save(source: source, name: baseName)
+        }.value
+        print("Saved base \(saved.name)")
+    }
+
+    private static func baseTest(_ arguments: [String], library: VMLibrary) async throws {
+        guard (2...3).contains(arguments.count), arguments[0] == "--name" else {
+            throw AgentVMError("Use vm base test --name BASE. See agentctl vm --help for test controls.")
+        }
+        let name = arguments[1]
+        let key = library.canonicalName(name)
+        let matching = try VMBaseStore(library: library).currentRevisions().first {
+            library.canonicalName($0.name) == key
+        }
+        guard let base = matching else { throw AgentVMError("No base named “\(name)”.") }
+        let store = VMBaseTestStore(library: library)
+        switch arguments.dropFirst(2).first {
+        case nil:
+            try await store.run(base) { print($0.title) }
+            printGuestDetails(try store.journal(base.id))
+        case "--check-again":
+            try await store.checkAgain(base.id) { print($0.title) }
+            printGuestDetails(try store.journal(base.id))
+        case "--status":
+            guard let test = try store.journal(base.id) else {
+                print("No test run for \(base.name)")
+                return
+            }
+            print(test.phase.title)
+            if let message = test.message { print(message) }
+            printGuestDetails(test)
+        case "--console":
+            try store.request(.console, for: base.id)
+        case "--stop":
+            try store.request(.stop, for: base.id)
+        case "--discard":
+            try await store.discard(base.id)
+        default:
+            throw AgentVMError("Unknown test control. See agentctl vm --help.")
+        }
+    }
+
+    private static func printGuestDetails(_ test: VMBaseTest?) {
+        guard test?.phase == .passed else { return }
+        guard let details = test?.guestDetails else {
+            print("Guest details unavailable.")
+            return
+        }
+        print("macOS: \(details.macOSSummary)")
+        print("Free Guest Storage: \(details.freeStorageSummary)")
+        print("Tools at standard installation paths:")
+        print("  Xcode: \(details.xcode.summary)")
+        print("  Command Line Tools: \(details.commandLineTools.summary)")
+        print("  Homebrew: \(details.homebrew.summary)")
+    }
+
+    private static func create(_ arguments: [String], library: VMLibrary) async throws {
+        let options = try parseCreation(arguments)
+        if let baseName = options.base {
+            guard options.image == nil, options.diskGiB == nil, !options.hasGuestOptions else {
+                throw AgentVMError("The base supplies the disk and guest settings. Use --ipsw to set up a new account.")
+            }
+            let key = library.canonicalName(baseName)
+            guard
+                let base = try VMBaseStore(library: library).currentRevisions().first(where: {
+                    library.canonicalName($0.name) == key
+                })
+            else {
+                throw AgentVMError("No base named “\(baseName)”. Use agentctl vm base list to see saved bases.")
+            }
+            var settings = VMCloneOptions(base: base)
+            settings.name = options.name
+            settings.cpuCount = options.cpuCount ?? settings.cpuCount
+            settings.memoryGiB = options.memoryGiB ?? settings.memoryGiB
+            settings.networkOnStart = options.networkOnStart ?? settings.networkOnStart
+            let record = try await VMCloneStore(library: library).createVM(from: base, options: settings)
+            print("Created VM \(record.name) (stopped)")
+            return
+        }
+
+        if options.installGuest, options.enableSSH {
+            throw AgentVMError("Choose automatic guest installation or permanent Remote Login.")
+        }
+        if options.installGuest, options.guestUser == nil || !options.passwordFromInput {
+            throw AgentVMError("Use --guest-user NAME together with --password-stdin.")
+        }
+        var settings = VMCreation()
+        settings.image = options.image
+        settings.name = options.name
+        settings.diskGiB = options.diskGiB ?? settings.diskGiB
+        settings.cpuCount = options.cpuCount ?? settings.cpuCount
+        settings.memoryGiB = options.memoryGiB ?? settings.memoryGiB
+        settings.networkOnStart = options.networkOnStart
+        let image = try settings.validatedImage()
+        var password: String?
+        if options.hasGuestOptions {
+            guard let username = options.guestUser, options.passwordFromInput else {
+                throw AgentVMError("Use --guest-user NAME together with --password-stdin.")
+            }
+            let info = try await VMRestoreImageInfo.load(image)
+            guard info.offersGuestAccount else {
+                throw AgentVMError("Guest account setup requires a macOS 27 or later restore image.")
+            }
+            let account = VMGuestAccount(
+                fullName: options.guestFullName ?? username, username: username, remoteLogin: options.enableSSH,
+                installGuestAutomatically: options.installGuest ? true : nil)
+            try account.validateAutomaticSetup()
+            let supplied = try readGuestPassword()
+            _ = try account.startOptions(password: supplied)
+            settings.guestAccount = account
+            password = supplied
+        }
+        let attempt = try library.begin(settings)
+        let record = try await VMRestore(library: library).run(attempt)
+        print("Created VM \(record.name)")
+        let started = try await VMRuntime(library: library, record: record).startWithGuestSetup(
+            showConsole: true, password: password
+        ) { print($0.rawValue) }
+        if let warning = started.boot.startupWarning { print(warning) }
+    }
+
+    private static func automaticSetupStatus(_ runtime: VMRuntime) -> String {
+        if VMFileLock.isHeld(at: runtime.privateSetupLock) { return "in progress" }
+        switch (try? runtime.startRequirement()) ?? .isolated {
+        case .normal: return "complete"
+        case .guestPassword, .automaticPassword: return "waiting for the guest password"
+        case .verifyGuestSetup: return "ready to finish verification"
+        case .isolated: return "isolated pending SSH cleanup verification"
+        }
+    }
+
+    private struct CreationOptions {
+        var image: URL?
+        var base: String?
+        var name = ""
+        var diskGiB: Int?
+        var cpuCount: Int?
+        var memoryGiB: Int?
+        var networkOnStart: Bool?
+        var guestUser: String?
+        var guestFullName: String?
+        var passwordFromInput = false
+        var enableSSH = false
+        var installGuest = false
+
+        var hasGuestOptions: Bool {
+            guestUser != nil || guestFullName != nil || passwordFromInput || enableSSH || installGuest
+        }
+    }
+
+    private static func parseCreation(_ arguments: [String]) throws -> CreationOptions {
+        var settings = CreationOptions()
+        var remaining = arguments[...]
+        while let flag = remaining.popFirst() {
+            if flag == "--password-stdin" {
+                settings.passwordFromInput = true
+                continue
+            }
+            if flag == "--enable-ssh" {
+                settings.enableSSH = true
+                continue
+            }
+            if flag == "--install-guest" {
+                settings.installGuest = true
+                continue
+            }
+            guard let value = remaining.popFirst() else { throw AgentVMError("Missing value for \(flag).") }
+            switch flag {
+            case "--ipsw": settings.image = URL(filePath: value)
+            case "--base": settings.base = value
+            case "--name": settings.name = value
+            case "--disk-gib": settings.diskGiB = try wholeNumber(value, flag: flag)
+            case "--cpu": settings.cpuCount = try wholeNumber(value, flag: flag)
+            case "--memory-gib": settings.memoryGiB = try wholeNumber(value, flag: flag)
+            case "--guest-user": settings.guestUser = value
+            case "--guest-full-name": settings.guestFullName = value
+            case "--network":
+                guard value == "connected" || value == "disconnected" else {
+                    throw AgentVMError("Use --network connected or --network disconnected.")
+                }
+                settings.networkOnStart = value == "connected"
+            default: throw AgentVMError("Unknown creation option “\(flag)”.")
+            }
+        }
+        return settings
+    }
+
+    static func readGuestPassword(from input: FileHandle = .standardInput) throws -> String {
+        guard isatty(input.fileDescriptor) == 0 else {
+            throw AgentVMError("Supply the guest password through standard input.")
+        }
+        var data = Data()
+        let limit = VMGuestProvisioning.maximumPasswordBytes + 2
+        while data.count <= limit {
+            let next = try input.read(upToCount: limit + 1 - data.count)
+            guard let next, !next.isEmpty else { break }
+            data.append(next)
+            if data.firstIndex(of: 0x0a) != nil { break }
+        }
+        if data.last == 0x0a { data.removeLast() }
+        if data.last == 0x0d { data.removeLast() }
+        guard !data.isEmpty, data.count <= VMGuestProvisioning.maximumPasswordBytes,
+            let password = String(data: data, encoding: .utf8), !password.contains("\n"), !password.contains("\r")
+        else {
+            throw AgentVMError("Supply one UTF-8 guest password of up to 256 bytes.")
+        }
+        return password
+    }
+
+    private static func wholeNumber(_ value: String, flag: String) throws -> Int {
+        guard let number = Int(value), number > 0 else {
+            throw AgentVMError("Enter a positive whole number for \(flag).")
+        }
+        return number
+    }
+}
