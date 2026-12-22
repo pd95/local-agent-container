@@ -40,9 +40,17 @@ enum GuestSocketIO {
     }
 
     static func read(count: Int, on descriptor: Int32, deadline: ContinuousClock.Instant) -> [UInt8]? {
+        read(count: count, on: descriptor, wait: { ready(descriptor, for: POLLIN, deadline: deadline) })
+    }
+
+    static func read(count: Int, on descriptor: Int32, whileOpen isOpen: () -> Bool) -> [UInt8]? {
+        read(count: count, on: descriptor, wait: { ready(descriptor, for: POLLIN, whileOpen: isOpen) })
+    }
+
+    private static func read(count: Int, on descriptor: Int32, wait: () -> Bool) -> [UInt8]? {
         var bytes = [UInt8](repeating: 0, count: count)
         var offset = 0
-        while offset < bytes.count, ready(descriptor, for: POLLIN, deadline: deadline) {
+        while offset < bytes.count, wait() {
             let received = bytes.withUnsafeMutableBufferPointer { buffer in
                 guard let base = buffer.baseAddress else { return 0 }
                 return recv(descriptor, base.advanced(by: offset), buffer.count - offset, 0)
@@ -57,8 +65,16 @@ enum GuestSocketIO {
     }
 
     static func write(_ bytes: [UInt8], on descriptor: Int32, deadline: ContinuousClock.Instant) -> Bool {
+        write(bytes, on: descriptor, wait: { ready(descriptor, for: POLLOUT, deadline: deadline) })
+    }
+
+    static func write(_ bytes: [UInt8], on descriptor: Int32, whileOpen isOpen: () -> Bool) -> Bool {
+        write(bytes, on: descriptor, wait: { ready(descriptor, for: POLLOUT, whileOpen: isOpen) })
+    }
+
+    private static func write(_ bytes: [UInt8], on descriptor: Int32, wait: () -> Bool) -> Bool {
         var offset = 0
-        while offset < bytes.count, ready(descriptor, for: POLLOUT, deadline: deadline) {
+        while offset < bytes.count, wait() {
             let sent = bytes.withUnsafeBufferPointer { buffer in
                 guard let base = buffer.baseAddress else { return 0 }
                 return send(descriptor, base.advanced(by: offset), buffer.count - offset, 0)
@@ -67,6 +83,9 @@ enum GuestSocketIO {
                 offset += sent
             } else if sent == 0 || !tryAgain {
                 return false
+            } else if errno != EINTR {
+                // Virtio can report writable before the peer grants enough credit for this send.
+                usleep(1_000)
             }
         }
         return offset == bytes.count
@@ -104,5 +123,55 @@ enum GuestSocketIO {
             if result < 0, errno != EINTR { return false }
         }
         return false
+    }
+
+    private static func ready(_ descriptor: Int32, for events: Int32, whileOpen isOpen: () -> Bool) -> Bool {
+        var request = pollfd(fd: descriptor, events: Int16(events), revents: 0)
+        while isOpen() {
+            let result = poll(&request, 1, 100)
+            if result > 0 { return request.revents & Int16(events) != 0 }
+            if result < 0, errno != EINTR { return false }
+        }
+        return false
+    }
+
+    // A socket can report EOF while it still has unread data. Watching for EOF
+    // independently lets a blocked writer detect disconnect without reading ahead.
+    final class EndMonitor: @unchecked Sendable {
+        private let queue: Int32
+        private let lock = NSLock()
+        private var ended = false
+
+        init?(socket: Int32) {
+            let queue = kqueue()
+            guard queue >= 0 else { return nil }
+            var change = kevent(
+                ident: UInt(socket), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD | EV_CLEAR), fflags: 0,
+                data: 0, udata: nil)
+            guard fcntl(queue, F_SETFD, FD_CLOEXEC) == 0,
+                kevent(queue, &change, 1, nil, 0, nil) == 0
+            else {
+                close(queue)
+                return nil
+            }
+            self.queue = queue
+        }
+
+        deinit { close(queue) }
+
+        var isClosed: Bool {
+            lock.withLock {
+                guard !ended else { return true }
+                var event = kevent()
+                var immediate = timespec()
+                let count = kevent(queue, nil, 0, &event, 1, &immediate)
+                if count > 0 {
+                    ended = event.flags & UInt16(EV_EOF | EV_ERROR) != 0
+                } else if count < 0, errno != EINTR {
+                    ended = true
+                }
+                return ended
+            }
+        }
     }
 }

@@ -196,7 +196,9 @@ real CLI to start the clone offline and wait for command readiness.
 
 The test checks for a closed console, binary stdin larger than a pipe buffer,
 separate stdout and stderr, exit status, wrong-VM and wrong-boot rejection,
-and guest process cleanup after canceling the CLI. It changes the size
+and guest process cleanup after canceling the CLI with input or output
+blocked. It holds guest stdin and host stdout for 35 seconds in separate
+runs and checks the final stdout and stderr bytes. It changes the size
 of a test-owned PTY, interrupts a guest command, checks terminal restoration,
 then opens the console for the same boot. A one-run override leaves the saved preference
 enabled. The proof demonstrates a clean guest-initiated shutdown and checks

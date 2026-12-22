@@ -3,7 +3,7 @@ import Foundation
 
 enum GuestExecWire {
     static let port: UInt32 = 51801
-    static let version = 1
+    static let version = 2
     static let chunkSize = 16_384
 
     struct Session: Codable, Equatable, Sendable {
@@ -44,6 +44,11 @@ enum GuestExecWire {
         }
     }
 
+    enum GuestRequest: Codable, Sendable {
+        case data(UUID)
+        case lifetime(UUID)
+    }
+
     enum Kind: UInt8 {
         case input = 1
         case inputEnd
@@ -60,28 +65,22 @@ enum GuestExecWire {
         init(_ message: String) { errorDescription = message }
     }
 
-    static func send(_ kind: Kind, _ bytes: [UInt8] = [], to descriptor: Int32) throws {
+    static func send(
+        _ kind: Kind, _ bytes: [UInt8] = [], to descriptor: Int32, isOpen: () -> Bool = { true }
+    ) throws {
         guard bytes.count <= chunkSize,
             GuestSocketIO.write(
                 [kind.rawValue, UInt8(bytes.count >> 8), UInt8(truncatingIfNeeded: bytes.count)] + bytes,
-                on: descriptor, deadline: .now + .seconds(30))
+                on: descriptor, whileOpen: isOpen)
         else { throw Failure("The command stream stopped accepting data.") }
     }
 
     static func receive(from descriptor: Int32, isOpen: () -> Bool = { true }) throws -> (Kind, [UInt8]) {
-        var event = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-        while true {
-            guard isOpen() else { throw Failure("The command stream closed.") }
-            let count = poll(&event, 1, 100)
-            if count > 0 { break }
-            if count < 0 && errno != EINTR { throw Failure("Could not read the command stream.") }
-        }
-        let deadline = ContinuousClock.now + .seconds(30)
-        guard let header = GuestSocketIO.read(count: 3, on: descriptor, deadline: deadline),
+        guard let header = GuestSocketIO.read(count: 3, on: descriptor, whileOpen: isOpen),
             let kind = Kind(rawValue: header[0])
         else { throw Failure("The command stream disconnected.") }
         let size = Int(header[1]) * 256 + Int(header[2])
-        guard size <= chunkSize, let bytes = GuestSocketIO.read(count: size, on: descriptor, deadline: deadline) else {
+        guard size <= chunkSize, let bytes = GuestSocketIO.read(count: size, on: descriptor, whileOpen: isOpen) else {
             throw Failure("Received an invalid command frame.")
         }
         return (kind, bytes)

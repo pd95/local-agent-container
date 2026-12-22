@@ -161,6 +161,7 @@ struct VMGuestCommandProofTests {
         #expect(streamed.status == 37)
         #expect(streamed.output == input)
         #expect(streamed.errorOutput == input + Data("proof-stderr".utf8))
+        try await verifyBackpressure(exec, in: library, progress: progress)
         let wrong = try await command(["exec", "--name", name + " Other", "--", "/usr/bin/true"], in: library)
         #expect(wrong.status != 0 && wrong.diagnostics.contains("No VM named"))
         let socket = try #require(boot.guestCommandSocket)
@@ -171,22 +172,6 @@ struct VMGuestCommandProofTests {
         close(descriptor)
         #expect(reply == .wrongVM)
 
-        let interrupted = try await command(
-            exec + ["--", "/bin/sh", "-c", "echo $$; exec /bin/sleep 45"], in: library
-        ) { process, outputFile in
-            let deadline = ContinuousClock.now + .seconds(8)
-            while (try? Data(contentsOf: outputFile).isEmpty) != false, .now < deadline {
-                try await Task.sleep(for: .milliseconds(50))
-            }
-            try #require(!(try Data(contentsOf: outputFile)).isEmpty)
-            process.terminate()
-        }
-        let printedPID = String(decoding: interrupted.output, as: UTF8.self).trimmingCharacters(in: .newlines)
-        let pid = try #require(Int32(printedPID))
-        let cancellation = try await command(
-            exec + ["--", "/bin/sh", "-c", "sleep 1; ! kill -0 \"$1\" 2>/dev/null", "proof", String(pid)], in: library)
-        #expect(interrupted.status == 128 + SIGTERM)
-        #expect(cancellation.status == 0)
         let background = try await command(
             exec + ["--", "/bin/sh", "-c", "sleep 5 & exit 37"], in: library, seconds: 4)
         #expect(background.status == 37)
@@ -236,6 +221,72 @@ struct VMGuestCommandProofTests {
         try await retireUnavailableGuest(runtime)
     }
 
+    private func verifyBackpressure(_ exec: [String], in library: VMLibrary, progress: RestoreProofProgress)
+        async throws
+    {
+        progress.title = "Checking stalled command input and output…"
+        let input = Data(repeating: 0, count: 8 * 1_048_576)
+        let blockedInput = try await command(
+            exec + ["--", "/bin/sh", "-c", "echo $$; exec /bin/sleep 45"], in: library, input: input
+        ) { process, outputFile in
+            try await waitForOutput(at: outputFile)
+            try await Task.sleep(for: .milliseconds(500))
+            process.terminate()
+        }
+        try await verifyCancellation(
+            blockedInput, pidOutput: blockedInput.text, direction: "stdin", exec: exec, in: library)
+
+        let blockedOutput = try await command(
+            exec + ["--", "/bin/sh", "-c", "echo $$ >&2; sleep 1; exec /usr/bin/yes output"],
+            in: library, hold: .cancelAfter(.seconds(2)))
+        try await verifyCancellation(
+            blockedOutput, pidOutput: blockedOutput.diagnostics, direction: "stdout", exec: exec, in: library)
+
+        let delayed = try await command(
+            exec + ["--", "/bin/sh", "-c", "sleep 35; wc -c || exit; printf final-out; printf final-err >&2; exit 37"],
+            in: library, input: input, seconds: 60)
+        #expect(delayed.status == 37)
+        #expect(delayed.text.trimmingCharacters(in: .whitespacesAndNewlines) == "8388608\nfinal-out")
+        #expect(delayed.diagnostics == "final-err")
+
+        let writer =
+            "echo writing >&2; sleep 1; dd if=/dev/zero bs=1048576 count=8 2>/dev/null; "
+            + "printf final-out; printf final-err >&2; exit 37"
+        let slowOutput = try await command(
+            exec + ["--", "/bin/sh", "-c", writer], in: library, hold: .readAfter(.seconds(35)))
+        #expect(slowOutput.status == 37)
+        #expect(slowOutput.output == input + Data("final-out".utf8))
+        #expect(slowOutput.diagnostics == "writing\nfinal-err")
+    }
+
+    private func verifyCancellation(
+        _ result: Result, pidOutput: String, direction: String, exec: [String], in library: VMLibrary
+    ) async throws {
+        let pid = try #require(Int32(pidOutput.trimmingCharacters(in: .newlines)))
+        let awaitDeath = """
+            for attempt in 1 2 3; do
+                kill -0 "$1" 2>/dev/null || exit 0
+                sleep 1
+            done
+            ps -o pid=,ppid=,stat=,comm= -p "$1"
+            exit 1
+            """
+        let cancellation = try await command(
+            exec + ["--", "/bin/sh", "-c", awaitDeath, "proof", String(pid)],
+            in: library)
+        #expect(result.status == 128 + SIGTERM)
+        let diagnostic = "\(direction) blocked: \(cancellation.text) \(cancellation.diagnostics)"
+        try #require(cancellation.status == 0, "\(diagnostic)")
+    }
+
+    private func waitForOutput(at path: URL) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while (try? Data(contentsOf: path).isEmpty) != false, .now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(!(try Data(contentsOf: path)).isEmpty)
+    }
+
     private func retireUnavailableGuest(_ runtime: VMRuntime) async throws {
         guard let boot = runtime.status() else { return }
         try runtime.request(.stop, boot: boot)
@@ -264,8 +315,14 @@ struct VMGuestCommandProofTests {
         var diagnostics: String { String(decoding: errorOutput, as: UTF8.self) }
     }
 
+    private enum OutputHold {
+        case readAfter(Duration)
+        case cancelAfter(Duration)
+    }
+
     private func command(
         _ arguments: [String], in library: VMLibrary, input: Data = Data(), seconds: Int = 15,
+        hold: OutputHold? = nil,
         during: ((Process, URL) async throws -> Void)? = nil
     ) async throws -> Result {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -291,16 +348,30 @@ struct VMGuestCommandProofTests {
         ]
         defer { for handle in readers { try? handle.close() } }
         process.standardInput = readers[0]
-        process.standardOutput = readers[1]
+        let outputPipe = hold.map { _ in Pipe() }
+        process.standardOutput = outputPipe?.fileHandleForWriting ?? readers[1]
         process.standardError = readers[2]
         try process.run()
         defer { if process.isRunning { process.terminate() } }
+        try outputPipe?.fileHandleForWriting.close()
         try await during?(process, outputFile)
+        var drain: Task<Data, any Error>?
+        if let hold, let outputPipe {
+            try await waitForOutput(at: errorFile)
+            switch hold {
+            case .readAfter(let duration):
+                try await Task.sleep(for: duration)
+            case .cancelAfter(let duration):
+                try await Task.sleep(for: duration)
+                process.terminate()
+            }
+            let reader = outputPipe.fileHandleForReading
+            drain = Task.detached { try reader.readToEnd() ?? Data() }
+        }
         let deadline = ContinuousClock.now + .seconds(seconds)
         while process.isRunning, .now < deadline { try await Task.sleep(for: .milliseconds(100)) }
         try #require(!process.isRunning, "The proof CLI did not finish.")
-        return try Result(
-            status: process.terminationStatus, output: Data(contentsOf: outputFile),
-            errorOutput: Data(contentsOf: errorFile))
+        let output = if let drain { try await drain.value } else { try Data(contentsOf: outputFile) }
+        return try Result(status: process.terminationStatus, output: output, errorOutput: Data(contentsOf: errorFile))
     }
 }

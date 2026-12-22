@@ -157,6 +157,49 @@ enum VMGuestCommandLocal {
     }
 }
 
+struct VMGuestCommandSession {
+    private(set) var pinned: GuestExecWire.Session?
+    private var lastContact: SuspendingClock.Instant?
+    private var missedCapabilityReplies = 0
+    private(set) var readiness: VMGuestCommandReadiness = .waiting
+
+    mutating func observe(_ contact: GuestStatusWire.Contact, at now: SuspendingClock.Instant) {
+        guard readiness != .revoked, contact.checkedExec else { return }
+        expire(at: now)
+        guard readiness != .revoked else { return }
+        guard let capability = contact.exec else {
+            if pinned == nil, readiness != .unsupported {
+                missedCapabilityReplies += 1
+                if missedCapabilityReplies >= 3 { readiness = .unsupported }
+            }
+            return
+        }
+        missedCapabilityReplies = 0
+        guard let session = capability.session else {
+            if pinned == nil { readiness = .waiting } else { revoke() }
+            return
+        }
+        guard session.version == GuestExecWire.version, session.effectiveUser != 0 else {
+            if pinned == nil { readiness = .unsupported } else { revoke() }
+            return
+        }
+        guard pinned == nil || pinned == session else {
+            revoke()
+            return
+        }
+        pinned = session
+        lastContact = now
+        readiness = .ready
+    }
+
+    mutating func expire(at now: SuspendingClock.Instant) {
+        // Setup and system polls can alternate with exec polls. Allow several misses while awake.
+        if let lastContact, lastContact.duration(to: now) >= .seconds(24) { revoke() }
+    }
+
+    mutating func revoke() { readiness = .revoked }
+}
+
 @MainActor
 final class VMGuestCommandSocket {
     let path: String
@@ -164,11 +207,9 @@ final class VMGuestCommandSocket {
     private let device: VZVirtioSocketDevice
     private let selection: VMGuestCommandLocal.Selection
     private let canServe: () -> Bool
-    private var clients = Set<Int32>()
-    private var pinned: GuestExecWire.Session?
-    private var lastContact: ContinuousClock.Instant?
-    private var missedCapabilityReplies = 0
-    private(set) var readiness: VMGuestCommandReadiness = .waiting
+    private var clients: [Int32: RelayState] = [:]
+    private var session = VMGuestCommandSession()
+    var readiness: VMGuestCommandReadiness { session.readiness }
 
     init(device: VZVirtioSocketDevice, vm: UUID, boot: UUID, canServe: @escaping () -> Bool) throws {
         let (descriptor, path) = try VMGuestCommandLocal.listen()
@@ -191,53 +232,42 @@ final class VMGuestCommandSocket {
     deinit { listener.cancel() }
 
     func observe(_ contact: GuestStatusWire.Contact) {
-        guard readiness != .revoked, contact.checkedExec else { return }
-        guard let capability = contact.exec else {
-            if pinned == nil, readiness != .unsupported {
-                missedCapabilityReplies += 1
-                if missedCapabilityReplies >= 3 { readiness = .unsupported }
-            }
-            return
-        }
-        missedCapabilityReplies = 0
-        guard let session = capability.session else {
-            if pinned == nil { readiness = .waiting } else { revoke() }
-            return
-        }
-        guard session.version == GuestExecWire.version, session.effectiveUser != 0 else {
-            if pinned == nil { readiness = .unsupported } else { revoke() }
-            return
-        }
-        guard pinned == nil || pinned == session else {
-            revoke()
-            return
-        }
-        pinned = session
-        lastContact = .now
-        readiness = .ready
+        guard readiness != .revoked else { return }
+        session.observe(contact, at: .now)
+        if readiness == .revoked { closeClients() }
     }
 
     func expire() {
-        if let lastContact, lastContact.duration(to: .now) > .seconds(8) { revoke() }
+        guard readiness != .revoked else { return }
+        session.expire(at: .now)
+        if readiness == .revoked { closeClients() }
     }
 
     func revoke() {
         guard readiness != .revoked else { return }
-        readiness = .revoked
-        for descriptor in clients { GuestExecWire.stop(descriptor) }
+        session.revoke()
+        closeClients()
+    }
+
+    private func closeClients() {
+        for (descriptor, state) in clients {
+            state.stop()
+            GuestExecWire.stop(descriptor)
+        }
     }
 
     private func accept(from listener: Int32) {
         let local = Darwin.accept(listener, nil, nil)
         guard local >= 0 else { return }
-        guard clients.count < 6, GuestSocketIO.prepare(local), fcntl(local, F_SETFD, FD_CLOEXEC) == 0 else {
+        guard clients.count < 5, GuestSocketIO.prepare(local), fcntl(local, F_SETFD, FD_CLOEXEC) == 0 else {
             close(local)
             return
         }
-        clients.insert(local)
+        let state = RelayState()
+        clients[local] = state
         Task {
             defer {
-                clients.remove(local)
+                clients.removeValue(forKey: local)
                 close(local)
             }
             let requested = await GuestSocketIO.perform {
@@ -255,7 +285,7 @@ final class VMGuestCommandSocket {
                 await reply(.revoked, to: local)
                 return
             }
-            guard readiness == .ready, let pinned else {
+            guard readiness == .ready, let pinned = session.pinned else {
                 await reply(readiness == .unsupported ? .unsupported : .waiting, to: local)
                 return
             }
@@ -280,11 +310,47 @@ final class VMGuestCommandSocket {
                 await reply(.waiting, to: local)
                 return
             }
+            guard let clientEnd = GuestSocketIO.EndMonitor(socket: local) else { return }
+            guard
+                let lifetime = try? await GuestVirtioConnection.connect(
+                    device, port: GuestExecWire.port, until: .now + .seconds(2))
+            else {
+                await reply(.waiting, to: local)
+                return
+            }
+            let control = lifetime.socket.fileDescriptor
+            defer {
+                // The idle socket can deliver cancellation even when the data socket has no remaining credit.
+                var cancel: UInt8 = 1
+                _ = send(control, &cancel, 1, MSG_DONTWAIT)
+                lifetime.socket.close()
+            }
+            let prepared = await GuestSocketIO.perform {
+                let id = UUID()
+                let deadline = ContinuousClock.now + .seconds(3)
+                return GuestSocketIO.prepare(control)
+                    && GuestSocketIO.readMessage(GuestExecWire.Session.self, on: control, deadline: deadline) == pinned
+                    && !state.stopped && !clientEnd.isClosed
+                    && GuestSocketIO.writeMessage(GuestExecWire.GuestRequest.data(id), on: guest, deadline: deadline)
+                    && GuestSocketIO.readMessage(Bool.self, on: guest, deadline: deadline) == true
+                    && !state.stopped && !clientEnd.isClosed
+                    && GuestSocketIO.writeMessage(
+                        GuestExecWire.GuestRequest.lifetime(id), on: control, deadline: deadline)
+                    && GuestSocketIO.readMessage(Bool.self, on: control, deadline: deadline) == true
+            }
+            guard canServe(), readiness == .ready else {
+                await reply(.revoked, to: local)
+                return
+            }
+            guard prepared else {
+                await reply(.waiting, to: local)
+                return
+            }
             await GuestSocketIO.perform {
                 if GuestSocketIO.writeMessage(
                     VMGuestCommandLocal.Reply.ready, on: local, deadline: .now + .seconds(2))
                 {
-                    Self.bridge(local, guest)
+                    Self.bridge(local, guest, clientEnd: clientEnd, state: state)
                 }
             }
         }
@@ -296,39 +362,46 @@ final class VMGuestCommandSocket {
         }
     }
 
-    nonisolated private static func bridge(_ local: Int32, _ guest: Int32) {
-        let state = RelayState()
+    nonisolated private static func bridge(
+        _ local: Int32, _ guest: Int32, clientEnd: GuestSocketIO.EndMonitor, state: RelayState
+    ) {
+        let isOpen: @Sendable () -> Bool = { !state.stopped && !clientEnd.isClosed }
         let otherDirection = DispatchGroup()
         otherDirection.enter()
         Thread.detachNewThread {
             defer { otherDirection.leave() }
-            pump(local, to: guest, state: state)
+            if pump(local, to: guest, whileOpen: isOpen) || !isOpen() {
+                state.stop()
+                GuestExecWire.stop(guest)
+            }
         }
-        pump(guest, to: local, state: state)
+        _ = pump(guest, to: local, whileOpen: isOpen)
+        state.stop()
+        GuestExecWire.stop(local)
+        GuestExecWire.stop(guest)
         otherDirection.wait()
     }
 
-    nonisolated private static func pump(_ source: Int32, to destination: Int32, state: RelayState) {
-        defer {
-            state.stop()
-            GuestExecWire.stop(source)
-            GuestExecWire.stop(destination)
-        }
+    // Return true on source EOF or error. A guest that stops accepting input
+    // may still have output and an exit status for the opposite pump to deliver.
+    nonisolated private static func pump(_ source: Int32, to destination: Int32, whileOpen isOpen: () -> Bool) -> Bool {
         var event = pollfd(fd: source, events: Int16(POLLIN), revents: 0)
         var data = [UInt8](repeating: 0, count: GuestExecWire.chunkSize)
-        while !state.stopped {
+        while isOpen() {
             let ready = poll(&event, 1, 100)
             if ready == 0 { continue }
             if ready < 0 {
                 if errno == EINTR { continue }
-                return
+                return true
             }
             let count = data.withUnsafeMutableBytes { recv(source, $0.baseAddress, $0.count, 0) }
             if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-            guard count > 0,
-                GuestSocketIO.write(Array(data.prefix(count)), on: destination, deadline: .now + .seconds(30))
-            else { return }
+            guard count > 0 else { return true }
+            guard GuestSocketIO.write(Array(data.prefix(count)), on: destination, whileOpen: isOpen) else {
+                return false
+            }
         }
+        return false
     }
 
     private final class RelayState: @unchecked Sendable {

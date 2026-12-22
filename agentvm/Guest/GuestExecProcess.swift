@@ -9,14 +9,16 @@ enum GuestExecProcess {
     @MainActor
     static func runWorker(_ arguments: ArraySlice<String>) -> Never {
         let peer = STDIN_FILENO
-        guard GuestInstall.isInstalled, GuestBoot.consoleUser == geteuid(), !peerClosed(peer),
+        let lifetime = STDOUT_FILENO
+        guard GuestInstall.isInstalled, GuestBoot.consoleUser == geteuid(),
+            !lifetimeEnded(lifetime),
             arguments.count == 1, let value = arguments.first, let data = Data(base64Encoded: value),
             let command = try? JSONDecoder().decode(GuestExecWire.Command.self, from: data), command.isValid,
             let executable = Bundle.main.executableURL?.path
         else { exit(126) }
         _ = signal(SIGPIPE, SIG_IGN)
         do {
-            try run(command, executable: executable, connection: peer)
+            try run(command, executable: executable, flow: StreamState(peer: peer, lifetime: lifetime))
             exit(0)
         } catch {
             try? GuestExecWire.send(.failure, Array(error.localizedDescription.utf8), to: peer)
@@ -24,7 +26,14 @@ enum GuestExecProcess {
         }
     }
 
-    private static func run(_ command: GuestExecWire.Command, executable: String, connection: Int32) throws {
+    private static func lifetimeEnded(_ lifetime: Int32) -> Bool {
+        // This socket carries no stream data. A read event is a cancellation byte or EOF.
+        var request = pollfd(fd: lifetime, events: Int16(POLLIN), revents: 0)
+        let count = poll(&request, 1, 0)
+        return count > 0 || (count < 0 && errno != EINTR)
+    }
+
+    private static func run(_ command: GuestExecWire.Command, executable: String, flow: StreamState) throws {
         if let size = command.terminal {
             var master: Int32 = -1
             var slave: Int32 = -1
@@ -37,7 +46,7 @@ enum GuestExecProcess {
             try configureInput(master)
             let child = try spawn(command, executable: executable, descriptors: [slave, slave, slave])
             try? childEnd.close()
-            try stream(child, input: terminal, output: terminal, error: nil, connection: connection)
+            try stream(child, input: terminal, output: terminal, error: nil, flow: flow)
         } else {
             let input = Pipe()
             let output = Pipe()
@@ -54,7 +63,7 @@ enum GuestExecProcess {
             try? error.fileHandleForWriting.close()
             try stream(
                 child, input: input.fileHandleForWriting, output: output.fileHandleForReading,
-                error: error.fileHandleForReading, connection: connection)
+                error: error.fileHandleForReading, flow: flow)
         }
     }
 
@@ -65,10 +74,10 @@ enum GuestExecProcess {
     }
 
     private static func stream(
-        _ child: pid_t, input: FileHandle, output: FileHandle, error: FileHandle?, connection: Int32
+        _ child: pid_t, input: FileHandle, output: FileHandle, error: FileHandle?, flow: StreamState
     ) throws {
         let terminal = error == nil
-        let flow = StreamState()
+        let connection = flow.peer
         let inputTask = DispatchGroup()
         inputTask.enter()
         Thread.detachNewThread {
@@ -76,7 +85,7 @@ enum GuestExecProcess {
             do {
                 try pumpInput(connection, into: input, terminal: terminal, flow: flow)
             } catch {
-                flow.cancel(peer: connection)
+                flow.cancel()
             }
         }
         defer {
@@ -93,7 +102,7 @@ enum GuestExecProcess {
             do {
                 let descriptor = handle.fileDescriptor
                 var bytesAfterExit = 0
-                while try ready(descriptor, events: POLLIN, peer: connection, flow: flow, output: true) {
+                while try ready(descriptor, events: POLLIN, flow: flow, output: true) {
                     var buffer = [UInt8](repeating: 0, count: GuestExecWire.chunkSize)
                     let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
                     if count == 0 || (count < 0 && terminal && errno == EIO) { return }
@@ -106,17 +115,17 @@ enum GuestExecProcess {
                         if bytesAfterExit > 1_048_576 {
                             try writes.withLock {
                                 let message = "A guest process kept writing after the command exited."
-                                try GuestExecWire.send(.failure, Array(message.utf8), to: connection)
+                                try GuestExecWire.send(.failure, Array(message.utf8), to: connection) { flow.open }
                             }
                             throw GuestExecWire.Failure("The guest command output did not close.")
                         }
                     }
                     try writes.withLock {
-                        try GuestExecWire.send(kind, Array(buffer.prefix(count)), to: connection)
+                        try GuestExecWire.send(kind, Array(buffer.prefix(count)), to: connection) { flow.open }
                     }
                 }
             } catch {
-                flow.cancel(peer: connection)
+                flow.cancel()
             }
         }
         if let error {
@@ -130,9 +139,9 @@ enum GuestExecProcess {
         outputs.wait()
 
         let status = reap(
-            child, cancelled: flow.cancelled || peerClosed(connection),
+            child, cancelled: !flow.open,
             terminal: terminal ? output.fileDescriptor : nil)
-        try GuestExecWire.send(.exit, [status], to: connection)
+        if flow.open { try GuestExecWire.send(.exit, [status], to: connection) { flow.open } }
     }
 
     private static func pumpInput(
@@ -142,17 +151,17 @@ enum GuestExecProcess {
         var closed = false
         defer { if !terminal && !closed { try? input.close() } }
         while true {
-            let (kind, bytes) = try GuestExecWire.receive(from: connection) { !flow.closed }
+            let (kind, bytes) = try GuestExecWire.receive(from: connection) { flow.open }
             switch kind {
             case .input where !ended:
                 if !closed {
-                    closed = try !writeInput(bytes, to: input.fileDescriptor, peer: connection, flow: flow)
+                    closed = try !writeInput(bytes, to: input.fileDescriptor, flow: flow)
                     if closed && !terminal { try? input.close() }
                 }
             case .inputEnd where !ended && bytes.isEmpty:
                 ended = true
                 if terminal {
-                    if !closed { _ = try writeInput([4], to: input.fileDescriptor, peer: connection, flow: flow) }
+                    if !closed { _ = try writeInput([4], to: input.fileDescriptor, flow: flow) }
                 } else if !closed {
                     try? input.close()
                     closed = true
@@ -170,19 +179,15 @@ enum GuestExecProcess {
     }
 
     private static func writeInput(
-        _ bytes: [UInt8], to descriptor: Int32, peer: Int32, flow: StreamState
+        _ bytes: [UInt8], to descriptor: Int32, flow: StreamState
     ) throws -> Bool {
         var offset = 0
-        var deadline = ContinuousClock.now + .seconds(30)
-        while offset < bytes.count,
-            try ready(descriptor, events: POLLOUT, peer: peer, flow: flow, deadline: deadline)
-        {
+        while offset < bytes.count, try ready(descriptor, events: POLLOUT, flow: flow) {
             let count = bytes.withUnsafeBytes {
                 write(descriptor, $0.baseAddress?.advanced(by: offset), $0.count - offset)
             }
             if count > 0 {
                 offset += count
-                deadline = .now + .seconds(30)
             } else if count < 0 {
                 if errno == EPIPE || errno == EIO { return false }
                 if errno != EINTR && errno != EAGAIN { throw GuestExecWire.Failure("Could not write guest input.") }
@@ -192,35 +197,23 @@ enum GuestExecProcess {
     }
 
     private static func ready(
-        _ descriptor: Int32, events: Int32, peer: Int32, flow: StreamState, output: Bool = false,
-        deadline: ContinuousClock.Instant? = nil
+        _ descriptor: Int32, events: Int32, flow: StreamState, output: Bool = false
     ) throws -> Bool {
-        var descriptors = [
-            pollfd(fd: descriptor, events: Int16(events), revents: 0), pollfd(fd: peer, events: 0, revents: 0),
-        ]
-        while !flow.closed {
-            if let deadline, .now >= deadline {
-                throw GuestExecWire.Failure("The guest command stopped reading its input.")
-            }
-            let count = poll(&descriptors, 2, 100)
-            if count == 0 && output && flow.draining { return false }
-            if count > 0 {
-                if descriptors[1].revents != 0 { return false }
-                return true
-            }
+        var descriptor = pollfd(fd: descriptor, events: Int16(events), revents: 0)
+        while flow.open {
+            // An idle poll begun before drain mode says nothing about bytes written during child exit.
+            let draining = output && flow.draining
+            let count = poll(&descriptor, 1, 100)
+            if count == 0 && draining { return false }
+            if count > 0 { return true }
             if count < 0 && errno != EINTR { throw GuestExecWire.Failure("Could not monitor guest command I/O.") }
         }
         return false
     }
 
-    private static func peerClosed(_ peer: Int32) -> Bool {
-        var event = pollfd(fd: peer, events: 0, revents: 0)
-        return poll(&event, 1, 0) > 0
-    }
-
     private static func observeExit(_ child: pid_t, flow: StreamState) {
         // Keep the group leader's PID reserved until any disconnect cleanup has finished.
-        while !flow.cancelled {
+        while flow.open {
             var info = siginfo_t()
             let result = waitid(P_PID, id_t(child), &info, WEXITED | WNOHANG | WNOWAIT)
             if result == 0 && info.si_pid == child || result < 0 && errno != EINTR { return }
@@ -248,21 +241,34 @@ enum GuestExecProcess {
     }
 
     private final class StreamState: @unchecked Sendable {
+        let peer: Int32
+        private let lifetime: Int32
         private let lock = NSLock()
         private var isDraining = false
         private var isCancelled = false
         private var isFinished = false
 
+        init(peer: Int32, lifetime: Int32) {
+            self.peer = peer
+            self.lifetime = lifetime
+        }
+
         var draining: Bool { lock.withLock { isDraining } }
-        var cancelled: Bool { lock.withLock { isCancelled } }
-        var closed: Bool { lock.withLock { isFinished || isCancelled } }
+        var open: Bool {
+            if lifetimeEnded(lifetime) { cancel() }
+            return lock.withLock { !isFinished && !isCancelled }
+        }
 
         func beginDrain() { lock.withLock { isDraining = true } }
         func finish() { lock.withLock { isFinished = true } }
 
-        func cancel(peer: Int32) {
-            lock.withLock { if !isFinished { isCancelled = true } }
-            GuestExecWire.stop(peer)
+        func cancel() {
+            let needsShutdown = lock.withLock {
+                guard !isFinished, !isCancelled else { return false }
+                isCancelled = true
+                return true
+            }
+            if needsShutdown { GuestExecWire.stop(peer) }
         }
     }
 

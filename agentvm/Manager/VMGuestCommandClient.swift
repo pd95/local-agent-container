@@ -39,7 +39,7 @@ enum VMGuestCommandClient {
                 let probe = await GuestSocketIO.perform {
                     Result {
                         let (descriptor, reply) = try VMGuestCommandLocal.connect(
-                            path: path, selecting: identity, deadline: min(deadline, .now + .seconds(3)))
+                            path: path, selecting: identity, deadline: min(deadline, .now + .seconds(12)))
                         close(descriptor)
                         return reply
                     }
@@ -87,7 +87,7 @@ enum VMGuestCommandClient {
                     arguments: request.arguments, terminal: terminal, terminalType: type)
                 guard command.isValid else { throw AgentVMError("Invalid guest command or terminal settings.") }
                 let (descriptor, reply) = try VMGuestCommandLocal.connect(
-                    path: path, selecting: selected, deadline: .now + .seconds(7))
+                    path: path, selecting: selected, deadline: .now + .seconds(12))
                 defer { close(descriptor) }
                 guard reply == .ready else { throw failure(reply, vm: name) }
                 guard
@@ -224,26 +224,28 @@ private final class VMGuestCommandIO: @unchecked Sendable {
 
     private func pumpInput(terminal: GuestExecWire.TerminalSize?) throws {
         var size = terminal
+        let isOpen = { [self] in terminalLock.withLock { !streamEnded } }
         var descriptors = [
             pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0),
             pollfd(fd: descriptor, events: 0, revents: 0),
         ]
-        while terminalLock.withLock({ !streamEnded }) {
+        while isOpen() {
             let count = poll(&descriptors, 2, 100)
             if count < 0 && errno == EINTR { continue }
             guard count >= 0, descriptors[1].revents == 0 else { return }
             if let previous = size, let current = try? Self.terminalSize(), previous != current {
                 size = current
                 let encoded = try JSONEncoder().encode(current)
-                try GuestExecWire.send(.resize, Array(encoded), to: descriptor)
+                guard (try? GuestExecWire.send(.resize, Array(encoded), to: descriptor, isOpen: isOpen)) != nil
+                else { return }
             }
             if count == 0 { continue }
             let bytes = try GuestExecWire.readChunk(from: STDIN_FILENO)
             if bytes.isEmpty {
-                try GuestExecWire.send(.inputEnd, to: descriptor)
+                try? GuestExecWire.send(.inputEnd, to: descriptor, isOpen: isOpen)
                 return
             }
-            try GuestExecWire.send(.input, bytes, to: descriptor)
+            guard (try? GuestExecWire.send(.input, bytes, to: descriptor, isOpen: isOpen)) != nil else { return }
         }
     }
 }

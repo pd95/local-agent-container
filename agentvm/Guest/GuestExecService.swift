@@ -9,7 +9,13 @@ final class GuestExecService: NSObject {
     private var appSession = UUID()
     private var clients = Set<Int32>()
     private var workers: [Int32: Process] = [:]
+    private var pending: [UUID: PendingCommand] = [:]
     private var sessionActive = true
+
+    private struct PendingCommand {
+        let descriptor: Int32
+        let session: GuestExecWire.Session
+    }
 
     var session: GuestExecWire.Session? {
         guard sessionActive, let boot = GuestBoot.id, let consoleUser = GuestBoot.consoleUser else {
@@ -80,7 +86,7 @@ final class GuestExecService: NSObject {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(listener, $0, &length) }
         }
         guard descriptor >= 0 else { return }
-        guard clients.count < 5, GuestClipboardWire.isHost(peer, length: length), let session,
+        guard clients.count < 10, GuestClipboardWire.isHost(peer, length: length), let session,
             GuestSocketIO.prepare(descriptor), fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0
         else {
             close(descriptor)
@@ -88,40 +94,81 @@ final class GuestExecService: NSObject {
         }
         clients.insert(descriptor)
         Task {
-            let command = await GuestSocketIO.perform {
-                let deadline = ContinuousClock.now + .seconds(3)
+            let request = await GuestSocketIO.perform {
+                let deadline = ContinuousClock.now + .seconds(10)
                 guard GuestSocketIO.writeMessage(session, on: descriptor, deadline: deadline) else {
-                    return nil as GuestExecWire.Command?
+                    return nil as GuestExecWire.GuestRequest?
                 }
-                return GuestSocketIO.readMessage(
-                    GuestExecWire.Command.self, on: descriptor, deadline: deadline, limit: GuestExecWire.chunkSize)
+                return GuestSocketIO.readMessage(GuestExecWire.GuestRequest.self, on: descriptor, deadline: deadline)
             }
-            guard let command, command.isValid, self.session == session else {
+            guard let request, self.session == session else {
                 finished(descriptor)
                 return
             }
-            do {
-                try startWorker(command, on: descriptor)
-            } catch {
-                await GuestSocketIO.perform {
-                    let diagnostic = "Could not launch the guest command worker."
-                    try? GuestExecWire.send(.failure, Array(diagnostic.utf8), to: descriptor)
+
+            switch request {
+            case .data(let id) where pending[id] == nil:
+                pending[id] = .init(descriptor: descriptor, session: session)
+                let acknowledged = await GuestSocketIO.perform {
+                    GuestSocketIO.writeMessage(true, on: descriptor, deadline: .now + .seconds(2))
                 }
+                if acknowledged { try? await Task.sleep(for: .seconds(8)) }
+                if pending[id]?.descriptor == descriptor {
+                    pending.removeValue(forKey: id)
+                    finished(descriptor)
+                }
+            case .lifetime(let id):
+                await attachLifetime(descriptor, to: id, session: session)
+            default:
                 finished(descriptor)
             }
         }
     }
 
-    private func startWorker(_ command: GuestExecWire.Command, on descriptor: Int32) throws {
+    private func attachLifetime(_ lifetime: Int32, to id: UUID, session: GuestExecWire.Session) async {
+        guard let awaiting = pending[id], awaiting.session == session else {
+            finished(lifetime)
+            return
+        }
+        pending.removeValue(forKey: id)
+        let command = await GuestSocketIO.perform {
+            let deadline = ContinuousClock.now + .seconds(5)
+            guard GuestSocketIO.writeMessage(true, on: lifetime, deadline: deadline) else {
+                return nil as GuestExecWire.Command?
+            }
+            return GuestSocketIO.readMessage(
+                GuestExecWire.Command.self, on: awaiting.descriptor, deadline: deadline, limit: GuestExecWire.chunkSize)
+        }
+        guard let command, command.isValid, self.session == session else {
+            finished(awaiting.descriptor)
+            finished(lifetime)
+            return
+        }
+        do {
+            try startWorker(command, on: awaiting.descriptor, lifetime: lifetime)
+        } catch {
+            await GuestSocketIO.perform {
+                let diagnostic = "Could not launch the guest command worker."
+                try? GuestExecWire.send(.failure, Array(diagnostic.utf8), to: awaiting.descriptor)
+            }
+            finished(awaiting.descriptor)
+            finished(lifetime)
+        }
+    }
+
+    private func startWorker(_ command: GuestExecWire.Command, on descriptor: Int32, lifetime: Int32) throws {
         let worker = Process()
         worker.executableURL = URL(filePath: executable)
         let encoded = try JSONEncoder().encode(command).base64EncodedString()
         worker.arguments = [GuestExecProcess.workerArgument, encoded]
         worker.standardInput = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
-        worker.standardOutput = FileHandle.nullDevice
+        worker.standardOutput = FileHandle(fileDescriptor: lifetime, closeOnDealloc: false)
         worker.standardError = FileHandle.nullDevice
         worker.terminationHandler = { [weak self] _ in
-            Task { @MainActor in self?.finished(descriptor) }
+            Task { @MainActor in
+                self?.finished(descriptor)
+                self?.finished(lifetime)
+            }
         }
         try worker.run()
         workers[descriptor] = worker
