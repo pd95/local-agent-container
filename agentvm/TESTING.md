@@ -178,6 +178,33 @@ guest account, wait for it to reconnect, and shut down again. Both boots keep
 VM networking disconnected. A resumed fixture with AgentVM-Guest already
 installed verifies reconnection.
 
+## Console-free startup and guest commands
+
+Run `RestoreTests/preparesVMForAssistedRestart()` in **AgentVM Prepare Proof**
+with a local macOS 27 IPSW if this checkout has no prepared seed. Then run
+`VMGuestCommandProofTests/timesOutAndInterruptsGuestWaitWithoutStoppingTheVM()`
+in **AgentVM Console-Free Proof** on **My Mac**. The test starts a copy
+without Guest, interrupts the startup CLI, and verifies a subsequent timed
+wait leaves the same runner alive.
+
+In the same scheme, run
+`VMGuestCommandProofTests/startsOfflineWaitsAndExecutesWithAndWithoutATerminal()`
+individually. The test uses a copy of the checkout's prepared seed and a
+disposable library. It provisions a synthetic
+account, clones a base with the saved exec preference enabled, and uses the
+real CLI to start the clone offline and wait for command readiness.
+
+The test checks for a closed console, binary stdin larger than a pipe buffer,
+separate stdout and stderr, exit status, wrong-VM and wrong-boot rejection,
+and guest process cleanup after canceling the CLI with input or output
+blocked. It holds guest stdin and host stdout for 35 seconds in separate
+runs and checks the final stdout and stderr bytes. It changes the size
+of a test-owned PTY, interrupts a guest command, checks terminal restoration,
+then opens the console for the same boot. A one-run override leaves the saved preference
+enabled. The proof demonstrates a clean guest-initiated shutdown and checks
+that the CLI can request shutdown on the next boot. It removes its disposable
+VMs and base after a pass and retains the seed.
+
 ## Bases and revisions
 
 For the base workflow, prepare a stopped VM as above and run

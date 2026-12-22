@@ -10,6 +10,8 @@ enum GuestStatusWire {
         var refreshAction: GuestRefreshPlan.Action?
         var supportsUnattendedUse: Bool?
         var guestSystem: VMGuestSystem?
+        var exec: GuestExecWire.Capability?
+        var checkedExec = false
     }
 
     // Keep the legacy action fields at the top level for older Manager versions.
@@ -57,6 +59,8 @@ enum GuestStatusWire {
         case recoverableCodexRequest
         case systemRequest
         case systemResponse
+        case execRequest
+        case execResponse
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -66,7 +70,7 @@ enum GuestStatusWire {
     static func probeHost(
         details: @escaping () -> GuestDetails, developerTools: GuestDeveloperToolsReport?,
         setupAction: GuestSetupPlan.Action? = nil, restartEvidence: GuestSetupPlan.RestartEvidence? = nil,
-        refreshAction: GuestRefreshPlan.Action? = nil
+        refreshAction: GuestRefreshPlan.Action? = nil, execSession: GuestExecWire.Session? = nil
     ) -> HostContact? {
         let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
         guard descriptor >= 0 else { return nil }
@@ -77,14 +81,14 @@ enum GuestStatusWire {
         return respondToHost(
             on: descriptor, deadline: deadline, details: details,
             developerTools: developerTools, setupAction: setupAction, restartEvidence: restartEvidence,
-            refreshAction: refreshAction)
+            refreshAction: refreshAction, execSession: execSession)
     }
 
     static func checkGuest(
         on descriptor: Int32, requestDetails: Bool = false, developerToolsID: UUID? = nil,
         setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false,
         codexArchiveJob: Bool = false, codexMigration: GuestCodexMigration.Request? = nil,
-        requestSystem: Bool = false, nonce: UUID = UUID()
+        requestSystem: Bool = false, requestExec: Bool = false, nonce: UUID = UUID()
     ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
@@ -106,7 +110,15 @@ enum GuestStatusWire {
             }
             return contact
         }
-        if let codexMigration, codexMigration.format == GuestCodexMigration.currentFormat {
+        if requestExec {
+            contact.checkedExec = true
+            let deadline = ContinuousClock.now + .seconds(1)
+            if GuestSocketIO.write(message(.execRequest, bytes), on: descriptor, deadline: deadline),
+                GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.execResponse, bytes)
+            {
+                contact.exec = readSetup(GuestExecWire.Capability.self, on: descriptor, deadline: deadline)
+            }
+        } else if let codexMigration, codexMigration.format == GuestCodexMigration.currentFormat {
             _ = sendSetup(
                 codexMigration, kind: codexMigration.canRecover ? .recoverableCodexRequest : .codexFullHomeRequest,
                 on: descriptor, nonce: bytes,
@@ -166,7 +178,8 @@ enum GuestStatusWire {
     static func respondToHost(
         on descriptor: Int32, deadline: ContinuousClock.Instant, details: () -> GuestDetails,
         developerTools: GuestDeveloperToolsReport?, setupAction: GuestSetupPlan.Action? = nil,
-        restartEvidence: GuestSetupPlan.RestartEvidence? = nil, refreshAction: GuestRefreshPlan.Action? = nil
+        restartEvidence: GuestSetupPlan.RestartEvidence? = nil, refreshAction: GuestRefreshPlan.Action? = nil,
+        execSession: GuestExecWire.Session? = nil
     ) -> HostContact? {
         guard let nonce = handshake(on: descriptor, deadline: deadline) else { return nil }
         let responseDeadline = ContinuousClock.now + .seconds(1)
@@ -174,6 +187,10 @@ enum GuestStatusWire {
         let setupRequests: [Message] = [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest, .refreshRequest]
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
+        } else if next == message(.execRequest, nonce) {
+            _ = sendSetup(
+                GuestExecWire.Capability(session: execSession), kind: .execResponse, on: descriptor, nonce: nonce,
+                deadline: responseDeadline)
         } else if next == message(.systemRequest, nonce), let system = restartEvidence?.guestSystem,
             system.version != nil
         {

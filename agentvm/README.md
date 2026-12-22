@@ -194,6 +194,42 @@ Once automatic setup has turned off SSH, **Finish Verification** or
 `agentctl vm start --name NAME` resumes without the password. If AgentVM cannot
 verify SSH retirement, the guest stays isolated.
 
+### Start and run commands without a console
+
+In Manager, enable **Allow commands from this Mac** on a stopped VM to run
+commands as its signed-in guest user. Existing VMs and new clones default to
+disabled. The CLI can set the preference when cloning a base. Use
+`start --allow-exec` or `start --no-exec` to override it for one run.
+
+```bash
+./agentctl vm create --base BASE --name NAME --exec enabled
+./agentctl vm start --name NAME --headless --no-network --wait-for-guest
+./agentctl vm exec --name NAME -- /usr/bin/uname -a
+./agentctl vm exec --name NAME --tty
+./agentctl vm console --name NAME
+```
+
+Headless start and command access are independent of the network setting.
+Start normally returns once the VM is running. With `--wait-for-guest`, it
+waits for the command service in that boot and requires command access to be
+enabled. The wait defaults to 120 seconds. Override it with
+`--guest-timeout SECONDS`. A timeout or interrupted wait leaves the VM running.
+
+Command access requires the current installed AgentVM-Guest in the active
+guest user session. Enable Guest's **Open at login** and configure guest
+automatic sign-in if you want the session to become ready without using its
+console. To update an older Guest, open AgentVM-Guest from **My Shared Files →
+AgentVM Setup** and choose **Replace & Connect**. Command access ends when the
+guest session goes away or changes. Shut down and start again to restore it.
+The signed-in user's lock screen can remain active while commands run.
+
+Pass the command and its arguments after `--`. It starts in the guest user's
+home directory. Plain exec streams stdin, stdout, and stderr separately and
+returns the command's exit status. With `--tty` the streams use a guest
+terminal, with interrupts and resize events from the Mac terminal.
+Use `--tty` alone to open the user's shell. Closing the CLI ends the command
+session and leaves the VM running.
+
 ## Guest administrator passwords
 
 In a Keychain-enabled build, **Remember guest administrator in Mac Keychain**

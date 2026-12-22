@@ -8,12 +8,16 @@ Usage: agentctl vm <command> [options]
   create --ipsw FILE [--name NAME] [--disk-gib GiB] [--cpu CORES] [--memory-gib GiB]
                      [--network connected|disconnected]
                      [--guest-user NAME --password-stdin [--guest-full-name NAME] [--enable-ssh|--install-guest]]
-  create --base BASE [--name NAME] [--cpu CORES] [--memory-gib GiB] [--network connected|disconnected]
+  create --base BASE [--name NAME] [--cpu CORES] [--memory-gib GiB]
+                     [--network connected|disconnected] [--exec enabled|disabled]
   list
   base save --vm NAME --name BASE
   base list
   base test --name BASE [--status|--check-again|--console|--stop|--discard]
-  start --name NAME [--no-network] [--password-stdin]
+  start --name NAME [--headless] [--no-network] [--password-stdin]
+                    [--allow-exec|--no-exec] [--wait-for-guest [--guest-timeout SECONDS]]
+  exec --name NAME [--tty] -- COMMAND [ARGUMENT ...]
+  exec --name NAME --tty
   status --name NAME
   stop --name NAME
   console --name NAME
@@ -25,7 +29,7 @@ EOF
 
 case "${1:-}" in
   -h|--help|help|"") usage; exit ;;
-  create|list|base|start|status|stop|console)
+  create|list|base|start|status|stop|console|exec)
     case "${2:-}" in -h|--help) usage; exit ;; esac ;;
   *) printf 'AgentVM: Unknown command %s. See agentctl vm --help.\n' "$1" >&2; exit 1 ;;
 esac

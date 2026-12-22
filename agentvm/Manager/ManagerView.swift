@@ -527,6 +527,9 @@ struct ManagerView: View {
                         metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
                     }
                     metadata("AgentVM-Guest", guestStatusLabel(for: boot, refreshing: pendingRefresh))
+                    if record.isCloneSource && record.supportsAgentVMGuest {
+                        metadata("Guest Commands", boot.guestCommandReadiness?.title ?? "Disabled")
+                    }
                 } else {
                     GridRow {
                         Text("Network on Startup").foregroundStyle(.secondary)
@@ -538,6 +541,22 @@ struct ManagerView: View {
                         .labelsHidden()
                         .disabled(
                             state.starting || state.setupActive || state.saving || model.trashing.contains(record.id))
+                    }
+                    if record.isCloneSource && record.supportsAgentVMGuest {
+                        GridRow {
+                            Text("Guest Commands on Startup").foregroundStyle(.secondary)
+                            Toggle(
+                                "Allow commands from this Mac",
+                                isOn: Binding(
+                                    get: { record.allowsGuestCommandsOnStart },
+                                    set: { model.setGuestCommandsOnStart($0, for: record) })
+                            )
+                            .help("Run commands as the signed-in guest user. Applies the next time this VM starts.")
+                            .disabled(
+                                state.starting || state.setupActive || state.saving
+                                    || model.trashing.contains(record.id)
+                            )
+                        }
                     }
                 }
             }

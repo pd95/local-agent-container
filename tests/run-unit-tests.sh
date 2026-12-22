@@ -17853,7 +17853,12 @@ test_agentvm_command_routes_help_without_a_mac_build() {
 
   run_capture "$BASH" "$AGENTCTL_IMPL" vm start --help
   assert_status 0
-  assert_contains "start --name NAME [--no-network] [--password-stdin]"
+  assert_contains "start --name NAME [--headless] [--no-network] [--password-stdin]"
+  assert_contains "[--allow-exec|--no-exec] [--wait-for-guest [--guest-timeout SECONDS]]"
+
+  run_capture "$BASH" "$AGENTCTL_IMPL" vm exec --help
+  assert_status 0
+  assert_contains "exec --name NAME [--tty] -- COMMAND [ARGUMENT ...]"
 
   run_capture "$BASH" "$AGENTCTL_IMPL" vm base --help
   assert_status 0

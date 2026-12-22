@@ -8,6 +8,12 @@ enum AgentVMGuestEntry {
     @MainActor
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.first == GuestExecProcess.childArgument {
+            GuestExecProcess.runChild(arguments.dropFirst())
+        }
+        if arguments.first == GuestExecProcess.workerArgument {
+            GuestExecProcess.runWorker(arguments.dropFirst())
+        }
         if arguments.first == "--private-guest-setup" {
             Task { await GuestSSHBootstrap.run(Array(arguments.dropFirst())) }
             dispatchMain()
@@ -29,6 +35,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     let state = GuestAppState()
     private var setupWindow: NSWindow?
     private var clipboardService: GuestClipboardService?
+    private var execService: GuestExecService?
     private var statusMenu: GuestStatusMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -41,7 +48,10 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 GuestPasswordClipboard.clear(pasteboard, matching: ownership)
             }
             statusMenu = GuestStatusMenu(state: state) { [weak self] in self?.showSetup() }
-            state.startStatusUpdates { [weak self] in self?.showSetup() }
+            execService = GuestExecService(executable: Bundle.main.executableURL)
+            state.startStatusUpdates(
+                execSession: { [weak self] in self?.execService?.session },
+                showJob: { [weak self] in self?.showSetup() })
             clipboardService = GuestClipboardService()
             if arguments.contains("--open-at-login") {
                 state.enableOpenAtLogin()
@@ -59,6 +69,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        execService?.cancelClients()
         state.passwordRequest.cancel()
         state.passwordRequest.clearClipboard()
     }
@@ -217,7 +228,10 @@ final class GuestAppState {
         updateConfirmed = false
     }
 
-    func startStatusUpdates(showJob: @escaping @MainActor () -> Void) {
+    func startStatusUpdates(
+        execSession: @escaping @MainActor () -> GuestExecWire.Session? = { nil },
+        showJob: @escaping @MainActor () -> Void
+    ) {
         guard statusTask == nil else { return }
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -226,12 +240,13 @@ final class GuestAppState {
                 let refresh = self?.refreshAction
                 let unattendedReadiness =
                     self?.sessionSettingsValid == true ? self?.sessionSettings?.unattendedReadiness : nil
+                let session = execSession()
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     var restartEvidence = GuestBoot.restartEvidence()
                     restartEvidence?.unattendedSettingsReady = unattendedReadiness
                     let contact = GuestStatusWire.probeHost(
                         details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
-                        restartEvidence: restartEvidence, refreshAction: refresh)
+                        restartEvidence: restartEvidence, refreshAction: refresh, execSession: session)
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }

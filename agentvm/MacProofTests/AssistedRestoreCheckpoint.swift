@@ -54,6 +54,8 @@ struct AssistedRestoreCheckpoint {
         case unattendedSetup = "unattended-setup-work"
         case setupDetails = "setup-details-work"
         case directClone = "direct-clone-work"
+        case consoleFree = "console-free-work"
+        case guestWait = "guest-wait-work"
         case temporaryClone = "temporary-clone-work"
         case settings = "settings-work"
         case developerTools = "developer-tools-work"
@@ -192,7 +194,7 @@ struct AssistedRestoreCheckpoint {
     func removeCloneWorkspace(
         matching checkpoint: Record, records: [VMRecord], revisions: [VMBaseRevision], workspace: Workspace
     ) throws {
-        guard workspace == .directClone || workspace == .temporaryClone,
+        guard [.directClone, .temporaryClone, .consoleFree, .guestWait].contains(workspace),
             library.root.lastPathComponent == workspace.rawValue,
             let identity = checkpoint.machineIdentifier, records.contains(where: { $0.id == checkpoint.vmID })
         else { throw AgentVMError("The clone workspace could not be identified for cleanup.") }

@@ -33,6 +33,11 @@ struct VMCodexMigration {
     private var journalURL: URL { directory.appending(path: "status.json") }
     private var capture: URL { directory.appending(path: "capture") }
 
+    var allowsGuestCommands: Bool {
+        guard let journal = try? readJournal() else { return false }
+        return journal.imported || journal.skipped
+    }
+
     func phase(records: [VMRecord], boots: [UUID: VMBoot]) -> Phase {
         let journal = (try? readJournal()) ?? Journal()
         if journal.outcome != nil || journal.imported || journal.skipped { retryTerminalCleanup(journal) }

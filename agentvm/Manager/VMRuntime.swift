@@ -24,6 +24,8 @@ struct VMBoot: Codable, Equatable, Sendable {
     var installerShare: InstallerShare?
     var additionalInstallerFiles: Bool?
     var startupWarning: String?
+    var guestCommandSocket: String?
+    var guestCommandReadiness: VMGuestCommandReadiness?
     var privateSetupEndpoint: VMPrivateSetupEndpoint?
     var privateSetupEnded: Bool?
     var privateSetupError: String?
@@ -31,6 +33,8 @@ struct VMBoot: Codable, Equatable, Sendable {
     var privateSetupLeaseUntil: TimeInterval?
     #if DEBUG
         var clipboardProofPassed: Bool?
+        var consoleVisible: Bool?
+        var networkAttached: Bool?
         var connectivityProof: [GuestConnectivityProof]?
         var connectivityProofError: String?
     #endif
@@ -93,6 +97,17 @@ struct VMRuntime {
         try updateStoppedRecord(busy: "Shut down this VM before changing its startup network.") {
             var updated = record
             updated.networkOnStart = connected
+            try library.write(updated, to: directory.appending(path: "vm.json"))
+        }
+    }
+
+    func setGuestCommandsOnStart(_ enabled: Bool) throws {
+        guard record.isCloneSource, record.supportsAgentVMGuest else {
+            throw AgentVMError("Guest commands require an ordinary VM with macOS 15 or later.")
+        }
+        try updateStoppedRecord(busy: "Shut down this VM before changing guest command access.") {
+            var updated = record
+            updated.guestCommandsOnStart = enabled ? true : nil
             try library.write(updated, to: directory.appending(path: "vm.json"))
         }
     }
@@ -179,7 +194,8 @@ struct VMRuntime {
     func start(
         showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
         installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false,
-        savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Credential)? = nil
+        savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Credential)? = nil,
+        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
@@ -190,6 +206,12 @@ struct VMRuntime {
             guard offline != true || !running.networkConnected else {
                 throw AgentVMError("Shut down the running VM before starting it without networking.")
             }
+            if guestCommands != nil {
+                throw AgentVMError("Shut down this VM before changing its guest command access for a start.")
+            }
+            if requiresGuestCommands, running.guestCommandSocket == nil {
+                throw AgentVMError("Guest commands are disabled for this run. Restart with --allow-exec.")
+            }
             if showConsole { try request(.console, boot: running) }
             return running
         }
@@ -197,6 +219,14 @@ struct VMRuntime {
             throw AgentVMError("The VM is starting or stopping. Try again in a moment.")
         }
         let provisioning = password.map { VMGuestProvisioning(password: $0) }
+        let wantsCommands = guestCommands ?? record.allowsGuestCommandsOnStart
+        if requiresGuestCommands, !wantsCommands {
+            throw AgentVMError("Enable guest commands for this start with --allow-exec.")
+        }
+        let grantsCommands = wantsCommands && provisioning == nil && installers == nil && canStartGuestCommands()
+        if !grantsCommands, guestCommands == true || requiresGuestCommands {
+            throw AgentVMError("Finish guest setup or maintenance before starting with guest commands.")
+        }
         guard savedAdministrator == nil || (provisioning == nil && installers?.isLocalCLTOnly == true) else {
             throw AgentVMError("Use the saved administrator for a standalone local Command Line Tools installation.")
         }
@@ -237,7 +267,8 @@ struct VMRuntime {
             }
             let runner = try spawn(
                 bootID: bootID, showConsole: showConsole, offline: offline, provisioning: provisioning,
-                developerTools: toolsRun != nil, cltAuthorization: grant)
+                developerTools: toolsRun != nil, cltAuthorization: grant,
+                guestCommands: grantsCommands && toolsRun == nil)
             process = runner
             return try await waitForBoot(runner, id: bootID)
         } catch {
@@ -246,6 +277,15 @@ struct VMRuntime {
             }
             throw error
         }
+    }
+
+    func canStartGuestCommands() -> Bool {
+        guard record.isCloneSource, record.supportsAgentVMGuest, (try? startRequirement()) == .normal,
+            (try? requireGuestSetupComplete()) != nil
+        else { return false }
+        if record.setupPlan != nil, (try? setupSnapshot(boot: nil).isComplete) != true { return false }
+        return record.copyCodexOnUpgrade != true
+            || VMCodexMigration(library: library, replacement: record).allowsGuestCommands
     }
 
     @MainActor
@@ -281,7 +321,7 @@ struct VMRuntime {
     func spawn(
         bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil,
         privateNetworkProof: VMPrivateSetupProof? = nil, developerTools: Bool = false,
-        cltAuthorization: GuestCLTAuthorization.Grant? = nil
+        cltAuthorization: GuestCLTAuthorization.Grant? = nil, guestCommands: Bool = false
     ) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw AgentVMError("Could not locate the AgentVM executable.")
@@ -297,6 +337,7 @@ struct VMRuntime {
         ]
         if let privateNetworkProof { process.arguments?.append(privateNetworkProof.rawValue) }
         if developerTools { process.arguments?.append("developer-tools") }
+        if guestCommands { process.arguments?.append("guest-commands") }
         try Data().write(to: logFile, options: .atomic)
         let log = try FileHandle(forWritingTo: logFile)
         defer { try? log.close() }
@@ -375,6 +416,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var temporaryCloneToRetire: VMLibraryTrash.Candidate?
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
+    private var guestCommands: VMGuestCommandSocket?
+    private let startsGuestCommands: Bool
     private var passwordRequests: GuestPasswordRequestListener?
     private var administratorEnrollment: GuestAdministratorEnrollmentListener?
     private var runningAdministratorTarget: VMAdministratorKeychain.Target?
@@ -406,7 +449,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     init(
         runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?,
         privateNetworkProof: VMPrivateSetupProof?, developerTools: Bool = false,
-        cltGrant: GuestCLTAuthorization.Grant? = nil
+        cltGrant: GuestCLTAuthorization.Grant? = nil, startsGuestCommands: Bool = false
     ) {
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
@@ -414,6 +457,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         self.provisioning = provisioning
         self.privateNetworkProof = privateNetworkProof
         startsDeveloperTools = developerTools
+        self.startsGuestCommands = startsGuestCommands
         self.cltGrant = cltGrant
     }
 
@@ -522,6 +566,22 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         provisioning = nil
         boot.guestSetupCompleted = FileManager.default.fileExists(atPath: runtime.guestSetupReceipt.path)
         if let device = vm.socketDevices.first as? VZVirtioSocketDevice {
+            if startsGuestCommands, runtime.canStartGuestCommands(),
+                privateNetworkProof == nil, developerToolsJob == nil
+            {
+                do {
+                    let commands = try VMGuestCommandSocket(device: device, vm: runtime.record.id, boot: boot.id) {
+                        [weak self] in
+                        guard let self else { return false }
+                        return !finishing && boot.shutdown == nil && codexMigration == nil && machine?.state == .running
+                    }
+                    guestCommands = commands
+                    boot.guestCommandSocket = commands.path
+                    boot.guestCommandReadiness = commands.readiness
+                } catch {
+                    boot.startupWarning = error.localizedDescription
+                }
+            }
             listenForPasswordRequests(on: device)
             listenForAdministratorEnrollment(on: device)
             if let grant = cltGrant, isOrdinarySession, activeDeveloperToolsID == grant.request.job,
@@ -549,6 +609,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     guard let self else { return false }
                     return isOrdinarySession && refreshRun == nil
                 },
+                requestsExec: { [weak self] in
+                    guard let commands = self?.guestCommands else { return false }
+                    return commands.readiness != .revoked
+                },
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
         }
         cltGrant = nil
@@ -568,6 +632,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         defer { networkProbe?.cancel() }
         while !Task.isCancelled {
             allowVerifiedNetworking()
+            if let guestCommands {
+                guestCommands.expire()
+                if boot.guestCommandReadiness != guestCommands.readiness {
+                    boot.guestCommandReadiness = guestCommands.readiness
+                    try? publish()
+                }
+            }
             advanceCodexMigration(on: vm)
             if consume(.console) { showConsole() }
             if consume(.stop) { requestStop() }
@@ -618,6 +689,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         let command = runtime.session(boot.id).appending(path: VMCodexMigration.command)
         guard FileManager.default.fileExists(atPath: command.path) else { return }
+        guestCommands?.revoke()
         guard let request = try? GuestCodexMigration.read(GuestCodexMigration.Request.self, at: command),
             let job = try? VMCodexMigration.Job.accept(request, runtime: runtime, boot: boot)
         else { return }
@@ -893,12 +965,20 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func publish() throws {
+        #if DEBUG
+            boot.consoleVisible = window?.isVisible == true
+            boot.networkAttached = machine?.networkDevices.contains { $0.attachment != nil }
+        #endif
         try runtime.library.write(boot, to: runtime.statusFile)
     }
 
     private func recordGuestContact(_ contact: GuestStatusWire.Contact) {
         guard !finishing, machine?.state == .running else { return }
         boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        if let guestCommands {
+            guestCommands.observe(contact)
+            boot.guestCommandReadiness = guestCommands.readiness
+        }
         if let details = contact.details { boot.guestDetails = details }
         if let system = contact.guestSystem { boot.guestSystem = system }
         if let report = contact.developerTools { recordDeveloperTools(report) }
@@ -1025,6 +1105,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         do {
             try machine.requestStop()
+            guestCommands?.revoke()
             if isOrdinarySession {
                 forceStopDeadline = .now + .seconds(15)
                 updateShutdown(.waiting, hint: "Shutdown requested. Confirm Shut Down in macOS if prompted.")
@@ -1136,6 +1217,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        #if DEBUG
+            try? publish()
+        #endif
     }
 
     private func listenForPasswordRequests(on device: VZVirtioSocketDevice) {
@@ -1380,6 +1464,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func finish(exitCode: Int32, cleanShutdown: Bool = false) {
         guard !finishing else { return }
         finishing = true
+        guestCommands?.revoke()
+        guestCommands = nil
         passwordRequests?.stop()
         passwordRequests = nil
         administratorEnrollment?.stop()
