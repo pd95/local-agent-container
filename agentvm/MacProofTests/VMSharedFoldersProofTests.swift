@@ -21,7 +21,7 @@ struct VMSharedFoldersProofTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
     func savesSettingsInManagerAndReceivesAWriteFromTheOfflineGuest() async throws {
-        // Reserve time for an orderly test-runner exit and removal before Xcode MCP's deadline.
+        // Leave time for the runner to exit cleanly and remove the proof VM before the test times out.
         let deadline = ContinuousClock.now + .seconds(230)
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
