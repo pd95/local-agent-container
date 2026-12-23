@@ -11,6 +11,7 @@ final class GuestExecService: NSObject {
     private var workers: [Int32: Process] = [:]
     private var pending: [UUID: PendingCommand] = [:]
     private var sessionActive = true
+    let openAI = GuestOpenAIService()
 
     private struct PendingCommand {
         let descriptor: Int32
@@ -24,7 +25,7 @@ final class GuestExecService: NSObject {
         }
         return .init(
             version: GuestExecWire.version, guestBoot: boot, effectiveUser: consoleUser,
-            appSession: appSession)
+            appSession: appSession, openAIRouteVersion: GuestOpenAIRoute.sharedVersion)
     }
 
     init?(executable: URL?) {
@@ -75,6 +76,7 @@ final class GuestExecService: NSObject {
     }
 
     func cancelClients() {
+        openAI.stop()
         for descriptor in clients { GuestExecWire.stop(descriptor) }
     }
 
@@ -119,6 +121,9 @@ final class GuestExecService: NSObject {
                 }
             case .lifetime(let id):
                 await attachLifetime(descriptor, to: id, session: session)
+            case .openAIRoute(let grant):
+                await openAI.serve(grant, on: descriptor)
+                finished(descriptor)
             default:
                 finished(descriptor)
             }

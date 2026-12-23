@@ -26,6 +26,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var startupWarning: String?
     var guestCommandSocket: String?
     var guestCommandReadiness: VMGuestCommandReadiness?
+    var relay: VMRelayStatus?
     var privateSetupEndpoint: VMPrivateSetupEndpoint?
     var privateSetupEnded: Bool?
     var privateSetupError: String?
@@ -54,6 +55,7 @@ struct VMRuntime {
         case console, stop, forceStop, detachPrivateSetup
         #if DEBUG
             case clipboardProof, connectivityProof
+            case detachRelayProofNetwork, attachRelayProofNetwork
         #endif
     }
 
@@ -433,6 +435,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var refreshRun: VMRefreshRun?
     private var work: Task<Void, Never>?
     private var clipboardWork: Task<Void, Never>?
+    private var relayTask: Task<Void, Never>?
+    private var relayAttempt: VMRelayAuthorization?
+    private var relayOutcome: VMRelayStatus?
     private var networkChange: Task<Void, Never>?
     private var forceStopWork: Task<Void, Never>?
     private var forceStopDeadline: ContinuousClock.Instant?
@@ -575,6 +580,17 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                         guard let self else { return false }
                         return !finishing && boot.shutdown == nil && codexMigration == nil && machine?.state == .running
                     }
+                    commands.canOpenAIRoute = { [weak self] in
+                        guard let self else { return false }
+                        return isOrdinarySession && privateNetworkProof == nil && developerToolsJob == nil
+                    }
+                    #if DEBUG
+                        if privateNetworkProof == nil, AgentVMEntry.permitsOpenAIRouteProof(in: runtime.library) {
+                            commands.canOpenAIRouteProof = { [weak self] in
+                                self?.machine?.networkDevices.allSatisfy { $0.attachment == nil } == true
+                            }
+                        }
+                    #endif
                     guestCommands = commands
                     boot.guestCommandSocket = commands.path
                     boot.guestCommandReadiness = commands.readiness
@@ -639,6 +655,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     try? publish()
                 }
             }
+            advanceRelay()
             advanceCodexMigration(on: vm)
             if consume(.console) { showConsole() }
             if consume(.stop) { requestStop() }
@@ -650,6 +667,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
                 if consume(.connectivityProof), AgentVMEntry.permitsClipboardProof(in: runtime.library) {
                     runConnectivityProof()
+                }
+                if AgentVMEntry.permitsRelayConnectivityProof(in: runtime.library) {
+                    if consume(.detachRelayProofNetwork) { changeNetwork(false) }
+                    if consume(.attachRelayProofNetwork) { changeNetwork(true) }
                 }
             #endif
             if privateNetworkProof == .verify, runtime.automaticSetupAccount != nil,
@@ -669,6 +690,153 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private var isOrdinarySession: Bool {
         runtime.record.temporaryTest != true && (privateNetworkProof == nil || verifiedNetworkAvailable)
+    }
+
+    private var relayAvailable: Bool {
+        isOrdinarySession && privateNetworkProof == nil && developerToolsJob == nil && runtime.record.isCloneSource
+    }
+
+    private var relayGuest: GuestExecWire.Session? {
+        guard relayAvailable, !finishing, boot.shutdown == nil, machine?.state == .running,
+            guestCommands?.readiness == .ready,
+            let guest = guestCommands?.pinnedGuest, guest.openAIRouteVersion == GuestOpenAIRoute.sharedVersion
+        else { return nil }
+        return guest
+    }
+
+    private func setRelayStatus(_ status: VMRelayStatus?) {
+        guard boot.relay != status else { return }
+        boot.relay = status
+        consoleToolbar?.updateRelay(status)
+        try? publish()
+    }
+
+    private func advanceRelay() {
+        guard relayAvailable, !finishing else { return }
+        let permission: VMRelayAuthorization?
+        do {
+            permission = try runtime.relayAuthorization()
+        } catch {
+            relayTask?.cancel()
+            let phase: VMRelayStatus.Phase = relayTask == nil ? .unavailable : .stopping
+            setRelayStatus(.init(phase: phase, saved: true, detail: error.localizedDescription))
+            return
+        }
+        if let relayTask {
+            if permission != relayAttempt || relayGuest?.effectiveUser != permission?.guestUser || relayGuest == nil {
+                relayTask.cancel()
+                setRelayStatus(.init(phase: .stopping, saved: permission != nil, detail: "Stopping the relay."))
+            }
+            return
+        }
+        if guestCommands?.hasOpenAIRoute == true {
+            let detail = "Running from a Mac command. Stop it from that command or AgentVM-Guest."
+            setRelayStatus(.init(phase: .command, saved: permission != nil, detail: detail))
+            if let permission, relayAttempt != permission {
+                relayAttempt = permission
+                relayOutcome = .init(
+                    phase: .ended, saved: true, detail: "The Mac command ended. Choose Retry Relay to start again.")
+            }
+            return
+        }
+        guard let permission else {
+            setRelayStatus(nil)
+            return
+        }
+        if relayAttempt == permission, let relayOutcome {
+            setRelayStatus(relayOutcome)
+            return
+        }
+        guard let guest = relayGuest else {
+            setRelayStatus(.init(phase: .waiting, saved: true, detail: relayGuestHint))
+            return
+        }
+        guard guest.effectiveUser == permission.guestUser else {
+            setRelayStatus(
+                .init(phase: .unavailable, saved: true, detail: "The saved relay belongs to a different guest user."))
+            return
+        }
+        startRelay(permission, guest: guest)
+    }
+
+    private var relayGuestHint: String {
+        if guestCommands == nil { return "Enable Guest Commands for this VM’s next start." }
+        if guestCommands?.readiness == .revoked { return "Guest command access ended. Restart the VM to reconnect." }
+        if guestCommands?.readiness == .unsupported || guestCommands?.readiness == .ready {
+            return "Update AgentVM-Guest using AgentVM Setup, then restart the VM."
+        }
+        return "Waiting for the approved guest user to sign in and start AgentVM-Guest."
+    }
+
+    private func startRelay(_ permission: VMRelayAuthorization, guest: GuestExecWire.Session) {
+        relayAttempt = permission
+        relayOutcome = nil
+        setRelayStatus(.init(phase: .starting, saved: true, detail: "Starting ChatGPT on the Mac."))
+        relayTask = Task {
+            defer {
+                relayTask = nil
+                advanceRelay()
+            }
+            do {
+                _ = try await VMGuestCodexClient.serve(
+                    in: runtime, boot: boot,
+                    startInvocation: { _ in
+                        try await VMChatGPTCommand.savedRelayInvocation(registration: permission.registration)
+                    },
+                    canStart: { self.relayGuest == guest && (try? self.runtime.relayAuthorization()) == permission }
+                ) { _ in
+                    self.setRelayStatus(.init(phase: .ready, saved: true, detail: "ChatGPT on the Mac is ready."))
+                }
+                relayOutcome = .init(
+                    phase: .ended, saved: true, detail: "Relay ended. Choose Retry Relay to start again.")
+            } catch is CancellationError {
+                relayOutcome = .init(phase: .ended, saved: true, detail: "Relay stopped for this boot.")
+            } catch {
+                relayOutcome = .init(phase: .unavailable, saved: true, detail: error.localizedDescription)
+            }
+        }
+    }
+
+    private func allowRelay() {
+        guard let window, window.attachedSheet == nil, isOrdinarySession else { return }
+        guard let guest = relayGuest else {
+            present(AgentVMError(relayGuestHint))
+            return
+        }
+        do {
+            let account = try VMChatGPTCommand.selectedRelayAccount()
+            let alert = NSAlert()
+            alert.messageText = "Allow ChatGPT for “\(runtime.record.name)”?"
+            alert.informativeText =
+                "Allow the signed-in guest user (ID \(guest.effectiveUser)) to use \(account.label) through this Mac. "
+                + "Later boots will reconnect after this user signs in, with either VM network setting. "
+                + "Use Turn Off in the Relay menu to revoke access."
+            alert.addButton(withTitle: "Allow for This VM")
+            alert.addButton(withTitle: "Cancel")
+            alert.beginSheetModal(for: window) { [weak self] response in
+                guard let self, response == .alertFirstButtonReturn, relayGuest == guest else { return }
+                do {
+                    let permission = VMRelayAuthorization(
+                        id: UUID(), vm: runtime.record.id, registration: account.id, guestUser: guest.effectiveUser)
+                    try runtime.authorizeRelay(permission)
+                    advanceRelay()
+                } catch { present(error) }
+            }
+        } catch { present(error) }
+    }
+
+    private func retryRelay() {
+        guard relayTask == nil, guestCommands?.hasOpenAIRoute != true else { return }
+        relayAttempt = nil
+        relayOutcome = nil
+        advanceRelay()
+    }
+
+    private func turnOffRelay() {
+        do {
+            try runtime.disableRelay()
+            advanceRelay()
+        } catch { present(error) }
     }
 
     private func advanceCodexMigration(on machine: VZVirtualMachine) {
@@ -1185,6 +1353,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 networkConnected: boot.networkConnected,
                 networkAvailable: canChangeNetwork,
                 networkCanConnectLive: bootNetworkAttachment != nil,
+                relayAvailable: relayAvailable,
                 stop: { [weak self] in self?.requestStop() },
                 changeNetwork: { [weak self] connected in self?.changeNetwork(connected) },
                 sendClipboard: { [weak self] in self?.sendClipboard() },
@@ -1192,7 +1361,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 approvePasswordRequest: { [weak self] identity in
                     guard let self, window?.isKeyWindow == true else { return }
                     Task { await self.passwordRequests?.approve(identity) }
-                })
+                }, allowRelay: { [weak self] in self?.allowRelay() }, retryRelay: { [weak self] in self?.retryRelay() },
+                turnOffRelay: { [weak self] in self?.turnOffRelay() })
             let content = VMConsoleContent(
                 machine: machine, status: consoleStatus, name: runtime.record.name,
                 approveAdministratorEnrollment: { [weak self] offer in
@@ -1212,6 +1382,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             placement.restore(on: newWindow)
             window = newWindow
             consoleToolbar = toolbar
+            toolbar.updateRelay(boot.relay)
             consolePlacement = placement
         }
         NSApp.setActivationPolicy(.regular)
@@ -1427,6 +1598,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         consoleStatus.networkHint = nil
         consoleToolbar?.setNetwork(connected: boot.networkConnected, busy: true)
+        #if DEBUG
+            if connected { guestCommands?.revokeOpenAIRouteProof() }
+        #endif
         device.attachment = connected ? bootNetworkAttachment : nil
         if !connected {
             updateNetworkState(device, busy: false)
@@ -1477,9 +1651,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         work?.cancel()
         networkChange?.cancel()
         clipboardWork?.cancel()
+        relayTask?.cancel()
+        let relayTask = self.relayTask
         let forceStopWork = self.forceStopWork
         Task {
             await work?.value
+            await relayTask?.value
             await forceStopWork?.value
             consolePlacement?.flush()
             window?.close()

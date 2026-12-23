@@ -8,6 +8,18 @@ enum AgentVMGuestEntry {
     @MainActor
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.first == GuestOpenAIRoute.authArgument {
+            exit(GuestOpenAIAuth.run(arguments.dropFirst()))
+        }
+        if arguments.first == GuestOpenAIRoute.launchArgument {
+            Task { exit(await GuestOpenAICodex.run(Array(arguments.dropFirst()))) }
+            dispatchMain()
+        }
+        #if DEBUG
+            if arguments.first == GuestOpenAIRouteProof.argument {
+                exit(GuestOpenAIRouteProof.run(Array(arguments.dropFirst())))
+            }
+        #endif
         if arguments.first == GuestExecProcess.childArgument {
             GuestExecProcess.runChild(arguments.dropFirst())
         }
@@ -47,8 +59,8 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             if let ownership = GuestPasswordClipboard.ownership(of: pasteboard) {
                 GuestPasswordClipboard.clear(pasteboard, matching: ownership)
             }
-            statusMenu = GuestStatusMenu(state: state) { [weak self] in self?.showSetup() }
             execService = GuestExecService(executable: Bundle.main.executableURL)
+            statusMenu = GuestStatusMenu(state: state, openAI: execService?.openAI) { [weak self] in self?.showSetup() }
             state.startStatusUpdates(
                 execSession: { [weak self] in self?.execService?.session },
                 showJob: { [weak self] in self?.showSetup() })

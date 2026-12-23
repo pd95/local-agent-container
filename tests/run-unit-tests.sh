@@ -17860,6 +17860,17 @@ test_agentvm_command_routes_help_without_a_mac_build() {
   assert_status 0
   assert_contains "exec --name NAME [--tty] -- COMMAND [ARGUMENT ...]"
 
+  run_capture "$BASH" "$AGENTCTL_IMPL" vm chatgpt --help
+  assert_status 0
+  assert_contains "chatgpt sign-in [--add|ID]"
+  assert_contains "chatgpt status | accounts | models"
+
+  run_capture "$BASH" "$AGENTCTL_IMPL" vm codex --help
+  assert_status 0
+  assert_contains "codex --name NAME --online [--tty] [--model SLUG]"
+  assert_contains "codex --name NAME --online --serve"
+  assert_contains "codex --name NAME --disable-relay"
+
   run_capture "$BASH" "$AGENTCTL_IMPL" vm base --help
   assert_status 0
   assert_contains "base save --vm NAME --name BASE"

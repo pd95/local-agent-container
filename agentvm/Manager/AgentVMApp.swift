@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Darwin
+import Dispatch
 import SwiftUI
 
 @main
@@ -16,8 +17,10 @@ enum AgentVMEntry {
         case "--command":
             let app = NSApplication.shared
             app.setActivationPolicy(.prohibited)
-            Task { await VMCommand.run(Array(arguments.dropFirst())) }
-            app.run()
+            let command = Array(arguments.dropFirst())
+            let work = Task { await VMCommand.run(command) }
+            let signals = ["chatgpt", "codex"].contains(command.first ?? "") ? interruptible(work) : []
+            withExtendedLifetime(signals) { app.run() }
         case "--run-vm":
             runVirtualMachine(arguments)
         case "--restore-vm":
@@ -27,6 +30,16 @@ enum AgentVMEntry {
             app.run()
         default:
             AgentVMApp.main()
+        }
+    }
+
+    private static func interruptible(_ task: Task<Void, Never>) -> [any DispatchSourceSignal] {
+        [SIGINT, SIGTERM, SIGHUP, SIGQUIT].map { number in
+            _ = signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
+            source.setEventHandler { task.cancel() }
+            source.resume()
+            return source
         }
     }
 
@@ -170,9 +183,22 @@ enum AgentVMEntry {
 
     #if DEBUG
         static func permitsClipboardProof(in library: VMLibrary) -> Bool {
-            guard ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest",
+            permitsProof("automatic-guest", in: library)
+        }
+
+        static func permitsOpenAIRouteProof(in library: VMLibrary) -> Bool {
+            permitsProof("openai-route", in: library)
+        }
+
+        static func permitsRelayConnectivityProof(in library: VMLibrary) -> Bool {
+            permitsProof("openai-route", in: library, assistedProof: "openai-live")
+        }
+
+        private static func permitsProof(_ name: String, in library: VMLibrary, assistedProof: String? = nil) -> Bool {
+            guard ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == (assistedProof ?? name),
                 let proof = try? proofRoot(),
-                library.root.standardizedFileURL.path == proof.directory.appending(path: "automatic-guest-work").path
+                library.root.standardizedFileURL.path == proof.directory.appending(path: "\(name)-work").path,
+                (try? library.requireOwnedDirectory(library.root)) != nil
             else { return false }
             return (try? Data(contentsOf: library.root.appending(path: ".proof-owner"))) == proof.owner
         }

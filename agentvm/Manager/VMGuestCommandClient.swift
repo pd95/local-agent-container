@@ -1,6 +1,7 @@
 import Darwin
 import Dispatch
 import Foundation
+import Synchronization
 
 struct GuestExecRequest: Sendable {
     let arguments: [String]
@@ -22,6 +23,44 @@ struct GuestExecRequest: Sendable {
 }
 
 enum VMGuestCommandClient {
+    final class RouteLifetime: Sendable {
+        private let socket: Mutex<Int32?>
+        private let monitor: GuestSocketIO.EndMonitor
+
+        init?(descriptor: Int32) {
+            guard let monitor = GuestSocketIO.EndMonitor(socket: descriptor) else { return nil }
+            self.monitor = monitor
+            socket = Mutex(descriptor)
+        }
+
+        var isClosed: Bool { socket.withLock { $0 == nil } || monitor.isClosed }
+
+        func sharedReply() async -> GuestOpenAIRoute.SharedReply? {
+            let reader = socket.withLock { $0.map { fcntl($0, F_DUPFD_CLOEXEC, 3) } ?? -1 }
+            guard reader >= 0 else { return nil }
+            return await withTaskCancellationHandler {
+                await GuestSocketIO.perform {
+                    defer { close(reader) }
+                    return GuestSocketIO.readMessage(
+                        GuestOpenAIRoute.SharedReply.self, on: reader, deadline: .now + .seconds(32))
+                }
+            } onCancel: {
+                revoke()
+            }
+        }
+
+        func revoke() {
+            socket.withLock { fd in
+                guard let descriptor = fd else { return }
+                fd = nil
+                GuestExecWire.stop(descriptor)
+                close(descriptor)
+            }
+        }
+
+        deinit { revoke() }
+    }
+
     static func wait(for runtime: VMRuntime, boot: VMBoot, seconds: Int) async throws {
         let path = try socket(from: boot)
         let deadline = ContinuousClock.now + .seconds(seconds)
@@ -70,12 +109,15 @@ enum VMGuestCommandClient {
             "Timed out waiting for AgentVM-Guest. The VM is still running. Open its console to sign in or open Guest.")
     }
 
-    static func run(_ request: GuestExecRequest, in runtime: VMRuntime, boot: VMBoot) async throws -> Int32 {
+    static func run(
+        _ request: GuestExecRequest, in runtime: VMRuntime, boot: VMBoot, route: RouteLifetime? = nil
+    ) async throws -> Int32 {
         let path = try socket(from: boot)
         let selected = selection(runtime, boot: boot)
         let name = runtime.record.name
-        let result = await GuestSocketIO.perform {
+        let operation: @Sendable () -> Result<Int32, any Error> = {
             Result {
+                guard route?.isClosed != true else { throw AgentVMError("The VM’s offline OpenAI route ended.") }
                 if request.terminal {
                     guard isatty(STDIN_FILENO) == 1, isatty(STDOUT_FILENO) == 1,
                         tcgetpgrp(STDIN_FILENO) == getpgrp()
@@ -90,12 +132,17 @@ enum VMGuestCommandClient {
                     path: path, selecting: selected, deadline: .now + .seconds(12))
                 defer { close(descriptor) }
                 guard reply == .ready else { throw failure(reply, vm: name) }
-                guard
+                guard route?.isClosed != true,
                     GuestSocketIO.writeMessage(
                         command, on: descriptor, deadline: .now + .seconds(2), limit: GuestExecWire.chunkSize)
                 else { throw AgentVMError("Could not send the command. Check its argument size and Guest connection.") }
-                return try VMGuestCommandIO(descriptor: descriptor).run(terminal: terminal)
+                return try VMGuestCommandIO(descriptor: descriptor).run(terminal: terminal, route: route)
             }
+        }
+        let result = await withTaskCancellationHandler {
+            await GuestSocketIO.perform(operation)
+        } onCancel: {
+            route?.revoke()
         }
         return try result.get()
     }
@@ -135,6 +182,7 @@ private final class VMGuestCommandIO: @unchecked Sendable {
     private var savedTerminal: termios?
     private var interrupted = false
     private var streamEnded = false
+    private var exitSignal: Int32?
 
     init(descriptor: Int32) { self.descriptor = descriptor }
 
@@ -146,13 +194,14 @@ private final class VMGuestCommandIO: @unchecked Sendable {
         return GuestExecWire.TerminalSize(size)
     }
 
-    func run(terminal: GuestExecWire.TerminalSize?) throws -> Int32 {
+    func run(terminal: GuestExecWire.TerminalSize?, route: VMGuestCommandClient.RouteLifetime?) throws -> Int32 {
         _ = signal(SIGPIPE, SIG_IGN)
         let signals = [SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP].map { number in
             watch(number) { [self] in
+                terminalLock.withLock { exitSignal = number }
                 restoreTerminal(interrupted: true)
                 GuestExecWire.stop(descriptor)
-                exit(128 + number)
+                if let route { route.revoke() } else { exit(128 + number) }
             }
         }
         defer {
@@ -177,15 +226,41 @@ private final class VMGuestCommandIO: @unchecked Sendable {
             GuestExecWire.stop(descriptor)
             inputTask.wait()
         }
-        while true {
-            let (kind, bytes) = try GuestExecWire.receive(from: descriptor)
-            switch kind {
-            case .output: try GuestExecWire.writeAll(bytes, to: STDOUT_FILENO)
-            case .errorOutput: try GuestExecWire.writeAll(bytes, to: STDERR_FILENO)
-            case .exit where bytes.count == 1: return Int32(bytes[0])
-            case .failure: throw AgentVMError(String(decoding: bytes, as: UTF8.self))
-            default: throw AgentVMError("Received an invalid guest command reply.")
+        do {
+            while true {
+                let (kind, bytes) = try GuestExecWire.receive(from: descriptor) { route?.isClosed != true }
+                switch kind {
+                case .output: try writeOutput(bytes, to: STDOUT_FILENO, route: route)
+                case .errorOutput: try writeOutput(bytes, to: STDERR_FILENO, route: route)
+                case .exit where bytes.count == 1: return Int32(bytes[0])
+                case .failure: throw AgentVMError(String(decoding: bytes, as: UTF8.self))
+                default: throw AgentVMError("Received an invalid guest command reply.")
+                }
             }
+        } catch {
+            if let number = terminalLock.withLock({ exitSignal }) { return 128 + number }
+            if route?.isClosed == true { throw AgentVMError("The VM’s offline OpenAI route ended.") }
+            throw error
+        }
+    }
+
+    private func writeOutput(_ bytes: [UInt8], to fd: Int32, route: VMGuestCommandClient.RouteLifetime?) throws {
+        guard let route else { return try GuestExecWire.writeAll(bytes, to: fd) }
+        var offset = 0
+        var event = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        while offset < bytes.count {
+            guard !route.isClosed, terminalLock.withLock({ exitSignal == nil }) else { throw CancellationError() }
+            let ready = poll(&event, 1, 100)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0, event.revents & Int16(POLLOUT) != 0 else {
+                throw GuestExecWire.Failure("The Mac output stream disconnected.")
+            }
+            let count = bytes.withUnsafeBytes { buffer in
+                Darwin.write(fd, buffer.baseAddress?.advanced(by: offset), min(Int(PIPE_BUF), buffer.count - offset))
+            }
+            if count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
+            guard count > 0 else { throw GuestExecWire.Failure("Could not write Codex output.") }
+            offset += count
         }
     }
 

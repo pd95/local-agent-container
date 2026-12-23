@@ -18,9 +18,16 @@ Usage: agentctl vm <command> [options]
                     [--allow-exec|--no-exec] [--wait-for-guest [--guest-timeout SECONDS]]
   exec --name NAME [--tty] -- COMMAND [ARGUMENT ...]
   exec --name NAME --tty
+  codex --name NAME --online [--tty] [--model SLUG] [-- CODEX ARGUMENTS]
+  codex --name NAME --online --serve
+  codex --name NAME --disable-relay
   status --name NAME
   stop --name NAME
   console --name NAME
+  chatgpt sign-in [--add|ID]
+  chatgpt sign-in ID --consent
+  chatgpt status | accounts | models
+  chatgpt use ID | sign-out [ID]
 
 Set AGENTVM_STATE_DIR to select a library, or AGENTVM_RUNNER to select a built AgentVM executable.
 --install-guest enables automatic sign-in and opens AgentVM-Guest at login. SSH is temporary.
@@ -29,7 +36,7 @@ EOF
 
 case "${1:-}" in
   -h|--help|help|"") usage; exit ;;
-  create|list|base|start|status|stop|console|exec)
+  create|list|base|start|status|stop|console|exec|chatgpt|codex)
     case "${2:-}" in -h|--help) usage; exit ;; esac ;;
   *) printf 'AgentVM: Unknown command %s. See agentctl vm --help.\n' "$1" >&2; exit 1 ;;
 esac

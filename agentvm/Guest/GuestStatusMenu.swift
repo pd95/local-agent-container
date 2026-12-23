@@ -5,11 +5,13 @@ import ServiceManagement
 final class GuestStatusMenu: NSObject, NSMenuDelegate {
     private let state: GuestAppState
     private let showSetup: () -> Void
+    private let openAI: GuestOpenAIService?
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
-    init(state: GuestAppState, showSetup: @escaping () -> Void) {
+    init(state: GuestAppState, openAI: GuestOpenAIService?, showSetup: @escaping () -> Void) {
         self.state = state
         self.showSetup = showSetup
+        self.openAI = openAI
         super.init()
         let image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: "AgentVM-Guest")
         image?.isTemplate = true
@@ -27,6 +29,29 @@ final class GuestStatusMenu: NSObject, NSMenuDelegate {
             withTitle: state.connected ? "Connected to AgentVM" : "Waiting for AgentVM", action: nil,
             keyEquivalent: ""
         ).isEnabled = false
+        if let openAI, openAI.starting || openAI.ready || openAI.hasDesktopDefault {
+            menu.addItem(.separator())
+            if openAI.starting || openAI.ready {
+                menu.addItem(
+                    withTitle: openAI.ready ? "ChatGPT on the Mac: Ready" : "Starting ChatGPT on the Mac…",
+                    action: nil, keyEquivalent: ""
+                ).isEnabled = false
+                add("Open Codex Shell", to: menu, action: #selector(openCodexShell), enabled: openAI.ready)
+                add("Stop ChatGPT Connection", to: menu, action: #selector(stopChatGPTConnection))
+            }
+            if openAI.hasDesktopDefault {
+                add(
+                    "Restore Previous Codex Default", to: menu, action: #selector(restoreDesktopDefault),
+                    enabled: !openAI.changingDesktopDefault && !openAI.starting)
+            } else if openAI.ready {
+                add(
+                    "Use ChatGPT on the Mac as Codex Default…", to: menu, action: #selector(useAsDesktopDefault),
+                    enabled: !openAI.changingDesktopDefault)
+            }
+            if openAI.desktopDefaultWarning != nil {
+                add("Show Codex Default Issue…", to: menu, action: #selector(showDesktopDefaultWarning))
+            }
+        }
         menu.addItem(.separator())
         switch state.loginStatus {
         case .enabled:
@@ -80,6 +105,77 @@ final class GuestStatusMenu: NSObject, NSMenuDelegate {
     }
 
     @objc private func openGuest() { showSetup() }
+    @objc private func openCodexShell() { openAI?.openShell() }
+    @objc private func stopChatGPTConnection() { openAI?.stop() }
+    @objc private func restoreDesktopDefault() { changeDesktopDefault(restore: true) }
+
+    @objc private func useAsDesktopDefault() {
+        let detail = "New chats in the ChatGPT app’s Codex view and new plain codex sessions will use the Mac relay."
+        let confirmed = confirmDesktopDefaultChange(
+            "Use ChatGPT on the Mac as Codex Default?", detail: detail, button: "Use as Codex Default")
+        guard confirmed else { return }
+        changeDesktopDefault(restore: false)
+    }
+
+    @objc private func showDesktopDefaultWarning() {
+        guard let message = openAI?.desktopDefaultWarning else { return }
+        presentDesktopDefaultMessage("Could Not Refresh the Codex Default", detail: message, warning: true)
+    }
+
+    private func changeDesktopDefault(restore: Bool, replaceLaterEdits: Bool = false) {
+        guard let openAI else { return }
+        Task {
+            do {
+                let outcome =
+                    if restore {
+                        try await openAI.restoreDesktopDefault(replaceLaterEdits: replaceLaterEdits)
+                    } else {
+                        try await openAI.useAsDesktopDefault()
+                    }
+                switch outcome {
+                case .enabled:
+                    let detail = "Start a new chat in Codex. Reopen the ChatGPT app if it uses the previous provider."
+                    presentDesktopDefaultMessage("ChatGPT on the Mac Is the Codex Default", detail: detail)
+                case .restored:
+                    presentDesktopDefaultMessage(
+                        "Previous Codex Default Restored",
+                        detail: "Start a new Codex session to use the restored settings.")
+                case .restoreNeedsApproval:
+                    let detail = "This replaces later edits to the defaults and preserves other Codex settings."
+                    if confirmDesktopDefaultChange(
+                        "Replace Later Codex Default Edits?", detail: detail, button: "Restore Previous Default")
+                    {
+                        changeDesktopDefault(restore: true, replaceLaterEdits: true)
+                    }
+                case .unchanged:
+                    break
+                }
+            } catch {
+                presentDesktopDefaultMessage(
+                    "Could Not Change the Codex Default", detail: error.localizedDescription, warning: true)
+            }
+        }
+    }
+
+    private func confirmDesktopDefaultChange(_ title: String, detail: String, button: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func presentDesktopDefaultMessage(_ title: String, detail: String, warning: Bool = false) {
+        let alert = NSAlert()
+        alert.alertStyle = warning ? .warning : .informational
+        alert.messageText = title
+        alert.informativeText = detail
+        NSApp.activate()
+        alert.runModal()
+    }
+
     @objc private func openAtLogin() { state.enableOpenAtLogin() }
     @objc private func stopOpeningAtLogin() { state.disableOpenAtLogin() }
     @objc private func openLoginItemsSettings() { SMAppService.openSystemSettingsLoginItems() }

@@ -27,6 +27,15 @@ enum VMGuestCommandLocal {
         let version: Int
         let vm: UUID
         let boot: UUID
+        var openAIRoute: GuestOpenAIRoute.Grant?
+        var sharedOpenAIRegistration: UUID?
+        #if DEBUG
+            var openAIRouteProof: UUID?
+        #endif
+
+        func matches(_ expected: Self) -> Bool {
+            version == expected.version && vm == expected.vm && boot == expected.boot
+        }
     }
 
     enum Reply: String, Codable, Sendable {
@@ -102,7 +111,7 @@ enum VMGuestCommandLocal {
         return descriptor
     }
 
-    private static func withAddress<T>(
+    static func withAddress<T>(
         _ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T
     ) throws -> T {
         var address = sockaddr_un()
@@ -210,6 +219,14 @@ final class VMGuestCommandSocket {
     private var clients: [Int32: RelayState] = [:]
     private var session = VMGuestCommandSession()
     var readiness: VMGuestCommandReadiness { session.readiness }
+    var pinnedGuest: GuestExecWire.Session? { session.pinned }
+    var canOpenAIRoute: (() -> Bool)?
+    private var openAIRoute: VMOpenAIRoute?
+    var hasOpenAIRoute: Bool { openAIRoute != nil }
+    #if DEBUG
+        var canOpenAIRouteProof: (() -> Bool)?
+        private var openAIRouteProof: VMOpenAIRouteProof?
+    #endif
 
     init(device: VZVirtioSocketDevice, vm: UUID, boot: UUID, canServe: @escaping () -> Bool) throws {
         let (descriptor, path) = try VMGuestCommandLocal.listen()
@@ -250,6 +267,10 @@ final class VMGuestCommandSocket {
     }
 
     private func closeClients() {
+        revokeOpenAIRoute()
+        #if DEBUG
+            revokeOpenAIRouteProof()
+        #endif
         for (descriptor, state) in clients {
             state.stop()
             GuestExecWire.stop(descriptor)
@@ -276,7 +297,7 @@ final class VMGuestCommandSocket {
                     VMGuestCommandLocal.Selection.self, on: local, deadline: .now + .seconds(2))
             }
             guard let requested else { return }
-            guard requested == selection else {
+            guard requested.matches(selection) else {
                 await reply(.wrongVM, to: local)
                 return
             }
@@ -289,6 +310,17 @@ final class VMGuestCommandSocket {
                 await reply(readiness == .unsupported ? .unsupported : .waiting, to: local)
                 return
             }
+            if let grant = requested.openAIRoute {
+                await serveOpenAIRoute(
+                    grant, registration: requested.sharedOpenAIRegistration, local: local, state: state, pinned: pinned)
+                return
+            }
+            #if DEBUG
+                if let grant = requested.openAIRouteProof {
+                    await serveOpenAIRouteProof(grant, local: local, state: state, pinned: pinned)
+                    return
+                }
+            #endif
             guard
                 let remote = try? await GuestVirtioConnection.connect(
                     device, port: GuestExecWire.port, until: .now + .seconds(2))
@@ -355,6 +387,131 @@ final class VMGuestCommandSocket {
             }
         }
     }
+
+    func revokeOpenAIRoute() {
+        openAIRoute?.revoke()
+        openAIRoute = nil
+    }
+
+    private func serveOpenAIRoute(
+        _ grant: GuestOpenAIRoute.Grant, registration: UUID?, local: Int32, state: RelayState,
+        pinned: GuestExecWire.Session
+    ) async {
+        let version = pinned.openAIRouteVersion
+        let legacyVersions: [Int?] = [GuestOpenAIRoute.version, GuestOpenAIRoute.previousSharedVersion]
+        let acceptsForegroundVersion = registration == nil && legacyVersions.contains(version)
+        guard version == GuestOpenAIRoute.sharedVersion || acceptsForegroundVersion else {
+            await reply(.unsupported, to: local)
+            return
+        }
+        guard canOpenAIRoute?() == true, VMOpenAIRouteSocket.isPrivateWebSocket(grant.socket) else {
+            await reply(.revoked, to: local)
+            return
+        }
+        guard openAIRoute == nil else {
+            await reply(.busy, to: local)
+            return
+        }
+        guard let ownerEnd = GuestSocketIO.EndMonitor(socket: local), !ownerEnd.isClosed else { return }
+        let route = VMOpenAIRoute(device: device, grant: grant, owner: local) { [weak self] in
+            guard let self else { return false }
+            return canServe() && canOpenAIRoute?() == true && readiness == .ready
+                && session.pinned == pinned && !state.stopped && !ownerEnd.isClosed
+        }
+        openAIRoute = route
+        defer {
+            route.revoke()
+            if openAIRoute === route { openAIRoute = nil }
+        }
+        if let registration {
+            let activation = GuestOpenAIRoute.SharedGrant(
+                registration: registration, capability: grant.capability, instance: UUID())
+            await serveSharedOpenAIRoute(activation, route: route, local: local, pinned: pinned, ownerEnd: ownerEnd)
+            return
+        }
+        await GuestSocketIO.perform {
+            defer { state.stop() }
+            guard GuestSocketIO.writeMessage(VMGuestCommandLocal.Reply.ready, on: local, deadline: .now + .seconds(2))
+            else { return }
+            _ = GuestSocketIO.read(count: 1, on: local) { !state.stopped && !ownerEnd.isClosed }
+        }
+    }
+
+    private func serveSharedOpenAIRoute(
+        _ grant: GuestOpenAIRoute.SharedGrant, route: VMOpenAIRoute, local: Int32, pinned: GuestExecWire.Session,
+        ownerEnd: GuestSocketIO.EndMonitor
+    ) async {
+        guard
+            let remote = try? await GuestVirtioConnection.connect(
+                device, port: GuestExecWire.port, until: .now + .seconds(2))
+        else {
+            await reply(.waiting, to: local)
+            return
+        }
+        defer { remote.socket.close() }
+        let guest = remote.socket.fileDescriptor
+        guard GuestSocketIO.prepare(guest), route.attachGuestOwner(guest) else { return }
+        defer { route.detachGuestOwner() }
+        let watchOwner = Task {
+            while !ownerEnd.isClosed {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            route.revoke()
+        }
+        defer { watchOwner.cancel() }
+        await GuestSocketIO.perform {
+            let deadline = ContinuousClock.now + .seconds(2)
+            guard GuestSocketIO.readMessage(GuestExecWire.Session.self, on: guest, deadline: deadline) == pinned,
+                !ownerEnd.isClosed,
+                GuestSocketIO.writeMessage(VMGuestCommandLocal.Reply.ready, on: local, deadline: deadline),
+                GuestSocketIO.writeMessage(
+                    GuestExecWire.GuestRequest.openAIRoute(grant), on: guest, deadline: deadline),
+                let result = GuestSocketIO.readMessage(
+                    GuestOpenAIRoute.SharedReply.self, on: guest, deadline: .now + .seconds(30)),
+                GuestSocketIO.writeMessage(result, on: local, deadline: .now + .seconds(2)),
+                case .ready = result
+            else { return }
+            // The guest closes this socket on local stop, logout or server exit.
+            _ = GuestSocketIO.read(count: 1, on: guest) { !ownerEnd.isClosed }
+        }
+    }
+
+    #if DEBUG
+        func revokeOpenAIRouteProof() {
+            openAIRouteProof?.revoke()
+            openAIRouteProof = nil
+        }
+
+        private func serveOpenAIRouteProof(
+            _ grant: UUID, local: Int32, state: RelayState, pinned: GuestExecWire.Session
+        ) async {
+            guard canOpenAIRouteProof?() == true else {
+                await reply(.revoked, to: local)
+                return
+            }
+            guard openAIRouteProof == nil else {
+                await reply(.busy, to: local)
+                return
+            }
+            let route = VMOpenAIRouteProof(device: device, grant: grant, owner: local) { [weak self] in
+                guard let self else { return false }
+                return canServe() && canOpenAIRouteProof?() == true && readiness == .ready
+                    && session.pinned == pinned && !state.stopped
+            }
+            openAIRouteProof = route
+            defer {
+                route.revoke()
+                if openAIRouteProof === route { openAIRouteProof = nil }
+            }
+            await GuestSocketIO.perform {
+                guard
+                    GuestSocketIO.writeMessage(
+                        VMGuestCommandLocal.Reply.ready, on: local, deadline: .now + .seconds(2))
+                else { return }
+                _ = GuestSocketIO.read(count: 1, on: local) { !state.stopped }
+            }
+        }
+    #endif
 
     private func reply(_ reply: VMGuestCommandLocal.Reply, to descriptor: Int32) async {
         _ = await GuestSocketIO.perform {
