@@ -5,9 +5,8 @@ import Synchronization
 
 enum GuestOpenAIRoute {
     static let port: UInt32 = 51830
-    static let version = 3
     static let sharedVersion = 5
-    static let previousSharedVersion = 4
+    static let foregroundVersion = 6
     static let profileName = "agentvm-chatgpt"
     static let profileFile = "\(profileName).config.toml"
     static let serviceDirectory = ".codex/agentvm-chatgpt"
@@ -25,11 +24,21 @@ enum GuestOpenAIRoute {
         let registration: UUID
         let capability: UUID
         let instance: UUID
+        var foregroundModel: String?
     }
 
     enum SharedReply: Codable, Sendable {
         case ready
+        case foregroundReady(String)
         case failed(String)
+    }
+
+    static func supportsShared(version: Int?) -> Bool {
+        version == sharedVersion || version == foregroundVersion
+    }
+
+    static func provider(for registration: UUID) -> String {
+        "agentvm_chatgpt_\(registration.uuidString.lowercased())"
     }
 
     struct Reply: Codable, Sendable {

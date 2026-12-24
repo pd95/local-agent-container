@@ -699,7 +699,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var relayGuest: GuestExecWire.Session? {
         guard relayAvailable, !finishing, boot.shutdown == nil, machine?.state == .running,
             guestCommands?.readiness == .ready,
-            let guest = guestCommands?.pinnedGuest, guest.openAIRouteVersion == GuestOpenAIRoute.sharedVersion
+            let guest = guestCommands?.pinnedGuest, GuestOpenAIRoute.supportsShared(version: guest.openAIRouteVersion)
         else { return nil }
         return guest
     }

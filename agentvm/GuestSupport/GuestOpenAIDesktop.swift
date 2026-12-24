@@ -16,16 +16,16 @@ nonisolated struct GuestOpenAIDesktop {
         case restore(replaceLaterEdits: Bool)
     }
 
-    enum Outcome: Sendable {
+    enum Outcome: Equatable, Sendable {
         case unchanged
         case enabled
         case restored
         case restoreNeedsApproval
     }
 
-    // The receipt contains JSON fragments for only the keys AgentVM edits. A null represents an absent key.
-    private typealias Values = [String: Data]
+    typealias Values = [String: Data]
 
+    // A JSON null represents an absent key.
     private struct Receipt: Codable {
         let registration: UUID
         let before: Values
@@ -33,7 +33,7 @@ nonisolated struct GuestOpenAIDesktop {
         var pending: Values?
     }
 
-    private struct Location: Sendable {
+    struct Location: Sendable {
         let config: URL
         let service: URL
         let helper: URL
@@ -54,34 +54,14 @@ nonisolated struct GuestOpenAIDesktop {
         return lstat(path, &info) == 0
     }
 
-    static func run(_ operation: Operation, using profile: GuestOpenAIProfile) async throws -> Outcome {
-        guard let helper = Bundle.main.executableURL else { throw failed }
-        let location = Location(
-            config: profile.directory.appending(path: "config.toml"), service: profile.serviceDirectory, helper: helper)
-        var sockets: [Int32] = [-1, -1]
-        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw failed }
-        let descriptor = sockets[0]
-        let child = FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true)
-        defer { close(descriptor) }
-        guard GuestOpenAIRoute.configure(descriptor), fcntl(sockets[1], F_SETFD, FD_CLOEXEC) == 0 else { throw failed }
-        let process = profile.server(transport: "stdio://", cwd: profile.directory)
-        process.standardInput = child
-        process.standardOutput = child
-        try process.run()
-        defer { if process.isRunning { process.terminate() } }
-        try child.close()
-        let result = await withTaskCancellationHandler {
-            await GuestSocketIO.perform {
-                Result { try perform(operation, at: location, on: descriptor) }
-            }
-        } onCancel: {
-            GuestExecWire.stop(descriptor)
-        }
-        try Task.checkCancellation()
-        return try result.get()
+    protocol ConfigurationAccess {
+        mutating func readConfiguration(_ file: URL) throws -> Configuration
+        mutating func write(_ values: Values, to file: URL, version: String) throws
     }
 
-    private static func perform(_ operation: Operation, at location: Location, on descriptor: Int32) throws -> Outcome {
+    static func perform(
+        _ operation: Operation, at location: Location, via rpc: inout some ConfigurationAccess
+    ) throws -> Outcome {
         let lockPath = location.service.appending(path: "desktop-default.lock").path
         let lock = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard lock >= 0 else { throw failed }
@@ -89,27 +69,55 @@ nonisolated struct GuestOpenAIDesktop {
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
             throw GuestDeveloperToolsError("A Codex default change is already in progress. Try again.")
         }
-        let receipt = try loadReceipt(location.receipt)
-        var rpc = RPC(descriptor: descriptor)
+        var receipt = try loadReceipt(location.receipt)
+        if receipt == nil {
+            switch operation {
+            case .refresh, .restore: return .unchanged
+            case .enable: break
+            }
+        }
+        let configuration = try rpc.readConfiguration(location.config)
+        if var initial = receipt, initial.applied == initial.before, let pending = initial.pending {
+            let current = try configuration.values(for: initial.before.keys)
+            if current == initial.before {
+                try FileManager.default.removeItem(at: location.receipt)
+                receipt = nil
+            } else if current == pending {
+                initial.applied = pending
+                initial.pending = nil
+                try writePrivate(JSONEncoder().encode(initial), at: location.receipt)
+                receipt = initial
+            } else {
+                if case .restore(let replaceLaterEdits) = operation {
+                    guard replaceLaterEdits else { return .restoreNeedsApproval }
+                } else {
+                    throw GuestDeveloperToolsError("Codex provider settings changed. Review them before retrying.")
+                }
+            }
+        }
         switch operation {
         case .enable(let route):
             if let receipt, receipt.registration != route.registration {
                 throw GuestDeveloperToolsError("Restore the previous Codex default before choosing another account.")
             }
-            try apply(route, previous: receipt, at: location, via: &rpc)
+            try apply(route, previous: receipt, configuration: configuration, at: location, via: &rpc)
             return .enabled
         case .refresh(let route):
             guard let receipt, receipt.registration == route.registration else { return .unchanged }
-            try apply(route, previous: receipt, at: location, via: &rpc)
+            try apply(route, previous: receipt, configuration: configuration, at: location, via: &rpc)
             return .unchanged
         case .restore(let replaceLaterEdits):
             guard let receipt else { return .unchanged }
-            return try restore(receipt, replaceLaterEdits: replaceLaterEdits, at: location, via: &rpc)
+            return try restore(
+                receipt, replaceLaterEdits: replaceLaterEdits, configuration: configuration, at: location, via: &rpc)
         }
     }
 
-    private static func apply(_ route: Route, previous: Receipt?, at location: Location, via rpc: inout RPC) throws {
-        let provider = GuestOpenAIProfile.provider(for: route.registration)
+    private static func apply(
+        _ route: Route, previous: Receipt?, configuration: Configuration, at location: Location,
+        via rpc: inout some ConfigurationAccess
+    ) throws {
+        let provider = GuestOpenAIRoute.provider(for: route.registration)
         let providerKey = "model_providers.\(provider)"
         let catalog = location.catalog(for: route.registration)
         let authorization: [String: Any] = ["command": location.helper.path, "args": route.authArguments]
@@ -124,7 +132,6 @@ nonisolated struct GuestOpenAIDesktop {
             "features.unbounded_connection_retries": fragment(false),
             providerKey: fragment(providerSettings),
         ]
-        let configuration = try rpc.readConfiguration(location.config)
         let current = try configuration.values(for: target.keys)
         var receipt = previous ?? Receipt(registration: route.registration, before: current, applied: current)
         var preserveModel = false
@@ -159,9 +166,9 @@ nonisolated struct GuestOpenAIDesktop {
     }
 
     private static func restore(
-        _ receipt: Receipt, replaceLaterEdits: Bool, at location: Location, via rpc: inout RPC
+        _ receipt: Receipt, replaceLaterEdits: Bool, configuration: Configuration, at location: Location,
+        via rpc: inout some ConfigurationAccess
     ) throws -> Outcome {
-        let configuration = try rpc.readConfiguration(location.config)
         let current = try configuration.values(for: receipt.before.keys)
         let edits = receipt.before.filter { current[$0.key] != $0.value }
         let conflict = edits.keys.contains {
@@ -192,7 +199,7 @@ nonisolated struct GuestOpenAIDesktop {
         else { throw failed }
         let keys: Set<String> = [
             "model", "model_provider", "model_catalog_json", "features.unbounded_connection_retries",
-            "model_providers.\(GuestOpenAIProfile.provider(for: receipt.registration))",
+            "model_providers.\(GuestOpenAIRoute.provider(for: receipt.registration))",
         ]
         guard Set(receipt.before.keys) == keys, Set(receipt.applied.keys) == keys,
             receipt.pending.map({ Set($0.keys) == keys }) ?? true
@@ -212,11 +219,11 @@ nonisolated struct GuestOpenAIDesktop {
         guard rename(temporary.path, url.path) == 0 else { throw failed }
     }
 
-    private static var failed: GuestDeveloperToolsError {
+    static var failed: GuestDeveloperToolsError {
         GuestDeveloperToolsError("Could not update the Codex default. Check that Codex is current and try again.")
     }
 
-    private struct Configuration {
+    struct Configuration {
         let effective: [String: Any]
         let user: [String: Any]
         let version: String
@@ -233,74 +240,6 @@ nonisolated struct GuestOpenAIDesktop {
             let section = String(key[..<separator])
             let entry = String(key[key.index(after: separator)...])
             return (user[section] as? [String: Any])?[entry]
-        }
-    }
-
-    private struct RPC {
-        let descriptor: Int32
-        let deadline = ContinuousClock.now + .seconds(8)
-        var pending = Data()
-
-        mutating func readConfiguration(_ file: URL) throws -> Configuration {
-            let client = ["clientInfo": ["name": "AgentVM-Guest", "version": "1"]]
-            let params: [String: Any] = ["includeLayers": true, "cwd": file.deletingLastPathComponent().path]
-            guard call("initialize", id: 1, params: client) != nil, send(["method": "initialized"]),
-                let result = call("config/read", id: 2, params: params),
-                let effective = result["config"] as? [String: Any], let layers = result["layers"] as? [[String: Any]],
-                let layer = layers.first(where: { item in
-                    guard let name = item["name"] as? [String: Any] else { return false }
-                    return name["type"] as? String == "user" && name["file"] as? String == file.path
-                }), let values = layer["config"] as? [String: Any], let version = layer["version"] as? String
-            else { throw failed }
-            return Configuration(effective: effective, user: values, version: version)
-        }
-
-        mutating func write(_ values: Values, to file: URL, version: String) throws {
-            let edits: [[String: Any]] = try values.sorted { $0.key < $1.key }.map { key, data in
-                let value = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
-                return ["keyPath": key, "value": value, "mergeStrategy": "replace"]
-            }
-            let params: [String: Any] = ["edits": edits, "expectedVersion": version, "filePath": file.path]
-            guard let result = call("config/batchWrite", id: 3, params: params), result["status"] as? String == "ok"
-            else {
-                throw GuestDeveloperToolsError(
-                    "Codex could not safely save the default. Check for config changes and try again.")
-            }
-        }
-
-        mutating func call(_ method: String, id: Int, params: [String: Any]) -> [String: Any]? {
-            guard send(["method": method, "id": id, "params": params]) else { return nil }
-            while let line = nextLine() {
-                guard let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                    message["id"] as? Int == id
-                else { continue }
-                return message["result"] as? [String: Any]
-            }
-            return nil
-        }
-
-        func send(_ value: [String: Any]) -> Bool {
-            guard let bytes = try? JSONSerialization.data(withJSONObject: value) else { return false }
-            return GuestSocketIO.write(Array(bytes) + [10], on: descriptor, deadline: deadline)
-        }
-
-        mutating func nextLine() -> Data? {
-            var buffer = [UInt8](repeating: 0, count: 8192)
-            while .now < deadline, pending.count <= 1024 * 1024 {
-                if let end = pending.firstIndex(of: 10) {
-                    let line = pending.prefix(upTo: end)
-                    pending.removeSubrange(...end)
-                    return line
-                }
-                guard GuestSocketIO.ready(descriptor, for: POLLIN, deadline: deadline) else { return nil }
-                let count = buffer.withUnsafeMutableBytes { recv(descriptor, $0.baseAddress, $0.count, 0) }
-                if count > 0 {
-                    pending.append(contentsOf: buffer.prefix(count))
-                } else if count == 0 || (errno != EINTR && errno != EAGAIN) {
-                    return nil
-                }
-            }
-            return nil
         }
     }
 }

@@ -34,12 +34,12 @@ enum VMGuestCodexClient {
         if !options.isEmpty, options.popFirst() != "--" { throw usage }
         return try await withRoute(
             in: runtime, boot: boot, shared: false, model: model, startInvocation: startInvocation
-        ) { invocation, grant, route in
+        ) { _, activation, route in
+            guard case .foregroundReady(let manifest) = activation else { throw invalidActivation }
             let command = [
                 "--", "/bin/sh", "-c",
                 "exec \"$HOME/Applications/AgentVM-Guest.app/Contents/MacOS/AgentVM-Guest\" \"$@\"",
-                "agentvm-codex", GuestOpenAIRoute.launchArgument, grant.capability.uuidString, invocation.model,
-                invocation.registration.uuidString,
+                "agentvm-codex", GuestOpenAIRoute.launchArgument, manifest,
             ]
             let request = try GuestExecRequest(ArraySlice((tty ? ["--tty"] : []) + command + options))
             return try await VMGuestCommandClient.run(request, in: runtime, boot: boot, route: route)
@@ -55,7 +55,8 @@ enum VMGuestCodexClient {
         try await withRoute(
             in: runtime, boot: boot, shared: true, model: nil, startInvocation: startInvocation, canStart: canStart
         ) {
-            invocation, _, route in
+            invocation, activation, route in
+            guard case .ready = activation else { throw invalidActivation }
             onReady(invocation.registration)
             while !route.isClosed { try await Task.sleep(for: .milliseconds(100)) }
             return EXIT_SUCCESS
@@ -66,8 +67,8 @@ enum VMGuestCodexClient {
         in runtime: VMRuntime, boot: VMBoot, shared: Bool, model: String?,
         startInvocation: (String?) async throws -> VMChatGPTCommand.Invocation,
         canStart: () -> Bool = { true },
-        run: (VMChatGPTCommand.Invocation, GuestOpenAIRoute.Grant, VMGuestCommandClient.RouteLifetime) async throws
-            -> Int32
+        run: (VMChatGPTCommand.Invocation, GuestOpenAIRoute.SharedReply, VMGuestCommandClient.RouteLifetime)
+            async throws -> Int32
     ) async throws -> Int32 {
         guard boot.shutdown == nil else {
             throw AgentVMError("Wait for the VM to finish shutting down before starting the relay.")
@@ -85,7 +86,8 @@ enum VMGuestCodexClient {
             guard canStart() else { throw CancellationError() }
             let selection = VMGuestCommandLocal.Selection(
                 version: GuestExecWire.version, vm: runtime.record.id, boot: boot.id, openAIRoute: gateway.grant,
-                sharedOpenAIRegistration: shared ? invocation.registration : nil)
+                sharedOpenAIRegistration: invocation.registration,
+                foregroundOpenAIModel: shared ? nil : invocation.model)
             let connected = await GuestSocketIO.perform {
                 Result {
                     try VMGuestCommandLocal.connect(
@@ -114,20 +116,16 @@ enum VMGuestCodexClient {
                 route.revoke()
             }
             defer { watchGateway.cancel() }
-            if shared {
-                let setup = await route.sharedReply()
-                try Task.checkCancellation()
-                switch setup {
-                case .ready: break
-                case .failed(let message): throw AgentVMError(message)
-                case nil:
-                    if !gateway.isRunning { throw gatewayStopped }
-                    throw AgentVMError("AgentVM-Guest did not finish starting the Codex connection.")
-                }
+            let setup = await route.sharedReply()
+            try Task.checkCancellation()
+            guard let setup else {
+                if !gateway.isRunning { throw gatewayStopped }
+                throw AgentVMError("AgentVM-Guest did not finish starting the Codex connection.")
             }
+            if case .failed(let message) = setup { throw AgentVMError(message) }
             guard canStart() else { throw CancellationError() }
             do {
-                let status = try await run(invocation, gateway.grant, route)
+                let status = try await run(invocation, setup, route)
                 guard gateway.isRunning else { throw gatewayStopped }
                 result = .success(status)
             } catch {
@@ -147,5 +145,9 @@ enum VMGuestCodexClient {
 
     private static var gatewayStopped: AgentVMError {
         AgentVMError("The Mac’s Codex gateway stopped. Start the ChatGPT connection again.")
+    }
+
+    private static var invalidActivation: AgentVMError {
+        AgentVMError("AgentVM-Guest did not start the requested Codex connection.")
     }
 }

@@ -327,6 +327,7 @@ For a single Codex session in a Mac terminal, use the foreground launcher.
 Choose the initial `MODEL` from `chatgpt models`, or omit `--model` to start
 with the first model in the account’s catalog. Use Codex’s `/model` to change
 models during the session. The foreground route ends when Codex exits.
+Update AgentVM-Guest before using the foreground launcher with this build.
 For saved conversations, use the exact thread ID on the private socket
 shown above. The shared history can contain threads from every provider.
 

@@ -67,18 +67,18 @@ nonisolated struct GuestOpenAIProfile {
     }
 
     func configure(
-        baseURL: String, catalog: Data, model: String, registration: UUID, authArguments: [String]
+        baseURL: String, catalog: Data, model: String, registration: UUID, authArguments: [String],
+        foregroundDirectory: URL? = nil
     ) throws -> [String] {
         guard let guest = Bundle.main.executableURL else {
             throw GuestDeveloperToolsError("Could not locate the guest authorization helper.")
         }
-        let overlay = directory.appending(path: GuestOpenAIRoute.profileFile)
-        let existing = try Self.isOwnedProfile(overlay)
-        let catalogURL = serviceDirectory.appending(path: "agentvm-models-\(UUID().uuidString).json")
+        let catalogURL = (foregroundDirectory ?? serviceDirectory)
+            .appending(path: "agentvm-models-\(UUID().uuidString).json")
         try catalog.write(to: catalogURL, options: .withoutOverwriting)
         var published = false
         defer { if !published { try? FileManager.default.removeItem(at: catalogURL) } }
-        let provider = Self.provider(for: registration)
+        let provider = GuestOpenAIRoute.provider(for: registration)
         let table = try [
             "name=\(Self.quoted("ChatGPT on the Mac"))",
             "base_url=\(Self.quoted(baseURL))",
@@ -96,15 +96,38 @@ nonisolated struct GuestOpenAIProfile {
             "features.unbounded_connection_retries=false",
             "model_providers.\(provider)={\(table)}",
         ]
-        let contents = ([Self.signature] + settings).joined(separator: "\n") + "\n"
-        try Data(contents.utf8).write(to: overlay, options: existing ? .atomic : .withoutOverwriting)
+        if foregroundDirectory == nil {
+            let overlay = directory.appending(path: GuestOpenAIRoute.profileFile)
+            let existing = try Self.isOwnedProfile(overlay)
+            let contents = ([Self.signature] + settings).joined(separator: "\n") + "\n"
+            try Data(contents.utf8).write(to: overlay, options: existing ? .atomic : .withoutOverwriting)
+            discardOldCatalogs(keeping: catalogURL)
+        }
         published = true
-        discardOldCatalogs(keeping: catalogURL)
         return settings
     }
 
-    static func provider(for registration: UUID) -> String {
-        "agentvm_chatgpt_\(registration.uuidString.lowercased())"
+    static let foregroundManifestName = "foreground.json"
+
+    static func foregroundSettings(at path: String) throws -> [String] {
+        let file = URL(filePath: path)
+        let folder = file.deletingLastPathComponent()
+        let unavailable = GuestDeveloperToolsError("The foreground Codex connection is unavailable.")
+        guard file.lastPathComponent == foregroundManifestName,
+            folder.deletingLastPathComponent().path == "/private/tmp",
+            folder.lastPathComponent.hasPrefix("agentvm-chatgpt.")
+        else { throw unavailable }
+        try requireOwnedDirectory(folder, privateDirectory: true)
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw unavailable }
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFREG,
+            (1...64 * 1024).contains(info.st_size),
+            let data = try input.read(upToCount: Int(info.st_size)),
+            let settings = try? JSONDecoder().decode([String].self, from: data), !settings.isEmpty
+        else { throw unavailable }
+        return settings
     }
 
     private static func quoted(_ value: String) throws -> String {

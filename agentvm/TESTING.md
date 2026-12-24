@@ -216,15 +216,20 @@ and method rejection, cutoff after the foreground connection ends, fresh
 grant access, and cutoff when the VM is asked to stop.
 
 In the same scheme, run `VMGuestCommandProofTests/revokesTheProductionRouteAndDeniesOtherOfflineVMs()`
-when the Mac has capacity for two more VMs. It gives the same production route
-capability to two disposable guests, verifies that only the selected guest can
-fetch the model catalog, and checks denial when the route closes.
+when the Mac has capacity for two more VMs. It verifies that a foreground
+launch configured for one disposable VM fails in the other guest and after
+the route closes.
 
 Run `VMGuestCommandProofTests/runsForegroundCodexThroughTheOfflineGatewayWithSyntheticInference()`
 in the same scheme to exercise the foreground launcher, guest loopback relay,
-and Mac gateway together with a disposable guest. It checks the guest TTY and
-attempts to reuse the closed route. These proofs use Node.js on the Mac and
-synthetic clients and responses.
+and Mac gateway together with a disposable guest. It checks the guest TTY,
+checks that the launcher and Codex process expose no bearer in their arguments
+or environment, and attempts to reuse the closed route. These proofs use
+Node.js on the Mac and synthetic clients and responses.
+
+The default **AgentVM Mac Proofs** scheme covers first-write recovery in
+`GuestOpenAIDesktopTests`. The cases simulate a rejected write, an applied
+write whose reply was lost, and conflicting edits before reconnection.
 
 Place the official `codex-package-aarch64-apple-darwin.tar.gz` under
 `agentvm/.build/openai-proof-installers/`. Run

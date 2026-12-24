@@ -1251,11 +1251,24 @@ struct VMGuestCommandProofTests {
                     #!/bin/sh
                     set -eu
                     test "$CODEX_HOME" = "$HOME/\(profilePath)"
-                    test "$1" = --profile
-                    test "$2" = \(GuestOpenAIRoute.profileName)
-                    overlay="$CODEX_HOME/\(GuestOpenAIRoute.profileFile)"
-                    modelURL=$(/usr/bin/awk -F '"' '{for(i=1;i<NF;i++) if ($i ~ /base_url=$/) print $(i+1)}' "$overlay")
-                    /usr/bin/grep -Fxq 'features.daemon_auto_start=false' "$overlay"
+                    test -z "${AGENTVM_CODEX_CAPABILITY+x}"
+                    settings=
+                    while [ "$1" = -c ]; do
+                      settings=$(printf '%s\\n%s' "$settings" "$2")
+                      shift 2
+                    done
+                    printf '%s\\n' "$settings" | /usr/bin/grep -Fxq 'features.daemon_auto_start=false'
+                    modelURL=$(printf '%s\\n' "$settings" | /usr/bin/awk -F '"' \\
+                      '{for(i=1;i<NF;i++) if ($i ~ /base_url=$/) print $(i+1)}')
+                    auth=$(printf '%s\\n' "$settings" | /usr/bin/awk -F '"' \\
+                      '{for(i=3;i<NF;i++) if ($i == "--openai-route-auth") print $(i-2),$i,$(i+2),$(i+4),$(i+6)}')
+                    test -n "$auth"
+                    token=$($auth)
+                    test -n "$token"
+                    processes=$(/bin/ps eww -p "$$" -p "$PPID")
+                    case "$processes" in
+                      *"$token"*|*AGENTVM_CODEX_CAPABILITY=*|*--legacy-environment*) exit 1 ;;
+                    esac
                     daemon_flags=0
                     for argument in "$@"; do
                       case "$argument" in
@@ -1272,13 +1285,15 @@ struct VMGuestCommandProofTests {
                     fi
                     for model in proof-model second-proof-model; do
                       body=$(printf '{"model":"%s","stream":true,"input":[]}' "$model")
-                      response=$(/usr/bin/curl --fail --silent --show-error --max-time 20 \\
-                        -H "Authorization: Bearer $AGENTVM_CODEX_CAPABILITY" -H 'Content-Type: application/json' \\
+                      response=$(printf 'Authorization: Bearer %s\\n' "$token" | \\
+                        /usr/bin/curl --fail --silent --show-error --max-time 20 \\
+                        -H @- -H 'Content-Type: application/json' \\
                         --data "$body" "$modelURL/responses")
                       printf '%s\\n' "$response" | /usr/bin/grep -q 'response.completed'
                     done
-                    status=$(/usr/bin/curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' \\
-                      -H "Authorization: Bearer $AGENTVM_CODEX_CAPABILITY" -H 'Content-Type: application/json' \\
+                    status=$(printf 'Authorization: Bearer %s\\n' "$token" | \\
+                      /usr/bin/curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' \\
+                      -H @- -H 'Content-Type: application/json' \\
                       --data '{"model":"unlisted-proof-model","stream":true,"input":[]}' "$modelURL/responses")
                     test "$status" = 400
                     printf '%s\\n' 'Offline Codex route complete' > "$HOME/agentvm-route-proof.txt"
@@ -1289,6 +1304,7 @@ struct VMGuestCommandProofTests {
                     cat > "$HOME/.local/bin/codex"
                     chmod 700 "$HOME/.local/bin/codex"
                     printf '%s\\n' '[tui]' 'fullscreen_transcript = false' > "$profile/config.toml"
+                    echo preserved > "$profile/\(GuestOpenAIRoute.profileFile)"
                     """
                 let exec = ["exec", "--name", runtime.record.name, "--", "/bin/sh", "-ec"]
                 let staged = try await command(exec + [install], in: runtime.library, input: Data(codex.utf8))
@@ -1313,7 +1329,13 @@ struct VMGuestCommandProofTests {
                 let status = try await VMGuestCodexClient.run(["--online"], in: runtime, boot: boot) { _ in invocation }
                 #expect(status == 0)
                 let sentinel = try await command(
-                    exec + ["test ! -e \"$HOME/.codex/auth.json\" && cat \"$HOME/agentvm-route-proof.txt\""],
+                    exec + [
+                        """
+                        test ! -e "$HOME/.codex/auth.json"
+                        test "$(cat "$HOME/.codex/\(GuestOpenAIRoute.profileFile)")" = preserved
+                        cat "$HOME/agentvm-route-proof.txt"
+                        """
+                    ],
                     in: runtime.library)
                 #expect(sentinel.status == 0 && sentinel.text == "Offline Codex route complete\n")
                 try await verifyOpenAIRouteTTY(runtime, boot: boot, invocation: invocation)
@@ -1327,17 +1349,10 @@ struct VMGuestCommandProofTests {
             let gateway = try VMOpenAIGateway(invocation: invocation)
             do {
                 try await gateway.start()
-                let selection = VMGuestCommandLocal.Selection(
-                    version: GuestExecWire.version, vm: runtime.record.id, boot: boot.id, openAIRoute: gateway.grant)
-                let (descriptor, reply) = try await connectProofRoute(runtime, selecting: selection)
-                defer { close(descriptor) }
-                try #require(reply == .ready)
-                let helper = "exec \"$HOME/Applications/AgentVM-Guest.app/Contents/MacOS/AgentVM-Guest\" \"$@\""
-                let arguments = [
-                    "/bin/sh", "-c", helper, "proof", GuestOpenAIRoute.launchArgument,
-                    gateway.grant.capability.uuidString, invocation.model, invocation.registration.uuidString,
-                    "--no-daemon",
-                ]
+                let (route, manifest) = try await connectForegroundProofRoute(
+                    runtime, boot: boot, grant: gateway.grant, invocation: invocation)
+                defer { route.revoke() }
+                let arguments = foregroundProofArguments(manifest) + ["--no-daemon"]
                 let terminal = try ProofGuestTerminal(
                     command: checkout.appending(path: "agentctl"), library: runtime.library.root,
                     name: runtime.record.name, arguments: arguments, expectedExit: 0)
@@ -1346,7 +1361,8 @@ struct VMGuestCommandProofTests {
                 try terminal.write(Array("agentvm-pty-probe\n".utf8))
                 try await terminal.expect("PROOF_RESTORED_0")
                 try await terminal.awaitExit()
-                GuestExecWire.stop(descriptor)
+                route.revoke()
+                try await waitForRemovedForegroundManifest(manifest, in: runtime)
                 let exec = ["exec", "--name", runtime.record.name, "--"]
                 let expired = try await command(exec + arguments, in: runtime.library)
                 #expect(expired.status == 1 && expired.output.isEmpty, "\(expired.diagnostics)")
@@ -1393,23 +1409,17 @@ struct VMGuestCommandProofTests {
                 let gateway = try VMOpenAIGateway(invocation: invocation)
                 do {
                     try await gateway.start()
-                    let selection = VMGuestCommandLocal.Selection(
-                        version: GuestExecWire.version, vm: selected.record.id, boot: first.id,
-                        openAIRoute: gateway.grant)
-                    let (descriptor, reply) = try await connectProofRoute(selected, selecting: selection)
-                    defer { close(descriptor) }
-                    try #require(reply == .ready)
-                    let helper = "exec \"$HOME/Applications/AgentVM-Guest.app/Contents/MacOS/AgentVM-Guest\" \"$@\""
-                    let args = [
-                        "--", "/bin/sh", "-c", helper, "proof", GuestOpenAIRoute.launchArgument,
-                        gateway.grant.capability.uuidString, invocation.model, invocation.registration.uuidString,
-                    ]
+                    let (route, manifest) = try await connectForegroundProofRoute(
+                        selected, boot: first, grant: gateway.grant, invocation: invocation)
+                    defer { route.revoke() }
+                    let args = ["--"] + foregroundProofArguments(manifest)
                     let wrong = try await command(["exec", "--name", other.record.name] + args, in: other.library)
                     #expect(wrong.status == 1 && wrong.output.isEmpty, "\(wrong.diagnostics)")
                     let selectedExec = ["exec", "--name", selected.record.name] + args
                     let right = try await command(selectedExec, in: selected.library)
                     #expect(right.status == 0 && right.text == "CATALOG_READY\n", "\(right.diagnostics)")
-                    GuestExecWire.stop(descriptor)
+                    route.revoke()
+                    try await waitForRemovedForegroundManifest(manifest, in: selected)
                     let expired = try await command(selectedExec, in: selected.library)
                     #expect(expired.status == 1 && expired.output.isEmpty, "\(expired.diagnostics)")
                     #expect(selected.status()?.id == first.id && selected.status()?.networkAttached == false)
@@ -1420,6 +1430,41 @@ struct VMGuestCommandProofTests {
                 }
                 await gateway.stop()
             }
+        }
+
+        private func connectForegroundProofRoute(
+            _ runtime: VMRuntime, boot: VMBoot, grant: GuestOpenAIRoute.Grant, invocation: VMChatGPTCommand.Invocation
+        ) async throws -> (VMGuestCommandClient.RouteLifetime, String) {
+            let selection = VMGuestCommandLocal.Selection(
+                version: GuestExecWire.version, vm: runtime.record.id, boot: boot.id, openAIRoute: grant,
+                sharedOpenAIRegistration: invocation.registration, foregroundOpenAIModel: invocation.model)
+            let (descriptor, reply) = try await connectProofRoute(runtime, selecting: selection)
+            guard reply == .ready, let route = VMGuestCommandClient.RouteLifetime(descriptor: descriptor) else {
+                close(descriptor)
+                throw AgentVMError("The proof runner declined foreground route access.")
+            }
+            guard case .foregroundReady(let manifest) = await route.sharedReply() else {
+                throw AgentVMError("The proof guest did not start the foreground route.")
+            }
+            return (route, manifest)
+        }
+
+        private func foregroundProofArguments(_ manifest: String) -> [String] {
+            let helper = "exec \"$HOME/Applications/AgentVM-Guest.app/Contents/MacOS/AgentVM-Guest\" \"$@\""
+            return ["/bin/sh", "-c", helper, "proof", GuestOpenAIRoute.launchArgument, manifest]
+        }
+
+        private func waitForRemovedForegroundManifest(_ manifest: String, in runtime: VMRuntime) async throws {
+            let wait = """
+                for attempt in 1 2 3 4 5 6 7 8 9 10; do
+                  test -e "$1" || exit 0
+                  sleep 0.1
+                done
+                exit 1
+                """
+            let arguments = ["exec", "--name", runtime.record.name, "--", "/bin/sh", "-c", wait, "proof", manifest]
+            let result = try await command(arguments, in: runtime.library)
+            try #require(result.status == 0, "\(result.diagnostics)")
         }
 
         private func withOpenAIRouteProofVMs(

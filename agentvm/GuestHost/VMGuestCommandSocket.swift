@@ -29,6 +29,7 @@ enum VMGuestCommandLocal {
         let boot: UUID
         var openAIRoute: GuestOpenAIRoute.Grant?
         var sharedOpenAIRegistration: UUID?
+        var foregroundOpenAIModel: String?
         #if DEBUG
             var openAIRouteProof: UUID?
         #endif
@@ -312,7 +313,8 @@ final class VMGuestCommandSocket {
             }
             if let grant = requested.openAIRoute {
                 await serveOpenAIRoute(
-                    grant, registration: requested.sharedOpenAIRegistration, local: local, state: state, pinned: pinned)
+                    grant, registration: requested.sharedOpenAIRegistration, model: requested.foregroundOpenAIModel,
+                    local: local, state: state, pinned: pinned)
                 return
             }
             #if DEBUG
@@ -394,13 +396,15 @@ final class VMGuestCommandSocket {
     }
 
     private func serveOpenAIRoute(
-        _ grant: GuestOpenAIRoute.Grant, registration: UUID?, local: Int32, state: RelayState,
+        _ grant: GuestOpenAIRoute.Grant, registration: UUID?, model: String?, local: Int32, state: RelayState,
         pinned: GuestExecWire.Session
     ) async {
         let version = pinned.openAIRouteVersion
-        let legacyVersions: [Int?] = [GuestOpenAIRoute.version, GuestOpenAIRoute.previousSharedVersion]
-        let acceptsForegroundVersion = registration == nil && legacyVersions.contains(version)
-        guard version == GuestOpenAIRoute.sharedVersion || acceptsForegroundVersion else {
+        let supported =
+            model == nil
+            ? GuestOpenAIRoute.supportsShared(version: version)
+            : version == GuestOpenAIRoute.foregroundVersion
+        guard let registration, supported else {
             await reply(.unsupported, to: local)
             return
         }
@@ -423,21 +427,12 @@ final class VMGuestCommandSocket {
             route.revoke()
             if openAIRoute === route { openAIRoute = nil }
         }
-        if let registration {
-            let activation = GuestOpenAIRoute.SharedGrant(
-                registration: registration, capability: grant.capability, instance: UUID())
-            await serveSharedOpenAIRoute(activation, route: route, local: local, pinned: pinned, ownerEnd: ownerEnd)
-            return
-        }
-        await GuestSocketIO.perform {
-            defer { state.stop() }
-            guard GuestSocketIO.writeMessage(VMGuestCommandLocal.Reply.ready, on: local, deadline: .now + .seconds(2))
-            else { return }
-            _ = GuestSocketIO.read(count: 1, on: local) { !state.stopped && !ownerEnd.isClosed }
-        }
+        let activation = GuestOpenAIRoute.SharedGrant(
+            registration: registration, capability: grant.capability, instance: UUID(), foregroundModel: model)
+        await serveGuestOpenAIRoute(activation, route: route, local: local, pinned: pinned, ownerEnd: ownerEnd)
     }
 
-    private func serveSharedOpenAIRoute(
+    private func serveGuestOpenAIRoute(
         _ grant: GuestOpenAIRoute.SharedGrant, route: VMOpenAIRoute, local: Int32, pinned: GuestExecWire.Session,
         ownerEnd: GuestSocketIO.EndMonitor
     ) async {
@@ -468,9 +463,13 @@ final class VMGuestCommandSocket {
                     GuestExecWire.GuestRequest.openAIRoute(grant), on: guest, deadline: deadline),
                 let result = GuestSocketIO.readMessage(
                     GuestOpenAIRoute.SharedReply.self, on: guest, deadline: .now + .seconds(30)),
-                GuestSocketIO.writeMessage(result, on: local, deadline: .now + .seconds(2)),
-                case .ready = result
+                GuestSocketIO.writeMessage(result, on: local, deadline: .now + .seconds(2))
             else { return }
+            switch result {
+            case .ready where grant.foregroundModel == nil: break
+            case .foregroundReady where grant.foregroundModel != nil: break
+            default: return
+            }
             // The guest closes this socket on local stop, logout or server exit.
             _ = GuestSocketIO.read(count: 1, on: guest) { !ownerEnd.isClosed }
         }

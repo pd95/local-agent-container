@@ -25,7 +25,7 @@ final class GuestExecService: NSObject {
         }
         return .init(
             version: GuestExecWire.version, guestBoot: boot, effectiveUser: consoleUser,
-            appSession: appSession, openAIRouteVersion: GuestOpenAIRoute.sharedVersion)
+            appSession: appSession, openAIRouteVersion: GuestOpenAIRoute.foregroundVersion)
     }
 
     init?(executable: URL?) {

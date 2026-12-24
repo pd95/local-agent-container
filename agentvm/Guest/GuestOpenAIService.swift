@@ -7,8 +7,8 @@ final class GuestOpenAIService {
     private var connection: Connection?
     private(set) var changingDesktopDefault = false
 
-    var starting: Bool { connection.map { !$0.stopped && !$0.ready } ?? false }
-    var ready: Bool { connection.map { !$0.stopped && $0.ready } ?? false }
+    var starting: Bool { connection.map { !$0.stopped && !$0.ready && $0.grant.foregroundModel == nil } ?? false }
+    var ready: Bool { connection.map { !$0.stopped && $0.ready && $0.grant.foregroundModel == nil } ?? false }
     var hasDesktopDefault: Bool { GuestOpenAIDesktop.hasReceipt }
     var desktopDefaultWarning: String? { connection?.desktopDefaultWarning }
 
@@ -61,7 +61,7 @@ final class GuestOpenAIService {
         }
         switch await startup.result {
         case .success where !current.stopped && !owner.isClosed:
-            await respond(.ready, on: descriptor)
+            await respond(current.activation, on: descriptor)
             await GuestSocketIO.perform { _ = GuestSocketIO.read(count: 1, on: descriptor) { !owner.isClosed } }
         case .failure(let error) where !owner.isClosed && !current.stopped:
             await respond(.failed(error.localizedDescription), on: descriptor)
@@ -92,6 +92,7 @@ final class GuestOpenAIService {
         private var scratch: URL?
         private(set) var shell: URL?
         private(set) var desktopRoute: GuestOpenAIDesktop.Route?
+        private(set) var activation = GuestOpenAIRoute.SharedReply.ready
         var desktopDefaultWarning: String?
         private(set) var ready = false
         private(set) var stopped = false
@@ -108,7 +109,8 @@ final class GuestOpenAIService {
             try checkOwner()
             let profile = try GuestOpenAIProfile()
             let control = profile.socket
-            guard Self.controlPeer(control) == .absent else {
+            let foreground = grant.foregroundModel != nil
+            guard foreground || Self.controlPeer(control) == .absent else {
                 throw GuestDeveloperToolsError("Stop this profile’s existing Codex App Server and try again.")
             }
             let folder = try Self.temporaryDirectory()
@@ -116,7 +118,8 @@ final class GuestOpenAIService {
             let relay = try GuestOpenAILoopback(capability: grant.capability)
             self.relay = relay
             let base = "http://127.0.0.1:\(relay.port)/v1"
-            let catalog = try await GuestOpenAICodex.fetchCatalog(baseURL: base, capability: grant.capability)
+            let catalog = try await GuestOpenAICodex.fetchCatalog(
+                baseURL: base, capability: grant.capability, model: grant.foregroundModel)
             try checkOwner()
             let credentialSocket = folder.appending(path: "auth").path
             auth = try GuestOpenAIAuth(path: credentialSocket, grant: grant, owner: owner)
@@ -126,8 +129,15 @@ final class GuestOpenAIService {
             ]
             let settings = try profile.configure(
                 baseURL: base, catalog: catalog.data, model: catalog.model, registration: grant.registration,
-                authArguments: authArguments)
+                authArguments: authArguments, foregroundDirectory: foreground ? folder : nil)
             try checkOwner()
+            if foreground {
+                let manifest = folder.appending(path: GuestOpenAIProfile.foregroundManifestName)
+                try JSONEncoder().encode(settings).write(to: manifest, options: .withoutOverwriting)
+                activation = .foregroundReady(manifest.path)
+                ready = true
+                return
+            }
             let server = profile.server(settings: settings)
             server.terminationHandler = { [weak self] _ in
                 Task { @MainActor in

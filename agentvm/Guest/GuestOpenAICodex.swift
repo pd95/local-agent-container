@@ -5,35 +5,26 @@ import Synchronization
 
 enum GuestOpenAICodex {
     static func run(_ args: [String]) async -> Int32 {
-        do { return try await launch(args) } catch {
+        do { return try launch(args) } catch {
             FileHandle.standardError.write(Data("AgentVM-Guest: \(error.localizedDescription)\n".utf8))
             return EXIT_FAILURE
         }
     }
 
-    private static func launch(_ args: [String]) async throws -> Int32 {
-        guard args.count >= 3, let capability = UUID(uuidString: args[0]),
-            args[1].range(of: #"\A[A-Za-z0-9_.-]{1,160}\z"#, options: .regularExpression) != nil,
-            let registration = UUID(uuidString: args[2])
-        else { throw GuestDeveloperToolsError("Invalid offline Codex invocation.") }
-        let arguments = args.dropFirst(3)
+    private static func launch(_ args: [String]) throws -> Int32 {
+        guard let manifest = args.first else {
+            throw GuestDeveloperToolsError("The foreground Codex connection is unavailable.")
+        }
+        let settings = try GuestOpenAIProfile.foregroundSettings(at: manifest)
+        let arguments = args.dropFirst()
         let options = arguments.prefix { $0 != "--" }
         guard !options.contains(where: { $0 == "-p" || $0 == "--profile" || $0.hasPrefix("--profile=") }) else {
-            throw GuestDeveloperToolsError("The offline OpenAI launcher selects the agentvm-chatgpt profile.")
+            throw GuestDeveloperToolsError("To select a Codex profile, start it from a guest shell.")
         }
         let profile = try GuestOpenAIProfile()
-        let relay = try GuestOpenAILoopback(capability: capability)
-        defer { relay.stop() }
-        let baseURL = "http://127.0.0.1:\(relay.port)/v1"
-        let catalog = try await fetchCatalog(baseURL: baseURL, capability: capability, model: args[1])
-        _ = try profile.configure(
-            baseURL: baseURL, catalog: catalog.data, model: catalog.model, registration: registration,
-            authArguments: [GuestOpenAIRoute.authArgument, GuestOpenAIAuth.legacyArgument])
-        var environment = profile.environment
-        environment["AGENTVM_CODEX_CAPABILITY"] = capability.uuidString
-        var launch = [profile.codex.path, "--profile", GuestOpenAIRoute.profileName]
+        var launch = [profile.codex.path] + settings.flatMap { ["-c", $0] }
         if !options.contains("--no-daemon") { launch.append("--no-daemon") }
-        return try runInForeground(launch + arguments, environment: environment)
+        return try runInForeground(launch + arguments, environment: profile.environment)
     }
 
     static func fetchCatalog(

@@ -9,7 +9,6 @@ final class GuestOpenAIAuth {
         let instance: UUID
     }
 
-    nonisolated static let legacyArgument = "--legacy-environment"
     private let grant: GuestOpenAIRoute.SharedGrant
     private let owner: GuestSocketIO.EndMonitor
     private let listener: any DispatchSourceRead
@@ -68,13 +67,7 @@ final class GuestOpenAIAuth {
     }
 
     nonisolated static func run(_ arguments: ArraySlice<String>) -> Int32 {
-        let token: UUID?
-        if arguments.elementsEqual([legacyArgument]) {
-            token = ProcessInfo.processInfo.environment["AGENTVM_CODEX_CAPABILITY"].flatMap(UUID.init(uuidString:))
-        } else {
-            token = credential(arguments)
-        }
-        guard let token else {
+        guard let token = credential(arguments) else {
             FileHandle.standardError.write(Data("AgentVM-Guest: No active ChatGPT connection for this profile.\n".utf8))
             return EXIT_FAILURE
         }
