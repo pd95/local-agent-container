@@ -230,6 +230,139 @@ terminal, with interrupts and resize events from the Mac terminal.
 Use `--tty` alone to open the user's shell. Closing the CLI ends the command
 session and leaves the VM running.
 
+## Sign in with ChatGPT on the Mac
+
+Build AgentVM with [Keychain access](#guest-administrator-passwords). Start sign-in
+from your Mac terminal and approve AgentVM’s ChatGPT access in the browser.
+The Manager stores the session in its private Mac Keychain group.
+
+```bash
+./agentctl vm chatgpt sign-in
+./agentctl vm chatgpt status
+./agentctl vm chatgpt models
+```
+
+Use `chatgpt accounts` to list saved registrations and `chatgpt use ID` to
+select one. `chatgpt sign-in --add` registers another account or workspace.
+Use `chatgpt sign-in ID` to reauthorize an existing registration, or
+`chatgpt sign-out` to end the selected account’s session on the Mac. A
+signed-out registration remains selectable for reauthorization.
+Use `chatgpt sign-in ID --consent` to enable ChatGPT plan access for a saved
+registration that lacks it.
+
+Start the VM with Guest command access enabled. Install Node.js 18.3 or later
+on the Mac and the full Codex CLI package in the guest, with
+`~/.local/bin/codex` available. Once the guest user signs in, open **Relay** in
+the Mac's VM console toolbar and choose **Allow for This VM**. Confirm the
+Mac account and guest user. Match the registration ID to `chatgpt accounts`
+if saved registrations share an email. AgentVM saves that permission and starts a fresh
+relay on later eligible boots, including when the VM starts headless. The relay
+works with VM networking connected or disconnected and stays active when you
+close the console or change the network setting. Clones start with relay access
+off.
+
+Check readiness in **Relay** or `agentctl vm status --name NAME`. Choose **Turn
+Off** to stop the VM runner's relay and clear saved permission, or run
+`agentctl vm codex --name NAME --disable-relay` with the console closed. Choose
+**Retry Relay** if startup fails or you stopped the connection in the guest.
+
+For a connection run by a Mac shell, start the VM and run `--serve`.
+
+```bash
+./agentctl vm start --name NAME --headless --no-network --wait-for-guest
+./agentctl vm codex --name NAME --online --serve
+```
+
+Keep the Mac command open while using the connection. Choose **Open Codex
+Shell** from the AgentVM-Guest menu, or use the environment commands printed
+by `--serve` in an existing guest shell. Select the native
+`agentvm-chatgpt` profile to use the Mac relay from your project directory.
+
+```bash
+cd /path/to/project
+codex --profile agentvm-chatgpt
+codex --profile agentvm-chatgpt exec 'Summarize this project.'
+```
+
+AgentVM installs `~/.codex/agentvm-chatgpt.config.toml` and refreshes its
+connection settings on each authorization. Local, direct online, and
+relayed sessions use the same `~/.codex` history. To use the relay from the
+Codex view in ChatGPT desktop and from plain `codex`, choose **Use ChatGPT on
+the Mac as Codex Default** in AgentVM-Guest while the relay is ready. Quit and
+reopen the desktop app and start a new Codex chat. Guest ChatGPT sign-in is
+unnecessary for the configured Codex provider. Codex web search is disabled
+while the relay is the default. **Restore Previous Codex Default** recovers
+your previous web-search setting and is available even after the relay stops.
+If you previously copied
+the relay provider into `config.toml` manually, remove those relay settings
+before using the automatic action.
+
+If you launch Codex independently in a guest with an HTTP proxy, exempt
+`127.0.0.1` from that proxy. For a shell, include it in `NO_PROXY` and
+`no_proxy` while retaining your existing exclusions. **Open Codex Shell** and
+the AgentVM-managed Codex processes set the loopback exception for you.
+
+For multiple interactive clients on the relay’s App Server, or to resume a
+routed conversation with its saved model, use its private socket. Select
+the exact routed conversation when resuming. A new session takes its working
+directory from `--cd`. A resumed session uses its saved directory.
+
+```bash
+relay="unix://$HOME/.codex/agentvm-chatgpt/app-server.sock"
+codex --remote "$relay" --cd "$PWD"
+codex --remote "$relay" resume THREAD_ID
+```
+
+Each grant covers the approved account and guest login for the current VM
+boot. The Mac retains the ChatGPT credentials and checks requested models
+against the authorized catalog. Closing a guest Codex window keeps the
+connection available. **Stop ChatGPT Connection** in AgentVM-Guest stops it
+for the current boot. Press Control-C to stop a connection started with
+`--serve`. VM shutdown or guest logout also ends the grant. Stop the account's
+active relays before signing out or reauthorizing it on the Mac.
+
+For a single Codex session in a Mac terminal, use the foreground launcher.
+
+```bash
+./agentctl vm codex --name NAME --online --tty --model MODEL
+```
+
+Choose the initial `MODEL` from `chatgpt models`, or omit `--model` to start
+with the first model in the account’s catalog. Use Codex’s `/model` to change
+models during the session. The foreground route ends when Codex exits.
+Update AgentVM-Guest before using the foreground launcher with this build.
+For saved conversations, use the exact thread ID on the private socket
+shown above. The shared history can contain threads from every provider.
+
+Models that use Code Mode require the matching `codex-code-mode-host`
+companion. The official online Codex installer includes it. If you installed
+Codex using AgentVM’s **Local File** option, download
+`codex-code-mode-host-aarch64-apple-darwin.tar.gz` from the same
+[Codex release](https://github.com/openai/codex/releases) as the installed CLI.
+From the Mac, run this once with the guest booted and guest commands ready.
+When upgrading, move the previous companion and its symlink aside before
+installing the version that matches the upgraded CLI.
+
+```bash
+./agentctl vm exec --name NAME -- /bin/sh -ec '
+  bin="$HOME/.local/bin"
+  dir="$HOME/.codex/packages/standalone/agentvm-offline"
+  test "$(readlink "$bin/codex")" = "$dir/codex"
+  test ! -e "$bin/codex-code-mode-host"
+  test ! -L "$bin/codex-code-mode-host"
+  test ! -e "$dir/codex-code-mode-host"
+  test ! -L "$dir/codex-code-mode-host"
+  file=$(mktemp "$dir/.code-mode-host.XXXXXX")
+  trap '\''rm -f "$file"'\'' EXIT
+  /usr/bin/tar -xOzf - codex-code-mode-host-aarch64-apple-darwin > "$file"
+  /usr/bin/codesign --verify --strict \
+    -R '\''=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"'\'' "$file"
+  chmod 755 "$file"
+  ln "$file" "$dir/codex-code-mode-host"
+  ln -s "$dir/codex-code-mode-host" "$bin/codex-code-mode-host"
+' < codex-code-mode-host-aarch64-apple-darwin.tar.gz
+```
+
 ## Guest administrator passwords
 
 In a Keychain-enabled build, **Remember guest administrator in Mac Keychain**
@@ -356,7 +489,8 @@ Guest verifies the OpenAI-signed Apple silicon executable and installs it for
 the signed-in guest user. In guest Terminal, run `~/.local/bin/codex --version`
 even if `~/.local/bin` is missing from your PATH. Use the same picker with a
 newer archive to update. The release archive contains the standalone CLI.
-Sign-in and use of online services require a connection.
+To use the Mac’s ChatGPT plan in a disconnected guest, follow
+[Sign in with ChatGPT on the Mac](#sign-in-with-chatgpt-on-the-mac).
 
 ### Share additional files
 

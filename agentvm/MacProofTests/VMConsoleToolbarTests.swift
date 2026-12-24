@@ -6,6 +6,36 @@ import Virtualization
 
 @MainActor
 struct VMConsoleToolbarTests {
+    @Test func relayMenuUsesItsOwnActionsAndReportsSavedAccess() throws {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 820, height: 560),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        var relayActions: [String] = []
+        var networkActions: [Bool] = []
+        let toolbar = VMConsoleToolbar(
+            status: VMConsoleStatus(), networkConnected: true, networkAvailable: true, networkCanConnectLive: true,
+            relayAvailable: true, stop: {}, changeNetwork: { networkActions.append($0) }, sendClipboard: {},
+            receiveClipboard: {}, approvePasswordRequest: { _ in }, allowRelay: { relayActions.append("allow") },
+            retryRelay: { relayActions.append("retry") }, turnOffRelay: { relayActions.append("off") })
+        toolbar.attach(to: window)
+        let item = try #require(window.toolbar?.items.first { $0.label == "Relay" } as? NSMenuToolbarItem)
+        func select(_ title: String) throws {
+            let entry = try #require(item.menu.item(withTitle: title))
+            let action = try #require(entry.action)
+            #expect(NSApp.sendAction(action, to: entry.target, from: entry))
+        }
+        #expect(item.menu.item(withTitle: "ChatGPT on the Mac") != nil)
+        try select("Allow for This VM…")
+        toolbar.updateRelay(.init(phase: .ready, saved: true, detail: "ChatGPT on the Mac is ready."))
+        toolbar.setNetwork(connected: false, busy: false)
+        #expect(item.toolTip?.contains("is ready") == true)
+        try select("Turn Off")
+        #expect(relayActions == ["allow", "off"])
+        #expect(networkActions.isEmpty)
+    }
+
     @Test func togglesShortcutCaptureWithoutNetworkingAndKeepsItWhenTheToolbarRebuilds() throws {
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 820, height: 560),

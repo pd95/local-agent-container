@@ -205,6 +205,83 @@ enabled. The proof demonstrates a clean guest-initiated shutdown and checks
 that the CLI can request shutdown on the next boot. It removes its disposable
 VMs and base after a pass and retains the seed.
 
+## Offline OpenAI route mock
+
+Prepare this checkout's seed in **AgentVM Prepare Proof**. On **My Mac**,
+run `VMGuestCommandProofTests/streamsSyntheticResponsesOnlyToTheSelectedOfflineBoot()`
+in **AgentVM OpenAI Route Proof**. The Debug test uses a disposable VM and
+attaches a synthetic Responses stream to the selected offline runner. It
+checks a completed stream, wrong selection and capability rejection, route
+and method rejection, cutoff after the foreground connection ends, fresh
+grant access, and cutoff when the VM is asked to stop.
+
+In the same scheme, run `VMGuestCommandProofTests/revokesTheProductionRouteAndDeniesOtherOfflineVMs()`
+when the Mac has capacity for two more VMs. It verifies that a foreground
+launch configured for one disposable VM fails in the other guest and after
+the route closes.
+
+Run `VMGuestCommandProofTests/runsForegroundCodexThroughTheOfflineGatewayWithSyntheticInference()`
+in the same scheme to exercise the foreground launcher, guest loopback relay,
+and Mac gateway together with a disposable guest. It checks the guest TTY,
+checks that the launcher and Codex process expose no bearer in their arguments
+or environment, and attempts to reuse the closed route. These proofs use
+Node.js on the Mac and synthetic clients and responses.
+
+The default **AgentVM Mac Proofs** scheme covers first-write recovery in
+`GuestOpenAIDesktopTests`. The cases simulate a rejected write, an applied
+write whose reply was lost, and conflicting edits before reconnection. It
+checks web search is disabled on relay activation and restored afterward.
+The `VMGuestCommandProofTests` selectors still apply to the console,
+foreground, shared, and live proof files.
+
+Place the official `codex-package-aarch64-apple-darwin.tar.gz` under
+`agentvm/.build/openai-proof-installers/`. Run
+`VMGuestCommandProofTests/runsSharedOfflineCodexWithNativeClients()` in
+**AgentVM OpenAI Route Proof**. The test stages stock Codex in a disposable
+offline guest. It verifies two explicit attachments to the routed App Server
+from different directories, named-profile inference and `codex exec --cd`,
+cold resume with the saved model, preservation of ordinary Codex settings,
+and revocation of a pending inference request. It uses synthetic inference.
+
+Use `VMChatGPTAccountTests` in **AgentVM Mac Proofs** for callback, ID-token,
+scope, and account-lock checks. A Keychain-enabled build also exercises
+separate synthetic registrations and cleans up their entries. For the live
+account check, authorize `agentctl vm chatgpt sign-in` in the Mac browser and run
+`agentctl vm chatgpt models` to verify the selected account’s model catalog.
+
+For live inference, place the official `codex-package-aarch64-apple-darwin.tar.gz` under
+`agentvm/.build/openai-proof-installers/`.
+With an authorized Mac account, run
+`VMGuestCommandProofTests/runsRealCodexAndAShellCommandInADisconnectedGuest()`
+individually in **AgentVM OpenAI Live Proof**. The test stages the full signed
+Codex package in a disposable VM, verifies a shell command and completed
+response, and resumes the same conversation through a fresh route. It opens
+the Codex model picker and makes another turn after switching models in one
+TTY session. It runs a direct shell command from the TUI and checks that
+Codex reports completion and an empty background terminal list. It checks that
+the guest stayed disconnected and preserved its Codex preferences and
+synthetic auth file. It then opens the shared connection using `--serve`
+and submits a live prompt from the guest with native `codex exec`. This test
+uses the selected account’s ChatGPT plan and needs two available models.
+The same proof saves relay authorization, uses it without a Mac foreground
+command, then starts the VM headless with networking attached and verifies
+another routed turn. It also checks ordinary guest internet access and
+revokes saved permission from the Mac CLI without disconnecting networking.
+
+For the desktop check, also stage the official Apple silicon ChatGPT app ZIP
+as `agentvm/.build/openai-proof-installers/chatgpt-desktop.zip`. Run
+`VMGuestCommandProofTests/runsSignedOutDesktopCodexAndRestoresItsDefault()`
+individually in **AgentVM OpenAI Live Proof**. The test verifies the packages'
+signatures and installs them in a clean disconnected proof VM. In its console,
+enable **Relay**, confirm the Mac account, then select **Use ChatGPT on the Mac
+as Codex Default** in AgentVM-Guest. The test checks a plain Codex CLI turn,
+then opens ChatGPT automatically. In
+a new Codex chat, ask it to reply with DESKTOP, RELAY, and VERIFIED joined by
+underscores. The test checks the guest's assistant transcript, adds an
+unrelated edit, and waits for **Restore Previous Codex Default**. It checks
+that the prior provider, model, and web-search setting return and the
+unrelated edit survives.
+
 ## Bases and revisions
 
 For the base workflow, prepare a stopped VM as above and run

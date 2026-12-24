@@ -9,6 +9,8 @@ enum VMCommand {
         do {
             try await execute(arguments)
             exit(EXIT_SUCCESS)
+        } catch is CancellationError {
+            exit(130)
         } catch {
             FileHandle.standardError.write(Data("AgentVM: \(error.localizedDescription)\n".utf8))
             exit(EXIT_FAILURE)
@@ -16,6 +18,10 @@ enum VMCommand {
     }
 
     private static func execute(_ arguments: [String]) async throws {
+        if arguments.first == "chatgpt" {
+            try await VMChatGPTCommand.run(Array(arguments.dropFirst()))
+            return
+        }
         let library = VMLibrary.configured()
         guard VZVirtualMachine.isSupported else {
             throw AgentVMError("This Mac cannot run AgentVM virtual machines.")
@@ -30,12 +36,12 @@ enum VMCommand {
             try await base(options, library: library)
         case "create":
             try await create(options, library: library)
-        case "start", "status", "stop", "console", "exec":
+        case "start", "status", "stop", "console", "exec", "codex":
             guard options.count >= 2, options[0] == "--name" else {
                 throw AgentVMError("Use \(action) --name NAME.")
             }
             let extra = options.dropFirst(2)
-            guard extra.isEmpty || action == "start" || action == "exec" else {
+            guard extra.isEmpty || action == "start" || action == "exec" || action == "codex" else {
                 throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
             }
             let name = options[1]
@@ -73,6 +79,14 @@ enum VMCommand {
                 guard let boot = runtime.status() else { throw AgentVMError("Start the selected VM first.") }
                 let status = try await VMGuestCommandClient.run(request, in: runtime, boot: boot)
                 exit(status)
+            case "codex":
+                if extra.elementsEqual(["--disable-relay"]) {
+                    try await disableSavedRelay(runtime)
+                    return
+                }
+                guard let boot = runtime.status() else { throw AgentVMError("Start the selected VM first.") }
+                let status = try await VMGuestCodexClient.run(extra, in: runtime, boot: boot)
+                exit(status)
             case "status":
                 if let boot = runtime.status() {
                     let network =
@@ -81,6 +95,7 @@ enum VMCommand {
                     print("VM: running\nNetwork: \(network)")
                     print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
                     print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
+                    if let relay = boot.relay { print("Relay: \(relay.detail)") }
                 } else {
                     print(VMFileLock.isHeld(at: runtime.lock) ? "VM: starting or stopping" : "VM: stopped")
                 }
@@ -103,6 +118,22 @@ enum VMCommand {
             }
         default:
             throw AgentVMError("Unknown VM command “\(action)”. See agentctl vm --help.")
+        }
+    }
+
+    private static func disableSavedRelay(_ runtime: VMRuntime) async throws {
+        try runtime.disableRelay()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while runtime.status()?.relay?.runnerActive == true {
+            guard .now < deadline else {
+                throw AgentVMError("Saved relay permission removed. The VM runner is still stopping the relay.")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        if runtime.status()?.relay?.phase == .command {
+            print("Saved relay permission removed. Stop the active relay from its Mac command or AgentVM-Guest.")
+        } else {
+            print("Saved relay permission removed.")
         }
     }
 

@@ -338,7 +338,7 @@ enum GuestExecProcess {
         }
     }
 
-    private static func withArguments<T>(
+    static func withArguments<T>(
         _ arguments: [String], _ operation: (UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) throws -> T
     ) throws -> T {
         var pointers = arguments.map { strdup($0) }

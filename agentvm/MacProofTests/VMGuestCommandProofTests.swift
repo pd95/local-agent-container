@@ -7,9 +7,6 @@ import Testing
 @MainActor
 struct VMGuestCommandProofTests {
     private let name = "AgentVM Proof — Console-Free"
-    private var checkout: URL {
-        URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    }
 
     @Test func parsesGuestWaitAndKeepsExecOptIn() throws {
         let arguments = ["--headless", "--allow-exec", "--wait-for-guest", "--guest-timeout", "15"]
@@ -108,34 +105,6 @@ struct VMGuestCommandProofTests {
         }
         try work.removeCloneWorkspace(
             matching: checkpoint, records: [source, clone], revisions: [base], workspace: .consoleFree)
-    }
-
-    private func useRetiredDonor(
-        _ runtime: VMRuntime, work: AssistedRestoreCheckpoint, matching checkpoint: AssistedRestoreCheckpoint.Record
-    ) throws -> VMRecord {
-        let locks = try runtime.lockStoppedRecord(busy: "The proof donor is still running.")
-        defer { for lock in locks.reversed() { lock.release() } }
-        let journal = try #require(try runtime.readGuestSetupJournal())
-        try #require(journal.phase == .retired && journal.provesRetirement)
-        try #require(runtime.hasCleanShutdown(bootID: journal.request.bootID))
-        try #require(try work.preparedVM(matching: checkpoint, alreadyLocked: true) == runtime.record)
-        var source = runtime.record
-        source.guestAccount = nil
-        source.networkOnStart = false
-        try work.library.write(source, to: runtime.directory.appending(path: "vm.json"))
-        return source
-    }
-
-    private func discardFailedDonor(in seed: AssistedRestoreCheckpoint) throws {
-        guard let prior = try? seed.openOwnedWorkspace(.consoleFree), let checkpoint = try prior.reservation(),
-            let source = try prior.preparedVM(matching: checkpoint)
-        else { return }
-        let runtime = VMRuntime(library: prior.library, record: source)
-        guard source.guestAccount?.username == "execproof" || source.guestAccount == nil,
-            try VMBaseStore(library: prior.library).revisions().isEmpty,
-            !VMFileLock.isHeld(at: runtime.lock)
-        else { return }
-        try prior.removeCloneWorkspace(matching: checkpoint, records: [source], revisions: [], workspace: .consoleFree)
     }
 
     private func verifyStartupAndCommands(
@@ -279,99 +248,11 @@ struct VMGuestCommandProofTests {
         try #require(cancellation.status == 0, "\(diagnostic)")
     }
 
-    private func waitForOutput(at path: URL) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
-        while (try? Data(contentsOf: path).isEmpty) != false, .now < deadline {
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        try #require(!(try Data(contentsOf: path)).isEmpty)
-    }
-
-    private func retireUnavailableGuest(_ runtime: VMRuntime) async throws {
-        guard let boot = runtime.status() else { return }
-        try runtime.request(.stop, boot: boot)
-        let deadline = ContinuousClock.now + .seconds(35)
-        while VMFileLock.isHeld(at: runtime.lock), .now < deadline {
-            if runtime.status()?.shutdown == .forceAvailable { try runtime.request(.forceStop, boot: boot) }
-            try await Task.sleep(for: .milliseconds(150))
-        }
-        try #require(!VMFileLock.isHeld(at: runtime.lock), "The disposable Guest readiness VM is still running.")
-    }
-
     private func awaitStopped(_ runtime: VMRuntime, boot: VMBoot) async throws {
         let deadline = ContinuousClock.now + .seconds(75)
         while VMFileLock.isHeld(at: runtime.lock), .now < deadline {
             try await Task.sleep(for: .milliseconds(250))
         }
         try #require(runtime.hasCleanShutdown(bootID: boot.id), "The guest did not record a clean shutdown.")
-    }
-
-    private struct Result {
-        let status: Int32
-        let output: Data
-        let errorOutput: Data
-
-        var text: String { String(decoding: output, as: UTF8.self) }
-        var diagnostics: String { String(decoding: errorOutput, as: UTF8.self) }
-    }
-
-    private enum OutputHold {
-        case readAfter(Duration)
-        case cancelAfter(Duration)
-    }
-
-    private func command(
-        _ arguments: [String], in library: VMLibrary, input: Data = Data(), seconds: Int = 15,
-        hold: OutputHold? = nil,
-        during: ((Process, URL) async throws -> Void)? = nil
-    ) async throws -> Result {
-        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        try FileManager.default.createDirectory(
-            at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: root) }
-        let inputFile = root.appending(path: "input")
-        let outputFile = root.appending(path: "output")
-        let errorFile = root.appending(path: "error")
-        try input.write(to: inputFile)
-        try Data().write(to: outputFile)
-        try Data().write(to: errorFile)
-        let process = Process()
-        process.executableURL = URL(filePath: "/bin/bash")
-        process.arguments = [checkout.appending(path: "agentctl").path, "vm"] + arguments
-        var environment = runnerEnvironment()
-        environment["AGENTVM_STATE_DIR"] = library.root.path
-        environment["AGENTVM_RUNNER"] = try #require(Bundle.main.executableURL).path
-        process.environment = environment
-        let readers = try [
-            FileHandle(forReadingFrom: inputFile), FileHandle(forWritingTo: outputFile),
-            FileHandle(forWritingTo: errorFile),
-        ]
-        defer { for handle in readers { try? handle.close() } }
-        process.standardInput = readers[0]
-        let outputPipe = hold.map { _ in Pipe() }
-        process.standardOutput = outputPipe?.fileHandleForWriting ?? readers[1]
-        process.standardError = readers[2]
-        try process.run()
-        defer { if process.isRunning { process.terminate() } }
-        try outputPipe?.fileHandleForWriting.close()
-        try await during?(process, outputFile)
-        var drain: Task<Data, any Error>?
-        if let hold, let outputPipe {
-            try await waitForOutput(at: errorFile)
-            switch hold {
-            case .readAfter(let duration):
-                try await Task.sleep(for: duration)
-            case .cancelAfter(let duration):
-                try await Task.sleep(for: duration)
-                process.terminate()
-            }
-            let reader = outputPipe.fileHandleForReading
-            drain = Task.detached { try reader.readToEnd() ?? Data() }
-        }
-        let deadline = ContinuousClock.now + .seconds(seconds)
-        while process.isRunning, .now < deadline { try await Task.sleep(for: .milliseconds(100)) }
-        try #require(!process.isRunning, "The proof CLI did not finish.")
-        let output = if let drain { try await drain.value } else { try Data(contentsOf: outputFile) }
-        return try Result(status: process.terminationStatus, output: output, errorOutput: Data(contentsOf: errorFile))
     }
 }

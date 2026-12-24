@@ -7,14 +7,26 @@ import Testing
 @MainActor
 final class ProofGuestTerminal {
     private let master: Int32
+    private let expectedExit: Int32
     private var child: pid_t?
     private var output = Data()
 
-    init(command: URL, library: URL, name: String) throws {
+    convenience init(
+        command: URL, library: URL, name: String,
+        arguments: [String] = ["/bin/sh", "-c", "echo PROOF_READY; exec /bin/sh -i"], expectedExit: Int32 = 19
+    ) throws {
+        let vmArguments = ["exec", "--name", name, "--tty", "--"] + arguments
+        try self.init(command: command, library: library, vmArguments: vmArguments, expectedExit: expectedExit)
+    }
+
+    init(command: URL, library: URL, vmArguments: [String], expectedExit: Int32 = 0) throws {
+        self.expectedExit = expectedExit
         let executable = try #require(Bundle.main.executableURL)
         let script = """
             before=$(/bin/stty -g) || exit 1
-            /bin/bash "$1" vm exec --name "$2" --tty -- /bin/sh -c 'echo PROOF_READY; exec /bin/sh -i'
+            command=$1
+            shift
+            /bin/bash "$command" vm "$@"
             status=$?
             after=$(/bin/stty -g) || exit 1
             if [ "$before" = "$after" ]; then
@@ -24,11 +36,12 @@ final class ProofGuestTerminal {
             fi
             exit "$status"
             """
-        let arguments = [
-            "/usr/bin/env", "AGENTVM_STATE_DIR=\(library.path)", "AGENTVM_RUNNER=\(executable.path)", "TERM=xterm",
-            "/bin/bash", "-c", script, "agentvm-proof", command.path, name,
-        ]
-        var pointers = arguments.map { strdup($0) }
+        let argv =
+            [
+                "/usr/bin/env", "AGENTVM_STATE_DIR=\(library.path)", "AGENTVM_RUNNER=\(executable.path)", "TERM=xterm",
+                "/bin/bash", "-c", script, "agentvm-proof", command.path,
+            ] + vmArguments
+        var pointers = argv.map { strdup($0) }
         defer { for pointer in pointers { free(pointer) } }
         guard let program = pointers[0], !pointers.contains(nil) else {
             throw AgentVMError("Could not allocate the terminal proof arguments.")
@@ -61,15 +74,21 @@ final class ProofGuestTerminal {
 
     func write(_ bytes: [UInt8]) throws { try GuestExecWire.writeAll(bytes, to: master) }
 
-    func expect(_ marker: String) async throws {
-        let deadline = ContinuousClock.now + .seconds(12)
+    func expect(_ marker: String, seconds: Int = 12) async throws {
+        let deadline = ContinuousClock.now + .seconds(seconds)
+        let expected = Data(marker.utf8)
+        let cursorQuery = Data([27, 91, 54, 110])
         var bytes = [UInt8](repeating: 0, count: 4_096)
-        while output.range(of: Data(marker.utf8)) == nil, .now < deadline {
+        while output.range(of: expected) == nil, .now < deadline {
             let count = bytes.withUnsafeMutableBytes { read(master, $0.baseAddress, $0.count) }
-            if count > 0 { output.append(contentsOf: bytes.prefix(count)) }
+            if count > 0 {
+                let chunk = Data(bytes.prefix(count))
+                output.append(chunk)
+                if chunk.range(of: cursorQuery) != nil { try write([27, 91, 49, 59, 49, 82]) }
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
-        try #require(output.range(of: Data(marker.utf8)) != nil, "\(String(decoding: output, as: UTF8.self))")
+        try #require(output.range(of: expected) != nil, "\(String(decoding: output.suffix(3000), as: UTF8.self))")
     }
 
     func awaitExit() async throws {
@@ -79,7 +98,7 @@ final class ProofGuestTerminal {
         while .now < deadline {
             if waitpid(pid, &status, WNOHANG) == pid {
                 child = nil
-                #expect(status >> 8 == 19 && status & 0x7f == 0)
+                #expect(status >> 8 == expectedExit && status & 0x7f == 0)
                 return
             }
             try await Task.sleep(for: .milliseconds(50))

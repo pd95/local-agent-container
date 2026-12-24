@@ -11,6 +11,7 @@ enum GuestExecWire {
         let guestBoot: UUID
         let effectiveUser: UInt32
         let appSession: UUID
+        var openAIRouteVersion: Int?
     }
 
     struct Capability: Codable, Equatable, Sendable {
@@ -47,6 +48,7 @@ enum GuestExecWire {
     enum GuestRequest: Codable, Sendable {
         case data(UUID)
         case lifetime(UUID)
+        case openAIRoute(GuestOpenAIRoute.SharedGrant)
     }
 
     enum Kind: UInt8 {

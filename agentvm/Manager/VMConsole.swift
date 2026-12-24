@@ -103,6 +103,7 @@ struct VMConsole: NSViewRepresentable {
 @MainActor
 final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private static let network = NSToolbarItem.Identifier("VMNetwork")
+    private static let relay = NSToolbarItem.Identifier("VMRelay")
     private static let shutdown = NSToolbarItem.Identifier("ShutDownGuest")
     private static let clipboard = NSToolbarItem.Identifier("SendMacClipboard")
     private static let copyClipboard = NSToolbarItem.Identifier("CopyVMClipboard")
@@ -114,6 +115,10 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private let sendClipboard: () -> Void
     private let receiveClipboard: () -> Void
     private let approvePasswordRequest: (GuestPasswordRequestWire.Identity) -> Void
+    private let relayAvailable: Bool
+    private let allowRelay: () -> Void
+    private let retryRelay: () -> Void
+    private let turnOffRelay: () -> Void
     private var networkAvailable: Bool
     private var networkConnected: Bool
     private let networkCanConnectLive: Bool
@@ -124,13 +129,18 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private weak var shortcutCaptureItem: NSToolbarItem?
     private weak var toolbar: NSToolbar?
     private weak var passwordRequestItem: NSToolbarItem?
+    private weak var relayItem: NSMenuToolbarItem?
+    private var relayStatus: VMRelayStatus?
     private var renderedPasswordRequest: GuestPasswordRequestWire.Identity?
 
     init(
         status: VMConsoleStatus, networkConnected: Bool, networkAvailable: Bool, networkCanConnectLive: Bool,
+        relayAvailable: Bool = false,
         stop: @escaping () -> Void, changeNetwork: @escaping (Bool) -> Void, sendClipboard: @escaping () -> Void,
         receiveClipboard: @escaping () -> Void,
-        approvePasswordRequest: @escaping (GuestPasswordRequestWire.Identity) -> Void
+        approvePasswordRequest: @escaping (GuestPasswordRequestWire.Identity) -> Void,
+        allowRelay: @escaping () -> Void = {}, retryRelay: @escaping () -> Void = {},
+        turnOffRelay: @escaping () -> Void = {}
     ) {
         self.status = status
         self.networkConnected = networkConnected
@@ -141,6 +151,10 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         self.sendClipboard = sendClipboard
         self.receiveClipboard = receiveClipboard
         self.approvePasswordRequest = approvePasswordRequest
+        self.relayAvailable = relayAvailable
+        self.allowRelay = allowRelay
+        self.retryRelay = retryRelay
+        self.turnOffRelay = turnOffRelay
     }
 
     func attach(to window: NSWindow) {
@@ -172,6 +186,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         if networkAvailable { items += [Self.copyClipboard, Self.clipboard, .space] }
         items.append(Self.shortcutCapture)
         if networkAvailable { items += [.space, Self.network] }
+        if relayAvailable { items += [.space, Self.relay] }
         return items + [.space, Self.shutdown]
     }
 
@@ -205,10 +220,23 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         if let networkItem { updateNetwork(networkItem) }
     }
 
+    func updateRelay(_ status: VMRelayStatus?) {
+        relayStatus = status
+        if let relayItem { configureRelay(relayItem) }
+    }
+
     func toolbar(
         _ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
+        if identifier == Self.relay, relayAvailable {
+            let item = NSMenuToolbarItem(itemIdentifier: identifier)
+            item.label = "Relay"
+            item.paletteLabel = item.label
+            if flag { relayItem = item }
+            configureRelay(item)
+            return item
+        }
         let item = NSToolbarItem(itemIdentifier: identifier)
         item.target = self
         item.autovalidates = false
@@ -284,6 +312,41 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     }
 
     @objc private func shutDown() { stop() }
+
+    private func configureRelay(_ item: NSMenuToolbarItem) {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let ready = relayStatus?.phase == .ready || relayStatus?.phase == .command
+        let service = menu.addItem(withTitle: "ChatGPT on the Mac", action: nil, keyEquivalent: "")
+        service.isEnabled = false
+        let detail = relayStatus?.detail ?? "Relay is off."
+        menu.addItem(withTitle: detail, action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(.separator())
+        if relayStatus?.saved == true {
+            if relayStatus?.phase == .ended || relayStatus?.phase == .unavailable {
+                relayAction("Retry Relay", action: #selector(retryRelayAction), in: menu)
+            }
+            relayAction("Turn Off", action: #selector(turnOffRelayAction), in: menu)
+        } else if relayStatus?.phase != .command && relayStatus?.phase != .stopping {
+            relayAction("Allow for This VM…", action: #selector(allowRelayAction), in: menu)
+        }
+        item.toolTip = "Relay. \(detail)"
+        item.image = NSImage(
+            systemSymbolName: ready ? "link.circle.fill" : "link.circle", accessibilityDescription: "Relay")
+        item.menu = menu
+        let overflow = NSMenuItem(title: item.label, action: nil, keyEquivalent: "")
+        overflow.submenu = menu.copy() as? NSMenu
+        item.menuFormRepresentation = overflow
+    }
+
+    private func relayAction(_ title: String, action: Selector, in menu: NSMenu) {
+        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+        item.target = self
+    }
+
+    @objc private func allowRelayAction() { allowRelay() }
+    @objc private func retryRelayAction() { retryRelay() }
+    @objc private func turnOffRelayAction() { turnOffRelay() }
 
     @objc private func sendMacClipboard() { sendClipboard() }
 
