@@ -3,6 +3,20 @@ import Foundation
 
 @MainActor
 final class VMOpenAIGateway {
+    enum StartupFailure: LocalizedError, Equatable {
+        case nodeMissing, nodeUnsupported, nodeCheckFailed, gatewayFailed, gatewayTimedOut
+
+        var errorDescription: String? {
+            switch self {
+            case .nodeMissing: "AgentVM could not find Node.js on the Mac. Install Node.js 18.3 or later and retry."
+            case .nodeUnsupported: "The Mac’s Node.js is too old. Update to Node.js 18.3 or later and retry."
+            case .nodeCheckFailed: "AgentVM could not run Node.js on the Mac. Check the Node.js installation and retry."
+            case .gatewayFailed: "The Mac relay stopped before it was ready. Retry the relay."
+            case .gatewayTimedOut: "The Mac relay timed out before it was ready. Retry the relay."
+            }
+        }
+    }
+
     private let invocation: VMChatGPTCommand.Invocation
     private let folder: URL
     private let apiPath: String
@@ -26,35 +40,74 @@ final class VMOpenAIGateway {
         grant = .init(capability: UUID(), socket: base + "/web")
     }
 
-    func start() async throws {
+    func start(path: String? = nil) async throws {
         guard let script = Bundle.main.url(forResource: "VMOpenAIGateway", withExtension: "mjs") else {
             throw AgentVMError("The AgentVM build is missing its Codex gateway.")
         }
+        let shellPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        let environment = ["PATH": path ?? shellPath + ":/opt/homebrew/bin:/usr/local/bin"]
+        try await Self.checkNode(environment: environment)
+        try Task.checkCancellation()
         try listen()
         let catalog = folder.appending(path: "models.json")
-        try invocation.catalog.write(to: catalog, options: .withoutOverwriting)
+        do { try invocation.catalog.write(to: catalog, options: .withoutOverwriting) } catch {
+            throw StartupFailure.gatewayFailed
+        }
         process.executableURL = URL(filePath: "/usr/bin/env")
         process.arguments = ["node", script.path, grant.socket, apiPath, catalog.path]
-        let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
-        process.environment = ["PATH": path + ":/opt/homebrew/bin:/usr/local/bin"]
+        process.environment = environment
         process.standardInput = input
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         let writer = input.fileHandleForWriting
-        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw Self.startFailure }
-        try process.run()
+        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw StartupFailure.gatewayFailed }
         do {
+            try process.run()
             try writer.write(contentsOf: Data((grant.capability.uuidString + "\n").utf8))
-        } catch { throw Self.startFailure }
+        } catch { throw StartupFailure.gatewayFailed }
         let deadline = ContinuousClock.now + .seconds(5)
         while !VMOpenAIRouteSocket.isPrivateWebSocket(grant.socket) {
-            guard process.isRunning, .now < deadline else { throw Self.startFailure }
+            guard process.isRunning else { throw StartupFailure.gatewayFailed }
+            guard .now < deadline else { throw StartupFailure.gatewayTimedOut }
             try await Task.sleep(for: .milliseconds(50))
         }
+        try Task.checkCancellation()
+        guard process.isRunning else { throw StartupFailure.gatewayFailed }
     }
 
-    private static var startFailure: AgentVMError {
-        AgentVMError("Could not start the Codex gateway. Install Node.js 18.3 or later on the Mac.")
+    private static func checkNode(environment: [String: String]) async throws {
+        let probe = Process()
+        probe.executableURL = URL(filePath: "/usr/bin/env")
+        probe.arguments = [
+            "node", "-e",
+            "var v = process.versions.node.split('.'); "
+                + "if (+v[0] < 18 || (+v[0] === 18 && +v[1] < 3)) process.exit(78);",
+        ]
+        probe.environment = environment
+        probe.standardInput = FileHandle.nullDevice
+        probe.standardOutput = FileHandle.nullDevice
+        probe.standardError = FileHandle.nullDevice
+        try Task.checkCancellation()
+        do { try probe.run() } catch { throw StartupFailure.nodeCheckFailed }
+        let deadline = ContinuousClock.now + .seconds(5)
+        do {
+            while probe.isRunning {
+                guard .now < deadline else { throw StartupFailure.nodeCheckFailed }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        } catch {
+            if probe.isRunning { kill(probe.processIdentifier, SIGKILL) }
+            await GuestSocketIO.perform { probe.waitUntilExit() }
+            throw error
+        }
+        try Task.checkCancellation()
+        guard probe.terminationReason == .exit else { throw StartupFailure.nodeCheckFailed }
+        switch probe.terminationStatus {
+        case 0: return
+        case 78: throw StartupFailure.nodeUnsupported
+        case 127: throw StartupFailure.nodeMissing
+        default: throw StartupFailure.nodeCheckFailed
+        }
     }
 
     func stop() async {

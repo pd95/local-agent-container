@@ -19,6 +19,7 @@ struct GuestOpenAIDesktopTests {
             #expect(!FileManager.default.fileExists(atPath: location.receipt.path))
             #expect(try GuestOpenAIDesktop.perform(.enable(route), at: location, via: &config) == .enabled)
             #expect(config.user["model"] as? String == "relay-model")
+            #expect(config.user["web_search"] as? String == "disabled")
         }
     }
 
@@ -41,7 +42,32 @@ struct GuestOpenAIDesktopTests {
                     == .restored)
             #expect(config.user["model"] as? String == "prior-model")
             #expect(config.user["model_provider"] as? String == "openai")
+            #expect(config.user["web_search"] as? String == "cached")
             #expect(!FileManager.default.fileExists(atPath: location.receipt.path))
+        }
+    }
+
+    @Test func aLegacyReceiptSnapshotsTheExistingSearchSettingWhenRefreshed() throws {
+        try withLocation { location in
+            var config = ConfigurationFixture(nextWrite: .succeed)
+            let route = route(for: UUID(), port: 49152)
+            #expect(try GuestOpenAIDesktop.perform(.enable(route), at: location, via: &config) == .enabled)
+            // Reproduce a save from a build that did not manage this key.
+            let data = try Data(contentsOf: location.receipt)
+            var receipt = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            for key in ["before", "applied"] {
+                var values = try #require(receipt[key] as? [String: String])
+                values.removeValue(forKey: "web_search")
+                receipt[key] = values
+            }
+            try JSONSerialization.data(withJSONObject: receipt).write(to: location.receipt)
+            config.user["web_search"] = "live"
+            #expect(try GuestOpenAIDesktop.perform(.refresh(route), at: location, via: &config) == .unchanged)
+            #expect(config.user["web_search"] as? String == "disabled")
+            #expect(
+                try GuestOpenAIDesktop.perform(.restore(replaceLaterEdits: false), at: location, via: &config)
+                    == .restored)
+            #expect(config.user["web_search"] as? String == "live")
         }
     }
 
@@ -71,7 +97,7 @@ struct GuestOpenAIDesktopTests {
         enum NextWrite { case reject, loseReply, succeed }
 
         var nextWrite: NextWrite
-        var user: [String: Any] = ["model": "prior-model", "model_provider": "openai"]
+        var user: [String: Any] = ["model": "prior-model", "model_provider": "openai", "web_search": "cached"]
         var writeCount = 0
         private var revision = 0
 

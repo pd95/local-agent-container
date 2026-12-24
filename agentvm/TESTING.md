@@ -229,7 +229,10 @@ Node.js on the Mac and synthetic clients and responses.
 
 The default **AgentVM Mac Proofs** scheme covers first-write recovery in
 `GuestOpenAIDesktopTests`. The cases simulate a rejected write, an applied
-write whose reply was lost, and conflicting edits before reconnection.
+write whose reply was lost, and conflicting edits before reconnection. It
+checks web search is disabled on relay activation and restored afterward.
+The `VMGuestCommandProofTests` selectors still apply to the console,
+foreground, shared, and live proof files.
 
 Place the official `codex-package-aarch64-apple-darwin.tar.gz` under
 `agentvm/.build/openai-proof-installers/`. Run
@@ -271,11 +274,13 @@ as `agentvm/.build/openai-proof-installers/chatgpt-desktop.zip`. Run
 individually in **AgentVM OpenAI Live Proof**. The test verifies the packages'
 signatures and installs them in a clean disconnected proof VM. In its console,
 enable **Relay**, confirm the Mac account, then select **Use ChatGPT on the Mac
-as Codex Default** in AgentVM-Guest. The test opens ChatGPT automatically. In
+as Codex Default** in AgentVM-Guest. The test checks a plain Codex CLI turn,
+then opens ChatGPT automatically. In
 a new Codex chat, ask it to reply with DESKTOP, RELAY, and VERIFIED joined by
 underscores. The test checks the guest's assistant transcript, adds an
 unrelated edit, and waits for **Restore Previous Codex Default**. It checks
-that the prior provider and model return and the unrelated edit survives.
+that the prior provider, model, and web-search setting return and the
+unrelated edit survives.
 
 ## Bases and revisions
 

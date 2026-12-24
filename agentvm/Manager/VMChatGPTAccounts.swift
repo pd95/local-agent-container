@@ -30,6 +30,8 @@ struct VMChatGPTRegistration: Codable, Equatable {
         let visible = email.map { String(decoding: $0.utf8.filter { (33...126).contains($0) }, as: UTF8.self) }
         return visible.flatMap { $0.isEmpty ? nil : String($0.prefix(120)) } ?? "ChatGPT account"
     }
+
+    var relayApprovalIdentity: String { "\(label)\nRegistration ID \(id.uuidString)" }
 }
 
 struct VMChatGPTAccounts {

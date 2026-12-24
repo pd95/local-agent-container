@@ -49,7 +49,7 @@ enum VMGuestCodexClient {
     static func serve(
         in runtime: VMRuntime, boot: VMBoot,
         startInvocation: (String?) async throws -> VMChatGPTCommand.Invocation = VMChatGPTCommand.invocation(model:),
-        canStart: () -> Bool = { true },
+        canStart: @MainActor () -> Bool = { true },
         onReady: (UUID) -> Void
     ) async throws -> Int32 {
         try await withRoute(
@@ -66,7 +66,7 @@ enum VMGuestCodexClient {
     private static func withRoute(
         in runtime: VMRuntime, boot: VMBoot, shared: Bool, model: String?,
         startInvocation: (String?) async throws -> VMChatGPTCommand.Invocation,
-        canStart: () -> Bool = { true },
+        canStart: @MainActor () -> Bool = { true },
         run: (VMChatGPTCommand.Invocation, GuestOpenAIRoute.SharedReply, VMGuestCommandClient.RouteLifetime)
             async throws -> Int32
     ) async throws -> Int32 {

@@ -6,6 +6,27 @@ import Testing
 
 @MainActor
 struct VMChatGPTAccountTests {
+    @Test func relayApprovalIdentifiesRegistrationsWithTheSameLabel() throws {
+        let first = try registration(clientID: "oaiapp_first")
+        let second = try registration(clientID: "oaiapp_second")
+        #expect(first.label == second.label)
+        #expect(first.relayApprovalIdentity == "\(first.label)\nRegistration ID \(first.id.uuidString)")
+        #expect(second.relayApprovalIdentity == "\(second.label)\nRegistration ID \(second.id.uuidString)")
+        #expect(first.relayApprovalIdentity != second.relayApprovalIdentity)
+    }
+
+    @Test func refusesHostedToolsWithOrWithoutLocalTools() throws {
+        let local: [String: Any] = ["type": "function", "name": "example_function"]
+        for hosted in ["web_search", "web_search_preview", "file_search"] {
+            let body: [String: Any] = [
+                "model": "test-model", "stream": true, "input": [],
+                "tools": [local, ["type": hosted]],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: body)
+            #expect(try VMChatGPTRequest.encode(data, allowedModels: ["test-model"]) == nil)
+        }
+    }
+
     @Test func listsVisibleModelsInOrderAndKeepsFirstMetadataForEachSlug() throws {
         let catalog = try VMChatGPTCommand.listedModels(in: [
             "models": [

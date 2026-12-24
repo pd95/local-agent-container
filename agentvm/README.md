@@ -254,7 +254,8 @@ Start the VM with Guest command access enabled. Install Node.js 18.3 or later
 on the Mac and the full Codex CLI package in the guest, with
 `~/.local/bin/codex` available. Once the guest user signs in, open **Relay** in
 the Mac's VM console toolbar and choose **Allow for This VM**. Confirm the
-Mac account and guest user. AgentVM saves that permission and starts a fresh
+Mac account and guest user. Match the registration ID to `chatgpt accounts`
+if saved registrations share an email. AgentVM saves that permission and starts a fresh
 relay on later eligible boots, including when the VM starts headless. The relay
 works with VM networking connected or disconnected and stays active when you
 close the console or change the network setting. Clones start with relay access
@@ -289,8 +290,10 @@ relayed sessions use the same `~/.codex` history. To use the relay from the
 Codex view in ChatGPT desktop and from plain `codex`, choose **Use ChatGPT on
 the Mac as Codex Default** in AgentVM-Guest while the relay is ready. Quit and
 reopen the desktop app and start a new Codex chat. Guest ChatGPT sign-in is
-unnecessary for the configured Codex provider. **Restore Previous Codex
-Default** is available even after the relay stops. If you previously copied
+unnecessary for the configured Codex provider. Codex web search is disabled
+while the relay is the default. **Restore Previous Codex Default** recovers
+your previous web-search setting and is available even after the relay stops.
+If you previously copied
 the relay provider into `config.toml` manually, remove those relay settings
 before using the automatic action.
 

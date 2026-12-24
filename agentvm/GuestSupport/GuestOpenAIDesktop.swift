@@ -28,7 +28,7 @@ nonisolated struct GuestOpenAIDesktop {
     // A JSON null represents an absent key.
     private struct Receipt: Codable {
         let registration: UUID
-        let before: Values
+        var before: Values
         var applied: Values
         var pending: Values?
     }
@@ -129,6 +129,7 @@ nonisolated struct GuestOpenAIDesktop {
             "model": fragment(route.model),
             "model_provider": fragment(provider),
             "model_catalog_json": fragment(catalog.path),
+            "web_search": fragment("disabled"),
             "features.unbounded_connection_retries": fragment(false),
             providerKey: fragment(providerSettings),
         ]
@@ -136,6 +137,12 @@ nonisolated struct GuestOpenAIDesktop {
         var receipt = previous ?? Receipt(registration: route.registration, before: current, applied: current)
         var preserveModel = false
         if previous != nil {
+            // Older receipts did not manage web search. Start from the guest's current user setting.
+            if receipt.before["web_search"] == nil {
+                receipt.before["web_search"] = current["web_search"]
+                receipt.applied["web_search"] = current["web_search"]
+                receipt.pending?["web_search"] = current["web_search"]
+            }
             let managed = target.keys.filter { $0 != "model" }
             if let pending = receipt.pending, managed.allSatisfy({ current[$0] == pending[$0] }) {
                 receipt.applied = pending
@@ -197,11 +204,12 @@ nonisolated struct GuestOpenAIDesktop {
             let data = try input.read(upToCount: Int(info.st_size)),
             let receipt = try? JSONDecoder().decode(Receipt.self, from: data)
         else { throw failed }
-        let keys: Set<String> = [
+        let legacyKeys: Set<String> = [
             "model", "model_provider", "model_catalog_json", "features.unbounded_connection_retries",
             "model_providers.\(GuestOpenAIRoute.provider(for: receipt.registration))",
         ]
-        guard Set(receipt.before.keys) == keys, Set(receipt.applied.keys) == keys,
+        let keys = Set(receipt.before.keys)
+        guard keys == legacyKeys || keys == legacyKeys.union(["web_search"]), Set(receipt.applied.keys) == keys,
             receipt.pending.map({ Set($0.keys) == keys }) ?? true
         else { throw failed }
         return receipt

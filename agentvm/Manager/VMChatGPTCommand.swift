@@ -22,10 +22,15 @@ struct VMChatGPTCommand {
     ]
 
     private let accounts: VMChatGPTAccounts
-    private let http = VMChatGPTHTTP()
+    private let http: VMChatGPTHTTP
     private var oauth: VMChatGPTOAuth { VMChatGPTOAuth(http: http) }
 
-    private init() throws { accounts = try VMChatGPTAccounts() }
+    private init() throws { self.init(accounts: try VMChatGPTAccounts(), http: VMChatGPTHTTP()) }
+
+    init(accounts: VMChatGPTAccounts, http: VMChatGPTHTTP) {
+        self.accounts = accounts
+        self.http = http
+    }
 
     static func run(_ arguments: [String]) async throws {
         guard let action = arguments.first, (1...3).contains(arguments.count) else { throw usage }
@@ -138,12 +143,12 @@ struct VMChatGPTCommand {
         return try await command.invocation(registration: command.requiredSelection(nil), model: requestedModel)
     }
 
-    static func selectedRelayAccount() throws -> (id: UUID, label: String) {
+    static func selectedRelayAccount() throws -> (id: UUID, identity: String) {
         let command = try Self()
         let id = try command.requiredSelection(nil)
         let account = try command.requiredRegistration(id)
         guard account.session != nil else { throw signInRequired }
-        return (id, account.label)
+        return (id, account.relayApprovalIdentity)
     }
 
     static func savedRelayInvocation(registration: UUID) async throws -> Invocation {
@@ -207,7 +212,7 @@ struct VMChatGPTCommand {
     }
 
     // The caller holds the shared account lifecycle lock for its entire invocation.
-    private func accessToken(id: UUID, generation: UUID) async throws -> String {
+    func accessToken(id: UUID, generation: UUID) async throws -> String {
         let deadline = ContinuousClock.now + .seconds(35)
         let lock: VMChatGPTLock
         while true {
@@ -222,8 +227,8 @@ struct VMChatGPTCommand {
         defer { withExtendedLifetime(lock) {} }
         var account = try requiredRegistration(id)
         guard let session = account.session, session.generation == generation else { throw Self.signInRequired }
-        if .now < session.refreshAt { return session.accessToken }
         try Task.checkCancellation()
+        if .now < session.refreshAt { return session.accessToken }
         // A request already sent to OpenAI can rotate the token even if the caller cancels.
         // Hold the lock until the replacement is persisted.
         let request = Task { [oauth, account, session] in try await oauth.refresh(account, session: session) }
@@ -235,7 +240,11 @@ struct VMChatGPTCommand {
             account.needsConsent = failure.code == "plan_permission_missing" ? true : nil
             if account.needsConsent != true { account.idToken = nil }
             try accounts.save(account)
+            try Task.checkCancellation()
             throw Self.signInRequired
+        } catch {
+            try Task.checkCancellation()
+            throw error
         }
         account.session = refreshed
         try accounts.save(account)
