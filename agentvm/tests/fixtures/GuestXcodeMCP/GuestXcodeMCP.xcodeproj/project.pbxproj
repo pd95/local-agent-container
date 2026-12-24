@@ -1,0 +1,96 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		A10000000000000000000001 = {
+			isa = PBXProject;
+			buildConfigurationList = A10000000000000000000009;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			knownRegions = (en, Base);
+			mainGroup = A10000000000000000000002;
+			productRefGroup = A10000000000000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (A10000000000000000000004);
+		};
+		A10000000000000000000002 = {
+			isa = PBXGroup;
+			children = (A10000000000000000000005, A10000000000000000000003);
+			sourceTree = "<group>";
+		};
+		A10000000000000000000003 = {
+			isa = PBXGroup;
+			children = (A10000000000000000000006);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000004 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A1000000000000000000000A;
+			buildPhases = (A10000000000000000000007);
+			buildRules = ();
+			dependencies = ();
+			name = GuestXcodeMCPTests;
+			productName = GuestXcodeMCPTests;
+			productReference = A10000000000000000000006;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		A10000000000000000000005 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = GuestXcodeMCPTests.swift;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000006 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle;
+			path = GuestXcodeMCPTests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		A10000000000000000000007 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A10000000000000000000008);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000008 = {
+			isa = PBXBuildFile;
+			fileRef = A10000000000000000000005;
+		};
+		A10000000000000000000009 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A1000000000000000000000B);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A1000000000000000000000A = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A1000000000000000000000C);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A1000000000000000000000B = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		A1000000000000000000000C = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = local.agentctl.GuestXcodeMCPTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+	};
+	rootObject = A10000000000000000000001;
+}

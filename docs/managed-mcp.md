@@ -90,6 +90,40 @@ types are exact files, exact directories, file regexes and directory regexes.
 See [Host artifacts](host-artifacts.md) for permission commands, MCP tool inputs,
 attachment export behavior and migration from external `container-sync` servers.
 
+## Offline Xcode MCP in an AgentVM guest
+
+For an AgentVM guest, the Mac relay can start the guest's Xcode bridge through
+plain `vm exec` over Virtio. Follow the
+[AgentVM guest readiness and approval steps](../agentvm/README.md#use-xcode-mcp-in-a-disconnected-agentvm-guest)
+first. The command runs on the Mac and selects the guest by name for each new
+MCP session. Use a disposable container for an invocation-scoped connection.
+
+```bash
+agentctl run --temp --mcp '{
+  "name": "guest-xcode",
+  "command": "/absolute/path/to/agentctl",
+  "args": [
+    "vm", "exec", "--name", "My Xcode VM", "--",
+    "/usr/bin/env", "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer",
+    "/usr/bin/xcrun", "mcpbridge"
+  ],
+  "shared": false
+}'
+```
+
+Use the Mac path to `agentctl` and the guest path to Xcode's developer
+directory. If your Mac invocation uses a custom library or runner, export
+`AGENTVM_STATE_DIR` or `AGENTVM_RUNNER` and include the respective names in
+the definition's `env_vars`. The MCP workspace path is the path in the VM.
+When the container and VM share the same Mac project folder, the container can
+edit its copy under `/workdir` and guest Xcode sees the edits through its own
+shared mount.
+
+Each MCP session owns its bridge. End the MCP session explicitly or exit the
+temporary container invocation to stop its bridge. After shutting down or
+restarting the VM, start a new session for the selected guest. The built-in
+`xcode` preset continues to select Xcode on the Mac.
+
 ## Remote Xcode MCP bridge over SSH
 
 When Xcode is installed on a macOS VM rather than on the Mac that runs the
