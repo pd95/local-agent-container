@@ -263,6 +263,25 @@ developer_dir='/Applications/Xcode.app/Contents/Developer'
 ./agentctl vm exec --name "$vm" -- /usr/bin/env "DEVELOPER_DIR=$developer_dir" /usr/bin/xcrun mcp-server status
 ```
 
+After a Mac editor saves a shared source file, a fresh guest read may briefly
+return the old bytes or report a missing file. This can happen with both
+atomic replacement and in-place writes. Before rebuilding, compare the bytes
+from the guest with the saved file on the Mac. This example uses a share
+named `Project` and runs from its Mac folder.
+
+```bash
+(
+  set -o pipefail
+  /path/to/agentctl vm exec --name "$vm" -- /bin/cat '/Volumes/My Shared Files/Project/Example.swift' </dev/null |
+    /usr/bin/cmp -s Example.swift -
+)
+```
+
+Use the path to your checkout’s `agentctl`.
+Build after the comparison exits successfully. If it fails, check the paths
+and retry the comparison. A fixed delay or a matching file size can miss
+stale contents.
+
 On a running VM, **Selected Xcode** and **Xcode MCP** in Manager and
 `vm status` report the guest's selected developer directory, approval policy
 and server activity. The policy action uses the guest's `xcode-select`
