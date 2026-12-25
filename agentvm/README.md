@@ -470,7 +470,7 @@ In a Keychain-enabled build, **Remember guest administrator in Mac Keychain**
 can save the credentials entered for Create VM or a successful setup retry.
 Use **Guest Administrator** to remember credentials or forget a saved entry.
 Create, setup retry, stopped VMs and exact base revisions allow an unverified
-first save. To replace a saved entry, start the VM, sign in as the local
+first save. To replace a VM’s saved entry, start the VM, sign in as the local
 administrator and open the current AgentVM-Guest. Choose **Update Saved
 Credentials…** and **Verify and Save** in Manager. A rejected password leaves
 the previous entry in place. **Recheck** tests the saved password without
@@ -481,6 +481,16 @@ For **Recheck** or **Update…** in Guest, open the VM console and approve the
 request on the Mac. Update AgentVM-Guest if the controls are unavailable.
 **Show Password…** requires authentication on the Mac. Entries belong to
 individual VMs and exact base revisions.
+
+To correct a base revision’s saved credentials, select the base in Manager.
+For an older revision, expand **Previous Revisions** and select the revision.
+Under **Guest Administrator**, choose **Forget Saved Credentials…** and confirm
+**Forget**. This immediately removes that revision’s entry from the Mac Keychain.
+Choose **Remember…**, enter the account name and password, and click **Save**.
+The new entry stays **Unverified** because a base revision cannot run directly.
+Save credentials separately for each clone. Updating a clone’s entry leaves
+the base entry unchanged.
+
 Renaming keeps the saved entry. Deleting a VM or base in Manager forgets the
 saved entries for the items moved to Finder Trash. If you put the files back,
 you can save the guest password again from **Guest Administrator**.
