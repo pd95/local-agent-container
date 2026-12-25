@@ -5,6 +5,22 @@ import Testing
 @testable import AgentVM
 
 struct VMGuestCommandSessionTests {
+    @Test func execReportsRevocationBeforeOpeningTheRunnerSocket() async throws {
+        let record = VMRecord(
+            id: UUID(), name: "Proof", release: "27.3", build: "proof", diskGiB: 80, cpuCount: 4, memoryGiB: 8)
+        let runtime = VMRuntime(library: VMLibrary(root: FileManager.default.temporaryDirectory), record: record)
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        boot.guestCommandReadiness = .revoked
+        boot.guestCommandSocket = "unused"
+        let request = try GuestExecRequest(["--", "/usr/bin/true"][...])
+        do {
+            _ = try await VMGuestCommandClient.run(request, in: runtime, boot: boot)
+            Issue.record("Exec accepted an ended command session.")
+        } catch {
+            #expect(error.localizedDescription == VMGuestCommandReadiness.recovery)
+        }
+    }
+
     @MainActor
     @Test(arguments: [["--online"], ["--online", "--serve"]])
     func codexChecksCommandAccessBeforeOpeningAnAccount(options: [String]) async {

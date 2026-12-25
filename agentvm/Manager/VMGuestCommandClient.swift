@@ -149,6 +149,7 @@ enum VMGuestCommandClient {
 
     private static func socket(from boot: VMBoot) throws -> String {
         guard boot.shutdown == nil else { throw AgentVMError("The selected VM is shutting down.") }
+        if boot.guestCommandReadiness == .revoked { throw AgentVMError(VMGuestCommandReadiness.recovery) }
         guard let path = boot.guestCommandSocket else {
             throw AgentVMError(
                 boot.startupWarning ?? "Guest commands are disabled for this run. Restart with --allow-exec.")
