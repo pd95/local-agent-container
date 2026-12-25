@@ -3,8 +3,16 @@ import Foundation
 
 enum GuestClipboardWire {
     enum Delivery: Equatable, Sendable { case accepted, rejected, unconfirmed }
+    enum ReadFailure: UInt8, Sendable {
+        case empty = 7
+        case unsupported = 8
+        case unreadable = 9
+        case tooLarge = 10
+    }
+
     enum CopyResult: Equatable, Sendable {
         case copied(String)
+        case unavailable(ReadFailure)
         case rejected, unconfirmed
     }
 
@@ -77,6 +85,10 @@ enum GuestClipboardWire {
             let reply = GuestSocketIO.read(count: replyLength, on: descriptor, deadline: deadline)
         else { return .unconfirmed }
         if reply == frame(rejected, nonce: id) { return .rejected }
+        if kind == readKind, let failure = ReadFailure(rawValue: reply[4]), reply == frame(failure.rawValue, nonce: id)
+        {
+            return .unavailable(failure)
+        }
         guard reply == frame(textKind, nonce: id),
             let length = GuestSocketIO.read(count: 4, on: descriptor, deadline: deadline),
             let text = readText(ofLength: length, on: descriptor, until: deadline)
@@ -109,6 +121,20 @@ enum GuestClipboardWire {
     ) -> Bool {
         let reply = frame(delivered ? accepted : rejected, nonce: request.nonce)
         return GuestSocketIO.write(reply, on: descriptor, deadline: deadline)
+    }
+
+    static func returnRead(
+        _ result: CopyResult, for request: Request, on descriptor: Int32, until deadline: ContinuousClock.Instant
+    ) -> Bool {
+        switch result {
+        case .copied(let text):
+            return returnText(text, for: request, on: descriptor, until: deadline)
+        case .unavailable(let failure):
+            let reply = frame(failure.rawValue, nonce: request.nonce)
+            return GuestSocketIO.write(reply, on: descriptor, deadline: deadline)
+        case .rejected, .unconfirmed:
+            return acknowledge(request, accepted: false, on: descriptor, until: deadline)
+        }
     }
 
     static func returnText(

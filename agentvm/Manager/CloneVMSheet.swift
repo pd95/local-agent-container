@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct CloneVMSheet: View {
+    private let library: VMLibrary
     private let sourceName: String
     private let fromVM: Bool
     private let defaults: VMCloneOptions
@@ -20,9 +21,9 @@ struct CloneVMSheet: View {
     @State private var creating = false
     @State private var problem: String?
 
-    init(base: VMBaseRevision, create: @escaping (VMCloneOptions) async throws -> Void) {
+    init(base: VMBaseRevision, library: VMLibrary, create: @escaping (VMCloneOptions) async throws -> Void) {
         self.init(
-            sourceName: base.name, supportsSharedFolders: base.supportsSharedFolders,
+            library: library, sourceName: base.name, supportsSharedFolders: base.supportsSharedFolders,
             fromVM: false, defaults: .init(base: base),
             minimum: base.resourceMinimum
         ) {
@@ -30,20 +31,23 @@ struct CloneVMSheet: View {
         }
     }
 
-    init(vm: VMRecord, name: String, create: @escaping (VMCloneOptions, Bool) async throws -> Void) {
+    init(
+        vm: VMRecord, library: VMLibrary, name: String, create: @escaping (VMCloneOptions, Bool) async throws -> Void
+    ) {
         var options = VMCloneOptions(vm: vm)
         options.name = name
         self.init(
-            sourceName: vm.name, supportsSharedFolders: vm.supportsSharedFolders,
+            library: library, sourceName: vm.name, supportsSharedFolders: vm.supportsSharedFolders,
             fromVM: true, defaults: options, minimum: vm.resourceMinimum,
             create: create)
     }
 
     private init(
-        sourceName: String, supportsSharedFolders: Bool, fromVM: Bool, defaults: VMCloneOptions,
+        library: VMLibrary, sourceName: String, supportsSharedFolders: Bool, fromVM: Bool, defaults: VMCloneOptions,
         minimum: () throws -> VMResourceMinimum,
         create: @escaping (VMCloneOptions, Bool) async throws -> Void
     ) {
+        self.library = library
         self.sourceName = sourceName
         self.fromVM = fromVM
         self.defaults = defaults
@@ -90,7 +94,7 @@ struct CloneVMSheet: View {
                 .foregroundStyle(.secondary)
             }
             Divider()
-            VMSharedFoldersEditor(supported: supportsSharedFolders, folders: $sharedFolders)
+            VMSharedFoldersEditor(library: library, supported: supportsSharedFolders, folders: $sharedFolders)
                 .disabled(creating)
             if fromVM {
                 Text("Copies the guest’s files, accounts, and settings, including Remote Login if enabled.")

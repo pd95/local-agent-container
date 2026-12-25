@@ -16,6 +16,11 @@ struct VMBoot: Codable, Equatable, Sendable {
     let id: UUID
     var networkConnected: Bool
     var shutdown: Shutdown?
+    var shutdownHint: String?
+    var shutdownFailure: String?
+    var shutdownSession: GuestShutdown.Session?
+    var administrator: GuestAdministratorVerification.Status?
+    var administratorControl: String?
     var lastGuestContact: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSystem: VMGuestSystem?
@@ -100,6 +105,24 @@ struct VMRuntime {
             throw AgentVMError("This VM session has ended.")
         }
         try Data().write(to: session(boot.id).appending(path: request.rawValue), options: .atomic)
+    }
+
+    func waitForCleanShutdown(bootID: UUID, timeout: Duration = .seconds(90)) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while .now < deadline {
+            if let active = status() {
+                guard active.id == bootID else { throw AgentVMError("The VM restarted during shutdown.") }
+                if let failure = active.shutdownFailure { throw AgentVMError(failure) }
+            } else if !VMFileLock.isHeld(at: lock) {
+                guard hasCleanShutdown(bootID: bootID), !VMFileLock.isHeld(at: lock) else {
+                    throw AgentVMError("Could not verify a clean shutdown for the selected boot.")
+                }
+                return
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw AgentVMError(
+            status()?.shutdownHint ?? "Timed out waiting for clean shutdown. Check vm status or open the console.")
     }
 
     func setNetworkOnStart(_ connected: Bool) throws {
@@ -433,6 +456,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private let startsGuestCommands: Bool
     private var passwordRequests: GuestPasswordRequestListener?
     private var administratorEnrollment: GuestAdministratorEnrollmentListener?
+    private var administratorController: VMGuestAdministratorController?
     private var runningAdministratorTarget: VMAdministratorKeychain.Target?
     private var cltGrant: GuestCLTAuthorization.Grant?
     private var cltAuthorization: GuestCLTAuthorizationListener?
@@ -463,6 +487,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var networkChange: Task<Void, Never>?
     private var forceStopWork: Task<Void, Never>?
     private var forceStopDeadline: ContinuousClock.Instant?
+    private var desktopShutdown: GuestShutdown.Request?
+    private var shutdownProbeDeadline: ContinuousClock.Instant?
     private var forceStopAttempted = false
     private var bootNetworkAttachment: VZNATNetworkDeviceAttachment?
     private var finishing = false
@@ -621,6 +647,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
             }
             listenForPasswordRequests(on: device)
+            listenForAdministratorVerification(on: device)
             listenForAdministratorEnrollment(on: device)
             if let grant = cltGrant, isOrdinarySession, activeDeveloperToolsID == grant.request.job,
                 runningAdministratorTarget == .vm(runtime.record.id, machineIdentifier: grant.machineIdentifier)
@@ -662,7 +689,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 codexMigration: { [weak self] in self?.codexMigration?.request },
                 observesSystem: { [weak self] in
                     guard let self else { return false }
-                    return isOrdinarySession && refreshRun == nil
+                    return isOrdinarySession && (refreshRun == nil || passwordRequests != nil)
                 },
                 requestsExec: { [weak self] in
                     guard let commands = self?.guestCommands else { return false }
@@ -757,7 +784,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private var relayGuestHint: String {
         if guestCommands == nil { return "Enable Guest Commands for this VM’s next start." }
-        if guestCommands?.readiness == .revoked { return "Guest command access ended. Restart the VM to reconnect." }
+        if guestCommands?.readiness == .revoked { return VMGuestCommandReadiness.recovery }
         if guestCommands?.readiness == .unsupported || guestCommands?.readiness == .ready {
             return "Update AgentVM-Guest using AgentVM Setup, then restart the VM."
         }
@@ -1112,10 +1139,22 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.xcodeMCP = nil
             boot.xcodeMCPObservedAt = nil
         }
+        if !boot.guestIsConnected() { boot.shutdownSession = nil }
+        if !boot.guestIsConnected() { boot.administrator = nil }
         boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
         if contact.checkedSystem, xcodeMCPController?.active != true {
             boot.xcodeMCP = contact.xcodeMCP
             boot.xcodeMCPObservedAt = contact.xcodeMCP == nil ? nil : boot.lastGuestContact
+        }
+        if contact.checkedSystem {
+            boot.shutdownSession = contact.shutdownSession
+            observeDesktopShutdown(contact)
+            if let administratorController {
+                administratorController.observe(contact.administrator)
+            } else {
+                boot.administrator = passwordCopyStatus(for: contact.administrator)
+            }
+            guestStatus?.administrator = boot.administrator
         }
         if let guestCommands {
             guestCommands.observe(contact)
@@ -1241,6 +1280,54 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard !finishing, boot.shutdown == nil || retryingRefresh && boot.shutdown == .forceAvailable else {
             return false
         }
+        if !retryingRefresh, machine?.state == .running, boot.guestIsConnected(), let guestStatus,
+            relayAvailable, refreshRun == nil, codexMigration == nil, runtime.canStartGuestCommands()
+        {
+            guestStatus.checkingShutdown = true
+            shutdownProbeDeadline = .now + .seconds(5)
+            guestCommands?.revoke()
+            updateShutdown(.waiting, hint: "Checking AgentVM-Guest…")
+            return true
+        }
+        return requestNativeStop()
+    }
+
+    private func observeDesktopShutdown(_ contact: GuestStatusWire.Contact) {
+        guard let guestStatus, guestStatus.checkingShutdown, boot.shutdown == .waiting else { return }
+        if let deadline = shutdownProbeDeadline {
+            shutdownProbeDeadline = nil
+            guard .now < deadline, let session = contact.shutdownSession else {
+                guestStatus.checkingShutdown = false
+                _ = requestNativeStop()
+                return
+            }
+            let request = GuestShutdown.Request(id: UUID(), hostBoot: boot.id, session: session)
+            desktopShutdown = request
+            guestStatus.shutdown = request
+            forceStopDeadline = .now + .seconds(15)
+            updateShutdown(.waiting, hint: "Shutting down…")
+            return
+        }
+        guard let request = desktopShutdown else { return }
+        guard contact.shutdownSession == request.session else {
+            guestStatus.checkingShutdown = false
+            updateShutdown(.waiting, hint: "Guest session changed. Open Console to check shutdown progress.")
+            return
+        }
+        guard let result = contact.shutdownResult, result.request == request else { return }
+        guestStatus.checkingShutdown = false
+        switch result.outcome {
+        case .submitted: break
+        case .denied:
+            shutdownFailed("Automation unavailable. Open Console to shut down macOS.")
+        case .failed:
+            shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
+        case .unconfirmed:
+            updateShutdown(.waiting, hint: "Shutdown unconfirmed. Open Console to check macOS.")
+        }
+    }
+
+    private func requestNativeStop() -> Bool {
         guard let machine, machine.canRequestStop else {
             shutdownRequestFailed(AgentVMError("macOS did not accept the shutdown request."))
             return false
@@ -1250,7 +1337,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             guestCommands?.revoke()
             if isOrdinarySession {
                 forceStopDeadline = .now + .seconds(15)
-                updateShutdown(.waiting, hint: "Shutdown requested. Confirm Shut Down in macOS if prompted.")
+                let hint =
+                    boot.guestIsConnected()
+                    ? "Open Console to confirm Shut Down if prompted."
+                    : "AgentVM-Guest is unavailable. Open Console to confirm Shut Down in macOS if prompted."
+                updateShutdown(.waiting, hint: hint)
             } else if runtime.record.temporaryTest == true {
                 consoleStatus.shutdownHint =
                     "To finish the test, confirm Shut Down in macOS. If no prompt appears, choose Apple menu → Shut Down."
@@ -1272,22 +1363,43 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func shutdownRequestFailed(_ error: any Error) {
         showConsole()
         if canForceStop {
-            updateShutdown(.forceAvailable, hint: "macOS did not accept the shutdown request.")
+            shutdownFailed("macOS did not accept the shutdown request. Open Console to shut down macOS.")
         } else {
             present(error)
         }
     }
 
+    private func shutdownFailed(_ message: String) {
+        boot.shutdownFailure = message
+        updateShutdown(.forceAvailable, hint: message)
+    }
+
     private func offerForceStopIfOverdue() {
+        if let deadline = shutdownProbeDeadline, .now >= deadline {
+            shutdownProbeDeadline = nil
+            guestStatus?.checkingShutdown = false
+            _ = requestNativeStop()
+        }
         guard let deadline = forceStopDeadline, ContinuousClock.now >= deadline, canForceStop else { return }
         forceStopDeadline = nil
-        updateShutdown(.forceAvailable, hint: "Still waiting for macOS. Confirm Shut Down in the guest if prompted.")
+        updateShutdown(
+            .forceAvailable, hint: "Still waiting for macOS. Open Console to check for unsaved changes or a prompt.")
     }
 
     private func updateShutdown(_ state: VMBoot.Shutdown, hint: String) {
         passwordRequests?.consoleClosed()
         administratorEnrollment?.revoke()
         boot.shutdown = state
+        boot.shutdownHint = hint
+        if state != .waiting {
+            shutdownProbeDeadline = nil
+            guestStatus?.shutdown = nil
+            guestStatus?.checkingShutdown = false
+            desktopShutdown = nil
+            forceStopDeadline = nil
+        } else {
+            boot.shutdownFailure = nil
+        }
         consoleStatus.shutdownHint = hint
         consoleStatus.canForceStop = state == .forceAvailable
         do {
@@ -1389,33 +1501,84 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             })
     }
 
+    private func passwordCopyStatus(
+        for account: GuestAdministratorVerification.Account?
+    ) -> GuestAdministratorVerification.Status? {
+        guard let account, account.isValid, passwordRequests != nil, boot.shutdown == nil,
+            let target = runningAdministratorTarget,
+            let summary = try? VMAdministratorKeychain(target: target).summary(),
+            summary.username == account.username
+        else { return nil }
+        return .init(boot: boot.id, account: account, saved: true, generation: summary.generation, canVerify: false)
+    }
+
+    private func listenForAdministratorVerification(on device: VZVirtioSocketDevice) {
+        guard relayAvailable, refreshRun == nil, let target = runningAdministratorTarget,
+            VMAdministratorKeychain.accessGroup != nil
+        else { return }
+        administratorController = try? VMGuestAdministratorController(
+            runtime: runtime, target: target, device: device,
+            current: { [weak self] in
+                guard let self, !finishing, boot.shutdown == nil, machine?.state == .running,
+                    relayAvailable, refreshRun == nil, codexMigration == nil
+                else { return nil }
+                return boot
+            },
+            update: { [weak self] status in
+                guard let self else { return }
+                boot.administrator = status
+                guestStatus?.administrator = status
+                try? publish()
+            })
+        boot.administratorControl = administratorController?.path
+    }
+
     private func listenForAdministratorEnrollment(on device: VZVirtioSocketDevice) {
-        guard privateNetworkProof == nil, runtime.record.temporaryTest != true, runtime.record.guestAccount == nil,
+        guard privateNetworkProof == nil, runtime.record.temporaryTest != true,
             runtime.record.refreshSourceRevisionID == nil, runtime.record.supportsAgentVMGuest,
-            let plan = runtime.record.setupPlan, let target = runningAdministratorTarget,
+            let target = runningAdministratorTarget,
             VMAdministratorKeychain.accessGroup != nil
         else { return }
         let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
-        do {
-            guard try VMAdministratorKeychain(target: target).savedUsername() == nil else { return }
-        } catch { return }
+        let plan = runtime.record.guestAccount == nil ? runtime.record.setupPlan : nil
+        let canEnroll = plan != nil && (try? VMAdministratorKeychain(target: target).summary()) == nil
+        guard canEnroll || administratorController != nil else { return }
         administratorEnrollment = GuestAdministratorEnrollmentListener(
             device: device, name: runtime.record.name,
             keychain: { [weak self] offer in
-                guard let self, offer.plan == plan.id, offer.hostBoot == boot.id, !finishing, boot.shutdown == nil,
+                guard let self, offer.hostBoot == boot.id, !finishing, boot.shutdown == nil,
                     boot.guestIsConnected(), machine?.state == .running,
                     (try? subject.target(in: runtime.library, matching: runtime.record)) == target
                 else { return nil }
+                if offer.isLive {
+                    guard let status = offer.status, let current = boot.administrator, current.canVerify,
+                        status.matchesEntry(current)
+                    else { return nil }
+                } else {
+                    guard canEnroll, offer.plan == plan?.id else { return nil }
+                }
                 return VMAdministratorKeychain(target: target)
             },
             consoleIsVisible: { [weak self] in
                 guard let window = self?.window else { return false }
                 return window.isVisible && !window.isMiniaturized
             },
+            verify: { [weak self] offer, password, descriptor in
+                guard let self, let status = offer.status, let administratorController,
+                    window?.isVisible == true, window?.isMiniaturized == false
+                else { throw VMAdministratorKeychain.Failure.changed }
+                let candidate = try password.map {
+                    try VMAdministratorKeychain.Credential(username: offer.guest.username, password: $0)
+                }
+                let request = VMGuestAdministratorController.Request(
+                    vm: runtime.record.id, status: status, candidate: candidate)
+                return try await administratorController.verify(request, client: descriptor).result
+            },
             update: { [weak self] offer, authenticating in
                 self?.consoleStatus.administratorEnrollment = offer
                 self?.consoleStatus.authenticatingAdministratorEnrollment = authenticating
             })
+        if !canEnroll { administratorEnrollment?.disableEnrollment() }
     }
 
     private func sendClipboard() {
@@ -1619,6 +1782,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         passwordRequests = nil
         administratorEnrollment?.stop()
         administratorEnrollment = nil
+        administratorController = nil
         cltAuthorization?.invalidate()
         cltAuthorization = nil
         cltGrant = nil

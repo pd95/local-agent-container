@@ -41,14 +41,12 @@ enum VMCommand {
                 throw AgentVMError("Use \(action) --name NAME.")
             }
             let extra = options.dropFirst(2)
-            guard extra.isEmpty || ["start", "exec", "codex", "xcode-mcp"].contains(action) else {
+            let waitForStop = action == "stop" && extra.elementsEqual(["--wait"])
+            guard extra.isEmpty || waitForStop || ["start", "exec", "codex", "xcode-mcp"].contains(action) else {
                 throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
             }
             let name = options[1]
-            let match = try library.records().first { $0.name == name && $0.temporaryTest != true }
-            guard var record = match else {
-                throw AgentVMError("No VM named “\(name)”.")
-            }
+            var record = try findVM(named: name, in: library.records(), library: library)
             if action == "start", record.refreshSourceRevisionID != nil {
                 let store = VMBaseStore(library: library)
                 if let revisions = try? store.revisions() {
@@ -101,8 +99,10 @@ enum VMCommand {
                         boot.privateSetupLeaseUntil != nil
                         ? "private during setup" : (boot.networkConnected ? "connected" : "disconnected")
                     print("VM: running\nNetwork: \(network)")
+                    if let hint = boot.shutdownHint { print("Shutdown: \(hint)") }
                     print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
                     print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
+                    if boot.guestCommandReadiness == .revoked { print(VMGuestCommandReadiness.recovery) }
                     if let mcp = boot.liveXcodeMCP() {
                         print("Selected Xcode: \(mcp.installation)")
                         print("Xcode MCP: \(mcp.summary)")
@@ -120,15 +120,26 @@ enum VMCommand {
                     print("Guest setup: \(automaticSetupStatus(runtime))")
                 }
             case "stop":
+                if waitForStop, record.temporaryClone == true {
+                    throw AgentVMError("Use stop without --wait for temporary VMs that move to Trash after shutdown.")
+                }
                 guard let boot = runtime.status() else {
                     guard !VMFileLock.isHeld(at: runtime.lock) else {
                         throw AgentVMError("The VM is starting or stopping. Try again in a moment.")
                     }
+                    if waitForStop, !runtime.hasCleanShutdown() {
+                        throw AgentVMError("The VM is stopped, but AgentVM cannot verify a clean shutdown.")
+                    }
                     print("VM: stopped")
                     return
                 }
-                try runtime.request(.stop, boot: boot)
-                print("Guest shutdown requested. Use the console if macOS asks for confirmation.")
+                if boot.shutdown == nil { try runtime.request(.stop, boot: boot) }
+                if waitForStop {
+                    try await runtime.waitForCleanShutdown(bootID: boot.id)
+                    print("VM: stopped cleanly")
+                } else {
+                    print(boot.shutdownHint ?? "Guest shutdown requested. Check vm status for progress.")
+                }
             default:
                 guard let boot = runtime.status() else { throw AgentVMError("Start the VM first.") }
                 try runtime.request(.console, boot: boot)
@@ -154,6 +165,18 @@ enum VMCommand {
         }
     }
 
+    static func findVM(named name: String, in records: [VMRecord], library: VMLibrary) throws -> VMRecord {
+        let visible = records.filter { $0.temporaryTest != true }
+        let exact = visible.filter { $0.name == name }
+        let key = library.canonicalName(name)
+        let matches = exact.isEmpty ? visible.filter { library.canonicalName($0.name) == key } : exact
+        guard let record = matches.first else { throw AgentVMError("No VM named “\(name)”.") }
+        guard matches.count == 1 else {
+            throw AgentVMError("More than one VM matches “\(name)”. Check the exact name with agentctl vm list.")
+        }
+        return record
+    }
+
     private static func base(_ arguments: [String], library: VMLibrary) async throws {
         let store = VMBaseStore(library: library)
         if arguments == ["list"] {
@@ -169,10 +192,7 @@ enum VMCommand {
         }
         let sourceName = arguments[2]
         let baseName = arguments[4]
-        let match = try library.records().first { $0.name == sourceName && $0.temporaryTest != true }
-        guard let source = match else {
-            throw AgentVMError("No VM named “\(sourceName)”.")
-        }
+        let source = try findVM(named: sourceName, in: library.records(), library: library)
         let saved = try await Task.detached(priority: .userInitiated) {
             try store.save(source: source, name: baseName)
         }.value

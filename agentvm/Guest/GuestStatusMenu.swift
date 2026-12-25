@@ -81,7 +81,8 @@ final class GuestStatusMenu: NSObject, NSMenuDelegate {
                 requestID: state.passwordRequest.requestID)
         case .approved:
             add(
-                "Copy Password", to: menu, action: #selector(copyPassword(_:)), enabled: state.connected,
+                "Copy Password", to: menu, action: #selector(copyPassword(_:)),
+                enabled: state.connected && state.administratorStatus?.saved == true,
                 requestID: state.passwordRequest.requestID)
             add(
                 "Cancel Password Request", to: menu, action: #selector(cancelPasswordRequest(_:)),
@@ -91,7 +92,7 @@ final class GuestStatusMenu: NSObject, NSMenuDelegate {
         default:
             add(
                 "Request Saved Administrator Password…", to: menu, action: #selector(requestPassword),
-                enabled: state.connected)
+                enabled: state.connected && state.administratorStatus?.saved == true)
         }
     }
 

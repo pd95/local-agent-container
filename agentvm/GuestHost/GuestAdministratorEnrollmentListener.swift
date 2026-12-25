@@ -13,6 +13,7 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
     private let keychain: (Wire.Offer) -> VMAdministratorKeychain?
     private let consoleIsVisible: () -> Bool
     private let update: (Wire.Offer?, Bool) -> Void
+    private let verify: (Wire.Offer, String?, Int32) async throws -> GuestAdministratorVerification.Result
     private var connection: VZVirtioSocketConnection?
     private var socket: Int32?
     private var offer: Wire.Offer?
@@ -25,12 +26,14 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
     init(
         device: VZVirtioSocketDevice, name: String,
         keychain: @escaping (Wire.Offer) -> VMAdministratorKeychain?, consoleIsVisible: @escaping () -> Bool,
+        verify: @escaping (Wire.Offer, String?, Int32) async throws -> GuestAdministratorVerification.Result,
         update: @escaping (Wire.Offer?, Bool) -> Void
     ) {
         self.device = device
         self.name = name
         self.keychain = keychain
         self.consoleIsVisible = consoleIsVisible
+        self.verify = verify
         self.update = update
         super.init()
         listener.delegate = self
@@ -41,6 +44,8 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
         revoke()
         device.removeSocketListener(forPort: Wire.port)
     }
+
+    func disableEnrollment() { acceptsEnrollment = false }
 
     func revoke() {
         revoked = true
@@ -63,7 +68,12 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
         let context = LAContext()
         authentication = context
         update(request, true)
-        let reason = "Save the administrator password for \(name) in the Mac Keychain."
+        let reason =
+            switch request.operation {
+            case .recheck: "Verify the saved administrator password for \(name) in the guest."
+            case .update: "Verify and replace the saved administrator password for \(name) in the Mac Keychain."
+            case nil: "Save the administrator password for \(name) in the Mac Keychain."
+            }
         let allowed = (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true
         guard authentication === context, offer == request, decision == nil, .now < expires else { return }
         authentication = nil
@@ -79,7 +89,7 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
         _ listener: VZVirtioSocketListener, shouldAcceptNewConnection incoming: VZVirtioSocketConnection,
         from socketDevice: VZVirtioSocketDevice
     ) -> Bool {
-        guard socketDevice === device, connection == nil, acceptsEnrollment, consoleIsVisible() else { return false }
+        guard socketDevice === device, connection == nil, consoleIsVisible() else { return false }
         let descriptor = fcntl(incoming.fileDescriptor, F_DUPFD_CLOEXEC, 3)
         guard descriptor >= 0 else { return false }
         socket = descriptor
@@ -98,6 +108,7 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
                 return GuestSocketIO.readMessage(Wire.Offer.self, on: descriptor, deadline: .now + .seconds(2))
             }
             guard !revoked, consoleIsVisible(), let request, request.guest.isValid,
+                request.isLive || (request.operation == nil && request.status == nil && acceptsEnrollment),
                 let store = keychain(request)
             else { return }
             await receive(request, store: store, on: descriptor)
@@ -106,7 +117,7 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
     }
 
     private func receive(_ request: Wire.Offer, store: VMAdministratorKeychain, on descriptor: Int32) async {
-        if let status = existingEntryStatus(in: store) {
+        if request.operation == nil, let status = existingEntryStatus(in: store) {
             await send(.init(status: status), on: descriptor)
             return
         }
@@ -130,7 +141,11 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
             return
         }
         guard consoleIsVisible(), let store = keychain(request) else { return }
-        if let status = existingEntryStatus(in: store) {
+        if request.operation == .recheck {
+            await verifyLive(request, password: nil, on: descriptor)
+            return
+        }
+        if request.operation == nil, let status = existingEntryStatus(in: store) {
             await send(.init(status: status), on: descriptor)
             return
         }
@@ -141,6 +156,10 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
         guard offer == request, .now < deadline, consoleIsVisible(), let store = keychain(request),
             let submission, submission.matches(challenge)
         else { return }
+        if request.operation == .update {
+            await verifyLive(request, password: submission.password, on: descriptor)
+            return
+        }
         clear()
         let status: Wire.Status
         do {
@@ -151,6 +170,18 @@ final class GuestAdministratorEnrollmentListener: NSObject, @preconcurrency VZVi
         } catch {
             status = .unavailable
         }
+        await send(.init(status: status), on: descriptor)
+    }
+
+    private func verifyLive(_ request: Wire.Offer, password: String?, on descriptor: Int32) async {
+        let result = try? await verify(request, password, descriptor)
+        guard offer == request, !revoked else { return }
+        let status: Wire.Status =
+            switch result {
+            case .verified: request.operation == .update ? .saved : .verified
+            case .rejected: .rejected
+            case .unavailable, nil: .unavailable
+            }
         await send(.init(status: status), on: descriptor)
     }
 

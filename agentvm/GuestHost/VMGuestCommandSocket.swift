@@ -6,6 +6,9 @@ import Virtualization
 enum VMGuestCommandReadiness: String, Codable, Sendable {
     case waiting, ready, unsupported, revoked
 
+    static let recovery =
+        "Guest command access ended. Shut down and start the VM with Guest Commands enabled (--allow-exec)."
+
     var title: String {
         switch self {
         case .waiting: "Waiting for Guest"
@@ -40,7 +43,7 @@ enum VMGuestCommandLocal {
     }
 
     enum Reply: String, Codable, Sendable {
-        case ready, waiting, unsupported, revoked, wrongVM, busy
+        case ready, waiting, unsupported, revoked, wrongVM, busy, relayUnavailable
     }
 
     static func connect(path: String, selecting selection: Selection, deadline: ContinuousClock.Instant) throws
@@ -417,7 +420,7 @@ final class VMGuestCommandSocket {
             return
         }
         guard canOpenAIRoute?() == true, VMOpenAIRouteSocket.isPrivateWebSocket(grant.socket) else {
-            await reply(.revoked, to: local)
+            await reply(.relayUnavailable, to: local)
             return
         }
         guard openAIRoute == nil else {

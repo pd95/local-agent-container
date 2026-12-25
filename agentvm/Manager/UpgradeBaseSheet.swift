@@ -2,6 +2,7 @@ import SwiftUI
 
 struct UpgradeBaseSheet: View {
     let source: VMRecord
+    let library: VMLibrary
     let upgrade: VMBaseUpgrade
     let sourceSupportsGuest: Bool
     let create: (VMBaseRevision, VMCloneOptions) async throws -> Void
@@ -18,10 +19,11 @@ struct UpgradeBaseSheet: View {
     @State private var problem: String?
 
     init(
-        source: VMRecord, upgrade: VMBaseUpgrade, name: String, sourceSupportsGuest: Bool,
+        source: VMRecord, library: VMLibrary, upgrade: VMBaseUpgrade, name: String, sourceSupportsGuest: Bool,
         create: @escaping (VMBaseRevision, VMCloneOptions) async throws -> Void
     ) {
         self.source = source
+        self.library = library
         self.upgrade = upgrade
         self.sourceSupportsGuest = sourceSupportsGuest
         self.create = create
@@ -55,7 +57,8 @@ struct UpgradeBaseSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
                     Divider()
                     VMSharedFoldersEditor(
-                        supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
+                        library: library, supported: supportsSharedFolders, folders: $sharedFolders,
+                        limitListHeight: false)
                 }
                 .padding(.horizontal, 2)
             }

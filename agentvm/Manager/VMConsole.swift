@@ -44,13 +44,10 @@ struct VMConsoleContent: View {
             }
             if let enrollment = status.administratorEnrollment {
                 HStack(spacing: 12) {
-                    Label(
-                        "Save \(enrollment.guest.username)’s password in the Mac Keychain for \(name)?",
-                        systemImage: "key"
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Don’t Save") { denyAdministratorEnrollment(enrollment) }
-                    Button("Authenticate and Save") { approveAdministratorEnrollment(enrollment) }
+                    Label(enrollment.summary(vm: name), systemImage: "key")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Cancel") { denyAdministratorEnrollment(enrollment) }
+                    Button(enrollment.approvalTitle) { approveAdministratorEnrollment(enrollment) }
                         .disabled(status.authenticatingAdministratorEnrollment)
                 }
                 .font(.callout)

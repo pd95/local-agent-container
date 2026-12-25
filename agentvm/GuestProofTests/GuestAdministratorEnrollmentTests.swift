@@ -4,6 +4,31 @@ import Testing
 @testable import AgentVM
 
 struct GuestAdministratorEnrollmentTests {
+    @Test func liveRequestsRequireTheCurrentAccountBootAndEntry() throws {
+        typealias Offer = GuestAdministratorEnrollmentWire.Offer
+        typealias Status = GuestAdministratorVerification.Status
+        let guest = GuestPasswordRequestWire.Identity(id: UUID(), boot: UUID(), userID: 501, username: "proof")
+        let session = GuestShutdown.Session(guestBoot: guest.boot, user: guest.userID, app: UUID())
+        let account = GuestAdministratorVerification.Account(session: session, username: guest.username)
+        let boot = UUID()
+        let status = Status(boot: boot, account: account, saved: true, generation: UUID())
+        var offer = Offer(guest: guest, plan: UUID(), hostBoot: boot, operation: .recheck, status: status)
+        let received = try JSONDecoder().decode(Offer.self, from: JSONEncoder().encode(offer))
+        #expect(received.isLive)
+        offer.status = Status(boot: UUID(), account: account, saved: true, generation: status.generation)
+        #expect(!offer.isLive)
+        offer.status = Status(boot: boot, account: account, saved: false, generation: nil)
+        #expect(!offer.isLive)
+        let other = GuestAdministratorVerification.Account(session: session, username: "other")
+        offer.status = Status(boot: boot, account: other, saved: true, generation: status.generation)
+        #expect(!offer.isLive)
+        #expect(!status.matchesEntry(Status(boot: boot, account: account, saved: true, generation: UUID())))
+        let reopened = GuestShutdown.Session(guestBoot: guest.boot, user: guest.userID, app: UUID())
+        let newAccount = GuestAdministratorVerification.Account(session: reopened, username: guest.username)
+        let newStatus = Status(boot: boot, account: newAccount, saved: true, generation: status.generation)
+        #expect(!status.matchesEntry(newStatus))
+    }
+
     @Test func onlyAnApprovalCanCarryAChallenge() {
         typealias Reply = GuestAdministratorEnrollmentWire.Reply
         #expect(Reply(status: .approved, challenge: UUID()).isApprovalDecision)

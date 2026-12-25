@@ -6,6 +6,29 @@ import Testing
 @testable import AgentVM
 
 struct GuestStatusTests {
+    @Test(arguments: [false, true])
+    func shutdownOnlyReachesTheSelectedGuestSession(changed: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let request = GuestShutdown.Request(id: UUID(), hostBoot: UUID(), session: session)
+        let current = changed ? GuestShutdown.Session(guestBoot: session.guestBoot, user: 501, app: UUID()) : session
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], shutdown: request) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1),
+                details: {
+                    .init(
+                        macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
+                        commandLineTools: .unavailable, homebrew: .unavailable)
+                },
+                developerTools: nil, shutdownSession: current)
+        }
+        let (contact, response) = await (host, guest)
+        #expect(contact != nil)
+        #expect(response?.shutdown == (changed ? nil : request))
+    }
+
     @Test func preservesGuestAuthorizationInputAcrossBothTransports() throws {
         let session = GuestExecWire.Session(
             version: GuestExecWire.version, guestBoot: UUID(), effectiveUser: 501, appSession: UUID())
@@ -82,6 +105,38 @@ struct GuestStatusTests {
         #expect(Failure.checkUser("502", expected: 501, console: 501) == .userMismatch)
         #expect(Failure.checkUser("501", expected: 501, console: nil) == .userMismatch)
         #expect(Failure.checkUser(nil, expected: 501, console: 501) == .accountUnavailable)
+    }
+
+    @Test(arguments: [false, true])
+    func administratorStatusRequiresTheCurrentGuestSession(changed: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let account = GuestAdministratorVerification.Account(session: session, username: "proof")
+        let current = GuestShutdown.Session(
+            guestBoot: session.guestBoot, user: 501, app: changed ? UUID() : session.app)
+        let signedIn = GuestAdministratorVerification.Account(session: current, username: "proof")
+        let status = GuestAdministratorVerification.Status(
+            boot: UUID(), account: account, saved: true, generation: UUID(), result: .rejected)
+        let evidence = GuestSetupPlan.RestartEvidence(
+            guestBoot: session.guestBoot, consoleUser: 501, guestSystem: .init(release: "27.3", build: nil))
+        async let host = GuestSocketIO.perform {
+            GuestStatusWire.checkGuest(on: sockets[0], requestSystem: true, administrator: status)
+        }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1),
+                details: {
+                    .init(
+                        macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
+                        commandLineTools: .unavailable, homebrew: .unavailable)
+                },
+                developerTools: nil, restartEvidence: evidence, administrator: signedIn)
+        }
+        let (contact, response) = await (host, guest)
+        #expect(contact?.administrator == signedIn)
+        #expect(response?.checkedAdministrator == true)
+        #expect(response?.administrator == (changed ? nil : status))
     }
 
     @Test func systemSampleCarriesOnlyTheCurrentGuestSession() async throws {

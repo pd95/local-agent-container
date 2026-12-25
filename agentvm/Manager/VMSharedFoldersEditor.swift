@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct VMSharedFoldersEditor: View {
+    let library: VMLibrary
     let supported: Bool?
     @Binding var folders: [VMSharedFolder]
     var limitListHeight = true
@@ -33,6 +34,7 @@ struct VMSharedFoldersEditor: View {
             if let issue = problem ?? VMSharedFolder.nameError(in: folders) {
                 Text(issue).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
+            VMSharedLibraryWarning(library: library, folders: folders)
         }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
             defer { replacing = nil }
@@ -103,6 +105,23 @@ struct VMSharedFoldersEditor: View {
             return
         } catch {
             problem = error.localizedDescription
+        }
+    }
+}
+
+struct VMSharedLibraryWarning: View {
+    let library: VMLibrary
+    let folders: [VMSharedFolder]
+
+    var body: some View {
+        ForEach(folders.filter { $0.containsLibrary(library) }) { folder in
+            let detail = folder.readOnly ? "read" : "read and change"
+            Label(
+                "“\(folder.name)” includes the AgentVM library. This VM can \(detail) other VM files and transfers.",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .foregroundStyle(.orange)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

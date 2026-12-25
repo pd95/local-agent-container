@@ -11,6 +11,7 @@ struct GuestBuildTests {
         let comparison = GuestBuildComparison(
             opened: opened, installed: nil, hasInstallation: false, isFromSetupShare: true)
         #expect(comparison.action == .install)
+        #expect(comparison.replacement == nil)
         #expect(!comparison.matchesInstallation)
     }
 
@@ -19,6 +20,7 @@ struct GuestBuildTests {
         let comparison = GuestBuildComparison(
             opened: opened, installed: installed, hasInstallation: true, isFromSetupShare: true)
         #expect(comparison.action == .openInstalled)
+        #expect(comparison.replacement == nil)
         #expect(comparison.matchesInstallation)
     }
 
@@ -28,6 +30,8 @@ struct GuestBuildTests {
         let other = GuestBuildComparison(
             opened: opened, installed: different, hasInstallation: true, isFromSetupShare: false)
         #expect(shared.action == .replace)
+        #expect(shared.replacement == opened)
+        #expect(other.replacement == nil)
         #expect(other.action == .openInstalled)
         #expect(!shared.matchesInstallation)
         #expect(opened.label != different.label)
@@ -37,6 +41,10 @@ struct GuestBuildTests {
         let comparison = GuestBuildComparison(
             opened: opened, installed: nil, hasInstallation: true, isFromSetupShare: true)
         #expect(comparison.action == .openInstalled)
+        #expect(comparison.replacement == nil)
+        let missingShare = GuestBuildComparison(
+            opened: nil, installed: opened, hasInstallation: true, isFromSetupShare: true)
+        #expect(missingShare.replacement == nil)
         #expect(!comparison.matchesInstallation)
     }
 

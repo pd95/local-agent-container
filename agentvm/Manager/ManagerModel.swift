@@ -618,13 +618,16 @@ final class ManagerModel {
         administratorRevision += 1
     }
 
-    func request(_ request: VMRuntime.Request, for record: VMRecord) {
+    func request(_ request: VMRuntime.Request, for record: VMRecord, bootID: UUID? = nil) {
         let runtime = VMRuntime(library: library, record: record)
         do {
             guard let current = runtime.status() else { throw AgentVMError("The VM is no longer running.") }
+            guard bootID == nil || current.id == bootID else {
+                throw AgentVMError("The VM restarted. Check the current boot and try again.")
+            }
             try runtime.request(request, boot: current)
             if request == .stop {
-                notice = "Shutdown requested. Open the console if macOS asks for confirmation."
+                notice = "Shutdown requested."
             }
         } catch {
             notice = error.localizedDescription

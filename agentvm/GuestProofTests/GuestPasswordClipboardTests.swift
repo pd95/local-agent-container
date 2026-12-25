@@ -30,6 +30,19 @@ struct GuestPasswordClipboardTests {
         #expect(!expired.permitsCopy(for: current, consoleVisible: true))
     }
 
+    @Test func distinguishesEmptyUnsupportedAndOversizedGuestClipboardContents() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        #expect(GuestPasswordClipboard.read(from: board) == .unavailable(.empty))
+        #expect(board.setData(Data([1]), forType: .png))
+        #expect(GuestPasswordClipboard.read(from: board) == .unavailable(.unsupported))
+        board.clearContents()
+        let oversized = String(repeating: "x", count: GuestClipboardWire.maximumBytes + 1)
+        #expect(board.setString(oversized, forType: .string))
+        #expect(GuestPasswordClipboard.read(from: board) == .unavailable(.tooLarge))
+    }
+
     @Test func allowsGuestPasteButBlocksVMClipboardTransferAndClearsTheMarkedCopy() throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -38,6 +51,7 @@ struct GuestPasswordClipboardTests {
         let matches = board.string(forType: .string) == "disposable-proof"
         #expect(matches)
         #expect(GuestPasswordClipboard.transferableText(from: board) == nil)
+        #expect(GuestPasswordClipboard.read(from: board) == .rejected)
         GuestPasswordClipboard.clear(board, matching: count)
         #expect(!GuestPasswordClipboard.isProtected(board))
         #expect(board.string(forType: .string) == nil)

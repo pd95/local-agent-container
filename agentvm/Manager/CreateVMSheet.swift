@@ -117,7 +117,8 @@ struct CreateVMSheet: View {
             }
             .formStyle(.columns)
             Divider()
-            VMSharedFoldersEditor(supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
+            VMSharedFoldersEditor(
+                library: library, supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
             if configuresGuest, installGuestAutomatically, !sharedFolders.isEmpty {
                 Text("Shared folders appear the next time you start the VM after automatic Guest setup finishes.")
                     .font(.callout)
@@ -460,6 +461,7 @@ struct CreateVMSheet: View {
             .formStyle(.columns)
             if VMAdministratorKeychain.accessGroup != nil {
                 Toggle("Remember guest administrator in Mac Keychain", isOn: $rememberAdministrator)
+                    .help("The first save is unverified. Choose Recheck after signing in to the VM.")
             }
             Toggle("Enable Remote Login (SSH)", isOn: $remoteLogin)
                 .disabled(installGuestAutomatically)

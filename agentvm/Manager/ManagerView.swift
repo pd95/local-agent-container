@@ -163,9 +163,12 @@ struct ManagerView: View {
             case .saveBase(let vm):
                 SaveVMBaseSheet(source: vm) { try await model.saveBase(from: vm, name: $0) }
             case .clone(let base):
-                CloneVMSheet(base: base) { try await model.createClone(from: base, options: $0) }
+                CloneVMSheet(base: base, library: model.library) {
+                    try await model.createClone(from: base, options: $0)
+                }
             case .cloneVM(let source):
-                CloneVMSheet(vm: source, name: model.suggestedCloneName(for: source)) { options, start in
+                CloneVMSheet(vm: source, library: model.library, name: model.suggestedCloneName(for: source)) {
+                    options, start in
                     let copy = try await model.createClone(from: source, options: options)
                     if start { Task { await model.start(copy) } }
                 }
@@ -173,7 +176,8 @@ struct ManagerView: View {
                 if let upgrade = VMBaseUpgrade(source: source, revisions: model.bases) {
                     let runtime = VMRuntime(library: model.library, record: source)
                     UpgradeBaseSheet(
-                        source: source, upgrade: upgrade, name: model.suggestedUpgradeName(for: source),
+                        source: source, library: model.library, upgrade: upgrade,
+                        name: model.suggestedUpgradeName(for: source),
                         sourceSupportsGuest: (runtime.guestVersion?.major ?? 0) >= 15
                     ) {
                         target, options in
@@ -529,6 +533,11 @@ struct ManagerView: View {
                     metadata("AgentVM-Guest", guestStatusLabel(for: boot, refreshing: pendingRefresh))
                     if record.isCloneSource && record.supportsAgentVMGuest {
                         metadata("Guest Commands", boot.guestCommandReadiness?.title ?? "Disabled")
+                        if boot.guestCommandReadiness == .revoked {
+                            Text(VMGuestCommandReadiness.recovery)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         let mcp = boot.liveXcodeMCP()
                         if let mcp {
                             GridRow {
@@ -576,7 +585,7 @@ struct ManagerView: View {
                     }
                 }
             }
-            if record.temporaryTest != true { administrator(for: .init(vm: record)) }
+            if record.temporaryTest != true { administrator(for: .init(vm: record), boot: boot) }
             if state.setupActive {
                 ProgressView(model.guestSetupProgress[record.id]?.rawValue ?? "Starting private guest setup…")
             } else {
@@ -597,6 +606,10 @@ struct ManagerView: View {
                 }
                 if !state.needsAutomaticSetup {
                     if let boot {
+                        if let hint = boot.shutdownHint {
+                            Label(hint, systemImage: "power")
+                                .foregroundStyle(.secondary)
+                        }
                         if let warning = boot.startupWarning { Text(warning).foregroundStyle(.secondary) }
                         if state.automatic {
                             Text("Guest setup complete. Temporary SSH is off.")
@@ -624,7 +637,7 @@ struct ManagerView: View {
             }
             if record.isCloneSource {
                 VMSharedFoldersOverview(
-                    record: record, editable: editable,
+                    record: record, library: model.library, editable: editable,
                     draft: Binding(get: { shareDrafts[record.id] }, set: { shareDrafts[record.id] = $0 })
                 ) { draft in
                     try model.updateSharedFolders(record, folders: draft.folders, replacing: draft.original)
@@ -867,10 +880,11 @@ struct ManagerView: View {
     private func vmPrimaryActions(_ record: VMRecord, state: VMActionState) -> some View {
         if state.needsAutomaticSetup {
             guestSetupButtons(for: record, requirement: state.requirement)
-        } else if state.boot != nil {
-            Button("Open Console") { model.request(.console, for: record) }
+        } else if let boot = state.boot {
+            Button("Open Console") { model.request(.console, for: record, bootID: boot.id) }
                 .buttonStyle(.borderedProminent)
-            Button("Shut Down") { model.request(.stop, for: record) }
+            Button("Shut Down") { model.request(.stop, for: record, bootID: boot.id) }
+                .disabled(boot.shutdown != nil)
         } else {
             let waitingForShares = shareDrafts[record.id] != nil
             Button(startButtonTitle(for: record)) {
@@ -1136,10 +1150,12 @@ struct ManagerView: View {
         }
     }
 
-    private func administrator(for subject: VMAdministratorKeychain.Subject) -> some View {
-        VMAdministratorSection(subject: subject, library: model.library, revision: model.administratorRevision)
-            .id(subject.item)
-            .id(model.library.root)
+    private func administrator(for subject: VMAdministratorKeychain.Subject, boot: VMBoot? = nil) -> some View {
+        VMAdministratorSection(
+            subject: subject, library: model.library, revision: model.administratorRevision, boot: boot
+        )
+        .id(subject.item)
+        .id(model.library.root)
     }
 
     private func cloneBaseButton(_ base: VMBaseRevision) -> some View {

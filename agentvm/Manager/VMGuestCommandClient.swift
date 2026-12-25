@@ -149,6 +149,7 @@ enum VMGuestCommandClient {
 
     private static func socket(from boot: VMBoot) throws -> String {
         guard boot.shutdown == nil else { throw AgentVMError("The selected VM is shutting down.") }
+        if boot.guestCommandReadiness == .revoked { throw AgentVMError(VMGuestCommandReadiness.recovery) }
         guard let path = boot.guestCommandSocket else {
             throw AgentVMError(
                 boot.startupWarning ?? "Guest commands are disabled for this run. Restart with --allow-exec.")
@@ -165,7 +166,9 @@ enum VMGuestCommandClient {
         case .unsupported:
             AgentVMError("Update AgentVM-Guest from AgentVM Setup in the selected VM.")
         case .revoked:
-            AgentVMError("Guest command access ended for this run. Shut down and start the VM again.")
+            AgentVMError(VMGuestCommandReadiness.recovery)
+        case .relayUnavailable:
+            AgentVMError("The selected VM cannot start a relay right now.")
         case .wrongVM:
             AgentVMError("The runner does not match the selected VM and boot.")
         case .busy:

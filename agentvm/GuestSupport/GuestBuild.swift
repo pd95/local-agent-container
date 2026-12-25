@@ -39,4 +39,6 @@ struct GuestBuildComparison {
         if isFromSetupShare, opened != nil, installed != nil, !matchesInstallation { return .replace }
         return .openInstalled
     }
+
+    var replacement: GuestBuild? { action == .replace ? opened : nil }
 }

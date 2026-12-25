@@ -5,6 +5,26 @@ import Testing
 
 @MainActor
 struct VMLibraryLocationTests {
+    @Test(.timeLimit(.minutes(1))) func listsVMsWithoutThePreferencesWarning() throws {
+        try withFixture { folder, _ in
+            let process = Process()
+            let errors = Pipe()
+            let executable = try #require(Bundle.main.executableURL)
+            process.executableURL = executable
+            process.arguments = ["--command", "list"]
+            // Make the child's macOS diagnostics available on standard error under Xcode.
+            process.environment = ["AGENTVM_STATE_DIR": folder.path, "OS_ACTIVITY_DT_MODE": "YES"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errors
+            try process.run()
+            let diagnostics = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0, "\(diagnostics)")
+            #expect(!diagnostics.contains("Using your own bundle identifier as an NSUserDefaults suite name"))
+        }
+    }
+
     @Test func sharesTheChosenPathAndKeepsTheEnvironmentOverride() throws {
         try withFixture { folder, preferences in
             let chosen = try VMLibrary.choose(folder, preferences: preferences)

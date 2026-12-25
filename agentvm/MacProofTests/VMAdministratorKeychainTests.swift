@@ -35,6 +35,37 @@ struct VMAdministratorKeychainTests {
         #expect(VMAdministratorKeychain.Target.baseRevision(id) != .baseRevision(UUID()))
     }
 
+    @Test func forgottenLegacyEntryCannotBeRestoredByAnOutstandingUpdate() {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let account = GuestAdministratorVerification.Account(session: session, username: "proof")
+        let legacy = GuestAdministratorVerification.Status(boot: UUID(), account: account, saved: true, generation: nil)
+        let absent = GuestAdministratorVerification.Status(
+            boot: legacy.boot, account: account, saved: false, generation: nil)
+        #expect(!VMGuestAdministratorController.matchesSavedEntry(legacy, nil))
+        #expect(VMGuestAdministratorController.matchesSavedEntry(absent, nil))
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func rejectsAConcurrentReplacementOrDeletion() throws {
+        let target = VMAdministratorKeychain.Target.baseRevision(UUID())
+        let store = VMAdministratorKeychain(target: target, service: "local.agentctl.agentvm.keychain-proof")
+        defer { try? store.forget() }
+        let first = try credential(1)
+        let second = try credential(2)
+        try store.replace(first, ifCurrent: nil)
+        let entry = try #require(try store.entry())
+        let generation = try #require(entry.generation)
+        #expect(try store.summary()?.generation == generation)
+        try store.replace(second, ifCurrent: entry)
+        #expect(try store.summary()?.generation != generation)
+        #expect(throws: VMAdministratorKeychain.Failure.self) { try store.replace(first, ifCurrent: entry) }
+        #expect(try store.savedUsername() == second.username)
+        let current = try #require(try store.entry())
+        try store.forget()
+        #expect(throws: VMAdministratorKeychain.Failure.self) { try store.replace(first, ifCurrent: current) }
+        #expect(try store.savedUsername() == nil)
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
     func guestEnrollmentPreservesAnExistingPassword() throws {
         let machine = VMHardware.newIdentity()

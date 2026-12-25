@@ -8,6 +8,27 @@ import Testing
 struct VMGuestCommandProofTests {
     private let name = "AgentVM Proof — Console-Free"
 
+    @Test func matchesVMNamesLikeBaseNamesWithoutSelectingATestRunOrAmbiguousVM() throws {
+        let library = VMLibrary(root: FileManager.default.temporaryDirectory)
+        let original = VMRecord(
+            id: UUID(), name: "Proof", release: "27.3", build: "proof", diskGiB: 80, cpuCount: 4, memoryGiB: 8)
+        var test = original
+        test.name = "PROOF"
+        test.temporaryTest = true
+        let visible = [test, original]
+        #expect(try VMCommand.findVM(named: "PROOF", in: visible, library: library) == original)
+        #expect(try VMCommand.findVM(named: "Ｐｒｏｏｆ", in: visible, library: library) == original)
+        #expect(throws: AgentVMError.self) { try VMCommand.findVM(named: "PROOF", in: [test], library: library) }
+        var other = original
+        other.name = "proof"
+        let ambiguous = [other, original]
+        #expect(try VMCommand.findVM(named: "Proof", in: ambiguous, library: library) == original)
+        #expect(throws: AgentVMError.self) { try VMCommand.findVM(named: "PROOF", in: ambiguous, library: library) }
+        #expect(throws: AgentVMError.self) {
+            try VMCommand.findVM(named: "Proof", in: [original, original], library: library)
+        }
+    }
+
     @Test func parsesGuestWaitAndKeepsExecOptIn() throws {
         let arguments = ["--headless", "--allow-exec", "--wait-for-guest", "--guest-timeout", "15"]
         let flags = try VMStartFlags(arguments[...])

@@ -12,6 +12,7 @@ struct GuestSetupView: View {
     @State private var headerHeight: CGFloat = 64
     @State private var collapsedToolJob: UUID?
     @State private var showsAdministratorEnrollment = false
+    @State private var updatingAdministrator: GuestAdministratorVerification.Status?
     @State private var confirmingUninstall = false
     @AppStorage("guestSetup.administratorEnrollmentDeferred") private var deferredAdministratorPlan = ""
 
@@ -56,6 +57,14 @@ struct GuestSetupView: View {
                 GuestAdministratorEnrollmentSheet(enrollment: state.administratorEnrollment, plan: plan)
             }
         }
+        .sheet(
+            isPresented: Binding(
+                get: { updatingAdministrator != nil }, set: { if !$0 { updatingAdministrator = nil } })
+        ) {
+            if let status = updatingAdministrator {
+                GuestAdministratorEnrollmentSheet(enrollment: state.administratorEnrollment, status: status)
+            }
+        }
         .alert("Uninstall AgentVM-Guest?", isPresented: $confirmingUninstall) {
             Button("Cancel", role: .cancel) {}
             Button("Move to Trash", role: .destructive) {
@@ -97,6 +106,20 @@ struct GuestSetupView: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if let build = state.availableBuild {
+                Text("AgentVM Setup has a different build of AgentVM-Guest.")
+                buildRow("Available", build: build)
+                HStack {
+                    Button("Later", action: state.dismissUpdate)
+                    Spacer()
+                    Button("Review Build…") { Task { await state.reviewUpdate() } }
+                }
+                Divider()
+            }
+            if state.updateConfirmed {
+                Text("To use vm exec or vm codex again, shut down the VM and start it with Guest Commands enabled.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if state.isInstalled {
                 installedSetup
             } else {
@@ -171,7 +194,12 @@ struct GuestSetupView: View {
                 "Could not verify both builds. You can open the installed copy."
             }
         case .replace:
-            "Replace the installed build with this copy. Your Open at Login preference is preserved."
+            """
+            Replace the installed build with this copy. Your Open at Login preference is preserved.
+
+            If you use vm exec or vm codex, replacing AgentVM-Guest ends command access for this run. \
+            Shut down the VM and start it with Guest Commands enabled to reconnect.
+            """
         }
     }
 
@@ -264,8 +292,31 @@ struct GuestSetupView: View {
             ) { pane in
                 openSystemSettings(pane)
             }
-            GuestPasswordRequestView(controller: state.passwordRequest, connected: state.connected)
-                .id(Section.passwordRequest)
+            if let status = state.administratorStatus, status.saved {
+                let enrollment = state.administratorEnrollment
+                let message = enrollment.checking?.matchesEntry(status) == true ? enrollment.checkMessage : nil
+                HStack {
+                    Text(status.canVerify ? status.result?.title ?? "Not checked this session" : "Unable to check")
+                    Spacer()
+                    Button("Recheck") { state.administratorEnrollment.requestCheck(status) }
+                    Button("Update…") {
+                        state.administratorEnrollment.cancel()
+                        updatingAdministrator = status
+                    }
+                }
+                .disabled(enrollment.busy || !state.connected || !status.canVerify)
+                if let message, message != status.result?.title {
+                    Text(message).foregroundStyle(.secondary)
+                }
+                if enrollment.busy, enrollment.checking != nil {
+                    Button("Cancel", action: enrollment.cancel)
+                }
+            }
+            GuestPasswordRequestView(
+                controller: state.passwordRequest,
+                connected: state.connected && state.administratorStatus?.saved == true
+            )
+            .id(Section.passwordRequest)
             if showEnrollment, !showOptionalStep {
                 Button("Save Administrator Password on Mac…") { showsAdministratorEnrollment = true }
             }

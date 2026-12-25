@@ -153,6 +153,19 @@ base revisions in an owned proof library.
 3. Run `readsRenamedVMAndExactBaseRevisionPasswordsAfterRebuild()`.
 4. Run `removesTheIsolatedKeychainProof()` to remove all proof entries and files.
 
+Run `VMAdministratorKeychainTests/rejectsAConcurrentReplacementOrDeletion()` to
+check stale writes. With the reusable restore seed from **AgentVM Prepare Proof**,
+run `VMAdministratorVerificationProofTests/verifiesAndReplacesSavedAdministratorOffline()`.
+It prepares a disposable account and clone, verifies a first save with Guest
+Commands disabled, rejects a wrong candidate, rechecks a stale entry and verifies
+its replacement. It checks clean shutdown and removes its own entry and library.
+
+For the Guest controls, open a disposable VM with a saved password and the
+current AgentVM-Guest. Choose **Recheck** and decline in the console. Repeat
+with approval and check the reported result. Try **Update…** with a wrong
+password, then recheck the original. Approve a correct update and compare the
+result in Manager. Restart the VM and check that the new session starts unchecked.
+
 In the same scheme, run `VMDeveloperToolsProofTests/preparesGuestForSavedAdministratorCLT()`
 and then `installsAndCompilesCLTWithTheSavedAdministrator()`. The first test
 prepares a copy of the reusable restore seed. The second verifies offline
@@ -204,6 +217,24 @@ then opens the console for the same boot. A one-run override leaves the saved pr
 enabled. The proof demonstrates a clean guest-initiated shutdown and checks
 that the CLI can request shutdown on the next boot. It removes its disposable
 VMs and base after a pass and retains the seed.
+
+## Unattended shutdown
+
+In **AgentVM Shutdown Proof**, set \`AGENTVM_SHUTDOWN_PROOF_BASE\` in the Test
+environment to the name of a disposable macOS 27 base with automatic login
+and AgentVM-Guest opening at login. Run
+\`VMShutdownProofTests/stopsOfflineCloneWithoutGuestCommandsOrConsole()\`
+individually on My Mac. If the console opens for an older Guest, use
+**AgentVM Setup → AgentVM-Guest → Replace & Connect** and close the console.
+The proof uses the real CLI with \`stop --wait\`, checks the matching clean
+shutdown receipt and released runner lock, then moves its clone to Trash.
+An unsuccessful run leaves the named clone available for inspection.
+
+For a manual check, keep a second disposable VM running. Lock the first guest
+and use **Shut Down Guest** in its console toolbar. Verify the second VM
+stays connected and the stopped VM can be cloned. Repeat with a synthetic
+unsaved TextEdit document and check its contents after startup. If an app
+blocks shutdown, check the console and resolve the prompt before continuing.
 
 ## Offline guest Xcode MCP
 

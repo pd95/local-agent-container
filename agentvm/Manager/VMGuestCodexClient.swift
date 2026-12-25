@@ -63,6 +63,17 @@ enum VMGuestCodexClient {
         }
     }
 
+    static func relayFailure(_ reply: VMGuestCommandLocal.Reply) -> AgentVMError? {
+        switch reply {
+        case .ready: nil
+        case .revoked: AgentVMError(VMGuestCommandReadiness.recovery)
+        case .unsupported: AgentVMError("Update AgentVM-Guest from AgentVM Setup before using the relay.")
+        case .busy: AgentVMError("The selected VM already has a relay connection. Stop it first.")
+        case .waiting, .wrongVM, .relayUnavailable:
+            AgentVMError("Could not grant this VM access to the Mac’s ChatGPT session.")
+        }
+    }
+
     private static func withRoute(
         in runtime: VMRuntime, boot: VMBoot, shared: Bool, model: String?,
         startInvocation: (String?) async throws -> VMChatGPTCommand.Invocation,
@@ -73,8 +84,16 @@ enum VMGuestCodexClient {
         guard boot.shutdown == nil else {
             throw AgentVMError("Wait for the VM to finish shutting down before starting the relay.")
         }
-        guard boot.guestCommandReadiness == .ready, let commandSocket = boot.guestCommandSocket else {
-            throw AgentVMError("Wait for AgentVM-Guest to be ready with guest commands enabled before launching Codex.")
+        if boot.guestCommandReadiness == .revoked { throw AgentVMError(VMGuestCommandReadiness.recovery) }
+        if boot.guestCommandReadiness == .unsupported {
+            throw AgentVMError("Update AgentVM-Guest from AgentVM Setup, then shut down and start with --allow-exec.")
+        }
+        guard let commandSocket = boot.guestCommandSocket else {
+            throw AgentVMError(
+                boot.startupWarning ?? "Guest commands are disabled. Shut down and start with --allow-exec.")
+        }
+        guard boot.guestCommandReadiness == .ready else {
+            throw AgentVMError("Wait for AgentVM-Guest to be ready before launching Codex.")
         }
         let invocation = try await startInvocation(model)
         guard canStart() else { throw CancellationError() }
@@ -95,15 +114,11 @@ enum VMGuestCodexClient {
                 }
             }
             let (fd, reply) = try connected.get()
-            if reply == .unsupported {
+            if let failure = relayFailure(reply) {
                 close(fd)
-                throw AgentVMError("Update AgentVM-Guest from AgentVM Setup before using the relay.")
+                throw failure
             }
-            if reply == .busy {
-                close(fd)
-                throw AgentVMError("The selected VM already has a relay connection. Stop it first.")
-            }
-            guard reply == .ready, let route = VMGuestCommandClient.RouteLifetime(descriptor: fd) else {
+            guard let route = VMGuestCommandClient.RouteLifetime(descriptor: fd) else {
                 close(fd)
                 throw AgentVMError("Could not grant this VM access to the Mac’s ChatGPT session.")
             }

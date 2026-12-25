@@ -2,17 +2,23 @@ import SwiftUI
 
 struct GuestAdministratorEnrollmentSheet: View {
     let enrollment: GuestAdministratorEnrollment
-    let plan: GuestSetupPlan
+    var plan: GuestSetupPlan?
+    var status: GuestAdministratorVerification.Status?
     @Environment(\.dismiss) private var dismiss
     @State private var password = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Save Administrator Password on Mac").font(.headline)
+            Text(status == nil ? "Save Administrator Password on Mac" : "Update Saved Administrator Password")
+                .font(.headline)
             if let username = enrollment.username { LabeledContent("Guest Account", value: username) }
             if canEnterPassword {
-                Text("AgentVM checks the password in this VM, then asks you to approve on your Mac.")
-                    .foregroundStyle(.secondary)
+                Text(
+                    status == nil
+                        ? "AgentVM checks the password in this VM, then asks you to approve on your Mac."
+                        : "Approve on your Mac to check this password and update the Mac Keychain."
+                )
+                .foregroundStyle(.secondary)
                 SecureField("Guest Password", text: $password)
             }
             if let message { Text(message).fixedSize(horizontal: false, vertical: true) }
@@ -22,8 +28,9 @@ struct GuestAdministratorEnrollmentSheet: View {
                     .keyboardShortcut(.cancelAction)
                     .disabled(enrollment.phase == .saving)
                 if canEnterPassword {
-                    Button("Validate and Request Save") {
-                        enrollment.begin(password: password, plan: plan)
+                    Button(status == nil ? "Validate and Request Save" : "Request Update") {
+                        if let plan { enrollment.begin(password: password, plan: plan) }
+                        if let status { enrollment.requestCheck(status, password: password) }
                         password = ""
                     }
                     .keyboardShortcut(.defaultAction)
@@ -54,6 +61,7 @@ struct GuestAdministratorEnrollmentSheet: View {
         case .waiting: "Approve this request in the VM console on your Mac."
         case .saving: "Saving to the Mac Keychain…"
         case .saved: "Saved in the Mac Keychain."
+        case .verified: "The saved password was verified."
         case .denied: "The Mac declined the request."
         case .expired: "Mac approval expired. Request it again when you’re ready."
         case .alreadySaved: "This VM already has a saved password. Use Update Saved Credentials in Manager."

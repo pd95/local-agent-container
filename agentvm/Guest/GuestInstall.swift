@@ -25,8 +25,31 @@ enum GuestInstall {
     private static var isFromSetupShare: Bool {
         let source = Bundle.main.bundleURL.standardizedFileURL
         guard source.path == GuestDeveloperToolsWorker.mountedApp.standardizedFileURL.path else { return false }
+        return isMounted(source)
+    }
+
+    private nonisolated static func isMounted(_ source: URL) -> Bool {
         return (try? GuestDeveloperToolsJob.verifyInstallerMount(at: source.deletingLastPathComponent())) != nil
             && (try? GuestDeveloperToolsJob.verifyInstallerMount(at: source)) != nil
+    }
+
+    static func mountedBuild() async -> GuestBuild? {
+        let source = GuestDeveloperToolsWorker.mountedApp
+        return await Task.detached(priority: .utility) {
+            guard isMounted(source) else { return nil }
+            return build(at: source)
+        }.value
+    }
+
+    static func reviewMountedBuild(_ expected: GuestBuild) async throws {
+        guard await mountedBuild() == expected else {
+            throw GuestInstallError("The build in AgentVM Setup changed. Open it in Finder to compare again.")
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.allowsRunningApplicationSubstitution = false
+        configuration.createsNewApplicationInstance = true
+        _ = try await NSWorkspace.shared.openApplication(
+            at: GuestDeveloperToolsWorker.mountedApp, configuration: configuration)
     }
 
     static let builds: GuestBuildComparison = {
@@ -221,7 +244,7 @@ enum GuestInstall {
         return info
     }
 
-    private static func signingIdentity(at url: URL) throws -> Data {
+    private nonisolated static func signingIdentity(at url: URL) throws -> Data {
         var code: SecStaticCode?
         var info: CFDictionary?
         let flags = SecCSFlags(rawValue: kSecCSStrictValidate)
@@ -237,14 +260,14 @@ enum GuestInstall {
         return identity
     }
 
-    private static func build(at url: URL) -> GuestBuild? {
+    private nonisolated static func build(at url: URL) -> GuestBuild? {
         guard let identity = try? signingIdentity(at: url) else { return nil }
         let metadata = url.appending(path: "Contents/Resources/GuestBuildRevision.txt")
         let revision = try? readRevision(at: metadata)
         return GuestBuild(identity: identity, revision: revision)
     }
 
-    private static func readRevision(at url: URL) throws -> String? {
+    private nonisolated static func readRevision(at url: URL) throws -> String? {
         let (file, size) = try GuestDeveloperToolsJob.openFile(url)
         defer { try? file.close() }
         let limit = GuestBuild.maximumRevisionBytes

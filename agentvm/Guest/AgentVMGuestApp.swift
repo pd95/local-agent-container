@@ -79,6 +79,8 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 showInstalledWindow = true
             } else if arguments.contains(GuestInstall.showSetupArgument) {
                 showInstalledWindow = true
+            } else {
+                state.checkForUpdate { [weak self] in self?.showSetup() }
             }
         }
         if showInstalledWindow || state.opensSetupOnLaunch { state.presentSetupOnce(showSetup) }
@@ -139,6 +141,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
         state.clearUpdateConfirmation()
+        state.dismissUpdate()
         state.administratorEnrollment.cancel()
         if !state.isInstalled {
             NSApp.terminate(nil)
@@ -178,6 +181,7 @@ final class GuestAppState {
     private(set) var connected = false
     private(set) var installing = false
     private(set) var updateConfirmed = false
+    private(set) var availableBuild: GuestBuild?
     private(set) var loginStatus = SMAppService.mainApp.status
     private(set) var problem: String?
     private(set) var additionalFilesAvailable = false
@@ -190,6 +194,8 @@ final class GuestAppState {
     let developerTools = GuestDeveloperToolsController()
     let passwordRequest = GuestPasswordRequestController()
     let administratorEnrollment = GuestAdministratorEnrollment()
+    private(set) var administratorStatus: GuestAdministratorVerification.Status?
+    @ObservationIgnored private var administratorService: GuestAdministratorVerificationService?
     @ObservationIgnored private let runningInstallation = GuestInstall.runningInstallation()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
@@ -207,6 +213,14 @@ final class GuestAppState {
     @ObservationIgnored private var mcpSampledAt: ContinuousClock.Instant?
     @ObservationIgnored private var codexMigration: Task<Void, Never>?
     @ObservationIgnored private var handledCodexMigration: UUID?
+    @ObservationIgnored private let shutdownApp = UUID()
+    @ObservationIgnored private var shutdownRequest: GuestShutdown.Request?
+    @ObservationIgnored private var shutdownResult: GuestShutdown.Result?
+
+    private var shutdownSession: GuestShutdown.Session? {
+        guard isInstalled, let boot = GuestBoot.id, let user = GuestBoot.consoleUser else { return nil }
+        return .init(guestBoot: boot, user: user, app: shutdownApp)
+    }
 
     var isInstalled: Bool { GuestInstall.isInstalled }
     var builds: GuestBuildComparison { GuestInstall.builds }
@@ -250,11 +264,46 @@ final class GuestAppState {
         updateConfirmed = false
     }
 
+    func checkForUpdate(show: @escaping @MainActor () -> Void) {
+        guard let installed = builds.installed, installed.identity == runningInstallation?.signingIdentity
+        else { return }
+        Task { [weak self] in
+            let deadline = ContinuousClock.now + .seconds(20)
+            while .now < deadline {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, !presentedSetup, !installing, shutdownRequest == nil else { return }
+                guard connected, let mounted = await GuestInstall.mountedBuild() else { continue }
+                guard !presentedSetup, connected, !installing, shutdownRequest == nil, codexMigration == nil,
+                    setupPlan?.isComplete != false, !developerTools.hasManagedJob
+                else { return }
+                let comparison = GuestBuildComparison(
+                    opened: mounted, installed: installed, hasInstallation: true, isFromSetupShare: true)
+                guard let replacement = comparison.replacement else { return }
+                availableBuild = replacement
+                show()
+                return
+            }
+        }
+    }
+
+    func dismissUpdate() { availableBuild = nil }
+
+    func reviewUpdate() async {
+        guard let availableBuild, !installing, shutdownRequest == nil else { return }
+        dismissUpdate()
+        do {
+            try await GuestInstall.reviewMountedBuild(availableBuild)
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
     func startStatusUpdates(
         execSession: @escaping @MainActor () -> GuestExecWire.Session? = { nil },
         showJob: @escaping @MainActor () -> Void
     ) {
         guard statusTask == nil else { return }
+        administratorService = GuestAdministratorVerificationService()
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
                 let report = self?.developerTools.report
@@ -265,17 +314,25 @@ final class GuestAppState {
                 let session = execSession()
                 self?.refreshMCP(session)
                 let mcp = self?.xcodeMCP
+                let shutdownSession = self?.shutdownSession
+                let shutdownResult = self?.shutdownResult
+                let administrator = self?.administratorService?.account
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     var restartEvidence = GuestBoot.restartEvidence()
                     restartEvidence?.unattendedSettingsReady = unattendedReadiness
                     let contact = GuestStatusWire.probeHost(
                         details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
-                        restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp)
+                        restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp,
+                        shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator)
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
                 connected = reachedHost
+                if !reachedHost || administrator != administratorStatus?.account { administratorStatus = nil }
+                if contact?.checkedAdministrator == true { administratorStatus = contact?.administrator }
+                administratorEnrollment.receivedStatus(administratorStatus)
+                if let request = contact?.shutdown { receiveShutdown(request) }
                 additionalFilesAvailable = additionalFiles
                 if let migration = contact?.codexMigration { receiveCodexMigration(migration) }
                 if let plan = contact?.setupPlan {
@@ -312,6 +369,13 @@ final class GuestAppState {
         xcodeMCP = sample
         mcpSampledAt = .now
         nextMCPCheck = .now + .seconds(12)
+    }
+
+    private func receiveShutdown(_ request: GuestShutdown.Request) {
+        guard shutdownRequest == nil, shutdownSession == request.session, !installing else { return }
+        shutdownRequest = request
+        let outcome = GuestShutdownAction.submit(request)
+        shutdownResult = .init(request: request, outcome: outcome)
     }
 
     private func refreshMCP(_ session: GuestExecWire.Session?) {
