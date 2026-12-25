@@ -317,13 +317,21 @@ final class GuestAppState {
                 let shutdownSession = self?.shutdownSession
                 let shutdownResult = self?.shutdownResult
                 let administrator = self?.administratorService?.account
+                let installed = self?.runningInstallation?.signingIdentity
+                let build = self?.builds.installed
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     var restartEvidence = GuestBoot.restartEvidence()
                     restartEvidence?.unattendedSettingsReady = unattendedReadiness
                     let contact = GuestStatusWire.probeHost(
                         details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
                         restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp,
-                        shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator)
+                        shutdownSession: shutdownSession, shutdownResult: shutdownResult,
+                        administrator: administrator
+                    ) {
+                        guard let shutdownSession, let build, build.identity == installed else { return nil }
+                        return .init(
+                            session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild())
+                    }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }

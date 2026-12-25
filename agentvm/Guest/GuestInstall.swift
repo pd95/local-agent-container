@@ -34,11 +34,13 @@ enum GuestInstall {
     }
 
     static func mountedBuild() async -> GuestBuild? {
+        await Task.detached(priority: .utility) { signedSetupBuild() }.value
+    }
+
+    nonisolated static func signedSetupBuild() -> GuestBuild? {
         let source = GuestDeveloperToolsWorker.mountedApp
-        return await Task.detached(priority: .utility) {
-            guard isMounted(source) else { return nil }
-            return build(at: source)
-        }.value
+        guard isMounted(source) else { return nil }
+        return build(at: source)
     }
 
     static func reviewMountedBuild(_ expected: GuestBuild) async throws {
@@ -245,37 +247,14 @@ enum GuestInstall {
     }
 
     private nonisolated static func signingIdentity(at url: URL) throws -> Data {
-        var code: SecStaticCode?
-        var info: CFDictionary?
-        let flags = SecCSFlags(rawValue: kSecCSStrictValidate)
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
-            let code, SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess,
-            SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-            let details = info as? [String: Any],
-            details[kSecCodeInfoIdentifier as String] as? String == "local.agentctl.AgentVM.Guest",
-            let identity = details[kSecCodeInfoUnique as String] as? Data
-        else {
+        guard let identity = GuestBuild.signedIdentity(at: url) else {
             throw GuestInstallError("Could not validate the AgentVM-Guest app signature.")
         }
         return identity
     }
 
     private nonisolated static func build(at url: URL) -> GuestBuild? {
-        guard let identity = try? signingIdentity(at: url) else { return nil }
-        let metadata = url.appending(path: "Contents/Resources/GuestBuildRevision.txt")
-        let revision = try? readMetadata(at: metadata).flatMap(GuestBuild.parseRevision)
-        let fingerprint = try? readMetadata(
-            at: url.appending(path: "Contents/Resources/GuestBuildFingerprint.txt")
-        ).flatMap(GuestBuild.parseFingerprint)
-        return GuestBuild(identity: identity, revision: revision, fingerprint: fingerprint)
-    }
-
-    private nonisolated static func readMetadata(at url: URL) throws -> Data? {
-        let (file, size) = try GuestDeveloperToolsJob.openFile(url)
-        defer { try? file.close() }
-        let limit = GuestBuild.maximumRevisionBytes
-        guard size <= Int64(limit), let data = try file.read(upToCount: limit + 1) else { return nil }
-        return data
+        GuestBuild.signed(at: url)
     }
 
     private static func validate(_ url: URL, identity: Data) throws {

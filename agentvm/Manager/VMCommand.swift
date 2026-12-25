@@ -103,7 +103,8 @@ enum VMCommand {
                         ? "private during setup" : (boot.networkConnected ? "connected" : "disconnected")
                     print("VM: running\nNetwork: \(network)")
                     if let hint = boot.shutdownHint { print("Shutdown: \(hint)") }
-                    print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
+                    print("AgentVM-Guest: \(boot.guestStatus)")
+                    if record.supportsAgentVMGuest, let guidance = boot.guestGuidance { print(guidance) }
                     if let hint = boot.clockHint() { print(hint) }
                     print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
                     if boot.guestCommandReadiness == .revoked { print(VMGuestCommandReadiness.recovery) }

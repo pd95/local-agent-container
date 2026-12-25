@@ -535,6 +535,9 @@ struct ManagerView: View {
                         metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
                     }
                     metadata("AgentVM-Guest", guestStatusLabel(for: boot, refreshing: pendingRefresh))
+                    if record.supportsAgentVMGuest, !state.setupActive, let guidance = boot.guestGuidance {
+                        Text(guidance).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     if record.isCloneSource && record.supportsAgentVMGuest {
                         metadata("Guest Commands", boot.guestCommandReadiness?.title ?? "Disabled")
                         if boot.guestCommandReadiness == .revoked {
@@ -1293,7 +1296,7 @@ struct ManagerView: View {
     }
 
     private func guestStatusLabel(for boot: VMBoot, refreshing: Bool) -> String {
-        if boot.guestIsConnected() { return "Connected" }
+        if boot.guestIsConnected() { return boot.guestStatus }
         return refreshing || boot.guestSetupCompleted == true ? "Disconnected" : "Setup in progress"
     }
 

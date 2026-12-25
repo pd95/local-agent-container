@@ -13,7 +13,7 @@ enum VMGuestCommandReadiness: String, Codable, Sendable {
         switch self {
         case .waiting: "Waiting for Guest"
         case .ready: "Ready"
-        case .unsupported: "Update AgentVM-Guest"
+        case .unsupported: "Unavailable"
         case .revoked: "Ended for this run"
         }
     }

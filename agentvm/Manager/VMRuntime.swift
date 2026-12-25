@@ -31,6 +31,8 @@ struct VMBoot: Codable, Equatable, Sendable {
     var lastGuestContact: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSystem: VMGuestSystem?
+    var guestBuild: GuestBuild.Report?
+    var guestBuildObservedAt: TimeInterval?
     var clockReading: ClockReading?
     var xcodeMCP: GuestXcodeMCP?
     var xcodeMCPObservedAt: TimeInterval?
@@ -93,6 +95,34 @@ struct VMBoot: Codable, Equatable, Sendable {
             (0...20).contains(uptime - observed), let xcodeMCP, xcodeMCP.isValid
         else { return nil }
         return xcodeMCP
+    }
+
+    func liveGuestBuild(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GuestBuild.Report? {
+        guard shutdown == nil, guestIsConnected(at: uptime), let observed = guestBuildObservedAt,
+            (0...20).contains(uptime - observed), let guestBuild, guestBuild.isValid,
+            guestBuild.session == shutdownSession
+        else { return nil }
+        return guestBuild
+    }
+
+    var guestStatus: String {
+        guard guestIsConnected() else { return "Disconnected" }
+        guard let report = liveGuestBuild() else { return "Connected · Build unknown" }
+        return "Connected · \(report.installed.label)"
+    }
+
+    var guestGuidance: String? {
+        guard shutdown == nil else { return nil }
+        if !guestIsConnected() { return "Open Console, sign in if needed and open AgentVM-Guest." }
+        let manual = "Open AgentVM-Guest from My Shared Files → AgentVM Setup and choose Replace & Connect if offered."
+        guard let report = liveGuestBuild(), let offered = report.offered else {
+            return "To check for updates, open Console. " + manual
+        }
+        if report.installed.needsUpdate(from: offered) { return "A different Guest build is available. " + manual }
+        if guestCommandReadiness == .unsupported {
+            return "Check AgentVM-Guest in the console, then restart with Guest Commands enabled."
+        }
+        return nil
     }
 
     func hasVerifiedGuestSetup(_ journal: VMGuestSetupJournal?) -> Bool {
@@ -495,6 +525,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var temporaryCloneToRetire: VMLibraryTrash.Candidate?
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
+    private lazy var offeredGuest = Bundle.main.resourceURL.flatMap {
+        GuestBuild.signed(at: $0.appending(path: "AgentVM Setup/AgentVM-Guest.app"))
+    }
     private var guestCommands: VMGuestCommandSocket?
     private var xcodeMCPController: VMGuestXcodeMCPController?
     private let startsGuestCommands: Bool
@@ -1190,6 +1223,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.xcodeMCPObservedAt = nil
         }
         if !boot.guestIsConnected() { boot.shutdownSession = nil }
+        if !boot.guestIsConnected() { boot.guestBuild = nil }
         if !boot.guestIsConnected() { boot.administrator = nil }
         let uptime = ProcessInfo.processInfo.systemUptime
         boot.observeClock(contact, at: uptime)
@@ -1200,6 +1234,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if contact.checkedSystem {
             boot.shutdownSession = contact.shutdownSession
+            boot.guestBuild = contact.guestBuild
+            if boot.guestBuild?.offered != offeredGuest { boot.guestBuild?.offered = nil }
+            boot.guestBuildObservedAt = boot.guestBuild == nil ? nil : uptime
             observeDesktopShutdown(contact)
             if let administratorController {
                 administratorController.observe(contact.administrator)

@@ -170,6 +170,50 @@ struct GuestStatusTests {
         }
     }
 
+    @Test func guestBuildEvidenceExpiresIndependentlyOfHeartbeats() {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let installed = GuestBuild(identity: Data(repeating: 1, count: 20))
+        let offered = GuestBuild(identity: Data(repeating: 2, count: 20))
+        let report = GuestBuild.Report(session: session, installed: installed, offered: offered)
+        var boot = VMBoot(id: UUID(), networkConnected: false, shutdownSession: session, lastGuestContact: 100)
+        boot.guestBuild = report
+        boot.guestBuildObservedAt = 100
+        #expect(boot.liveGuestBuild(at: 101) == report)
+        #expect(boot.liveGuestBuild(at: 106) == nil)
+        boot.lastGuestContact = 121
+        #expect(boot.liveGuestBuild(at: 121) == nil)
+        boot.guestBuildObservedAt = 121
+        boot.shutdownSession = .init(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        #expect(boot.liveGuestBuild(at: 121) == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func guestBuildReportsRequireTheCurrentSession(matching: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let other = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        let report = GuestBuild.Report(
+            session: matching ? session : other, installed: .init(identity: Data(repeating: 1, count: 20)),
+            offered: .init(identity: Data(repeating: 2, count: 20)))
+        let evidence = GuestSetupPlan.RestartEvidence(
+            guestBoot: session.guestBoot, consoleUser: session.user, guestSystem: .init(release: "27.3", build: nil))
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], requestSystem: true) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1),
+                details: {
+                    .init(
+                        macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
+                        commandLineTools: .unavailable, homebrew: .unavailable)
+                },
+                developerTools: nil, restartEvidence: evidence, shutdownSession: session, guestBuild: { report })
+        }
+        let (contact, _) = await (host, guest)
+        #expect(contact?.guestBuild == (matching ? report : nil))
+        #expect(contact?.exec == nil)
+    }
+
     @Test func rejectsUnreliableClockSamples() {
         #expect(GuestStatusWire.clockOffset(guest: 500, start: 100, end: 101, elapsed: 1) == 399.5)
         #expect(GuestStatusWire.clockOffset(guest: nil, start: 100, end: 101, elapsed: 1) == nil)

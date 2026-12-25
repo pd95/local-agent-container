@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 struct GuestBuild: Codable, Equatable, Sendable {
     static let maximumRevisionBytes = 66
@@ -6,6 +7,51 @@ struct GuestBuild: Codable, Equatable, Sendable {
     let identity: Data
     var revision: String?
     var fingerprint: String?
+
+    struct Report: Codable, Equatable, Sendable {
+        let session: GuestShutdown.Session
+        let installed: GuestBuild
+        var offered: GuestBuild?
+        var supportsUpdate = false
+
+        var isValid: Bool {
+            session.user != 0 && installed.isValid && (offered?.isValid ?? true)
+        }
+    }
+
+    var isValid: Bool {
+        identity.count == 20 && (revision.map { Self.parseRevision(Data($0.utf8)) == $0 } ?? true)
+            && (fingerprint.map { Self.parseFingerprint(Data(($0 + "\n").utf8)) == $0 } ?? true)
+    }
+
+    static func signedIdentity(at url: URL) -> Data? {
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSStrictValidate)
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+            let code, SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess,
+            SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+            let details = info as? [String: Any],
+            details[kSecCodeInfoIdentifier as String] as? String == "local.agentctl.AgentVM.Guest",
+            let identity = details[kSecCodeInfoUnique as String] as? Data, identity.count == 20
+        else { return nil }
+        return identity
+    }
+
+    static func signed(at url: URL) -> GuestBuild? {
+        guard let identity = signedIdentity(at: url) else { return nil }
+        let resources = url.appending(path: "Contents/Resources")
+        func metadata(_ name: String) -> Data? {
+            guard let (file, size) = try? GuestDeveloperToolsJob.openFile(resources.appending(path: name))
+            else { return nil }
+            defer { try? file.close() }
+            guard size <= maximumRevisionBytes else { return nil }
+            return try? file.read(upToCount: maximumRevisionBytes + 1)
+        }
+        return GuestBuild(
+            identity: identity, revision: metadata("GuestBuildRevision.txt").flatMap(parseRevision),
+            fingerprint: metadata("GuestBuildFingerprint.txt").flatMap(parseFingerprint))
+    }
 
     static func parseFingerprint(_ data: Data) -> String? {
         guard data.count == 65, data.last == 10 else { return nil }

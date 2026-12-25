@@ -8,7 +8,7 @@ enum GuestDeveloperToolsWorker {
     static let authorizeArgument = "--authorize-developer-tools"
     static let installArgument = "--install-developer-tools"
     private static let installerShare = GuestDeveloperToolsJob.guestShare
-    static let mountedApp = GuestDeveloperToolsJob.guestVolume
+    nonisolated static let mountedApp = GuestDeveloperToolsJob.guestVolume
         .appending(path: "AgentVM Setup/AgentVM-Guest.app", directoryHint: .isDirectory)
 
     static func progressFile(_ id: UUID) -> URL {
