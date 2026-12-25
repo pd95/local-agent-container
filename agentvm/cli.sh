@@ -22,6 +22,8 @@ Usage: agentctl vm <command> [options]
   codex --name NAME --online --serve
   codex --name NAME --disable-relay
   status --name NAME
+  xcode-mcp --name NAME --approval ordinary
+  xcode-mcp --name NAME --approval all-agents --confirm-all-agents
   stop --name NAME
   console --name NAME
   chatgpt sign-in [--add|ID]
@@ -31,12 +33,14 @@ Usage: agentctl vm <command> [options]
 
 Set AGENTVM_STATE_DIR to select a library, or AGENTVM_RUNNER to select a built AgentVM executable.
 --install-guest enables automatic sign-in and opens AgentVM-Guest at login. SSH is temporary.
+All agents can open guest projects, including writable shares, without approval.
+This guest-wide Xcode policy can persist after restart. Check each clone separately.
 EOF
 }
 
 case "${1:-}" in
   -h|--help|help|"") usage; exit ;;
-  create|list|base|start|status|stop|console|exec|chatgpt|codex)
+  create|list|base|start|status|stop|console|exec|chatgpt|codex|xcode-mcp)
     case "${2:-}" in -h|--help) usage; exit ;; esac ;;
   *) printf 'AgentVM: Unknown command %s. See agentctl vm --help.\n' "$1" >&2; exit 1 ;;
 esac

@@ -1,10 +1,161 @@
 import Darwin
 import Foundation
+import OpenDirectory
 import Testing
 
 @testable import AgentVM
 
 struct GuestStatusTests {
+    @Test func preservesGuestAuthorizationInputAcrossBothTransports() throws {
+        let session = GuestExecWire.Session(
+            version: GuestExecWire.version, guestBoot: UUID(), effectiveUser: 501, appSession: UUID())
+        let expected = GuestXcodeMCP(
+            session: session, developerDirectory: "/Applications/Xcode.app/Contents/Developer",
+            version: "27.3", build: "27C47", permission: .ordinary, serverRunning: false)
+        let change = GuestXcodeMCP.Change(id: UUID(), expected: expected, policy: .allAgents, administrator: "proof")
+        let ordinary = GuestXcodeMCP.Change(id: UUID(), expected: expected, policy: .ordinary, administrator: "proof")
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        for sample in ["  !'\"\\$  ", "e\u{301}éß🔑", String(repeating: "a", count: 256)] {
+            let deadline = ContinuousClock.now + .seconds(1)
+            try #require(GuestSocketIO.writeMessage(sample, on: sockets[0], deadline: deadline))
+            let received = try #require(GuestSocketIO.readMessage(String.self, on: sockets[1], deadline: deadline))
+            let data = try JSONEncoder().encode(GuestXcodeMCP.AuthorizationInput(change: change, password: received))
+            let input = try JSONDecoder().decode(GuestXcodeMCP.AuthorizationInput.self, from: data)
+            #expect(input.password.utf8.elementsEqual(sample.utf8))
+            let pipe = Pipe()
+            try input.sendPassword(to: pipe.fileHandleForWriting)
+            let bytes = try pipe.fileHandleForReading.readToEnd()
+            #expect(bytes == Data("\(sample)\n".utf8))
+            #expect(!input.arguments.contains { $0.contains(sample) })
+            #expect(input.arguments.prefix(7) == ["-k", "-S", "-p", "", "--", "/bin/sh", "-c"])
+            #expect(input.arguments.suffix(2) == [expected.developerDirectory, "--unsafe-always-allow-all-agents"])
+            let restore = GuestXcodeMCP.AuthorizationInput(change: ordinary, password: sample)
+            #expect(restore.arguments == Array(input.arguments.dropLast()))
+        }
+    }
+
+    @Test func distinguishesGuestSudoFromXcodeCommandFailures() {
+        typealias Failure = GuestXcodeMCP.AuthorizationFailure
+        #expect(Failure.fromSudo(1) == .sudoFailed)
+        #expect(Failure.fromSudo(14) == .sudoFailed)
+        #expect(Failure.fromSudo(40) == .selectionUnavailable)
+        #expect(Failure.fromSudo(41) == .selectionChanged)
+        #expect(Failure.fromSudo(42) == .commandFailed)
+    }
+
+    @Test func classifiesOnlyRecognizedGuestSudoMessages() {
+        typealias Failure = GuestXcodeMCP.AuthorizationFailure
+        func classify(_ output: String) -> Failure {
+            var diagnostic = GuestXcodeMCP.SudoDiagnostic()
+            for byte in output.utf8 { diagnostic.append([byte][...]) }
+            return Failure.fromSudo(1, diagnostic: diagnostic)
+        }
+        let missing = "sudo: no password was provided\n"
+        #expect(classify("Sorry, try again.\n" + missing) == .authenticationRejected)
+        #expect(classify("sudo: 1 incorrect password attempt\n") == .authenticationRejected)
+        #expect(classify(missing) == .missingPassword)
+        #expect(classify("sudo: a password is required\n") == .missingPassword)
+        #expect(classify("sudo: sorry, you must have a tty to run sudo\n") == .terminalRequired)
+        #expect(classify("proof is not in the sudoers file.\n") == .policyDenied)
+        #expect(classify("sudo: user proof is not allowed to execute something\n") == .policyDenied)
+        #expect(classify("unrecognized synthetic output") == .sudoFailed)
+        #expect(classify(missing + String(repeating: "x", count: 4096)) == .sudoFailed)
+        var diagnostic = GuestXcodeMCP.SudoDiagnostic()
+        diagnostic.append(Array(missing.utf8)[...])
+        #expect(Failure.fromSudo(42, diagnostic: diagnostic) == .commandFailed)
+    }
+
+    @Test func distinguishesGuestAccountLookupFromPasswordRejection() {
+        typealias Failure = GuestCLTAuthorization.VerificationFailure
+        let invalid = Int(kODErrorCredentialsInvalid.rawValue)
+        let rejected = NSError(domain: ODFrameworkErrorDomain, code: invalid)
+        let missing = NSError(domain: ODFrameworkErrorDomain, code: Int(kODErrorRecordNoLongerExists.rawValue))
+        let foreign = NSError(domain: NSPOSIXErrorDomain, code: invalid)
+        #expect(Failure.classify(rejected, at: .node) == .nodeUnavailable)
+        #expect(Failure.classify(rejected, at: .account) == .accountUnavailable)
+        #expect(Failure.classify(rejected, at: .password) == .credentialsInvalid)
+        #expect(Failure.classify(missing, at: .account) == .accountMissing)
+        #expect(Failure.classify(missing, at: .password) == .accountMissing)
+        #expect(Failure.classify(foreign, at: .password) == .verificationUnavailable)
+        #expect(Failure.checkUser("501", expected: 501, console: 501) == nil)
+        #expect(Failure.checkUser("502", expected: 501, console: 501) == .userMismatch)
+        #expect(Failure.checkUser("501", expected: 501, console: nil) == .userMismatch)
+        #expect(Failure.checkUser(nil, expected: 501, console: 501) == .accountUnavailable)
+    }
+
+    @Test func systemSampleCarriesOnlyTheCurrentGuestSession() async throws {
+        let session = GuestExecWire.Session(
+            version: GuestExecWire.version, guestBoot: UUID(), effectiveUser: 501, appSession: UUID())
+        let sample = GuestXcodeMCP(
+            session: session, developerDirectory: "/Applications/Xcode.app/Contents/Developer",
+            version: "27.3", build: "27C47", permission: .ordinary, serverRunning: false)
+        let system = VMGuestSystem(release: "27.3", build: "26C62")
+        let evidence = GuestSetupPlan.RestartEvidence(
+            guestBoot: session.guestBoot, consoleUser: session.effectiveUser, guestSystem: system)
+        for active in [true, false] {
+            let sockets = try makeSocketPair()
+            defer { for socket in sockets { close(socket) } }
+            async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], requestSystem: true) }
+            async let guest = GuestSocketIO.perform {
+                GuestStatusWire.respondToHost(
+                    on: sockets[1], deadline: .now + .seconds(1),
+                    details: {
+                        .init(
+                            macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil,
+                            xcode: .detected, commandLineTools: .unavailable, homebrew: .unavailable)
+                    },
+                    developerTools: nil, restartEvidence: evidence, execSession: active ? session : nil,
+                    xcodeMCP: sample)
+            }
+            let (contact, _) = await (host, guest)
+            #expect(contact?.guestSystem == system)
+            #expect(contact?.xcodeMCP == (active ? sample : nil))
+        }
+    }
+
+    @Test func reportsOnlyUnambiguousPermissionsAndExpiresStaleSamples() {
+        let ordinary = "Permission: enabled"
+        let broad = "Permission: enabled (--unsafe-always-allow-all-agents)"
+        #expect(GuestXcodeMCP.parse(ordinary).permission == .ordinary)
+        #expect(GuestXcodeMCP.parse(broad).permission == .allAgents)
+        #expect(GuestXcodeMCP.parse("Permission: disabled").permission == .disabled)
+        #expect(GuestXcodeMCP.parse(ordinary + "\n" + broad).permission == .unavailable)
+        #expect(GuestXcodeMCP.parse("Permission: enabled (unknown)").permission == .unavailable)
+        #expect(GuestXcodeMCP.parse("mcp-server: running").permission == .unavailable)
+        let session = GuestExecWire.Session(
+            version: GuestExecWire.version, guestBoot: UUID(), effectiveUser: 501, appSession: UUID())
+        let sample = GuestXcodeMCP(
+            session: session, developerDirectory: "/Applications/Xcode.app/Contents/Developer",
+            version: "27.3", build: "27C47", permission: .ordinary, serverRunning: false)
+        var boot = VMBoot(id: UUID(), networkConnected: false, lastGuestContact: 100)
+        boot.xcodeMCP = sample
+        boot.xcodeMCPObservedAt = 100
+        #expect(boot.liveXcodeMCP(at: 101) == sample)
+        #expect(boot.liveXcodeMCP(at: 106) == nil)
+        boot.lastGuestContact = 121
+        #expect(boot.liveXcodeMCP(at: 121) == nil)
+    }
+
+    @Test func rejectsStaleOrdinaryApprovalAndAChangedInstallation() {
+        let session = GuestExecWire.Session(
+            version: GuestExecWire.version, guestBoot: UUID(), effectiveUser: 501, appSession: UUID())
+        let path = "/Applications/Xcode.app/Contents/Developer"
+        let ordinary = GuestXcodeMCP(
+            session: session, developerDirectory: path, version: "27.3", build: "27C47",
+            permission: .ordinary, serverRunning: false)
+        let request = GuestXcodeMCP.Change(id: UUID(), expected: ordinary, policy: .ordinary, administrator: "")
+        let broad = GuestXcodeMCP(
+            session: session, developerDirectory: path, version: "27.3", build: "27C47",
+            permission: .allAgents, serverRunning: false)
+        let changed = GuestXcodeMCP(
+            session: session, developerDirectory: path, version: "27.3", build: "27C48",
+            permission: .ordinary, serverRunning: false)
+        #expect(request.accepts(ordinary))
+        #expect(!request.accepts(broad))
+        #expect(!request.accepts(changed))
+    }
+
     @Test(arguments: ["15.7.2", "malformed", ""])
     func ordinaryHeartbeatCanReportTheSystemWithoutCollectingGuestDetails(release: String) async throws {
         let sockets = try makeSocketPair()

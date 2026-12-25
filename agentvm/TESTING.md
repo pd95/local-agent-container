@@ -205,6 +205,111 @@ enabled. The proof demonstrates a clean guest-initiated shutdown and checks
 that the CLI can request shutdown on the next boot. It removes its disposable
 VMs and base after a pass and retains the seed.
 
+## Offline guest Xcode MCP
+
+Prepare a disposable ordinary VM named **AgentVM Proof — Guest Xcode MCP**
+in the configured library. Install Xcode 27.3 and the current AgentVM-Guest,
+complete Xcode first-launch setup, and enable
+[ordinary Xcode MCP approval](README.md#use-xcode-mcp-in-a-disconnected-agentvm-guest).
+Quit Xcode in the guest. Add one **Read & Write** share named
+**Guest Xcode MCP Proof** using a dedicated Mac folder, then shut down the VM.
+In the proof checkout, place the following
+local configuration in `agentvm/.build/guest-xcode-mcp-proof.json`. The UUID
+is the folder name under the library's `instances` directory for this VM.
+The Node.js executable is on the Mac and the developer directory is in the VM.
+For a custom library location, set `AGENTVM_STATE_DIR` in the scheme's Test
+environment to the absolute Mac path of that library.
+
+```json
+{
+  "vmID": "00000000-0000-0000-0000-000000000000",
+  "developerDirectory": "/Applications/Xcode.app/Contents/Developer",
+  "nodePath": "/path/to/node"
+}
+```
+
+In Xcode on **My Mac**, select **AgentVM Guest Xcode MCP Proof** and run
+`VMGuestXcodeMCPProof/buildsAndTestsOfflineThenReconnectsAfterRestart()`
+individually. If needed, sign in to the proof guest, open AgentVM-Guest, and
+approve the client and the shared workspace in the guest. The proof waits
+for the console to close before proceeding on each boot. At shutdown, the proof
+reopens the console so you can confirm **Shut Down** if prompted.
+If approval expires,
+retry the focused test once the guest is stopped.
+
+The test runs the managed relay and its client on the Mac. It verifies the
+shared project and the absence of a guest network attachment, gets an
+intentional Swift compiler diagnostic, fixes the same shared file, builds,
+and receives a passing `GuestXcodeMCPTests.testGuestBuild` result. It closes
+the workspace and its client while the VM is running and checks a second stream ends on
+shutdown. It starts the same VM offline with a fresh boot ID and opens the
+workspace in a fresh MCP session. The test removes its temporary fixture
+and stops its proof boots. Inspect `agentvm/.build/guest-xcode-mcp-proof-*`
+for the build and test responses, relay logs, and whether the server reported
+pending workspace approval on either boot.
+
+### Verify the temporary container route
+
+The Mac proof connects to the relay's Unix socket directly. To check the
+container proxy and Codex registration, run this focused check on the Mac
+from the proof checkout with the built AgentVM app, `jq`, and an `agent-plain`
+image with Codex and MCP support. Use the same disposable VM and dedicated
+share as above. Start the stopped VM first.
+
+```bash
+./agentctl vm start --name 'AgentVM Proof — Guest Xcode MCP' --headless --no-network --allow-exec --wait-for-guest
+bash agentvm/tests/verify-guest-xcode-container.sh "$PWD/agentvm/.build/Guest Xcode MCP Proof"
+```
+
+If the share lives elsewhere, supply its actual Mac path. The script opens
+the proof console. Leave the command running, approve the fresh workspace in
+the guest if prompted, and close the console. The temporary container must report
+`Codex registered guest-xcode through the container proxy.` and
+`Guest diagnostic, clean build, named native test and session closure passed.`
+Expect the Mac and guest to read the same corrected source, then the Mac to
+read the passing test response and confirm disconnected networking. The check
+edits the file in place. In a separate run, replacing it by renaming a new
+file left the guest reporting the old size after the Mac saw the new file.
+For editors that save by replacement, verify the guest sees the new contents
+before rebuilding. The script removes the temporary project and leaves the VM running.
+If test discovery lags behind the build, the client waits up to 30 seconds
+for the named test and prints the returned list if it is still missing.
+Shut it down with `./agentctl vm stop --name 'AgentVM Proof — Guest Xcode MCP'`
+and confirm shutdown in the guest if prompted.
+
+### Verify guest Xcode MCP approval and restoration
+
+Use the same stopped disposable proof VM and configuration. Build with
+[Keychain access](README.md#guest-administrator-passwords), save the signed-in
+guest administrator, and update AgentVM-Guest in the VM before the test.
+Start with ordinary Xcode MCP approval and the VM stopped. To check or update
+the installed Guest, run
+`VMGuestXcodeMCPProof/preparesSelectedGuestForXcodePolicy()` in
+**AgentVM Guest Xcode Policy Proof**. For an older Guest that cannot report
+Xcode MCP, update it manually from **AgentVM Setup** first. The test compares
+the installed Guest with the setup copy. It starts the VM offline with commands
+enabled using the same signed build as the test and opens the console if the
+copies differ. Choose **Replace & Connect** in the guest. The test waits for
+the replacement to reconnect, checks the selected Xcode and ordinary approval,
+then requests shutdown.
+Confirm it in the guest if prompted.
+
+With the proof VM stopped, select **AgentVM Guest Xcode Policy Proof** on
+**My Mac** and run
+`VMGuestXcodeMCPProof/verifiesHeadlessApprovalRestartCloneAndRestoration()`
+individually. The console opens at shutdown after each headless check. Confirm
+**Shut Down** if prompted. Leave any new workspace approval request unanswered
+during the final ordinary-approval check.
+
+The test enables all-agent permission without general guest command access.
+It then opens fresh workspaces without approval on two offline boots with
+command access. The Xcode 27.3 proof clone reported **Disabled**. The test
+checks that result with AgentVM and directly with `xcrun mcp-server status`
+on the clone, then moves the clone to Finder Trash. It checks that the source
+still allows all agents, restores ordinary approval on the selected VM, and verifies
+that another fresh workspace requires approval. Check the guest's actual
+permission before reusing the VM if the test is interrupted.
+
 ## Offline OpenAI route mock
 
 Prepare this checkout's seed in **AgentVM Prepare Proof**. On **My Mac**,

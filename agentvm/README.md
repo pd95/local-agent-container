@@ -230,6 +230,99 @@ terminal, with interrupts and resize events from the Mac terminal.
 Use `--tty` alone to open the user's shell. Closing the CLI ends the command
 session and leaves the VM running.
 
+### Use Xcode MCP in a disconnected AgentVM guest
+
+Use a guest with full Xcode, the current AgentVM-Guest, and a signed-in macOS
+user. Complete Xcode first-launch setup in the guest. Enable Xcode MCP with
+ordinary client and workspace approval. In Manager, add the Mac project
+folder to **Shared Folders** on the stopped VM. Choose **Read & Write** if the
+client will edit the project. Xcode sees the project under
+`/Volumes/My Shared Files/<share name>/`. Use that guest path in MCP tool
+calls and edit the corresponding shared files from the Mac. For a container
+client, see [how the same folder appears in all three environments](../docs/managed-mcp.md#offline-xcode-mcp-in-an-agentvm-guest).
+
+On the Mac, select the VM and the developer directory of the Xcode installation
+**inside that VM**.
+
+```bash
+vm='My Xcode VM'
+developer_dir='/Applications/Xcode.app/Contents/Developer'
+./agentctl vm start --name "$vm" --headless --no-network --allow-exec --wait-for-guest
+./agentctl vm status --name "$vm"
+./agentctl vm exec --name "$vm" -- /usr/bin/env "DEVELOPER_DIR=$developer_dir" /usr/bin/xcrun --find mcpbridge
+./agentctl vm exec --name "$vm" -- /usr/bin/env "DEVELOPER_DIR=$developer_dir" /usr/bin/xcrun mcp-server status
+```
+
+On a running VM, **Selected Xcode** and **Xcode MCP** in Manager and
+`vm status` report the guest's selected developer directory, approval policy
+and server activity. The policy action uses the guest's `xcode-select`
+installation. A relay with an explicit `DEVELOPER_DIR` can target a different
+Xcode. Check that installation separately. A stopped server can start when
+a client connects.
+An unverified status means AgentVM has no current reading. Check that the
+selected Xcode is ready and update AgentVM-Guest if needed.
+
+With a saved administrator for the signed-in guest user, choose **Enable…**
+for ordinary approval, or **Allow All Agents…** for an unattended guest.
+The same choices are available from the Mac:
+
+```bash
+./agentctl vm xcode-mcp --name "$vm" --approval ordinary
+./agentctl vm xcode-mcp --name "$vm" --approval all-agents --confirm-all-agents
+```
+
+**Allow All Agents** changes Apple's guest-wide permission. Every agent in
+that guest can open projects without client or workspace approval, including
+projects in writable shares. The setting can persist across restart. Check
+each clone separately. A fresh clone of the offline Xcode 27.3 proof VM reported
+**Disabled** while its source allowed all agents. Use **Require Approval…** or `--approval ordinary` to
+restore ordinary approval. Previously approved clients and workspaces may
+retain their grants. Check the resulting permission with `vm status`.
+
+These changes use a scoped Virtio request and the saved guest administrator.
+AgentVM invokes the guest’s `sudo` once for the selected Xcode and checks the
+resulting permission. If authorization fails, check the guest’s administrator
+access and Xcode MCP status before retrying.
+They work independently of **Allow commands from this Mac**. The relay itself
+still requires guest commands. [Xcode 27 release notes](https://developer.apple.com/documentation/xcode-release-notes/xcode-27-release-notes)
+
+If Guest is still waiting, open the selected VM's console, sign in and open
+AgentVM-Guest. If Xcode MCP reports that permission is disabled, enable the
+server with ordinary approval in the guest. Without saved credentials, run the following from the Mac and
+authenticate as a guest administrator. Check for `Permission: enabled` before
+connecting.
+
+```bash
+./agentctl vm exec --name "$vm" --tty -- /usr/bin/sudo /usr/bin/env \
+  "DEVELOPER_DIR=$developer_dir" /usr/bin/xcrun mcp-server enable
+```
+
+Configure a Mac stdio MCP client to launch the following command with your
+absolute Mac path to `agentctl`. Keep stdout and stderr separate by using plain
+`vm exec`.
+
+```bash
+/absolute/path/to/agentctl vm exec --name "$vm" -- \
+  /usr/bin/env "DEVELOPER_DIR=$developer_dir" /usr/bin/xcrun mcpbridge
+```
+
+For example, use `codex mcp add guest-xcode --` followed by that command.
+In the client, select `guest-xcode` for the VM. The built-in `xcode` preset
+uses the Mac's Xcode.
+When Apple asks for approval, open the selected guest console with
+`./agentctl vm console --name "$vm"`. Approve the client and the intended
+workspace inside the guest. When the Xcode app is closed, click the hammer
+icon in the guest’s macOS menu bar to check for pending requests from Xcode’s
+background service. Close the console after approval. If a request times out
+or its approval expires, reconnect and retry the same guest workspace.
+[Apple's Xcode MCP guide](https://developer.apple.com/documentation/xcode/giving-external-agents-access-to-xcode)
+
+Closing the client ends its bridge. After a VM restart, start a new MCP
+session and complete any approval Xcode requests. If command access was
+revoked by a guest login session change, restart the VM to restore access.
+To connect from an agent container, use the
+[managed guest Xcode relay](../docs/managed-mcp.md#offline-xcode-mcp-in-an-agentvm-guest).
+
 ## Sign in with ChatGPT on the Mac
 
 Build AgentVM with [Keychain access](#guest-administrator-passwords). Start sign-in

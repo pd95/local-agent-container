@@ -49,6 +49,7 @@ enum GuestExecWire {
         case data(UUID)
         case lifetime(UUID)
         case openAIRoute(GuestOpenAIRoute.SharedGrant)
+        case changeXcodeMCP(GuestXcodeMCP.Change)
     }
 
     enum Kind: UInt8 {

@@ -529,6 +529,22 @@ struct ManagerView: View {
                     metadata("AgentVM-Guest", guestStatusLabel(for: boot, refreshing: pendingRefresh))
                     if record.isCloneSource && record.supportsAgentVMGuest {
                         metadata("Guest Commands", boot.guestCommandReadiness?.title ?? "Disabled")
+                        let mcp = boot.liveXcodeMCP()
+                        if let mcp {
+                            GridRow {
+                                Text("Selected Xcode").foregroundStyle(.secondary)
+                                Text(mcp.managerInstallation)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(mcp.installation)
+                                    .accessibilityLabel(mcp.installation)
+                            }
+                        }
+                        VMGuestXcodeMCPRow(
+                            runtime: VMRuntime(library: model.library, record: record), boot: boot,
+                            status: mcp
+                        )
+                        .id(boot.id)
                     }
                 } else {
                     GridRow {

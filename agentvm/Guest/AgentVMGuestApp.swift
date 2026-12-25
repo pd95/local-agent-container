@@ -26,6 +26,9 @@ enum AgentVMGuestEntry {
         if arguments.first == GuestExecProcess.workerArgument {
             GuestExecProcess.runWorker(arguments.dropFirst())
         }
+        if arguments == [GuestXcodeMCPAuthorization.argument] {
+            exit(GuestXcodeMCPAuthorization.run())
+        }
         if arguments.first == "--private-guest-setup" {
             Task { await GuestSSHBootstrap.run(Array(arguments.dropFirst())) }
             dispatchMain()
@@ -60,6 +63,9 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 GuestPasswordClipboard.clear(pasteboard, matching: ownership)
             }
             execService = GuestExecService(executable: Bundle.main.executableURL)
+            execService?.xcodeMCPChanged = { [weak self] sample in
+                self?.state.recordMCP(sample)
+            }
             statusMenu = GuestStatusMenu(state: state, openAI: execService?.openAI) { [weak self] in self?.showSetup() }
             state.startStatusUpdates(
                 execSession: { [weak self] in self?.execService?.session },
@@ -195,6 +201,10 @@ final class GuestAppState {
     @ObservationIgnored private var unknownSessionSettingsReads = 0
     @ObservationIgnored private var nextXcodeCheck = ContinuousClock.now
     @ObservationIgnored private var xcodeCheck: Task<Void, Never>?
+    @ObservationIgnored private var mcpCheck: Task<Void, Never>?
+    @ObservationIgnored private var nextMCPCheck = ContinuousClock.now
+    @ObservationIgnored private var xcodeMCP: GuestXcodeMCP?
+    @ObservationIgnored private var mcpSampledAt: ContinuousClock.Instant?
     @ObservationIgnored private var codexMigration: Task<Void, Never>?
     @ObservationIgnored private var handledCodexMigration: UUID?
 
@@ -253,12 +263,14 @@ final class GuestAppState {
                 let unattendedReadiness =
                     self?.sessionSettingsValid == true ? self?.sessionSettings?.unattendedReadiness : nil
                 let session = execSession()
+                self?.refreshMCP(session)
+                let mcp = self?.xcodeMCP
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     var restartEvidence = GuestBoot.restartEvidence()
                     restartEvidence?.unattendedSettingsReady = unattendedReadiness
                     let contact = GuestStatusWire.probeHost(
                         details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
-                        restartEvidence: restartEvidence, refreshAction: refresh, execSession: session)
+                        restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp)
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
@@ -291,6 +303,32 @@ final class GuestAppState {
                     return
                 }
             }
+        }
+    }
+
+    func recordMCP(_ sample: GuestXcodeMCP?) {
+        mcpCheck?.cancel()
+        mcpCheck = nil
+        xcodeMCP = sample
+        mcpSampledAt = .now
+        nextMCPCheck = .now + .seconds(12)
+    }
+
+    private func refreshMCP(_ session: GuestExecWire.Session?) {
+        let expired = mcpSampledAt.map { $0.duration(to: .now) > .seconds(20) } ?? true
+        if let sample = xcodeMCP, sample.session != session || expired {
+            xcodeMCP = nil
+            mcpSampledAt = nil
+            nextMCPCheck = .now
+        }
+        guard let session, mcpCheck == nil, ContinuousClock.now >= nextMCPCheck else { return }
+        nextMCPCheck = .now + .seconds(12)
+        mcpCheck = Task { [weak self] in
+            let sample = await Task.detached(priority: .utility) { GuestXcodeMCPProbe.read(session: session) }.value
+            guard !Task.isCancelled else { return }
+            self?.xcodeMCP = sample
+            self?.mcpSampledAt = .now
+            self?.mcpCheck = nil
         }
     }
 

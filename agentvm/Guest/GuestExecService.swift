@@ -12,6 +12,8 @@ final class GuestExecService: NSObject {
     private var pending: [UUID: PendingCommand] = [:]
     private var sessionActive = true
     let openAI = GuestOpenAIService()
+    var xcodeMCPChanged: ((GuestXcodeMCP?) -> Void)?
+    private var changingXcodeMCP = false
 
     private struct PendingCommand {
         let descriptor: Int32
@@ -124,9 +126,52 @@ final class GuestExecService: NSObject {
             case .openAIRoute(let grant):
                 await openAI.serve(grant, on: descriptor)
                 finished(descriptor)
+            case .changeXcodeMCP(let change):
+                await changeXcodeMCP(change, on: descriptor)
+                finished(descriptor)
             default:
                 finished(descriptor)
             }
+        }
+    }
+
+    private func changeXcodeMCP(_ change: GuestXcodeMCP.Change, on descriptor: Int32) async {
+        guard !changingXcodeMCP, let session, session == change.expected.session,
+            change.expected.canChange,
+            change.policy.permission == change.expected.permission || change.administrator == NSUserName()
+        else { return }
+        changingXcodeMCP = true
+        defer { changingXcodeMCP = false }
+        let requiresChange = change.policy.permission != change.expected.permission
+        let current = await Task.detached(priority: .userInitiated) {
+            GuestXcodeMCPProbe.read(session: session, verifySignature: requiresChange)
+        }.value
+        guard let current, change.accepts(current), self.session == session
+        else {
+            xcodeMCPChanged?(current)
+            return
+        }
+        let verified = GuestXcodeMCP.Result(id: change.id, status: current, error: nil)
+        let password = await GuestSocketIO.perform {
+            let deadline = ContinuousClock.now + .seconds(5)
+            guard GuestSocketIO.writeMessage(verified, on: descriptor, deadline: deadline), requiresChange
+            else { return nil as String? }
+            return GuestSocketIO.readMessage(String.self, on: descriptor, deadline: deadline)
+        }
+        guard let password, GuestCLTAuthorization.supportsPassword(password), self.session == session else { return }
+        xcodeMCPChanged?(nil)
+        let executable = self.executable
+        let error = await GuestSocketIO.perform {
+            GuestXcodeMCPAuthorization.apply(change, password: password, executable: executable)
+        }
+        let observed = await Task.detached(priority: .userInitiated) {
+            GuestXcodeMCPProbe.read(session: session)
+        }.value
+        guard self.session == session else { return }
+        xcodeMCPChanged?(observed)
+        let reply = GuestXcodeMCP.Result(id: change.id, status: observed, error: error)
+        await GuestSocketIO.perform {
+            _ = GuestSocketIO.writeMessage(reply, on: descriptor, deadline: .now + .seconds(2))
         }
     }
 

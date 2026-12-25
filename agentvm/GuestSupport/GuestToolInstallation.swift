@@ -120,7 +120,7 @@ enum GuestToolInstallation: Equatable, Sendable {
         return version
     }
 
-    private static func xcodeInstallation(at app: URL, macOS: OperatingSystemVersion) -> Self? {
+    static func xcodeInstallation(at app: URL, macOS: OperatingSystemVersion) -> Self? {
         let contents = app.appending(path: "Contents", directoryHint: .isDirectory)
         guard let info = boundedPlist(at: contents.appending(path: "Info.plist")),
             info["CFBundleIdentifier"] as? String == "com.apple.dt.Xcode",

@@ -46,12 +46,23 @@ enum VMGuestCommandLocal {
     static func connect(path: String, selecting selection: Selection, deadline: ContinuousClock.Instant) throws
         -> (Int32, Reply)
     {
+        let peer = try connectPeer(path: path, endpoint: "exec", deadline: deadline)
+        guard GuestSocketIO.writeMessage(selection, on: peer, deadline: deadline),
+            let reply = GuestSocketIO.readMessage(Reply.self, on: peer, deadline: deadline)
+        else {
+            close(peer)
+            throw ConnectionFailure.unanswered
+        }
+        return (peer, reply)
+    }
+
+    static func connectPeer(path: String, endpoint: String, deadline: ContinuousClock.Instant) throws -> Int32 {
         let folder = URL(fileURLWithPath: path).deletingLastPathComponent()
         var directory = stat()
         var listener = stat()
         guard folder.deletingLastPathComponent().path == "/private/tmp",
             folder.lastPathComponent.hasPrefix("agentvm-command."),
-            URL(fileURLWithPath: path).lastPathComponent == "exec",
+            URL(fileURLWithPath: path).lastPathComponent == endpoint,
             lstat(folder.path, &directory) == 0, directory.st_uid == geteuid(),
             directory.st_mode & S_IFMT == S_IFDIR, directory.st_mode & 0o777 == 0o700,
             lstat(path, &listener) == 0, listener.st_uid == geteuid(),
@@ -70,23 +81,20 @@ enum VMGuestCommandLocal {
             guard verifyPeer(peer) else {
                 throw AgentVMError("Could not verify the selected VM’s runner. Restart it with this AgentVM build.")
             }
-            guard GuestSocketIO.writeMessage(selection, on: peer, deadline: deadline),
-                let reply = GuestSocketIO.readMessage(Reply.self, on: peer, deadline: deadline)
-            else { throw ConnectionFailure.unanswered }
-            return (peer, reply)
+            return peer
         } catch {
             close(peer)
             throw error
         }
     }
 
-    static func listen() throws -> (Int32, String) {
+    static func listen(endpoint: String = "exec") throws -> (Int32, String) {
         var template = Array("/private/tmp/agentvm-command.XXXXXXXX".utf8CString)
         guard mkdtemp(&template) != nil else {
             throw AgentVMError("Could not create the private guest command directory.")
         }
         let folder = String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
-        let path = folder + "/exec"
+        let path = folder + "/" + endpoint
         do {
             let descriptor = try makeSocket()
             let bound = try withAddress(path) { bind(descriptor, $0, $1) }
