@@ -53,4 +53,23 @@ struct GuestBuildTests {
         #expect(GuestBuild.parseRevision(Data("0123456789ab\t".utf8)) == nil)
         #expect(GuestBuild.parseRevision(Data(repeating: 0x61, count: 67)) == nil)
     }
+
+    @Test func promptsOnlyForDifferentGuestInputsWhenBothFingerprintsAreAvailable() {
+        let fingerprint = String(repeating: "a", count: 64)
+        var installed = opened
+        installed.fingerprint = fingerprint
+        var offered = different
+        offered.revision = "f0123456789a"
+        offered.fingerprint = fingerprint
+        #expect(!installed.needsUpdate(from: offered))
+        let comparison = GuestBuildComparison(
+            opened: offered, installed: installed, hasInstallation: true, isFromSetupShare: true)
+        #expect(!comparison.matchesInstallation)
+        #expect(comparison.replacement == nil)
+        offered.fingerprint = String(repeating: "b", count: 64)
+        #expect(installed.needsUpdate(from: offered))
+        #expect(different.needsUpdate(from: installed))
+        #expect(GuestBuild.parseFingerprint(Data((fingerprint + "\n").utf8)) == fingerprint)
+        #expect(GuestBuild.parseFingerprint(Data(fingerprint.utf8)) == nil)
+    }
 }

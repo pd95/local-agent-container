@@ -35,3 +35,24 @@ mkdir -p "$(dirname "$output")"
 if [[ ! -f "$output" ]] || [[ "$(cat "$output")" != "$revision" ]]; then
   printf '%s\n' "$revision" > "$output"
 fi
+
+# Hash the actual Guest inputs, including local edits, independently of Git and signing.
+fingerprint_output="$(dirname "$output")/GuestBuildFingerprint.txt"
+hash_files() {
+  if [[ -x /usr/bin/shasum ]]; then
+    /usr/bin/shasum -a 256 "$@"
+  else
+    sha256sum "$@"
+  fi
+}
+
+fingerprint="$(
+  cd "$project"
+  export LC_ALL=C
+  find Guest GuestSupport -type f -name '*.swift' -print | sort |
+    while IFS= read -r source; do hash_files "$source"; done |
+    hash_files | cut -d ' ' -f 1
+)"
+if [[ ! -f "$fingerprint_output" ]] || [[ "$(cat "$fingerprint_output")" != "$fingerprint" ]]; then
+  printf '%s\n' "$fingerprint" > "$fingerprint_output"
+fi

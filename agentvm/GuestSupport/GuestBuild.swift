@@ -1,10 +1,23 @@
 import Foundation
 
-struct GuestBuild: Equatable {
+struct GuestBuild: Codable, Equatable, Sendable {
     static let maximumRevisionBytes = 66
 
     let identity: Data
     var revision: String?
+    var fingerprint: String?
+
+    static func parseFingerprint(_ data: Data) -> String? {
+        guard data.count == 65, data.last == 10 else { return nil }
+        let value = String(decoding: data.dropLast(), as: UTF8.self)
+        return value.wholeMatch(of: /[0-9a-f]{64}/) == nil ? nil : value
+    }
+
+    func needsUpdate(from offered: GuestBuild) -> Bool {
+        guard identity != offered.identity else { return false }
+        guard let fingerprint, let other = offered.fingerprint else { return true }
+        return fingerprint != other
+    }
 
     static func parseRevision(_ data: Data) -> String? {
         guard data.count <= maximumRevisionBytes else { return nil }
@@ -36,7 +49,7 @@ struct GuestBuildComparison {
 
     var action: Action {
         guard hasInstallation else { return .install }
-        if isFromSetupShare, opened != nil, installed != nil, !matchesInstallation { return .replace }
+        if isFromSetupShare, let opened, let installed, installed.needsUpdate(from: opened) { return .replace }
         return .openInstalled
     }
 

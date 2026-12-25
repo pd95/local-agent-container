@@ -263,16 +263,19 @@ enum GuestInstall {
     private nonisolated static func build(at url: URL) -> GuestBuild? {
         guard let identity = try? signingIdentity(at: url) else { return nil }
         let metadata = url.appending(path: "Contents/Resources/GuestBuildRevision.txt")
-        let revision = try? readRevision(at: metadata)
-        return GuestBuild(identity: identity, revision: revision)
+        let revision = try? readMetadata(at: metadata).flatMap(GuestBuild.parseRevision)
+        let fingerprint = try? readMetadata(
+            at: url.appending(path: "Contents/Resources/GuestBuildFingerprint.txt")
+        ).flatMap(GuestBuild.parseFingerprint)
+        return GuestBuild(identity: identity, revision: revision, fingerprint: fingerprint)
     }
 
-    private nonisolated static func readRevision(at url: URL) throws -> String? {
+    private nonisolated static func readMetadata(at url: URL) throws -> Data? {
         let (file, size) = try GuestDeveloperToolsJob.openFile(url)
         defer { try? file.close() }
         let limit = GuestBuild.maximumRevisionBytes
         guard size <= Int64(limit), let data = try file.read(upToCount: limit + 1) else { return nil }
-        return GuestBuild.parseRevision(data)
+        return data
     }
 
     private static func validate(_ url: URL, identity: Data) throws {
