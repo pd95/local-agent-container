@@ -14,6 +14,13 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             bundleID = item.bundleID
         }
 
+        init(latest tool: GuestDeveloperTool) {
+            product = tool.title
+            version = nil
+            self.tool = tool
+            bundleID = nil
+        }
+
         var title: String { [product, version].compactMap { $0 }.joined(separator: " ") }
     }
 
@@ -23,8 +30,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         }
 
         let id: UUID
-        let target: Target
-        let media: GuestInstallerItem?
+        var target: Target
+        var media: GuestInstallerItem?
+        var latestCompatible: Bool?
         let prerequisite: UUID?
         var state: State = .waiting
         var attempt: UUID?
@@ -37,7 +45,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
         var title: String {
             switch state {
-            case .waiting: "Queued"
+            case .waiting: latestCompatible == true && media == nil ? "Latest Compatible · On startup" : "Queued"
             case .running: progress?.title ?? "Starting…"
             case .checking: "Checking installation…"
             case .interrupted:
@@ -54,6 +62,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
     enum Edit: Codable, Sendable {
         case add(GuestInstallerItem, after: UUID? = nil)
+        case latestCodex(after: UUID? = nil)
         case pause(Bool)
         case move(UUID, earlier: Bool)
         case cancel(UUID)
@@ -74,6 +83,12 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     private(set) var revision: UUID
     private(set) var jobs: [Job] = []
     private(set) var paused = false
+    private(set) var shutdown: Shutdown?
+
+    struct Shutdown: Codable, Equatable, Sendable {
+        let boot: UUID
+        let job: UUID
+    }
 
     init(vm: UUID) {
         self.vm = vm
@@ -83,6 +98,8 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     var running: Job? { jobs.first { $0.state == .running || $0.state == .checking } }
     var waiting: [Job] { jobs.filter { $0.state == .waiting } }
     var canStartNow: Bool { !paused && running == nil && waiting.isEmpty }
+    var next: Job? { canDispatch ? waiting.first { blocker(for: $0) == nil } : nil }
+    private var canDispatch: Bool { !paused && running == nil }
 
     func blocker(for job: Job) -> Job? {
         guard let id = job.prerequisite else { return nil }
@@ -98,6 +115,13 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 !jobs.contains(where: { $0.media == item && pending.contains($0.state) })
             else { throw GuestDeveloperToolsError("Check the selection, queue size and prerequisite.") }
             jobs.append(.init(id: UUID(), target: .init(item), media: item, prerequisite: after))
+        case .latestCodex(let after):
+            guard jobs.count < 40, after == nil || jobs.contains(where: { $0.id == after }),
+                !waiting.contains(where: { $0.latestCompatible == true && $0.media == nil })
+            else { throw unavailable }
+            jobs.append(
+                .init(
+                    id: UUID(), target: .init(latest: .codex), media: nil, latestCompatible: true, prerequisite: after))
         case .pause(let value):
             paused = value
         case .move(let id, let earlier):
@@ -136,6 +160,48 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             let required = Set(jobs.compactMap(\.prerequisite))
             jobs.removeAll { ($0.state == .verified || $0.state == .canceled) && !required.contains($0.id) }
         }
+        shutdown = nil
+        revision = UUID()
+    }
+
+    mutating func schedule(_ edit: Edit, revision: UUID, shutdownBoot: UUID?) throws {
+        guard canStartNow, jobs.allSatisfy({ $0.state == .verified || $0.state == .canceled }) else {
+            throw GuestDeveloperToolsError("Finish the existing queue before starting a dedicated installation boot.")
+        }
+        let count = jobs.count
+        try self.edit(edit, revision: revision)
+        guard jobs.count == count + 1, let job = jobs.last, blocker(for: job) == nil else { throw unavailable }
+        if let shutdownBoot { shutdown = .init(boot: shutdownBoot, job: job.id) }
+    }
+
+    mutating func disarmShutdown(boot: UUID) {
+        guard shutdown?.boot == boot else { return }
+        shutdown = nil
+        revision = UUID()
+    }
+
+    mutating func takeShutdown(boot: UUID, session: GuestShutdown.Session) -> Bool {
+        guard let shutdown, shutdown.boot == boot, let job = jobs.first(where: { $0.id == shutdown.job }),
+            job.state == .verified, job.boot == boot, job.session == session, job.progress?.phase == .complete,
+            job.progress?.needsFirstLaunch != true, canStartNow
+        else { return false }
+        disarmShutdown(boot: boot)
+        return true
+    }
+
+    mutating func resolveLatest(_ item: GuestInstallerItem?, revision expected: UUID) throws {
+        guard expected == revision, let job = next, job.latestCompatible == true, job.media == nil,
+            let index = jobs.firstIndex(where: { $0.id == job.id })
+        else { throw unavailable }
+        if let item, item.kind == .codex, item.isValid, let version = item.version,
+            GuestInstallerItem.isVersion(version)
+        {
+            jobs[index].media = item
+            jobs[index].target = .init(item)
+        } else {
+            jobs[index].state = .failed
+            shutdown = nil
+        }
         revision = UUID()
     }
 
@@ -155,20 +221,21 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     }
 
     mutating func claim(boot: UUID, session: GuestShutdown.Session, recovering: Bool = false) -> Job? {
+        if let shutdown, shutdown.boot != boot { disarmShutdown(boot: shutdown.boot) }
         if let active = running {
             if active.boot == boot, active.session == session, !recovering {
                 return active.state == .checking ? active : nil
             }
             guard let index = jobs.firstIndex(where: { $0.id == active.id }) else { return nil }
             jobs[index].state = .checking
+            shutdown = nil
             jobs[index].check = UUID()
             jobs[index].boot = boot
             jobs[index].session = session
             revision = UUID()
             return jobs[index]
         }
-        guard !paused, running == nil,
-            let index = jobs.firstIndex(where: { $0.state == .waiting && blocker(for: $0) == nil })
+        guard let next, next.media != nil, let index = jobs.firstIndex(where: { $0.id == next.id })
         else { return nil }
         jobs[index].state = .running
         jobs[index].boot = boot
@@ -188,10 +255,13 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         case .complete:
             jobs[index].observedVersion = progress.version
             jobs[index].state = .verified
+            if progress.needsFirstLaunch == true { shutdown = nil }
         case .manual:
             jobs[index].state = .manual
+            shutdown = nil
         case .failed:
             jobs[index].state = .interrupted
+            shutdown = nil
         default: break
         }
         revision = UUID()

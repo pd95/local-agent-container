@@ -32,6 +32,54 @@ struct VMInstallationQueueTests {
         #expect(current.installerReport(matching: selected) == nil)
     }
 
+    @Test func pinsLatestSelectionAndOnlyShutsDownTheOriginalSuccessfulInstallationBoot() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        try queue.schedule(.latestCodex(), revision: queue.revision, shutdownBoot: boot)
+        let newer = GuestInstallerItem(
+            id: String(repeating: "c", count: 64), name: "Codex.tar.gz", version: "1.10.0", bytes: 55)
+        let latest = VMInstallerLibrary.latestCodex(in: [item, other, newer])
+        #expect(latest == newer)
+        #expect(VMInstallerLibrary.latestCodex(in: [newer, newer]) == nil)
+        try queue.resolveLatest(latest, revision: queue.revision)
+        let claimed = queue.claim(boot: boot, session: session)
+        let attempt = try #require(claimed?.attempt)
+        #expect(claimed?.media == newer)
+        #expect(claimed?.target.version == "1.10.0")
+        var restarted = queue
+        _ = restarted.claim(boot: UUID(), session: session)
+        #expect(restarted.shutdown == nil)
+        var paused = queue
+        try paused.edit(.pause(true), revision: paused.revision)
+        try paused.edit(.pause(false), revision: paused.revision)
+        #expect(paused.shutdown == nil)
+        var incomplete = queue
+        incomplete.record(
+            .init(request: attempt, item: newer.id, phase: .complete, needsFirstLaunch: true), session: session)
+        #expect(incomplete.shutdown == nil)
+        queue.record(
+            .init(request: attempt, item: newer.id, phase: .complete, version: "1.10.0"), session: session)
+        let wrongBoot = queue.takeShutdown(boot: UUID(), session: session)
+        #expect(!wrongBoot)
+        let eligible = queue.takeShutdown(boot: boot, session: session)
+        #expect(eligible)
+        let duplicate = queue.takeShutdown(boot: boot, session: session)
+        #expect(!duplicate)
+    }
+
+    @Test func missingLatestInstallerAndFailedLaunchCannotArmLaterShutdown() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        try queue.schedule(.latestCodex(), revision: queue.revision, shutdownBoot: boot)
+        var failedStart = queue
+        failedStart.disarmShutdown(boot: boot)
+        #expect(failedStart.shutdown == nil && failedStart.waiting.count == 1)
+        try queue.resolveLatest(nil, revision: queue.revision)
+        #expect(queue.shutdown == nil && queue.jobs[0].state == .failed)
+        let automatic = queue.claim(boot: boot, session: session)
+        #expect(automatic == nil)
+    }
+
     @Test func keepsPauseAndChecksInterruptedWorkBeforeDispatchingAnotherJob() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()

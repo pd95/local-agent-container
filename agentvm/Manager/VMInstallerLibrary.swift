@@ -18,6 +18,16 @@ struct VMInstallerLibrary: Sendable {
         try entries().map(\.item).sorted(by: GuestInstallerItem.precedes)
     }
 
+    static func latestCodex(in items: [GuestInstallerItem]) -> GuestInstallerItem? {
+        let candidates = items.filter {
+            $0.kind == .codex && $0.isValid && $0.version.map(GuestInstallerItem.isVersion) == true
+        }.sorted(by: GuestInstallerItem.precedes)
+        guard let first = candidates.first, candidates.filter({ $0.version == first.version }).count == 1 else {
+            return nil
+        }
+        return first
+    }
+
     func importInstaller(_ source: URL) throws -> GuestInstallerItem {
         try prepare()
         let original = try entry(at: source)

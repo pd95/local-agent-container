@@ -301,6 +301,25 @@ struct VMRuntime {
 
     var installationQueue: VMInstallationQueueStore { .init(library: library, vm: record.id) }
 
+    struct ScheduledInstallation {
+        let edit: GuestInstallationQueue.Edit
+        let revision: UUID
+        let shutDownWhenFinished: Bool
+    }
+
+    private func checkScheduling() throws {
+        guard record.temporaryClone != true, record.allowsInstallerMedia, canStartGuestCommands() else {
+            throw AgentVMError("Finish VM setup and maintenance before scheduling installations.")
+        }
+    }
+
+    func editStoppedQueue(_ edit: GuestInstallationQueue.Edit, revision: UUID) throws {
+        let leases = try lockStoppedRecord(busy: "This VM is running. Reopen its installation queue.")
+        defer { for lease in leases.reversed() { lease.release() } }
+        try checkScheduling()
+        try installationQueue.update { try $0.edit(edit, revision: revision) }
+    }
+
     func editQueue(_ edit: GuestInstallationQueue.Edit, revision: UUID, boot: VMBoot) async throws {
         guard let current = status(), let path = current.guestUpdateControl,
             let report = current.installerReport(matching: boot), report.supportsQueue == true
@@ -487,13 +506,15 @@ struct VMRuntime {
         showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
         installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false,
         savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Entry)? = nil,
-        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false, skipGuestUpdate: Bool = false
+        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false, skipGuestUpdate: Bool = false,
+        scheduled: ScheduledInstallation? = nil
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
         try requireCurrentRecord()
         try checkPrivateSetupBoot(nil, bootID: bootID, provisioning: nil)
         if let running = status() {
+            guard scheduled == nil else { throw AgentVMError("This VM is already running. Reopen its queue.") }
             guard !skipGuestUpdate else { throw AgentVMError("Use --no-guest-update when starting a stopped VM.") }
             guard password == nil, installers == nil else { throw AgentVMError("This VM is already running.") }
             guard offline != true || !running.networkConnected else {
@@ -541,6 +562,17 @@ struct VMRuntime {
             toolsRun = nil
         }
         var process: Process?
+        if let scheduled {
+            try checkScheduling()
+            guard !grantsCommands, !networkConnected, provisioning == nil, toolsRun == nil else {
+                throw AgentVMError("Start the installation on a dedicated offline boot.")
+            }
+            try installationQueue.update {
+                try $0.schedule(
+                    scheduled.edit, revision: scheduled.revision,
+                    shutdownBoot: scheduled.shutDownWhenFinished ? bootID : nil)
+            }
+        }
         do {
             try Task.checkCancellation()
             let grant: GuestCLTAuthorization.Grant?
@@ -568,6 +600,10 @@ struct VMRuntime {
             process = runner
             return try await waitForBoot(runner, id: bootID)
         } catch {
+            if scheduled != nil {
+                try? installationQueue.update { $0.disarmShutdown(boot: bootID) }
+                throw AgentVMError("The job remains queued. Could not start the VM. \(error.localizedDescription)")
+            }
             if process?.isRunning != true, let toolsRun {
                 try? toolsRun.remove()
             }
@@ -997,6 +1033,15 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                         },
                         queue: runtime.installationQueue, boot: boot.id,
                         queueSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsQueue == true },
+                        shutdown: { [weak self] in
+                            guard let self, !finishing, boot.shutdown == nil, machine?.state == .running,
+                                boot.liveGuestBuild()?.supportsQueue == true, !boot.networkConnected,
+                                guestCommands == nil, administratorController?.active != true,
+                                xcodeMCPController?.active != true, consoleStatus.passwordRequest == nil,
+                                consoleStatus.administratorEnrollment == nil
+                            else { return }
+                            requestStop()
+                        },
                         report: { [weak self] progress in
                             guard let self, !finishing else { return }
                             boot.installer = progress

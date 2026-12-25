@@ -26,7 +26,7 @@ struct ManagerView: View {
     private enum ManagerSheet: Identifiable {
         case diskUsage
         case installerLibrary
-        case installSoftware(VMRecord, VMBoot)
+        case installSoftware(VMRecord, VMBoot?)
         case create(VMCreationAttempt?)
         case saveBase(VMRecord)
         case clone(VMBaseRevision)
@@ -738,6 +738,12 @@ struct ManagerView: View {
                     inventory: GuestSoftwareInventory.read(from: runtime.directory),
                     target: boot.map { (runtime, $0) })
                 VMInstallationQueueView(runtime: runtime, boot: boot)
+                if boot == nil, record.temporaryClone != true, record.allowsInstallerMedia,
+                    state.requirement == .normal, !state.needsAutomaticSetup
+                {
+                    Button("Install Software…") { sheet = .installSoftware(record, nil) }
+                        .disabled(!editable || !runtime.canStartGuestCommands())
+                }
             }
             if let migration = model.codexMigrations[record.id] {
                 codexMigrationDetail(for: record, phase: migration)

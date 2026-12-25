@@ -63,6 +63,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let boot: UUID?
     private let queueSupported: () -> Bool
     private var needsRecovery = false
+    private let shutdown: () -> Void
 
     var busy: Bool { active?.progress.busy == true }
 
@@ -89,6 +90,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         storage: VMInstallerStorage, current: @escaping () -> GuestShutdown.Session?,
         queue: VMInstallationQueueStore? = nil, boot: UUID? = nil,
         queueSupported: @escaping () -> Bool = { true },
+        shutdown: @escaping () -> Void = {},
         report: @escaping (GuestInstallerWire.Progress) -> Void,
         inventoryStatus: @escaping (String?) -> Void = { _ in }
     ) {
@@ -96,6 +98,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         self.queue = queue
         self.boot = boot
         self.queueSupported = queueSupported
+        self.shutdown = shutdown
         self.current = current
         self.report = report
         self.inventoryStatus = inventoryStatus
@@ -155,12 +158,24 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         return true
     }
 
-    private func poll(_ session: GuestShutdown.Session) throws -> Wire.Reply {
+    private func poll(_ session: GuestShutdown.Session) async throws -> Wire.Reply {
         if let pending, let active, active.session == session, active.progress.phase == .waiting {
             return .install(request: active.progress.request, item: pending)
         }
-        guard !busy, worker == nil, queueSupported(), let queue, let boot,
-            let job = try queue.update({ $0.claim(boot: boot, session: session, recovering: needsRecovery) }),
+        guard !busy, worker == nil, queueSupported(), let queue, let boot else { return .accepted }
+        let state = try queue.read()
+        if state.next?.latestCompatible == true, state.next?.media == nil {
+            let selection = await Task.detached(priority: .utility) { [storage] in
+                try? VMInstallerLibrary.latestCodex(in: storage.catalog.catalog())
+            }.value
+            guard !stopping, !busy, worker == nil, current() == session, queueSupported() else { return .accepted }
+            try queue.update { try $0.resolveLatest(selection, revision: state.revision) }
+        }
+        if try queue.update({ $0.takeShutdown(boot: boot, session: session) }) {
+            shutdown()
+            return .accepted
+        }
+        guard let job = try queue.update({ $0.claim(boot: boot, session: session, recovering: needsRecovery) }),
             let attempt = job.attempt
         else { return .accepted }
         needsRecovery = false
@@ -261,7 +276,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     refreshInventory = false
                     return .refreshInventory
                 }
-                return try poll(request.session)
+                return try await poll(request.session)
             case .catalog:
                 let items = try await Task.detached(priority: .utility) { [storage] in
                     try storage.catalog.catalog()

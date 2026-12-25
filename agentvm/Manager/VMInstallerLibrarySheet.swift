@@ -47,12 +47,15 @@ struct VMSoftwareInventoryView: View {
 
 struct VMInstallerLibrarySheet: View {
     let library: VMLibrary
-    var target: (VMRecord, VMBoot)?
+    var target: (VMRecord, VMBoot?)?
     @Environment(\.dismiss) private var dismiss
     @State private var items: [GuestInstallerItem] = []
     @State private var selected: String?
     @State private var queue: GuestInstallationQueue?
     @State private var prerequisite: UUID?
+    @State private var startNow = false
+    @State private var shutDownWhenFinished = false
+    @State private var latestCompatible = true
     @State private var choosing = false
     @State private var busy = false
     @State private var problem: String?
@@ -80,6 +83,9 @@ struct VMInstallerLibrarySheet: View {
             }
             .frame(height: 210)
             if let queue { GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite) }
+            if let (_, boot) = target, boot == nil, let queue {
+                schedulingOptions(queue)
+            }
             if let problem { Text(problem).foregroundStyle(.red) }
             HStack {
                 Button("Import…") { choosing = true }
@@ -89,9 +95,7 @@ struct VMInstallerLibrarySheet: View {
                 if busy { ProgressView().controlSize(.small) }
                 Button("Close") { dismiss() }
                 if let (record, boot) = target, let item = items.first(where: { $0.id == selected }) {
-                    let queued = queue?.canStartNow == false || prerequisite != nil
-                    let action = item.kind == .manual ? "Open in Guest" : "Install"
-                    Button(queued ? "Add to Queue" : action) {
+                    Button(installTitle(item, boot: boot)) {
                         Task { await install(item, record: record, boot: boot) }
                     }
                     .keyboardShortcut(.defaultAction)
@@ -113,6 +117,38 @@ struct VMInstallerLibrarySheet: View {
         .task { await refresh() }
     }
 
+    @ViewBuilder private func schedulingOptions(_ queue: GuestInstallationQueue) -> some View {
+        if items.first(where: { $0.id == selected })?.kind == .codex {
+            Picker("Version", selection: $latestCompatible) {
+                Text("Latest Compatible").tag(true)
+                Text("Selected Version").tag(false)
+            }
+            if latestCompatible {
+                Text("Guest will use the newest compatible Codex package in this library when the job starts.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        Picker("When", selection: $startNow) {
+            Text("Install on Next Startup").tag(false)
+            Text("Start VM and Install Now").tag(true)
+                .disabled(!queue.canStartNow || prerequisite != nil)
+        }
+        if startNow {
+            Text("Starts offline with Guest Commands disabled. Installation waits for Guest to connect.")
+                .foregroundStyle(.secondary)
+            Toggle("Shut Down When Finished", isOn: $shutDownWhenFinished)
+        } else {
+            Text("Installation waits for Guest to connect. A paused queue stays paused.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func installTitle(_ item: GuestInstallerItem, boot: VMBoot?) -> String {
+        guard boot != nil else { return startNow ? "Start VM and Install Now" : "Install on Next Startup" }
+        if queue?.canStartNow == false || prerequisite != nil { return "Add to Queue" }
+        return item.kind == .manual ? "Open in Guest" : "Install"
+    }
+
     private func refresh(importing source: URL? = nil) async {
         guard !busy else { return }
         busy = true
@@ -120,7 +156,7 @@ struct VMInstallerLibrarySheet: View {
         problem = nil
         let store = VMInstallerLibrary(library: library)
         do {
-            if let (record, boot) = target, boot.guestBuild?.supportsQueue == true {
+            if let (record, boot) = target, boot == nil || boot?.guestBuild?.supportsQueue == true {
                 queue = try VMInstallationQueueStore(library: library, vm: record.id).read()
             }
             let result = try await Task.detached(priority: .utility) {
@@ -144,15 +180,29 @@ struct VMInstallerLibrarySheet: View {
         }
     }
 
-    private func install(_ item: GuestInstallerItem, record: VMRecord, boot: VMBoot) async {
+    private func install(_ item: GuestInstallerItem, record: VMRecord, boot: VMBoot?) async {
         busy = true
         defer { busy = false }
         do {
             let runtime = VMRuntime(library: library, record: record)
-            if let queue {
+            if let queue, let boot {
                 try await runtime.editQueue(.add(item, after: prerequisite), revision: queue.revision, boot: boot)
-            } else {
+            } else if let boot {
                 try await runtime.install(item, boot: boot)
+            } else if let queue {
+                let edit: GuestInstallationQueue.Edit =
+                    item.kind == .codex && latestCompatible
+                    ? .latestCodex(after: prerequisite) : .add(item, after: prerequisite)
+                if startNow {
+                    let scheduled = VMRuntime.ScheduledInstallation(
+                        edit: edit, revision: queue.revision, shutDownWhenFinished: shutDownWhenFinished)
+                    try await runtime.start(
+                        showConsole: false, offline: true, guestCommands: false, scheduled: scheduled)
+                } else {
+                    try runtime.editStoppedQueue(edit, revision: queue.revision)
+                }
+            } else {
+                throw AgentVMError("Refresh the installation queue and try again.")
             }
             dismiss()
         } catch {
@@ -173,12 +223,15 @@ struct VMInstallationQueueView: View {
         VStack(alignment: .leading) {
             if let queue {
                 GuestInstallationQueueView(queue: queue) { edit in
-                    guard let boot else { return }
                     Task {
                         editing = true
                         defer { editing = false }
                         do {
-                            try await runtime.editQueue(edit, revision: queue.revision, boot: boot)
+                            if let boot {
+                                try await runtime.editQueue(edit, revision: queue.revision, boot: boot)
+                            } else {
+                                try runtime.editStoppedQueue(edit, revision: queue.revision)
+                            }
                             problem = nil
                             self.queue = try runtime.installationQueue.read()
                         } catch {
@@ -186,7 +239,7 @@ struct VMInstallationQueueView: View {
                         }
                     }
                 }
-                .disabled(editing || boot?.liveGuestBuild()?.supportsQueue != true)
+                .disabled(editing || (boot != nil && boot?.liveGuestBuild()?.supportsQueue != true))
             }
             if let problem { Text(problem).foregroundStyle(.red) }
         }
