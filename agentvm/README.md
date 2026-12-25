@@ -478,6 +478,9 @@ Models that use Code Mode require the matching `codex-code-mode-host`.
 Install the full Codex package through Developer Tools to keep the CLI,
 helper and resources together. If you previously installed the CLI alone,
 choose the full package in **Local File** to upgrade the managed installation.
+If you added the helper using the earlier AgentVM instructions, leave its
+symlink in place. The upgrade switches both links to the new package and
+keeps the old helper file in `agentvm-offline`.
 
 ## Guest administrator passwords
 
