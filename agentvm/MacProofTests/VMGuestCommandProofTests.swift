@@ -1,5 +1,7 @@
+import AppKit
 import Darwin
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import AgentVM
@@ -7,6 +9,131 @@ import Testing
 @MainActor
 struct VMGuestCommandProofTests {
     private let name = "AgentVM Proof — Console-Free"
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func preparesOfflineGuestUpdateProof() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let account = VMGuestAccount(
+            fullName: "Guest Update Proof", username: "updateproof", installGuestAutomatically: true)
+        let (work, leases) = try await seed.workingCopy(for: .guestUpdate, guestAccount: account)
+        defer { for lease in leases.reversed() { lease.release() } }
+        let checkpoint = try #require(try work.reservation())
+        let source = try #require(try work.preparedVM(matching: checkpoint))
+        let runtime = VMRuntime(library: work.library, record: source)
+        let progress = RestoreProofProgress()
+        progress.show()
+        defer { progress.close() }
+        _ = try await VMGuestSetupCoordinator(runtime: runtime).runAutomaticSetup(
+            password: UUID().uuidString + "aA7!", until: .retired
+        ) { phase in progress.title = phase.rawValue }
+        let donor = try useRetiredDonor(runtime, work: work, matching: checkpoint)
+        let base = try VMBaseStore(library: work.library).save(source: donor, name: "AgentVM Proof — Guest Update Base")
+        for name in ["Disabled", "Enabled"] {
+            var options = VMCloneOptions(base: base)
+            options.name = "AgentVM Proof — Guest Update " + name
+            _ = try await VMCloneStore(library: work.library).createVM(from: base, options: options)
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func updatesTwoOfflineGuestsWithoutOpeningAConsole() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.guestUpdate)
+        let checkpoint = try #require(try work.reservation())
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        try #require(records.count == 3 && bases.count == 1)
+        let base = try #require(bases.first)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Guest Update " + suffix })
+            try #require(record.baseRevisionID == base.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let progress = RestoreProofProgress()
+        progress.show()
+        defer { progress.close() }
+        do {
+            let first = try await updateProofBoot(vms[0], commands: false)
+            let second = try await updateProofBoot(vms[1], commands: true)
+            let model = ManagerModel(library: work.library)
+            model.reload()
+            model.selection = vms[0].record.id
+            let window = NSWindow(contentViewController: NSHostingController(rootView: ManagerView(model: model)))
+            window.title = "AgentVM — Guest Update Proof"
+            window.setContentSize(.init(width: 920, height: 750))
+            window.makeKeyAndOrderFront(nil)
+            defer { window.close() }
+            progress.title = "Cancel the first update, then approve it in Manager."
+            let deadline = ContinuousClock.now + .seconds(100)
+            while .now < deadline, vms[0].status()?.guestUpdate != .updated {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            try await checkUpdate(vms[0], original: first, commands: false)
+            let unaffected = try #require(vms[1].status())
+            try #require(unaffected.id == second.id && unaffected.guestCommandReadiness == .ready)
+            try #require(unaffected.liveGuestBuild() == second.liveGuestBuild(at: second.lastGuestContact ?? 0))
+            try #require(unaffected.guestUpdate == nil && unaffected.consoleVisible == false)
+            progress.title = "Updating the second VM with Guest Commands enabled…"
+            try await vms[1].approveGuestUpdate(unaffected)
+            try await checkUpdate(vms[1], original: second, commands: true)
+            for vm in vms {
+                let boot = try #require(vm.status())
+                try vm.request(.stop, boot: boot)
+                try await vm.waitForCleanShutdown(bootID: boot.id)
+            }
+        } catch {
+            for vm in vms where vm.status() != nil {
+                if let boot = vm.status() {
+                    try vm.request(.stop, boot: boot)
+                    try await vm.waitForCleanShutdown(bootID: boot.id)
+                }
+            }
+            throw error
+        }
+        try work.removeCloneWorkspace(
+            matching: checkpoint, records: records, revisions: bases, workspace: .guestUpdate)
+    }
+
+    private func updateProofBoot(_ vm: VMRuntime, commands: Bool) async throws -> VMBoot {
+        let started = try await vm.start(showConsole: false, offline: true, guestCommands: commands)
+        let deadline = ContinuousClock.now + .seconds(75)
+        while .now < deadline {
+            let boot = try #require(vm.status())
+            try #require(boot.id == started.id && !boot.networkConnected && boot.consoleVisible == false)
+            if boot.canUpdateGuest, !commands || boot.guestCommandReadiness == .ready {
+                let status = try await command(["status", "--name", vm.record.name], in: vm.library)
+                try #require(status.status == 0 && status.text.contains("Update Guest"))
+                return boot
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        let current = try #require(vm.status())
+        throw AgentVMError("Update unavailable. \(current.guestStatus) \(current.guestGuidance ?? "")")
+    }
+
+    private func checkUpdate(_ vm: VMRuntime, original: VMBoot, commands: Bool) async throws {
+        let before = try #require(original.guestBuild)
+        let deadline = ContinuousClock.now + .seconds(55)
+        while .now < deadline {
+            let boot = try #require(vm.status())
+            try #require(boot.id == original.id && !boot.networkConnected && boot.consoleVisible == false)
+            if boot.guestUpdate == .unconfirmed { throw AgentVMError("Replacement could not be confirmed.") }
+            if boot.guestUpdate == .updated, let report = boot.liveGuestBuild() {
+                try #require(report.session.app != before.session.app)
+                try #require(report.installed.identity == before.offered?.identity)
+                try #require(!boot.canUpdateGuest)
+                try #require(boot.guestCommandReadiness == (commands ? .revoked : nil))
+                let status = try await command(["status", "--name", vm.record.name], in: vm.library)
+                try #require(status.status == 0 && status.text.contains("updated and reconnected"))
+                try #require(status.text.contains(commands ? "Ended for this run" : "Disabled"))
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("No fresh Guest build was reported.")
+    }
 
     @Test func matchesVMNamesLikeBaseNamesWithoutSelectingATestRunOrAmbiguousVM() throws {
         let library = VMLibrary(root: FileManager.default.temporaryDirectory)

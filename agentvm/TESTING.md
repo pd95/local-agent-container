@@ -232,6 +232,22 @@ enabled. The proof demonstrates a clean guest-initiated shutdown and checks
 that the CLI can request shutdown on the next boot. It removes its disposable
 VMs and base after a pass and retains the seed.
 
+### Offline Guest updates
+
+In **AgentVM Console-Free Proof**, use the prepared restore seed and run
+`VMGuestCommandProofTests/preparesOfflineGuestUpdateProof()`. This creates
+two disposable clones with the current update-capable Guest. Build a different
+Guest revision with the same signing configuration before running
+`updatesTwoOfflineGuestsWithoutOpeningAConsole()`. A Manager-only edit leaves
+the Guest fingerprint unchanged.
+
+In the proof Manager, choose **Update Guest…** on the first clone, cancel, and
+check the original build is still connected. Choose it again and confirm.
+The proof checks a fresh signed build and session with commands disabled,
+then checks the second clone still has its original session and command access.
+It updates that clone through the same approval path, checks ended access,
+confirms both CLI reports and cleanly stops and removes the fixtures.
+
 ## Unattended shutdown
 
 In **AgentVM Shutdown Proof**, set \`AGENTVM_SHUTDOWN_PROOF_BASE\` in the Test

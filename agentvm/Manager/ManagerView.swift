@@ -68,6 +68,7 @@ struct ManagerView: View {
     @State private var itemToTrash: VMLibraryTrash.Candidate?
     @State private var credentialsToRetry: [VMLibraryTrash.CredentialRetry] = []
     @State private var forceStopTarget: ForceStopTarget?
+    @State private var guestUpdateTarget: (record: VMRecord, boot: VMBoot)?
     @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
     @State private var expandedSetupPlans: [UUID: UUID] = [:]
     @State private var collapsedToolResults: [UUID: UUID] = [:]
@@ -308,6 +309,32 @@ struct ManagerView: View {
                 Text("AgentVM will create a new library in \(selection.root.path).")
             }
         }
+        .confirmationDialog(
+            "Update Guest on “\(guestUpdateTarget?.record.name ?? "")”?",
+            isPresented: Binding(get: { guestUpdateTarget != nil }, set: { if !$0 { guestUpdateTarget = nil } }),
+            titleVisibility: .visible, presenting: guestUpdateTarget
+        ) { target in
+            Button("Update Guest") {
+                Task {
+                    do {
+                        try await VMRuntime(library: model.library, record: target.record)
+                            .approveGuestUpdate(target.boot)
+                    } catch {
+                        model.notice = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { target in
+            if target.boot.guestCommandReadiness != nil, target.boot.guestCommandReadiness != .revoked {
+                Text(
+                    """
+                    AgentVM will replace Guest and reconnect. Finish any active work first. +                    Command access ends when replacement starts. To use commands again, shut down and start +                    with Guest Commands enabled.
+                    """)
+            } else {
+                Text("AgentVM will replace Guest and reconnect.")
+            }
+        }
         .alert(
             "Force Stop “\(forceStopTarget?.record.name ?? "")”?",
             isPresented: Binding(get: { forceStopTarget != nil }, set: { if !$0 { forceStopTarget = nil } }),
@@ -535,6 +562,9 @@ struct ManagerView: View {
                         metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
                     }
                     metadata("AgentVM-Guest", guestStatusLabel(for: boot, refreshing: pendingRefresh))
+                    if boot.canUpdateGuest {
+                        Button("Update Guest…") { guestUpdateTarget = (record, boot) }
+                    }
                     if record.supportsAgentVMGuest, !state.setupActive, let guidance = boot.guestGuidance {
                         Text(guidance).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }

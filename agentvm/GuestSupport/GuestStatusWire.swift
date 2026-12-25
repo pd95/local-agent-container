@@ -71,6 +71,7 @@ enum GuestStatusWire {
     }
 
     struct HostContact: Sendable {
+        var update: GuestUpdate.Request?
         var developerToolsID: UUID?
         var setupPlan: GuestSetupPlan?
         var codexMigration: GuestCodexMigration.Request?
@@ -122,6 +123,7 @@ enum GuestStatusWire {
         case execResponse
         case shutdownRequest
         case administratorStatus
+        case updateRequest
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -155,7 +157,8 @@ enum GuestStatusWire {
         setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false,
         codexArchiveJob: Bool = false, codexMigration: GuestCodexMigration.Request? = nil,
         requestSystem: Bool = false, requestExec: Bool = false, shutdown: GuestShutdown.Request? = nil,
-        administrator: GuestAdministratorVerification.Status? = nil, nonce: UUID = UUID()
+        administrator: GuestAdministratorVerification.Status? = nil, update: GuestUpdate.Request? = nil,
+        nonce: UUID = UUID()
     ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
@@ -196,9 +199,12 @@ enum GuestStatusWire {
                             contact.shutdownResult = response.shutdownResult
                         }
                     }
+                    if let update, let report = contact.guestBuild, update.matches(report) {
+                        _ = sendSetup(update, kind: .updateRequest, on: descriptor, nonce: bytes, deadline: deadline)
+                    }
                     if let account = response.administrator, account.isValid {
                         contact.administrator = account
-                        if let administrator, administrator.account == account {
+                        if update == nil, let administrator, administrator.account == account {
                             _ = sendSetup(
                                 administrator, kind: .administratorStatus, on: descriptor, nonce: bytes,
                                 deadline: deadline)
@@ -305,10 +311,15 @@ enum GuestStatusWire {
                 shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator,
                 guestBuild: guestBuild())
             _ = sendSetup(response, kind: .systemResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
-            if let administrator {
-                var contact = HostContact(checkedAdministrator: true)
-                if GuestSocketIO.read(count: 20, on: descriptor, deadline: responseDeadline)
-                    == message(.administratorStatus, nonce),
+            if administrator != nil || response.guestBuild?.supportsUpdate == true {
+                var contact = HostContact(checkedAdministrator: administrator != nil)
+                let reply = GuestSocketIO.read(count: 20, on: descriptor, deadline: responseDeadline)
+                if reply == message(.updateRequest, nonce), let report = response.guestBuild,
+                    let request = readSetup(GuestUpdate.Request.self, on: descriptor, deadline: responseDeadline),
+                    request.matches(report)
+                {
+                    contact.update = request
+                } else if reply == message(.administratorStatus, nonce), let administrator,
                     let status = readSetup(
                         GuestAdministratorVerification.Status.self, on: descriptor, deadline: responseDeadline),
                     status.account == administrator

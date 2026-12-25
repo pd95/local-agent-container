@@ -92,8 +92,18 @@ Mac, then paste normally inside the guest. Use **Copy VM Clipboard to Mac**
 after copying plain text in the guest. If the Mac clipboard changes during
 the transfer, AgentVM keeps the newer contents. The signed-in guest needs the
 current AgentVM-Guest app running. This works with VM networking disconnected.
-To update, open AgentVM-Guest from **My Shared Files → AgentVM Setup** and
-choose **Replace & Connect** when the builds differ.
+To update an older Guest, open AgentVM-Guest from **My Shared Files → AgentVM Setup**
+and choose **Replace & Connect**. This one-time manual update enables future
+updates from Manager. A connected, compatible Guest reports its installed build
+and the copy offered by the Mac. When the Guest code differs, finish active work,
+choose **Update Guest…** in Manager and confirm. The replacement reconnects
+offline with the console closed. Check Manager or `agentctl vm status --name NAME`
+for confirmation. If the update cannot be confirmed, open the console and check
+the installed app or use **Replace & Connect** again.
+
+Replacement ends existing command access. To restore it, shut down normally and
+start with Guest Commands enabled, or use `--allow-exec --wait-for-guest` on the
+CLI. If commands were disabled, the VM can continue running without a restart.
 
 Use **More Actions** or Control-click the VM’s sidebar row for **Rename…** and
 **Clone…**. You can clone a stopped VM and start its copy in one step with

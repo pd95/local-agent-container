@@ -56,6 +56,18 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func applicationDidFinishLaunching(_ notification: Notification) {
         GuestStatusMenu.installApplicationMenus()
         let arguments = CommandLine.arguments
+        if arguments.count == 3, arguments[1] == GuestUpdate.launchArgument, let id = UUID(uuidString: arguments[2]) {
+            Task {
+                do {
+                    try await GuestInstall.performApprovedUpdate(id)
+                    NSApp.terminate(nil)
+                } catch {
+                    state.showUpdateFailure(error)
+                    showSetup()
+                }
+            }
+            return
+        }
         var showInstalledWindow = false
         if state.isInstalled {
             let pasteboard = NSPasteboard.general
@@ -288,6 +300,10 @@ final class GuestAppState {
 
     func dismissUpdate() { availableBuild = nil }
 
+    func showUpdateFailure(_ error: any Error) {
+        problem = error.localizedDescription
+    }
+
     func reviewUpdate() async {
         guard let availableBuild, !installing, shutdownRequest == nil else { return }
         dismissUpdate()
@@ -319,6 +335,7 @@ final class GuestAppState {
                 let administrator = self?.administratorService?.account
                 let installed = self?.runningInstallation?.signingIdentity
                 let build = self?.builds.installed
+                let canUpdate = self?.canUpdate == true
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     var restartEvidence = GuestBoot.restartEvidence()
                     restartEvidence?.unattendedSettingsReady = unattendedReadiness
@@ -330,7 +347,8 @@ final class GuestAppState {
                     ) {
                         guard let shutdownSession, let build, build.identity == installed else { return nil }
                         return .init(
-                            session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild())
+                            session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild(),
+                            supportsUpdate: canUpdate)
                     }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
@@ -341,6 +359,15 @@ final class GuestAppState {
                 if contact?.checkedAdministrator == true { administratorStatus = contact?.administrator }
                 administratorEnrollment.receivedStatus(administratorStatus)
                 if let request = contact?.shutdown { receiveShutdown(request) }
+                if let update = contact?.update, canUpdate, let offered = await GuestInstall.mountedBuild(),
+                    canUpdateNow(update, offered: offered)
+                {
+                    do {
+                        try await GuestInstall.reviewMountedBuild(offered, updateID: update.id)
+                    } catch {
+                        showUpdateFailure(error)
+                    }
+                }
                 additionalFilesAvailable = additionalFiles
                 if let migration = contact?.codexMigration { receiveCodexMigration(migration) }
                 if let plan = contact?.setupPlan {
@@ -377,6 +404,17 @@ final class GuestAppState {
         xcodeMCP = sample
         mcpSampledAt = .now
         nextMCPCheck = .now + .seconds(12)
+    }
+
+    private var canUpdate: Bool {
+        !installing && !requestingRestart && shutdownRequest == nil && codexMigration == nil
+            && setupPlan?.isComplete != false && !developerTools.hasManagedJob && !administratorEnrollment.busy
+    }
+
+    private func canUpdateNow(_ request: GuestUpdate.Request, offered: GuestBuild) -> Bool {
+        guard canUpdate, let shutdownSession, let installed = builds.installed else { return false }
+        return request.matches(
+            .init(session: shutdownSession, installed: installed, offered: offered, supportsUpdate: true))
     }
 
     private func receiveShutdown(_ request: GuestShutdown.Request) {

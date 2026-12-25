@@ -33,6 +33,10 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestSystem: VMGuestSystem?
     var guestBuild: GuestBuild.Report?
     var guestBuildObservedAt: TimeInterval?
+    var guestUpdateControl: String?
+    var guestUpdate: GuestUpdate.Phase?
+    var guestUpdateFinishedAt: TimeInterval?
+    var guestUpdateSession: GuestShutdown.Session?
     var clockReading: ClockReading?
     var xcodeMCP: GuestXcodeMCP?
     var xcodeMCPObservedAt: TimeInterval?
@@ -111,18 +115,45 @@ struct VMBoot: Codable, Equatable, Sendable {
         return "Connected · \(report.installed.label)"
     }
 
-    var guestGuidance: String? {
+    var guestGuidance: String? { guestGuidance(at: ProcessInfo.processInfo.systemUptime) }
+
+    func guestGuidance(at uptime: TimeInterval) -> String? {
         guard shutdown == nil else { return nil }
-        if !guestIsConnected() { return "Open Console, sign in if needed and open AgentVM-Guest." }
+        if guestUpdate == .launching { return "Updating AgentVM-Guest…" }
+        if guestUpdate == .reconnecting { return "Waiting for AgentVM-Guest to reconnect…" }
+        if !guestIsConnected(at: uptime) { return "Open Console, sign in if needed and open AgentVM-Guest." }
+        let report = liveGuestBuild(at: uptime)
+        if let finished = guestUpdateFinishedAt, (0...30).contains(uptime - finished),
+            let report, report.session == guestUpdateSession
+        {
+            if guestUpdate == .updated { return "AgentVM-Guest updated and reconnected." }
+            if guestUpdate == .unconfirmed {
+                return "Couldn’t confirm the update. Open Console to check AgentVM-Guest."
+            }
+        }
         let manual = "Open AgentVM-Guest from My Shared Files → AgentVM Setup and choose Replace & Connect if offered."
-        guard let report = liveGuestBuild(), let offered = report.offered else {
+        guard let report, let offered = report.offered else {
             return "To check for updates, open Console. " + manual
         }
-        if report.installed.needsUpdate(from: offered) { return "A different Guest build is available. " + manual }
+        if report.installed.needsUpdate(from: offered) {
+            if canUpdateGuest(at: uptime) {
+                return "A different Guest build is available. Choose Update Guest… in Manager."
+            }
+            return "A different Guest build is available. " + manual
+        }
         if guestCommandReadiness == .unsupported {
             return "Check AgentVM-Guest in the console, then restart with Guest Commands enabled."
         }
         return nil
+    }
+
+    var canUpdateGuest: Bool { canUpdateGuest(at: ProcessInfo.processInfo.systemUptime) }
+
+    private func canUpdateGuest(at uptime: TimeInterval) -> Bool {
+        guard guestUpdateControl != nil, guestUpdate?.pending != true, let report = liveGuestBuild(at: uptime),
+            report.supportsUpdate, let offered = report.offered
+        else { return false }
+        return report.installed.needsUpdate(from: offered)
     }
 
     func hasVerifiedGuestSetup(_ journal: VMGuestSetupJournal?) -> Bool {
@@ -170,6 +201,32 @@ struct VMRuntime {
             throw AgentVMError("This VM session has ended.")
         }
         try Data().write(to: session(boot.id).appending(path: request.rawValue), options: .atomic)
+    }
+
+    func approveGuestUpdate(_ boot: VMBoot) async throws {
+        guard let current = status(), current.id == boot.id, current.canUpdateGuest,
+            let path = current.guestUpdateControl, let report = current.liveGuestBuild(),
+            report == boot.guestBuild, current.guestCommandReadiness == boot.guestCommandReadiness,
+            let offered = report.offered
+        else { throw AgentVMError("Check the current Guest build and try again.") }
+        let approval = VMGuestUpdateController.Approval(
+            vm: record.id,
+            request: .init(
+                id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
+                offered: offered.identity))
+        let accepted = try await GuestSocketIO.perform {
+            Result {
+                let deadline = ContinuousClock.now + .seconds(3)
+                let peer = try VMGuestCommandLocal.connectPeer(
+                    path: path, endpoint: VMGuestUpdateController.endpoint, deadline: deadline)
+                defer { close(peer) }
+                return GuestSocketIO.writeMessage(approval, on: peer, deadline: deadline)
+                    && GuestSocketIO.readMessage(Bool.self, on: peer, deadline: deadline) == true
+            }
+        }.get()
+        guard accepted else {
+            throw AgentVMError("Check Guest status and finish any active work before updating.")
+        }
     }
 
     func waitForCleanShutdown(bootID: UUID, timeout: Duration = .seconds(90)) async throws {
@@ -525,6 +582,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var temporaryCloneToRetire: VMLibraryTrash.Candidate?
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
+    private var guestUpdateController: VMGuestUpdateController?
+    private var pendingUpdate: GuestUpdate.Request?
+    private var updateDeadline: ContinuousClock.Instant?
     private lazy var offeredGuest = Bundle.main.resourceURL.flatMap {
         GuestBuild.signed(at: $0.appending(path: "AgentVM Setup/AgentVM-Guest.app"))
     }
@@ -779,6 +839,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     return commands.readiness != .revoked
                 },
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
+            if relayAvailable, refreshRun == nil, codexMigration == nil {
+                guestUpdateController = try? VMGuestUpdateController(
+                    device: device, authorize: { [weak self] in self?.approveUpdate($0) == true },
+                    claim: { [weak self] in self?.claimUpdate($0) == true })
+                boot.guestUpdateControl = guestUpdateController?.path
+            }
         }
         cltGrant = nil
         var statusWarning: String?
@@ -805,6 +871,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
             }
             advanceRelay()
+            if let updateDeadline, .now >= updateDeadline { finishUpdate(.unconfirmed) }
             advanceCodexMigration(on: vm)
             if consume(.console) { showConsole() }
             if consume(.stop) { requestStop() }
@@ -1237,6 +1304,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.guestBuild = contact.guestBuild
             if boot.guestBuild?.offered != offeredGuest { boot.guestBuild?.offered = nil }
             boot.guestBuildObservedAt = boot.guestBuild == nil ? nil : uptime
+            if let request = pendingUpdate, let report = boot.liveGuestBuild() {
+                if boot.guestUpdate == .reconnecting, request.confirms(report) {
+                    finishUpdate(.updated)
+                } else if !request.matches(report) {
+                    finishUpdate(.unconfirmed)
+                }
+            }
             observeDesktopShutdown(contact)
             if let administratorController {
                 administratorController.observe(contact.administrator)
@@ -1318,6 +1392,53 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         } catch {
             NSLog("Could not save refresh Developer Tools progress: %@", error.localizedDescription)
         }
+    }
+
+    private func canReplaceGuest(_ request: GuestUpdate.Request) -> Bool {
+        guard !finishing, machine?.state == .running, relayAvailable, refreshRun == nil, codexMigration == nil,
+            runtime.canStartGuestCommands(), guestCommands?.hasActiveWork != true,
+            xcodeMCPController?.active != true, administratorController?.active != true,
+            consoleStatus.administratorEnrollment == nil,
+            consoleStatus.passwordRequest == nil, let report = boot.liveGuestBuild(), request.hostBoot == boot.id,
+            request.matches(report)
+        else { return false }
+        return true
+    }
+
+    private func approveUpdate(_ approval: VMGuestUpdateController.Approval) -> Bool {
+        guard approval.vm == runtime.record.id, pendingUpdate == nil, canReplaceGuest(approval.request),
+            let guestStatus
+        else { return false }
+        pendingUpdate = approval.request
+        updateDeadline = .now + .seconds(15)
+        boot.guestUpdate = .launching
+        guestStatus.update = approval.request
+        try? publish()
+        return true
+    }
+
+    private func claimUpdate(_ claim: GuestUpdate.Claim) -> Bool {
+        guard let request = pendingUpdate, boot.guestUpdate == .launching,
+            let updateDeadline, .now < updateDeadline, claim.matches(request), canReplaceGuest(request)
+        else { return false }
+        boot.guestUpdate = .reconnecting
+        self.updateDeadline = .now + .seconds(45)
+        guestStatus?.checkingUpdate = true
+        guestCommands?.revoke()
+        boot.guestCommandReadiness = guestCommands?.readiness
+        try? publish()
+        return true
+    }
+
+    private func finishUpdate(_ result: GuestUpdate.Phase) {
+        guestStatus?.checkingUpdate = false
+        guestStatus?.update = nil
+        pendingUpdate = nil
+        updateDeadline = nil
+        boot.guestUpdate = result
+        boot.guestUpdateFinishedAt = ProcessInfo.processInfo.systemUptime
+        boot.guestUpdateSession = boot.guestBuild?.session
+        try? publish()
     }
 
     private func recordRefreshGuestContact(_ contact: GuestStatusWire.Contact) {

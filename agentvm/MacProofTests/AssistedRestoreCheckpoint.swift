@@ -66,6 +66,7 @@ struct AssistedRestoreCheckpoint {
         case administratorEnrollment = "administrator-enrollment-work"
         case administratorVerification = "administrator-verification-work"
         case administratorInheritance = "administrator-inheritance-work"
+        case guestUpdate = "guest-update-work"
     }
 
     let library: VMLibrary
@@ -199,6 +200,7 @@ struct AssistedRestoreCheckpoint {
     ) throws {
         let allowed: [Workspace] = [
             .directClone, .temporaryClone, .consoleFree, .guestWait, .openAIRoute, .administratorInheritance,
+            .guestUpdate,
         ]
         guard allowed.contains(workspace),
             library.root.lastPathComponent == workspace.rawValue,

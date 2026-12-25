@@ -235,6 +235,7 @@ final class VMGuestCommandSocket {
     var canOpenAIRoute: (() -> Bool)?
     private var openAIRoute: VMOpenAIRoute?
     var hasOpenAIRoute: Bool { openAIRoute != nil }
+    var hasActiveWork: Bool { !clients.isEmpty || hasOpenAIRoute }
     #if DEBUG
         var canOpenAIRouteProof: (() -> Bool)?
         private var openAIRouteProof: VMOpenAIRouteProof?
