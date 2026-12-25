@@ -373,6 +373,12 @@ final class ManagerModel {
         reload()
     }
 
+    private var credentialWarning: VMAdministratorKeychain.Warning {
+        { [weak self] message in
+            Task { @MainActor in self?.notice = message }
+        }
+    }
+
     private func publishBase(from source: VMRecord, save: @escaping @Sendable (VMBaseStore) throws -> VMBaseRevision)
         async throws
     {
@@ -383,7 +389,7 @@ final class ManagerModel {
             savingBases.remove(source.id)
             reload()
         }
-        let store = VMBaseStore(library: library)
+        let store = VMBaseStore(library: library, warn: credentialWarning)
         let revision = try await Task.detached(priority: .userInitiated) { try save(store) }.value
         selection = revision.id
     }
@@ -431,7 +437,8 @@ final class ManagerModel {
             cloningVMs.remove(source.id)
             reload()
         }
-        let record = try await VMCloneStore(library: library).createVM(from: source, options: options)
+        let record = try await VMCloneStore(library: library, warn: credentialWarning)
+            .createVM(from: source, options: options)
         selection = record.id
         return record
     }
@@ -444,7 +451,7 @@ final class ManagerModel {
             cloningVMs.remove(source.id)
             reload()
         }
-        let store = VMCloneStore(library: library)
+        let store = VMCloneStore(library: library, warn: credentialWarning)
         let replacement = try await store.prepareUpgrade(from: source, to: target, options: options)
         selection = replacement.id
     }
@@ -499,7 +506,7 @@ final class ManagerModel {
             cloningBases.remove(base.id)
             reload()
         }
-        let record = try await create(VMCloneStore(library: library))
+        let record = try await create(VMCloneStore(library: library, warn: credentialWarning))
         selection = record.id
         return record
     }

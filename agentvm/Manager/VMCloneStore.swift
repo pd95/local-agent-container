@@ -31,6 +31,7 @@ struct VMCloneOptions: Sendable {
 
 struct VMCloneStore: Sendable {
     let library: VMLibrary
+    var warn: VMAdministratorKeychain.Warning = VMAdministratorKeychain.reportWarning
 
     @MainActor
     func createVM(
@@ -103,7 +104,7 @@ struct VMCloneStore: Sendable {
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
             baseRevisionID: source.baseRevisionID, networkOnStart: options.networkOnStart, sharedFolders: shares,
             guestSystem: runtime.lastObservedShutdownSystem() ?? source.guestSystem)
-        return try library.publish(record, from: stage)
+        return try library.publish(record, from: stage, credentialSource: .init(vm: source), warn: warn)
     }
 
     @MainActor
@@ -184,7 +185,7 @@ struct VMCloneStore: Sendable {
             sharedFolders: shares, upgradeSourceVMID: upgradeSource?.id,
             copyCodexOnUpgrade: upgradeSource != nil && options.copyCodexOnUpgrade ? true : nil,
             temporaryClone: temporary ? true : nil, guestSystem: base.guestSystem)
-        return try library.publish(record, from: stage)
+        return try library.publish(record, from: stage, credentialSource: .init(base: base), warn: warn)
     }
 
     private func lockUpgradeSource(

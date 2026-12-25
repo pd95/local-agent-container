@@ -6,6 +6,12 @@ import Security
 import Virtualization
 
 struct VMAdministratorKeychain {
+    typealias Warning = @Sendable (String) -> Void
+
+    static func reportWarning(_ message: String) {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+    }
+
     struct Credential: Codable, Sendable {
         let username: String
         let password: String
@@ -144,6 +150,22 @@ struct VMAdministratorKeychain {
             let store = VMAdministratorKeychain(target: target)
             guard try store.addIfAbsent(credential) else {
                 throw AgentVMError("A password is already saved. Start the VM and verify the replacement in Manager.")
+            }
+        }
+
+        // Called under publish.lock after the destination has its final identity.
+        func inherit(from source: Subject, in library: VMLibrary, warn: Warning) {
+            guard VMAdministratorKeychain.accessGroup != nil else { return }
+            do {
+                let original = VMAdministratorKeychain(target: try source.target(in: library))
+                guard let entry = try original.entry(), let accountID = entry.summary.accountID else { return }
+                if case .vm = source.item, entry.summary.inherited { return }
+                let destination = VMAdministratorKeychain(target: try target(in: library))
+                guard try destination.addIfAbsent(entry.credential, accountID: accountID, inherited: true) else {
+                    throw Failure.changed
+                }
+            } catch {
+                warn("Created “\(name)”, but couldn’t copy the saved administrator. \(error.localizedDescription)")
             }
         }
 

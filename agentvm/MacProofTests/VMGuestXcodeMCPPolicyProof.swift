@@ -244,11 +244,13 @@ import Testing
             } catch {
                 try await Task { @MainActor in
                     try await stop(copy, boot: id, forceIfNeeded: true)
-                    try trash.move(candidate)
+                    let report = trash.moveAndForget(candidate)
+                    try #require(report.moveFailure == nil && report.credentialFailures.isEmpty)
                 }.value
                 throw error
             }
-            try trash.move(candidate)
+            let report = trash.moveAndForget(candidate)
+            try #require(report.moveFailure == nil && report.credentialFailures.isEmpty)
         }
 
         private func checkWorkspace(

@@ -68,7 +68,7 @@ final class VMGuestAdministratorController {
         let summary = try Store(target: target).summary()
         let saved = summary?.matches(account) == true
         var status = Wire.Status(boot: boot, account: account, saved: saved, generation: summary?.generation)
-        status.canVerify = runtime.canStartGuestCommands()
+        status.canVerify = runtime.canVerifyAdministrator()
         if let previous = current()?.administrator, previous.matchesEntry(status) {
             status.result = previous.result
         }
@@ -105,7 +105,7 @@ final class VMGuestAdministratorController {
         let subject = Store.Subject(vm: runtime.record)
         guard request.vm == runtime.record.id, let boot = current(), boot.id == request.status.boot,
             boot.guestIsConnected(), let status = boot.administrator, status.matchesEntry(request.status),
-            status.canVerify, runtime.canStartGuestCommands(),
+            status.canVerify, runtime.canVerifyAdministrator(),
             try subject.target(in: runtime.library, matching: runtime.record) == target
         else { throw Store.Failure.changed }
     }

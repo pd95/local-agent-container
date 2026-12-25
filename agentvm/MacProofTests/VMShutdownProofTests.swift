@@ -37,7 +37,13 @@ import Testing
                     try #require(result.status == 0 && result.text.contains("stopped cleanly"), "\(result.diagnostics)")
                     try #require(!VMFileLock.isHeld(at: runtime.lock) && runtime.hasCleanShutdown(bootID: boot.id))
                     let trash = VMLibraryTrash(library: library)
-                    try trash.move(trash.candidate(for: .vm(clone)))
+                    let candidate = try trash.candidate(for: .vm(clone))
+                    if VMAdministratorKeychain.accessGroup == nil {
+                        try trash.move(candidate)
+                    } else {
+                        let report = trash.moveAndForget(candidate)
+                        try #require(report.moveFailure == nil && report.credentialFailures.isEmpty)
+                    }
                     return
                 }
                 if !opened, current.guestIsConnected(), current.guestSystem != nil, current.shutdownSession == nil {

@@ -160,6 +160,13 @@ It prepares a disposable account and clone, verifies a first save with Guest
 Commands disabled, rejects a wrong candidate, rechecks a stale entry and verifies
 its replacement. It checks clean shutdown and removes its own entry and library.
 
+Run `VMAdministratorVerificationProofTests/copiesOnlyTheVerifiedAdministratorFromTheSelectedDisk()`
+in **AgentVM Keychain Proof** with the same seed. It uses an isolated proof
+library to check independent credentials for a direct clone, a base and its
+clone, two refresh drafts, a new revision, a new base and a replacement VM.
+It rechecks the drafts offline with Guest Commands disabled, forgets a copy
+and checks the original entry. Allow space for the temporary base disks.
+
 For the Guest controls, open a disposable VM with a saved password and the
 current AgentVM-Guest. Choose **Recheck** and decline in the console. Repeat
 with approval and check the reported result. Try **Update…** with a wrong

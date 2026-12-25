@@ -115,6 +115,7 @@ final class VMGuestXcodeMCPController {
             return ready
         }
         guard let entry = try VMAdministratorKeychain(target: target).entry(),
+            !entry.summary.inherited,
             entry.summary.matches(username: change.administrator, accountID: ready.accountID)
         else { throw AgentVMError("Save the signed-in guest administrator in Manager, then try again.") }
         let password = entry.credential.password

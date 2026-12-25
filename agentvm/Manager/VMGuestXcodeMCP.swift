@@ -27,10 +27,13 @@ struct VMGuestXcodeMCP {
         var username = ""
         if expected.permission != policy.permission {
             let target = try VMAdministratorKeychain.Subject(vm: runtime.record).target(in: runtime.library)
-            guard let saved = try VMAdministratorKeychain(target: target).savedUsername() else {
+            guard let saved = try VMAdministratorKeychain(target: target).summary() else {
                 throw AgentVMError("Remember the signed-in guest administrator in Manager first.")
             }
-            username = saved
+            guard !saved.inherited else {
+                throw AgentVMError("Choose Recheck under Guest Administrator in Manager before changing access.")
+            }
+            username = saved.username
         }
         self.name = runtime.record.name
         self.path = path

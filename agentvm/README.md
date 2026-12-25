@@ -479,14 +479,25 @@ request on the Mac. Update AgentVM-Guest if the controls are unavailable.
 **Show Password…** requires authentication on the Mac. Entries belong to
 individual VMs and exact base revisions.
 
+After a successful **Verify and Save** or **Recheck** with the current Guest,
+AgentVM copies the account-bound password when you clone that VM or save it
+as a base. Clones and refresh drafts use the selected base revision’s entry.
+Each copy is independent. A replacement VM uses its target revision’s entry.
+Start the destination, sign in and choose **Recheck** before using the saved
+password for Developer Tools or Xcode MCP, or saving a new revision or base.
+If the signed-in account differs, use **Update Saved Credentials…** instead.
+An unverified first save, a rejected recheck or an older Guest without an
+account identifier cannot supply a new copy. Test Runs skip credential copying.
+
 To correct a base revision’s saved credentials, select the base in Manager.
 For an older revision, expand **Previous Revisions** and select the revision.
 Under **Guest Administrator**, choose **Forget Saved Credentials…** and confirm
 **Forget**. This immediately removes that revision’s entry from the Mac Keychain.
 Choose **Remember…**, enter the account name and password, and click **Save**.
 The new entry stays **Unverified** because a base revision cannot run directly.
-Save credentials separately for each clone. Updating a clone’s entry leaves
-the base entry unchanged.
+The manually saved entry won’t carry over to new clones. Verify the password
+in a running VM and save a new base or revision for future clones. Updating a
+clone’s entry leaves the base entry unchanged.
 
 Renaming keeps the saved entry. Deleting a VM or base in Manager forgets the
 saved entries for the items moved to Finder Trash. If you put the files back,

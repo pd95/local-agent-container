@@ -361,6 +361,12 @@ struct VMRuntime {
             || VMCodexMigration(library: library, replacement: record).allowsGuestCommands
     }
 
+    func canVerifyAdministrator() -> Bool {
+        if record.refreshSourceRevisionID == nil { return canStartGuestCommands() }
+        return record.temporaryTest != true && record.supportsAgentVMGuest
+            && (try? startRequirement()) == .normal && (try? requireGuestSetupComplete()) != nil
+    }
+
     @MainActor
     func stageInstallers(
         _ installers: VMInstallerSelection, bootID: UUID, requirement: VMStartRequirement,
@@ -1576,14 +1582,15 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func listenForAdministratorVerification(on device: VZVirtioSocketDevice) {
-        guard relayAvailable, refreshRun == nil, let target = runningAdministratorTarget,
+        guard isOrdinarySession, privateNetworkProof == nil, developerToolsJob == nil,
+            let target = runningAdministratorTarget,
             VMAdministratorKeychain.accessGroup != nil
         else { return }
         administratorController = try? VMGuestAdministratorController(
             runtime: runtime, target: target, device: device,
             current: { [weak self] in
                 guard let self, !finishing, boot.shutdown == nil, machine?.state == .running,
-                    relayAvailable, refreshRun == nil, codexMigration == nil
+                    isOrdinarySession, privateNetworkProof == nil, developerToolsJob == nil, codexMigration == nil
                 else { return nil }
                 return boot
             },
@@ -1597,13 +1604,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func listenForAdministratorEnrollment(on device: VZVirtioSocketDevice) {
-        guard privateNetworkProof == nil, runtime.record.temporaryTest != true,
-            runtime.record.refreshSourceRevisionID == nil, runtime.record.supportsAgentVMGuest,
+        guard privateNetworkProof == nil, runtime.record.temporaryTest != true, runtime.record.supportsAgentVMGuest,
             let target = runningAdministratorTarget,
             VMAdministratorKeychain.accessGroup != nil
         else { return }
         let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
-        let plan = runtime.record.guestAccount == nil ? runtime.record.setupPlan : nil
+        let plan =
+            runtime.record.refreshSourceRevisionID == nil && runtime.record.guestAccount == nil
+            ? runtime.record.setupPlan : nil
         let canEnroll = plan != nil && (try? VMAdministratorKeychain(target: target).summary()) == nil
         guard canEnroll || administratorController != nil else { return }
         administratorEnrollment = GuestAdministratorEnrollmentListener(
