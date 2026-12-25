@@ -428,12 +428,15 @@ final class GuestAppState {
     }
 
     private func receiveShutdown(_ request: GuestShutdown.Request) async {
-        guard shutdownRequest == nil, shutdownSession == request.session else { return }
+        guard shutdownRequest == nil, shutdownResult?.request != request, shutdownSession == request.session else {
+            return
+        }
         if installing || installers.busy {
             shutdownResult = .init(request: request, outcome: .busy)
             return
         }
         shutdownRequest = request
+        defer { shutdownRequest = nil }
         if installers.showingPicker {
             installers.showingPicker = false
             try? await Task.sleep(for: .milliseconds(400))

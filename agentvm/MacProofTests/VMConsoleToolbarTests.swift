@@ -6,6 +6,53 @@ import Virtualization
 
 @MainActor
 struct VMConsoleToolbarTests {
+    @Test func keepsRequestsIndependentAndRestoresHiddenNoticesFromToolbar() throws {
+        let vm = UUID()
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        boot.installer = .init(request: UUID(), item: "installer", phase: .attention)
+        boot.shutdown = .waiting
+        boot.shutdownID = UUID()
+        boot.shutdownHint = "Waiting for macOS"
+        let requests = boot.attention(for: vm)
+        #expect(requests.count == 2)
+        #expect(requests == boot.attention(for: vm))
+        #expect(requests.map(\.id) != boot.attention(for: UUID()).map(\.id))
+        #expect(requests.filter(\.actionable).count == 1)
+        let status = VMConsoleStatus()
+        status.attention = requests
+        status.shutdownHint = boot.shutdownHint
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 820, height: 560),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let toolbar = VMConsoleToolbar(
+            status: status, networkConnected: false, networkAvailable: false, networkCanConnectLive: false,
+            stop: {}, changeNetwork: { _ in }, sendClipboard: {}, receiveClipboard: {},
+            approvePasswordRequest: { _ in })
+        toolbar.attach(to: window)
+        let item = try #require(window.toolbar?.items.first { $0.label == "Notices" })
+        let button = try #require(item.view as? NSButton)
+        status.noticesHidden = true
+        toolbar.updateNotices()
+        #expect(button.toolTip == "Show Notices (2)")
+        #expect(button.contentTintColor == .controlAccentColor)
+        boot.shutdown = .forceAvailable
+        status.attention = boot.attention(for: vm)
+        #expect(status.noticesHidden)
+        #expect(status.attention.filter(\.actionable).count == 2)
+        boot.installer?.phase = .complete
+        status.attention = boot.attention(for: vm)
+        #expect(status.attention.map(\.id) == [requests[1].id])
+        #expect(status.noticesHidden)
+        button.performClick(nil)
+        #expect(!status.noticesHidden)
+        #expect(status.noticeCount == 1)
+        boot.shutdown = nil
+        status.attention = boot.attention(for: vm)
+        #expect(status.attention.isEmpty)
+    }
+
     @Test func opensManagerFromToolbarAndOverflow() throws {
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 820, height: 560),

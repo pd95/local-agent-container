@@ -302,12 +302,19 @@ final class GuestInstallerController {
             }
             let job = try GuestDeveloperToolsJob.read(from: folder, id: request).job
             guard media.matches(job) else { throw GuestDeveloperToolsError("The selected installer changed.") }
-            _ = try await GuestInstallerWire.send(.attention(request: request), session: session)
             let controller = GuestDeveloperToolsController()
+            var awaitingApproval = !job.administratorMedia.isEmpty
+            if awaitingApproval {
+                _ = try await GuestInstallerWire.send(.attention(request: request), session: session)
+            }
             guard controller.receive(request, managed: true) else {
                 throw GuestDeveloperToolsError("The installer is unavailable.")
             }
             while controller.report?.phase.isFinished != true {
+                if awaitingApproval, controller.report?.phase == .installing {
+                    awaitingApproval = false
+                    _ = try? await GuestInstallerWire.send(.continuing(request: request), session: session)
+                }
                 try await Task.sleep(for: .milliseconds(250))
             }
             try await release(request, session: session)
@@ -342,6 +349,9 @@ final class GuestInstallerController {
             let apps = try await Task.detached { try installer.findApplications(in: local) }.value
             if apps.count > 1 { _ = try await GuestInstallerWire.send(.attention(request: request), session: session) }
             let app = try installer.chooseApplication(apps)
+            if apps.count > 1 {
+                _ = try? await GuestInstallerWire.send(.continuing(request: request), session: session)
+            }
             let version = try await Task.detached { try installer.installApp(app) }.value
             let result = GuestInstallerWire.Operation.finish(request: request, version: version, verified: true)
             _ = try await GuestInstallerWire.send(result, session: session)

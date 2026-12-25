@@ -5,6 +5,18 @@ import Virtualization
 @MainActor
 @Observable
 final class VMConsoleStatus {
+    var attention: [VMAttention] = [] {
+        didSet {
+            if attention.contains(where: { request in !oldValue.contains { $0.id == request.id } }) {
+                noticesHidden = false
+            }
+        }
+    }
+    var noticesHidden = false
+    var noticeCount: Int {
+        attention.filter { $0.id.reason == .installation }.count
+            + [shutdownHint != nil, networkHint != nil, administratorEnrollment != nil].filter { $0 }.count
+    }
     var shutdownHint: String?
     var canForceStop = false
     var networkHint: String?
@@ -21,28 +33,21 @@ struct VMConsoleContent<Display: View>: View {
     let name: String
     var approveAdministratorEnrollment: (GuestAdministratorEnrollmentWire.Offer) -> Void = { _ in }
     var denyAdministratorEnrollment: (GuestAdministratorEnrollmentWire.Offer) -> Void = { _ in }
+    var stopWaiting: (VMAttention.ID) -> Void = { _ in }
     let forceStop: () -> Void
     @State private var confirmingForceStop = false
-    @State private var collapsed = false
-
-    private var noticeCount: Int {
-        [status.shutdownHint != nil, status.networkHint != nil, status.administratorEnrollment != nil]
-            .filter { $0 }.count
-    }
 
     var body: some View {
         display(status.capturesSystemShortcuts)
             .overlay(alignment: .top) {
-                if noticeCount > 0 {
+                if status.noticeCount > 0 && !status.noticesHidden {
                     notices
                         .padding(.top, 32)
                         .padding(.horizontal, 16)
                 }
             }
-            .onChange(of: status.administratorEnrollment) { collapsed = false }
-            .onChange(of: status.canForceStop) { collapsed = false }
-            .onChange(of: status.shutdownHint) { collapsed = false }
-            .onChange(of: status.networkHint) { collapsed = false }
+            .onChange(of: status.administratorEnrollment) { status.noticesHidden = false }
+            .onChange(of: status.networkHint) { status.noticesHidden = false }
             .alert("Force Stop “\(name)”?", isPresented: $confirmingForceStop) {
                 Button("Cancel", role: .cancel) {}
                 Button("Force Stop", role: .destructive, action: forceStop)
@@ -53,28 +58,30 @@ struct VMConsoleContent<Display: View>: View {
 
     private var notices: some View {
         VStack(alignment: .trailing, spacing: 0) {
-            if collapsed {
-                Button("Show Notices (\(noticeCount))", systemImage: "chevron.down") { collapsed = false }
-                    .padding(8)
-            } else {
-                noticeRows
-                Button("Hide Notices", systemImage: "chevron.up") { collapsed = true }
-                    .buttonStyle(.link)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-            }
+            noticeRows
+            Button("Hide Notices", systemImage: "chevron.up") { status.noticesHidden = true }
+                .buttonStyle(.link)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
         }
         .font(.callout)
-        .frame(maxWidth: collapsed ? nil : 680)
+        .frame(maxWidth: 680)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         .shadow(radius: 4, y: 2)
     }
 
     @ViewBuilder private var noticeRows: some View {
+        ForEach(status.attention.filter { $0.id.reason == .installation }) { request in
+            notice(request.message, image: "shippingbox")
+        }
         if let hint = status.shutdownHint {
             HStack(spacing: 12) {
                 Label(hint, systemImage: "power")
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if let request = status.attention.first(where: { $0.id.reason == .shutdown }) {
+                    Button("Stop Waiting") { stopWaiting(request.id) }
+                        .help("macOS may still shut down.")
+                }
                 if status.canForceStop {
                     Button("Force Stop…") { confirmingForceStop = true }
                 }
@@ -136,6 +143,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private static let network = NSToolbarItem.Identifier("VMNetwork")
     private static let relay = NSToolbarItem.Identifier("VMRelay")
     private static let shutdown = NSToolbarItem.Identifier("ShutDownGuest")
+    private static let notices = NSToolbarItem.Identifier("VMNotices")
     private static let manager = NSToolbarItem.Identifier("OpenVMManager")
     private static let clipboard = NSToolbarItem.Identifier("SendMacClipboard")
     private static let copyClipboard = NSToolbarItem.Identifier("CopyVMClipboard")
@@ -157,6 +165,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private let networkCanConnectLive: Bool
     private var networkBusy = false
     private weak var networkItem: NSToolbarItem?
+    private weak var noticesItem: NSToolbarItem?
     private weak var clipboardItem: NSToolbarItem?
     private weak var copyClipboardItem: NSToolbarItem?
     private weak var shortcutCaptureItem: NSToolbarItem?
@@ -221,7 +230,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         items.append(Self.shortcutCapture)
         if networkAvailable { items += [.space, Self.network] }
         if relayAvailable { items += [.space, Self.relay] }
-        return items + [.space, Self.manager, .space, Self.shutdown]
+        return items + [.space, Self.notices, .space, Self.manager, .space, Self.shutdown]
     }
 
     func updatePasswordRequest() {
@@ -311,6 +320,19 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
             item.paletteLabel = "VM Network"
             if flag { networkItem = item }
             updateNetwork(item)
+        case Self.notices:
+            item.label = "Notices"
+            let button = NSButton()
+            button.bezelStyle = .toolbar
+            button.imagePosition = .imageOnly
+            button.target = self
+            button.action = #selector(toggleNotices)
+            item.view = button
+            let menu = NSMenuItem(title: item.label, action: #selector(toggleNotices), keyEquivalent: "")
+            menu.target = self
+            item.menuFormRepresentation = menu
+            if flag { noticesItem = item }
+            updateNotices()
         case Self.manager:
             item.label = "Open VM Manager"
             item.paletteLabel = item.label
@@ -355,6 +377,27 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     }
 
     @objc private func shutDown() { stop() }
+
+    @objc private func toggleNotices() {
+        status.noticesHidden.toggle()
+        updateNotices()
+    }
+
+    func updateNotices() {
+        guard let item = noticesItem, let button = item.view as? NSButton else { return }
+        let count = status.noticeCount
+        let title = count == 0 ? "No Notices" : "\(status.noticesHidden ? "Show" : "Hide") Notices (\(count))"
+        guard item.toolTip != title else { return }
+        item.toolTip = title
+        item.menuFormRepresentation?.title = title
+        item.isEnabled = count > 0
+        button.isEnabled = count > 0
+        button.setAccessibilityLabel(title)
+        button.toolTip = title
+        let hidden = status.noticesHidden && count > 0
+        button.image = NSImage(systemSymbolName: hidden ? "bell.badge.fill" : "bell", accessibilityDescription: title)
+        button.contentTintColor = hidden ? .controlAccentColor : nil
+    }
 
     @objc private func openManagerWindow() { openManager() }
 

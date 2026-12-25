@@ -17,6 +17,7 @@ enum GuestInstallerWire {
             request: UUID, version: String?, manual: Bool = false, verified: Bool = false,
             needsFirstLaunch: Bool = false)
         case attention(request: UUID)
+        case continuing(request: UUID)
     }
 
     struct Request: Codable, Sendable {

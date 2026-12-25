@@ -107,7 +107,12 @@ enum VMCommand {
                         boot.privateSetupLeaseUntil != nil
                         ? "private during setup" : (boot.networkConnected ? "connected" : "disconnected")
                     print("VM: running\nNetwork: \(network)")
-                    if let hint = boot.shutdownHint { print("Shutdown: \(hint)") }
+                    for request in boot.attention(for: record.id) {
+                        print("Attention: \(request.message) \(request.action).")
+                    }
+                    if let hint = boot.shutdownHint, boot.shutdown == nil || boot.shutdown == .forcing {
+                        print("Shutdown: \(hint)")
+                    }
                     print("AgentVM-Guest: \(boot.guestStatus)")
                     if let report = boot.liveGuestBuild() {
                         if let offered = report.offered { print("Guest in AgentVM Setup: \(offered.label)") }
@@ -152,10 +157,12 @@ enum VMCommand {
                 }
                 if boot.shutdown == nil { try runtime.request(.stop, boot: boot) }
                 if waitForStop {
-                    try await runtime.waitForCleanShutdown(bootID: boot.id)
+                    try await runtime.waitForCleanShutdown(
+                        bootID: boot.id, ignoringAttempt: boot.shutdown == nil ? boot.shutdownID : nil)
                     print("VM: stopped cleanly")
                 } else {
-                    print(boot.shutdownHint ?? "Guest shutdown requested. Check vm status for progress.")
+                    let hint = boot.shutdown == nil ? nil : boot.shutdownHint
+                    print(hint ?? "Guest shutdown requested. Check vm status for progress.")
                 }
             default:
                 guard let boot = runtime.status() else { throw AgentVMError("Start the VM first.") }

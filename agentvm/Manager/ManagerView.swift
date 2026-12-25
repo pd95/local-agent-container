@@ -107,9 +107,19 @@ struct ManagerView: View {
                 }
                 Section("Virtual Machines") {
                     ForEach(model.records) { record in
-                        Label(record.name, systemImage: "macwindow")
-                            .tag(record.id)
-                            .contextMenu { vmContextActions(record) }
+                        let requests = model.boots[record.id]?.attention(for: record.id) ?? []
+                        HStack {
+                            Label(record.name, systemImage: "macwindow")
+                            if !requests.isEmpty {
+                                Spacer()
+                                Image(systemName: "bell.badge.fill")
+                                    .foregroundStyle(.tint)
+                                    .help(requests.map(\.message).joined(separator: "\n"))
+                                    .accessibilityLabel("Needs attention")
+                            }
+                        }
+                        .tag(record.id)
+                        .contextMenu { vmContextActions(record) }
                     }
                     ForEach(model.attempts) { attempt in
                         Label(attemptName(attempt), systemImage: "arrow.down.circle")
@@ -519,6 +529,19 @@ struct ManagerView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if let boot {
+                ForEach(boot.attention(for: record.id)) { request in
+                    HStack {
+                        Label(request.message, systemImage: "bell.badge")
+                        Spacer()
+                        Button(request.action) { model.request(.console, for: record, bootID: boot.id) }
+                        if request.id.reason == .shutdown {
+                            Button("Stop Waiting") { model.stopWaiting(record, id: request.id) }
+                                .help("macOS may still shut down.")
+                        }
+                    }
+                }
+            }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                 GridRow {
                     Text("Base").foregroundStyle(.secondary)
@@ -589,7 +612,7 @@ struct ManagerView: View {
                         Button("Install Software…") { sheet = .installSoftware(record, boot) }
                             .disabled(boot.installer?.busy == true || boot.guestUpdate?.pending == true)
                     }
-                    if let progress = boot.installer {
+                    if let progress = boot.installer, progress.phase != .attention {
                         metadata("Installation", progress.title)
                     }
                     if record.supportsAgentVMGuest, !state.setupActive, let guidance = boot.guestGuidance {
@@ -683,7 +706,7 @@ struct ManagerView: View {
                 }
                 if !state.needsAutomaticSetup {
                     if let boot {
-                        if let hint = boot.shutdownHint {
+                        if let hint = boot.shutdownHint, boot.shutdown == nil || boot.shutdown == .forcing {
                             Label(hint, systemImage: "power")
                                 .foregroundStyle(.secondary)
                         }

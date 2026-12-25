@@ -7,6 +7,61 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func shutdownRetryIgnoresOnlyThePreviousFailure() {
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        let previous = UUID()
+        boot.shutdownID = previous
+        boot.shutdownFailure = "Stopped waiting"
+        #expect(boot.shutdownFailure(ignoringAttempt: previous) == nil)
+        #expect(boot.shutdownFailure(ignoringAttempt: nil) == "Stopped waiting")
+        boot.shutdownID = UUID()
+        boot.shutdownFailure = "Guest busy"
+        #expect(boot.shutdownFailure(ignoringAttempt: previous) == "Guest busy")
+    }
+
+    @Test func ignoresStaleAttentionActionsAndScopesStopWaitingToOneShutdown() throws {
+        try withRuntime { runtime in
+            let vm = runtime.record.id
+            var boot = VMBoot(id: UUID(), networkConnected: false)
+            let session = runtime.session(boot.id)
+            try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
+            let runner = try VMFileLock(at: runtime.lock)
+            let lock = try VMFileLock(at: session.appending(path: "session.lock"))
+            defer {
+                lock.release()
+                runner.release()
+            }
+            boot.shutdown = .forceAvailable
+            boot.shutdownID = UUID()
+            boot.shutdownHint = "Waiting for macOS"
+            boot.installer = .init(request: UUID(), item: "proof", phase: .attention)
+            try runtime.library.write(boot, to: runtime.statusFile)
+            let requests = boot.attention(for: vm)
+            let installer = try #require(requests.first { $0.id.reason == .installation })
+            let shutdown = try #require(requests.first { $0.id.reason == .shutdown })
+            try runtime.stopWaiting(shutdown.id)
+            #expect(FileManager.default.fileExists(atPath: runtime.stopWaitingFile(shutdown.id).path))
+            let other = try #require(boot.attention(for: UUID()).first)
+            try runtime.openAttention(other.id.notificationID)
+            let file = runtime.attentionFile(installer.id)
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            try runtime.openAttention(installer.id.notificationID)
+            #expect(FileManager.default.fileExists(atPath: file.path))
+            try FileManager.default.removeItem(at: file)
+            boot.installer?.phase = .verifying
+            boot.shutdownID = UUID()
+            try runtime.library.write(boot, to: runtime.statusFile)
+            try runtime.openAttention(installer.id.notificationID)
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            #expect(throws: AgentVMError.self) { try runtime.stopWaiting(shutdown.id) }
+            let next = try #require(boot.attention(for: vm).first)
+            #expect(!FileManager.default.fileExists(atPath: runtime.stopWaitingFile(next.id).path))
+            lock.release()
+            try runtime.openAttention(next.id.notificationID)
+            #expect(!FileManager.default.fileExists(atPath: runtime.attentionFile(next.id).path))
+        }
+    }
+
     @Test func discoversNestedApplicationsWithoutDescendingIntoBundles() throws {
         try withRuntime { runtime in
             let root = runtime.directory
