@@ -610,7 +610,9 @@ struct ManagerView: View {
                     }
                     if boot.liveGuestBuild()?.supportsInstallers == true, boot.guestUpdateControl != nil {
                         Button("Install Software…") { sheet = .installSoftware(record, boot) }
-                            .disabled(boot.installer?.busy == true || boot.guestUpdate?.pending == true)
+                            .disabled(
+                                boot.guestUpdate?.pending == true
+                                    || (boot.installer?.busy == true && boot.liveGuestBuild()?.supportsQueue != true))
                     }
                     if let progress = boot.installer, progress.phase != .attention {
                         metadata("Installation", progress.title)
@@ -735,6 +737,7 @@ struct ManagerView: View {
                 VMSoftwareInventoryView(
                     inventory: GuestSoftwareInventory.read(from: runtime.directory),
                     target: boot.map { (runtime, $0) })
+                VMInstallationQueueView(runtime: runtime, boot: boot)
             }
             if let migration = model.codexMigrations[record.id] {
                 codexMigrationDetail(for: record, phase: migration)

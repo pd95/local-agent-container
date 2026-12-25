@@ -82,6 +82,7 @@ struct GuestInstallerSheet: View {
     let session: GuestShutdown.Session
     @Environment(\.dismiss) private var dismiss
     @State private var selection: String?
+    @State private var prerequisite: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -97,28 +98,47 @@ struct GuestInstallerSheet: View {
                         Text("\(item.label) · \(item.id.prefix(6))").tag(Optional(item.id))
                     }
                 }
-                .disabled(controller.busy)
+                .disabled(controller.editingQueue)
             } else if !controller.busy && controller.problem == nil {
                 Text("Add an installer to the Mac’s Installer Library, then refresh.")
+            }
+            if let queue = controller.queue {
+                GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
+                ScrollView {
+                    GuestInstallationQueueView(queue: queue) { edit in
+                        Task { await controller.editQueue(edit, session: session) }
+                    }
+                }
+                .frame(maxHeight: 240)
             }
             if let message = controller.message { Text(message) }
             if let problem = controller.problem { Text(problem).foregroundStyle(.red) }
             HStack {
                 Button("Refresh") { Task { await refresh() } }
+                    .disabled(controller.busy)
                 Spacer()
                 Button("Close") { dismiss() }
                 if let item = controller.items.first(where: { $0.id == selection }) {
-                    Button(item.kind == .manual ? "Open in Finder" : "Install") {
-                        Task { await controller.install(item, session: session) }
+                    let queued = controller.queue?.canStartNow == false || prerequisite != nil || controller.busy
+                    let action = item.kind == .manual ? "Open in Finder" : "Install"
+                    Button(queued ? "Add to Queue" : action) {
+                        Task {
+                            if controller.queue != nil {
+                                await controller.editQueue(.add(item, after: prerequisite), session: session)
+                            } else {
+                                await controller.install(item, session: session)
+                            }
+                        }
                     }
+                    .disabled(controller.queue == nil && controller.busy)
                     .keyboardShortcut(.defaultAction)
                 }
             }
-            .disabled(controller.busy)
+            .disabled(controller.editingQueue)
         }
         .padding(24)
-        .frame(width: 450)
-        .interactiveDismissDisabled(controller.busy)
+        .frame(width: 540)
+        .interactiveDismissDisabled(controller.editingQueue)
         .task { await refresh() }
     }
 

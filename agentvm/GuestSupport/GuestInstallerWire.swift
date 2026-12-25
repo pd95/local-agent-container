@@ -9,6 +9,9 @@ enum GuestInstallerWire {
     enum Operation: Codable, Sendable {
         case catalog
         case poll
+        case queue
+        case edit(GuestInstallationQueue.Edit, revision: UUID)
+        case checked(job: UUID, attempt: UUID, check: UUID, result: GuestInstallationQueue.Observation)
         case inventory([GuestSoftwareInventory.Entry])
         case inventoryFailed
         case prepare(request: UUID, item: String, fromManager: Bool = false)
@@ -46,6 +49,8 @@ enum GuestInstallerWire {
     enum Reply: Codable, Sendable {
         case catalog([GuestInstallerItem])
         case install(request: UUID, item: GuestInstallerItem)
+        case queue(GuestInstallationQueue)
+        case check(job: UUID, attempt: UUID, check: UUID, target: GuestInstallationQueue.Target)
         case refreshInventory
         case ready(Media)
         case accepted

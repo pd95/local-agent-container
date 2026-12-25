@@ -1,0 +1,205 @@
+import Foundation
+import Testing
+
+@testable import AgentVM
+
+@MainActor
+struct VMInstallationQueueTests {
+    private let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+    private let item = GuestInstallerItem(
+        id: String(repeating: "a", count: 64), name: "Codex.tar.gz", version: "1.2.3", bytes: 42)
+    private let other = GuestInstallerItem(
+        id: String(repeating: "b", count: 64), name: "Demo.app", version: "2.0", bytes: 50, kind: .app)
+
+    @Test func expiredPickerUsesCurrentCapabilityOnlyForTheSameGuestSession() {
+        var selected = VMBoot(id: UUID(), networkConnected: false)
+        let build = GuestBuild(identity: Data(repeating: 1, count: 20))
+        selected.guestBuild = .init(session: session, installed: build, supportsInstallers: true, supportsQueue: true)
+        selected.shutdownSession = session
+        selected.lastGuestContact = -1
+        selected.guestBuildObservedAt = -1
+        #expect(selected.liveGuestBuild() == nil)
+        var current = selected
+        current.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        current.guestBuildObservedAt = current.lastGuestContact
+        #expect(current.installerReport(matching: selected)?.supportsQueue == true)
+        let replacement = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        current.shutdownSession = replacement
+        current.guestBuild = .init(session: replacement, installed: build, supportsInstallers: true)
+        #expect(current.liveGuestBuild() != nil)
+        #expect(current.installerReport(matching: selected) == nil)
+        current.lastGuestContact = nil
+        #expect(current.installerReport(matching: selected) == nil)
+    }
+
+    @Test func keepsPauseAndChecksInterruptedWorkBeforeDispatchingAnotherJob() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        try queue.edit(.add(item), revision: queue.revision)
+        let first = try #require(queue.jobs.first)
+        try queue.edit(.add(other, after: first.id), revision: queue.revision)
+        let claimed = queue.claim(boot: boot, session: session)
+        let running = try #require(claimed)
+        let attempt = try #require(running.attempt)
+        #expect(attempt != first.id)
+        let duplicate = queue.claim(boot: boot, session: session)
+        #expect(duplicate == nil)
+        try queue.edit(.pause(true), revision: queue.revision)
+        let saved = try JSONEncoder().encode(queue)
+        var restored = try JSONDecoder().decode(GuestInstallationQueue.self, from: saved)
+        let restarted = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let nextBoot = UUID()
+        let recovery = restored.claim(boot: nextBoot, session: restarted)
+        let check = try #require(recovery)
+        #expect(check.state == .checking && check.id == first.id && check.attempt == attempt)
+        let token = try #require(check.check)
+        let repeated = restored.claim(boot: nextBoot, session: restarted)
+        #expect(repeated == check)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try restored.checked(
+                job: first.id, attempt: attempt, check: token, session: session, result: .installed("1.2.3"))
+        }
+        try restored.checked(
+            job: first.id, attempt: attempt, check: token, session: restarted, result: .installed("1.2.3"))
+        #expect(restored.jobs.first?.state == .verified)
+        let paused = restored.claim(boot: nextBoot, session: restarted)
+        #expect(paused == nil)
+        try restored.edit(.clearCompleted, revision: restored.revision)
+        #expect(restored.jobs.count == 2)
+        try restored.edit(.pause(false), revision: restored.revision)
+        let resumed = restored.claim(boot: nextBoot, session: restarted)
+        #expect(resumed?.media == other)
+    }
+
+    @Test func blocksOnlyDependentsAndRejectsStaleResultsAfterRetry() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        try queue.edit(.add(item), revision: queue.revision)
+        let first = try #require(queue.jobs.first)
+        try queue.edit(.add(other, after: first.id), revision: queue.revision)
+        let third = GuestInstallerItem(
+            id: String(repeating: "c", count: 64), name: "Independent.app", version: "2.1", bytes: 55, kind: .app)
+        try queue.edit(.add(third), revision: queue.revision)
+        let claimed = queue.claim(boot: boot, session: session)
+        let original = try #require(claimed?.attempt)
+        queue.record(.init(request: original, item: item.id, phase: .failed), session: session)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.edit(.retry(first.id), revision: queue.revision)
+        }
+        try queue.edit(.check(first.id), revision: queue.revision)
+        let check = queue.claim(boot: boot, session: session)
+        #expect(check?.state == .checking)
+        let token = try #require(check?.check)
+        try queue.checked(job: first.id, attempt: original, check: token, session: session, result: .installed("1.2.2"))
+        #expect(queue.blocker(for: queue.jobs[1])?.id == first.id)
+        let next = queue.claim(boot: boot, session: session)
+        let independent = try #require(next)
+        #expect(independent.media == third)
+        queue.record(
+            .init(request: try #require(independent.attempt), item: third.id, phase: .complete), session: session)
+        try queue.edit(.retry(first.id), revision: queue.revision)
+        let retry = queue.claim(boot: boot, session: session)
+        let retried = try #require(retry)
+        #expect(retried.attempt != original && retried.id == first.id)
+        queue.record(.init(request: original, item: item.id, phase: .complete), session: session)
+        #expect(queue.running == retried)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.edit(.cancel(first.id), revision: queue.revision)
+        }
+    }
+
+    @Test func storesIndependentQueuesAndRejectsStaleEditsAndCopiedState() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let one = VMInstallationQueueStore(library: library, vm: UUID())
+        let two = VMInstallationQueueStore(library: library, vm: UUID())
+        for vm in [one.vm, two.vm] {
+            try FileManager.default.createDirectory(at: library.instance(vm), withIntermediateDirectories: false)
+        }
+        let revision = try one.read().revision
+        try one.update { try $0.edit(.add(item), revision: revision) }
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try one.update { try $0.edit(.add(other), revision: revision) }
+        }
+        try one.update { try $0.edit(.add(other), revision: $0.revision) }
+        let jobs = try one.read().jobs
+        try one.update { try $0.edit(.move(jobs[1].id, earlier: true), revision: $0.revision) }
+        try one.update { try $0.edit(.cancel(jobs[0].id), revision: $0.revision) }
+        #expect(try one.read().waiting.map(\.media) == [other])
+        #expect(try two.read().jobs.isEmpty)
+        let path = "installation-queue.json"
+        try FileManager.default.copyItem(
+            at: library.instance(one.vm).appending(path: path), to: library.instance(two.vm).appending(path: path))
+        #expect(throws: AgentVMError.self) { try two.read() }
+    }
+
+    @Test func explicitRecoveryIgnoresObsoleteCheckAndRequiresApprovalForUnknownResults() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        try queue.edit(.add(other), revision: queue.revision)
+        let claimed = queue.claim(boot: boot, session: session)
+        let job = try #require(claimed)
+        let attempt = try #require(job.attempt)
+        queue.record(.init(request: attempt, item: other.id, phase: .failed), session: session)
+        try queue.edit(.check(job.id), revision: queue.revision)
+        let first = queue.claim(boot: boot, session: session)
+        let token = try #require(first?.check)
+        try queue.checked(job: job.id, attempt: attempt, check: token, session: session, result: .unknown)
+        #expect(queue.jobs[0].checkInconclusive == true)
+        try queue.edit(.check(job.id), revision: queue.revision)
+        let second = queue.claim(boot: boot, session: session)
+        #expect(second?.check != token)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.checked(job: job.id, attempt: attempt, check: token, session: session, result: .absent)
+        }
+        let next = try #require(second?.check)
+        try queue.checked(job: job.id, attempt: attempt, check: next, session: session, result: .unknown)
+        try queue.edit(.retryUnverified(job.id), revision: queue.revision)
+        #expect(queue.waiting.count == 1)
+    }
+
+    @Test func legacyPollCannotClaimAndLostRecoveryReplyIsRedelivered() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        try storage.prepare()
+        try store.update { try $0.edit(.add(item), revision: $0.revision) }
+        var compatible = false
+        let service = VMInstallerService(
+            storage: storage, current: { session }, queue: store, boot: UUID(),
+            queueSupported: { compatible }, report: { _ in })
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        guard case .accepted = await service.handle(poll) else {
+            Issue.record("An older Guest received a queued installation.")
+            return
+        }
+        #expect(try store.read().waiting.count == 1)
+        compatible = true
+        guard case .install(let attempt, _) = await service.handle(poll) else {
+            Issue.record("The compatible Guest did not receive the job.")
+            return
+        }
+        let restarted = VMInstallerService(
+            storage: storage, current: { session }, queue: store, boot: UUID(), report: { _ in })
+        guard case .check(let job, let original, let check, _) = await restarted.handle(poll),
+            case .check(_, _, let repeated, _) = await restarted.handle(poll)
+        else {
+            Issue.record("The restarted runner did not reoffer a lost check.")
+            return
+        }
+        #expect(original == attempt && check == repeated)
+        let result = GuestInstallerWire.Operation.checked(
+            job: job, attempt: attempt, check: check, result: .installed("1.2.3"))
+        guard case .accepted = await restarted.handle(.init(session: session, operation: result)) else {
+            Issue.record("Could not save the recovered result.")
+            return
+        }
+        #expect(try store.read().jobs.first?.state == .verified)
+    }
+}

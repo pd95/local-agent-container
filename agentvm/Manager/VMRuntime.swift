@@ -160,6 +160,13 @@ struct VMBoot: Codable, Equatable, Sendable {
         return "Connected · \(report.installed.label)"
     }
 
+    func installerReport(matching selected: VMBoot) -> GuestBuild.Report? {
+        guard id == selected.id, let report = liveGuestBuild(), report.supportsInstallers == true,
+            report.session == selected.guestBuild?.session
+        else { return nil }
+        return report
+    }
+
     var guestGuidance: String? { guestGuidance(at: ProcessInfo.processInfo.systemUptime) }
 
     func guestGuidance(at uptime: TimeInterval) -> String? {
@@ -292,12 +299,28 @@ struct VMRuntime {
         try await sendGuestAction(approval, path: path)
     }
 
+    var installationQueue: VMInstallationQueueStore { .init(library: library, vm: record.id) }
+
+    func editQueue(_ edit: GuestInstallationQueue.Edit, revision: UUID, boot: VMBoot) async throws {
+        guard let current = status(), let path = current.guestUpdateControl,
+            let report = current.installerReport(matching: boot), report.supportsQueue == true
+        else { throw AgentVMError("Reconnect a compatible Guest to change the installation queue.") }
+        let action = VMGuestUpdateController.Approval.Action.editQueue(
+            boot: boot.id, session: report.session, edit: edit, revision: revision)
+        try await sendGuestAction(.init(vm: record.id, action: action), path: path)
+    }
+
     func install(_ item: GuestInstallerItem, boot: VMBoot) async throws {
-        guard let current = status(), current.id == boot.id, let path = current.guestUpdateControl,
-            let report = current.liveGuestBuild(), report.supportsInstallers == true,
-            report.session == boot.guestBuild?.session
+        guard let current = status(), let path = current.guestUpdateControl,
+            let report = current.installerReport(matching: boot)
         else { throw AgentVMError("Reconnect the selected Guest and try again.") }
-        let action = VMGuestUpdateController.Approval.Action.install(boot: boot.id, session: report.session, item: item)
+        let action: VMGuestUpdateController.Approval.Action
+        if report.supportsQueue == true {
+            let revision = try installationQueue.read().revision
+            action = .editQueue(boot: boot.id, session: report.session, edit: .add(item), revision: revision)
+        } else {
+            action = .install(boot: boot.id, session: report.session, item: item)
+        }
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
     }
 
@@ -972,6 +995,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             else { return nil }
                             return boot.liveGuestBuild()?.session
                         },
+                        queue: runtime.installationQueue, boot: boot.id,
+                        queueSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsQueue == true },
                         report: { [weak self] progress in
                             guard let self, !finishing else { return }
                             boot.installer = progress
@@ -1623,6 +1648,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         case .install(let id, let session, let item):
             guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
             return installerService?.request(item, session: session) == true
+        case .editQueue(let id, let session, let edit, let revision):
+            guard id == boot.id, boot.liveGuestBuild()?.supportsQueue == true, let installerService else {
+                return false
+            }
+            return (try? installerService.editQueue(edit, revision: revision, session: session)) != nil
         }
     }
 

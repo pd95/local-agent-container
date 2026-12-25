@@ -21,6 +21,124 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func runsOfflineInstallationQueueAcrossRestart() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == bases.first?.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let vm = vms[0]
+        let other = vms[1]
+        let store = VMInstallerLibrary(library: work.library)
+        let installers = checkout.appending(path: "agentvm/.agentvm/installers")
+        let items = try await Task.detached {
+            try ["0.172.0", "0.177.3"].map { version in
+                if let item = try store.catalog().first(where: { $0.version == version }) { return item }
+                let archive = installers.appending(path: "codex-package-aarch64-apple-darwin-\(version).tar.gz")
+                return try store.importInstaller(archive)
+            }
+        }.value
+        do {
+            let started = try await startOfflineQueue(vm)
+            let isolated = try await startOfflineQueue(other)
+            let first = try await readyForQueue(vm, boot: started)
+            let queue = vm.installationQueue
+            try await vm.editQueue(.pause(true), revision: queue.read().revision, boot: first)
+            try await vm.install(items[0], boot: first)
+            let initial = try queue.read()
+            let firstJob = try #require(initial.jobs.first)
+            try await vm.editQueue(.add(items[1], after: firstJob.id), revision: initial.revision, boot: first)
+            let pending = try queue.read()
+            try #require(pending.paused && pending.waiting.count == 2)
+            try await vm.editQueue(.pause(false), revision: pending.revision, boot: first)
+            let claimed = try await waitForQueue(vm, boot: first) { $0.running?.id == firstJob.id }
+            try await vm.editQueue(.pause(true), revision: queue.read().revision, boot: first)
+            let completed = try await waitForQueue(vm, boot: first) {
+                $0.jobs.first?.state == .verified && $0.waiting.count == 1
+            }
+            try #require(completed.paused && completed.jobs.first?.observedVersion == "0.172.0")
+            try #require(try other.installationQueue.read().jobs.isEmpty)
+            try #require(other.status()?.id == isolated.id && other.status()?.installer == nil)
+            try vm.request(.stop, boot: first)
+            try await vm.waitForCleanShutdown(bootID: first.id)
+            // Restore the durable pre-result snapshot to simulate a lost receipt after the real install.
+            var interrupted = claimed
+            try interrupted.edit(.pause(true), revision: interrupted.revision)
+            try vm.library.write(interrupted, to: vm.directory.appending(path: "installation-queue.json"))
+            let restarted = try await startOfflineQueue(vm)
+            let recovered = try await waitForQueue(vm, boot: restarted) { $0.jobs.first?.state == .verified }
+            try #require(recovered.paused && recovered.waiting.count == 1)
+            try #require(recovered.jobs.first?.attempt == claimed.running?.attempt)
+            try #require(vm.status()?.installer == nil)
+            try await vm.editQueue(.pause(false), revision: recovered.revision, boot: restarted)
+            let finished = try await waitForQueue(vm, boot: restarted) {
+                $0.jobs.last?.state == .verified
+                    && GuestSoftwareInventory.read(from: vm.directory)?.entries.contains(where: {
+                        $0.id == "codex" && $0.version == "0.177.3"
+                    }) == true
+            }
+            try #require(finished.jobs.map(\.observedVersion) == ["0.172.0", "0.177.3"])
+            try #require(other.status()?.id == isolated.id && other.status()?.installer == nil)
+            try #require(try other.installationQueue.read().jobs.isEmpty)
+            for (runtime, boot) in [(vm, restarted), (other, isolated)] {
+                try runtime.request(.stop, boot: boot)
+                try await runtime.waitForCleanShutdown(bootID: boot.id)
+            }
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+        } catch {
+            for runtime in vms { try await retireUnavailableGuest(runtime) }
+            throw error
+        }
+    }
+
+    private func startOfflineQueue(_ vm: VMRuntime) async throws -> VMBoot {
+        let boot = try await vm.start(showConsole: false, offline: true, guestCommands: false)
+        return try await readyForQueue(vm, boot: boot)
+    }
+
+    private func readyForQueue(_ vm: VMRuntime, boot: VMBoot) async throws -> VMBoot {
+        let deadline = ContinuousClock.now + .seconds(90)
+        while .now < deadline {
+            if let current = vm.status(), current.id == boot.id, let report = current.liveGuestBuild(),
+                report.supportsQueue == true, let offered = report.offered,
+                !report.installed.needsUpdate(from: offered), current.guestUpdate?.pending != true
+            {
+                try #require(current.consoleVisible == false && current.guestCommandSocket == nil)
+                try #require(!current.networkConnected)
+                return current
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("Guest did not report installation queue support.")
+    }
+
+    private func waitForQueue(
+        _ vm: VMRuntime, boot: VMBoot, until: (GuestInstallationQueue) -> Bool
+    ) async throws -> GuestInstallationQueue {
+        let deadline = ContinuousClock.now + .seconds(95)
+        while .now < deadline {
+            let current = try #require(vm.status())
+            try #require(current.id == boot.id && current.consoleVisible == false)
+            try #require(current.guestCommandSocket == nil && !current.networkConnected)
+            let queue = try vm.installationQueue.read()
+            if until(queue) { return queue }
+            if queue.jobs.contains(where: { $0.state == .failed || $0.state == .interrupted }) {
+                throw AgentVMError("Installation interrupted: \(queue.jobs.map(\.title))")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw AgentVMError("Timed out waiting for \(try vm.installationQueue.read().jobs.map(\.title)).")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func installsOfflineApplicationFormats() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }

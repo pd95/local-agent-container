@@ -51,6 +51,8 @@ struct VMInstallerLibrarySheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var items: [GuestInstallerItem] = []
     @State private var selected: String?
+    @State private var queue: GuestInstallationQueue?
+    @State private var prerequisite: UUID?
     @State private var choosing = false
     @State private var busy = false
     @State private var problem: String?
@@ -77,6 +79,7 @@ struct VMInstallerLibrarySheet: View {
                 .tag(item.id)
             }
             .frame(height: 210)
+            if let queue { GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite) }
             if let problem { Text(problem).foregroundStyle(.red) }
             HStack {
                 Button("Import…") { choosing = true }
@@ -86,7 +89,9 @@ struct VMInstallerLibrarySheet: View {
                 if busy { ProgressView().controlSize(.small) }
                 Button("Close") { dismiss() }
                 if let (record, boot) = target, let item = items.first(where: { $0.id == selected }) {
-                    Button(item.kind == .manual ? "Open in Guest" : "Install") {
+                    let queued = queue?.canStartNow == false || prerequisite != nil
+                    let action = item.kind == .manual ? "Open in Guest" : "Install"
+                    Button(queued ? "Add to Queue" : action) {
                         Task { await install(item, record: record, boot: boot) }
                     }
                     .keyboardShortcut(.defaultAction)
@@ -115,6 +120,9 @@ struct VMInstallerLibrarySheet: View {
         problem = nil
         let store = VMInstallerLibrary(library: library)
         do {
+            if let (record, boot) = target, boot.guestBuild?.supportsQueue == true {
+                queue = try VMInstallationQueueStore(library: library, vm: record.id).read()
+            }
             let result = try await Task.detached(priority: .utility) {
                 let imported = try source.map { try store.importInstaller($0) }
                 return (try store.catalog(), imported?.id)
@@ -140,10 +148,58 @@ struct VMInstallerLibrarySheet: View {
         busy = true
         defer { busy = false }
         do {
-            try await VMRuntime(library: library, record: record).install(item, boot: boot)
+            let runtime = VMRuntime(library: library, record: record)
+            if let queue {
+                try await runtime.editQueue(.add(item, after: prerequisite), revision: queue.revision, boot: boot)
+            } else {
+                try await runtime.install(item, boot: boot)
+            }
             dismiss()
         } catch {
             problem = error.localizedDescription
+            if queue != nil { queue = try? VMInstallationQueueStore(library: library, vm: record.id).read() }
+        }
+    }
+}
+
+struct VMInstallationQueueView: View {
+    let runtime: VMRuntime
+    let boot: VMBoot?
+    @State private var queue: GuestInstallationQueue?
+    @State private var problem: String?
+    @State private var editing = false
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if let queue {
+                GuestInstallationQueueView(queue: queue) { edit in
+                    guard let boot else { return }
+                    Task {
+                        editing = true
+                        defer { editing = false }
+                        do {
+                            try await runtime.editQueue(edit, revision: queue.revision, boot: boot)
+                            problem = nil
+                            self.queue = try runtime.installationQueue.read()
+                        } catch {
+                            problem = error.localizedDescription
+                        }
+                    }
+                }
+                .disabled(editing || boot?.liveGuestBuild()?.supportsQueue != true)
+            }
+            if let problem { Text(problem).foregroundStyle(.red) }
+        }
+        .task(id: runtime.record.id) {
+            while !Task.isCancelled {
+                do {
+                    let state = try runtime.installationQueue.read()
+                    if state != queue { queue = state }
+                } catch {
+                    problem = error.localizedDescription
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
     }
 }

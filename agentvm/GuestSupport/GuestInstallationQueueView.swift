@@ -1,0 +1,94 @@
+import SwiftUI
+
+struct GuestInstallationQueueView: View {
+    let queue: GuestInstallationQueue
+    let edit: (GuestInstallationQueue.Edit) -> Void
+    @State private var retryUnverified: GuestInstallationQueue.Job?
+
+    var body: some View {
+        DisclosureGroup("Installation Queue (\(queue.waiting.count))") {
+            VStack(alignment: .leading, spacing: 8) {
+                if queue.paused {
+                    Text(queue.running == nil ? "Paused" : "Pausing after the current job")
+                        .foregroundStyle(.secondary)
+                }
+                if queue.jobs.isEmpty { Text("No installations queued.").foregroundStyle(.secondary) }
+                ForEach(queue.jobs) { job in
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(job.target.title)
+                            Text(status(job)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        controls(job)
+                    }
+                }
+                HStack {
+                    Button(queue.paused ? "Resume" : "Pause") { edit(.pause(!queue.paused)) }
+                    Spacer()
+                    Button("Clear Completed") { edit(.clearCompleted) }
+                        .disabled(!queue.jobs.contains { $0.state == .verified || $0.state == .canceled })
+                }
+            }
+            .padding(.top, 6)
+        }
+        .alert(
+            "Retry an unverified installation?",
+            isPresented: Binding(get: { retryUnverified != nil }, set: { if !$0 { retryUnverified = nil } })
+        ) {
+            Button("Cancel", role: .cancel) {}
+            Button("Retry Anyway") {
+                if let job = retryUnverified { edit(.retryUnverified(job.id)) }
+            }
+        } message: {
+            Text("Check Guest first. The previous attempt may already have installed this software.")
+        }
+    }
+
+    private func status(_ job: GuestInstallationQueue.Job) -> String {
+        if job.state == .waiting, let blocker = queue.blocker(for: job) {
+            return "Requires \(blocker.target.title) · \(blocker.title)"
+        }
+        return job.title
+    }
+
+    @ViewBuilder private func controls(_ job: GuestInstallationQueue.Job) -> some View {
+        switch job.state {
+        case .waiting:
+            Button("Move Earlier", systemImage: "arrow.up") { edit(.move(job.id, earlier: true)) }
+                .disabled(queue.waiting.first?.id == job.id)
+            Button("Move Later", systemImage: "arrow.down") { edit(.move(job.id, earlier: false)) }
+                .disabled(queue.waiting.last?.id == job.id)
+            Button("Cancel") { edit(.cancel(job.id)) }
+        case .interrupted:
+            Button("Check Installation") { edit(.check(job.id)) }
+                .disabled(queue.running != nil)
+            if job.checkInconclusive == true {
+                Button("Retry…") { retryUnverified = job }
+            }
+            Button("Dismiss") { edit(.discard(job.id)) }
+        case .failed:
+            Button("Retry") { edit(.retry(job.id)) }
+            Button("Dismiss") { edit(.discard(job.id)) }
+        case .manual:
+            Button("Dismiss") { edit(.discard(job.id)) }
+        default: EmptyView()
+        }
+    }
+}
+
+struct GuestInstallationPrerequisitePicker: View {
+    let queue: GuestInstallationQueue
+    @Binding var selected: UUID?
+
+    var body: some View {
+        if !queue.jobs.isEmpty {
+            Picker("Requires", selection: $selected) {
+                Text("None").tag(nil as UUID?)
+                ForEach(queue.jobs.filter { $0.state != .canceled }) { job in
+                    Text(job.target.title).tag(Optional(job.id))
+                }
+            }
+        }
+    }
+}

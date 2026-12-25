@@ -59,6 +59,10 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private var connections = 0
     private var pending: GuestInstallerItem?
     private var refreshInventory = false
+    private let queue: VMInstallationQueueStore?
+    private let boot: UUID?
+    private let queueSupported: () -> Bool
+    private var needsRecovery = false
 
     var busy: Bool { active?.progress.busy == true }
 
@@ -70,6 +74,9 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
 
     func request(_ item: GuestInstallerItem, session: GuestShutdown.Session) -> Bool {
         guard !stopping, !busy, pending == nil, current() == session, item.isValid else { return false }
+        if let queue {
+            guard let state = try? queue.read(), state.canStartNow else { return false }
+        }
         let progress = Wire.Progress(request: UUID(), item: item.id, phase: .waiting)
         active = (session, progress)
         pending = item
@@ -80,10 +87,15 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
 
     init(
         storage: VMInstallerStorage, current: @escaping () -> GuestShutdown.Session?,
+        queue: VMInstallationQueueStore? = nil, boot: UUID? = nil,
+        queueSupported: @escaping () -> Bool = { true },
         report: @escaping (GuestInstallerWire.Progress) -> Void,
         inventoryStatus: @escaping (String?) -> Void = { _ in }
     ) {
         self.storage = storage
+        self.queue = queue
+        self.boot = boot
+        self.queueSupported = queueSupported
         self.current = current
         self.report = report
         self.inventoryStatus = inventoryStatus
@@ -111,6 +123,59 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         }
     }
 
+    func editQueue(
+        _ edit: GuestInstallationQueue.Edit, revision: UUID, session: GuestShutdown.Session
+    ) throws -> GuestInstallationQueue {
+        guard let queue, queueSupported(), !stopping, current() == session else {
+            throw AgentVMError("Reconnect Guest to change the installation queue.")
+        }
+        return try queue.update { state in
+            try state.edit(edit, revision: revision)
+            return state
+        }
+    }
+
+    @discardableResult
+    private func publish(_ progress: Wire.Progress) -> Bool {
+        if let queue, let active, active.progress.request == progress.request {
+            do {
+                try queue.update { $0.record(progress, session: active.session) }
+            } catch {
+                NSLog("Could not save the installation result: %@", error.localizedDescription)
+                if !progress.busy {
+                    needsRecovery = true
+                    var failed = progress
+                    failed.phase = .failed
+                    report(failed)
+                    return false
+                }
+            }
+        }
+        report(progress)
+        return true
+    }
+
+    private func poll(_ session: GuestShutdown.Session) throws -> Wire.Reply {
+        if let pending, let active, active.session == session, active.progress.phase == .waiting {
+            return .install(request: active.progress.request, item: pending)
+        }
+        guard !busy, worker == nil, queueSupported(), let queue, let boot,
+            let job = try queue.update({ $0.claim(boot: boot, session: session, recovering: needsRecovery) }),
+            let attempt = job.attempt
+        else { return .accepted }
+        needsRecovery = false
+        if job.state == .checking, let check = job.check {
+            return .check(job: job.id, attempt: attempt, check: check, target: job.target)
+        }
+        guard let item = job.media else { throw AgentVMError("This job has no installer.") }
+        let progress = Wire.Progress(request: attempt, item: item.id, phase: .waiting)
+        active = (session, progress)
+        pending = item
+        deadline = .now + .seconds(30)
+        publish(progress)
+        return .install(request: attempt, item: item)
+    }
+
     func abandon(_ id: UUID) {
         guard var active, active.progress.request == id, active.progress.busy else { return }
         worker?.cancel()
@@ -119,7 +184,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         active.progress.phase = .failed
         self.active = active
         deadline = nil
-        report(active.progress)
+        publish(active.progress)
     }
 
     func listener(
@@ -170,6 +235,17 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         }
         do {
             switch request.operation {
+            case .queue:
+                guard let queue, queueSupported() else { return .failed("The installation queue is unavailable.") }
+                return .queue(try queue.read())
+            case .edit(let edit, let revision):
+                return .queue(try editQueue(edit, revision: revision, session: request.session))
+            case .checked(let job, let attempt, let check, let result):
+                guard let queue, queueSupported() else { return .failed("The installation queue is unavailable.") }
+                try queue.update {
+                    try $0.checked(job: job, attempt: attempt, check: check, session: request.session, result: result)
+                }
+                return .accepted
             case .inventoryFailed:
                 inventoryStatus("Could not refresh Installed Software. Check Guest and try again.")
                 return .accepted
@@ -185,10 +261,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     refreshInventory = false
                     return .refreshInventory
                 }
-                guard let pending, let active, active.session == request.session,
-                    active.progress.phase == .waiting
-                else { return .accepted }
-                return .install(request: active.progress.request, item: pending)
+                return try poll(request.session)
             case .catalog:
                 let items = try await Task.detached(priority: .utility) { [storage] in
                     try storage.catalog.catalog()
@@ -207,6 +280,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     }
                 } else if busy || active?.progress.request == id {
                     return .failed("Finish the current installation first.")
+                } else if let queue, try !queue.read().canStartNow {
+                    return .failed("Use the installation queue for this VM.")
                 }
                 guard worker == nil else {
                     return .failed("Finish the current installation first.")
@@ -215,7 +290,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 var progress = Wire.Progress(request: id, item: item, phase: .preparing)
                 active = (request.session, progress)
                 deadline = .now + .seconds(90)
-                report(progress)
+                publish(progress)
                 let task = Task.detached(priority: .utility) { [storage] in
                     try storage.stage(item, request: id)
                 }
@@ -229,7 +304,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 progress.phase = .installing
                 deadline = .now + .seconds(300)
                 active = (request.session, progress)
-                report(progress)
+                publish(progress)
                 return .ready(media)
             case .release(let id):
                 guard var active, active.session == request.session, active.progress.request == id,
@@ -239,7 +314,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 if active.progress.phase == .installing || active.progress.phase == .attention {
                     active.progress.phase = .verifying
                     self.active = active
-                    report(active.progress)
+                    publish(active.progress)
                 }
                 return .accepted
             case .attention(let id):
@@ -249,7 +324,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 active.progress.phase = .attention
                 self.active = active
                 deadline = .now + .seconds(6700)
-                report(active.progress)
+                publish(active.progress)
                 return .accepted
             case .continuing(let id):
                 guard var active, active.session == request.session, active.progress.request == id,
@@ -257,7 +332,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 else { return .failed("The installer request ended.") }
                 active.progress.phase = .verifying
                 self.active = active
-                report(active.progress)
+                publish(active.progress)
                 return .accepted
             case .finish(let id, let version, let manual, let verified, let needsFirstLaunch):
                 guard var active, active.session == request.session, active.progress.request == id,
@@ -269,10 +344,13 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 active.progress.needsFirstLaunch = needsFirstLaunch
                 deadline = nil
                 self.active = active
-                report(active.progress)
+                guard publish(active.progress) else {
+                    return .failed("Could not save the result. Guest will check the installation again.")
+                }
                 return .accepted
             }
         } catch {
+            if case .edit = request.operation { return .failed(error.localizedDescription) }
             if case .prepare(let id, _, _) = request.operation { abandon(id) }
             if case .inventory = request.operation {
                 inventoryStatus("Could not save Installed Software. Try Refresh again.")
