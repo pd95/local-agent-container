@@ -21,6 +21,89 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func installsOfflineApplicationFormats() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library Disabled" })
+        try #require(record.baseRevisionID == bases.first?.id)
+        let vm = VMRuntime(library: work.library, record: record)
+        let store = VMInstallerLibrary(library: work.library)
+        let items = try makeProofApplications(in: store)
+        do {
+            let boot = try await vm.start(showConsole: false, offline: true, guestCommands: false)
+            let deadline = ContinuousClock.now + .seconds(85)
+            while .now < deadline, vm.status()?.liveGuestBuild()?.supportsInstallers != true {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            for item in items {
+                let current = try #require(vm.status())
+                try #require(current.id == boot.id && current.guestCommandSocket == nil && !current.networkConnected)
+                try await vm.install(item, boot: current)
+                let limit = ContinuousClock.now + .seconds(75)
+                while .now < limit {
+                    let status = try #require(vm.status())
+                    if status.installer?.phase == .failed { throw AgentVMError("Install failed for \(item.name).") }
+                    if status.installer?.phase == .complete, status.installer?.item == item.id,
+                        GuestSoftwareInventory.read(from: vm.directory)?.entries.contains(where: {
+                            $0.id == "local.proof.\(item.kind.rawValue)"
+                        }) == true
+                    {
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+                try #require(.now < limit, "Unverified installation of \(item.name).")
+            }
+            try vm.request(.stop, boot: boot)
+            try await vm.waitForCleanShutdown(bootID: boot.id)
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+        } catch {
+            try await retireUnavailableGuest(vm)
+            throw error
+        }
+    }
+
+    private func makeProofApplications(in store: VMInstallerLibrary) throws -> [GuestInstallerItem] {
+        let root = store.library.root.appending(path: UUID().uuidString)
+        let files = FileManager.default
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        return try ["app", "zip", "dmg"].map { format in
+            let folder = root.appending(path: format)
+            let app = folder.appending(path: "Nested/Proof-\(format).app")
+            let executable = app.appending(path: "Contents/MacOS/Proof")
+            try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            let info = [
+                "CFBundleIdentifier": "local.proof.\(format)", "CFBundleExecutable": "Proof",
+                "CFBundleShortVersionString": "1.0.0",
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            try data.write(to: app.appending(path: "Contents/Info.plist"))
+            if format == "app" { return try store.importInstaller(app) }
+            let archive = root.appending(path: "Proof.\(format)")
+            let process = Process()
+            process.currentDirectoryURL = folder
+            process.executableURL = URL(filePath: format == "zip" ? "/usr/bin/ditto" : "/usr/bin/hdiutil")
+            process.arguments =
+                format == "zip"
+                ? ["-c", "-k", "--keepParent", "Nested", archive.path]
+                : ["create", "-srcfolder", folder.path, "-format", "UDZO", archive.path]
+            try process.run()
+            process.waitUntilExit()
+            try #require(process.terminationStatus == 0)
+            return try store.importInstaller(archive)
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func installsFromGuestWithoutManagerOrCommands() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }

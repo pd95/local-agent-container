@@ -631,7 +631,33 @@ the space reclaimed when the trash is emptied.
 
 ## Developer tools and installer files
 
-### Install from Manager
+### Install in a running VM
+
+Open **Library Options → Installer Library…** in Manager. Choose **Import…**
+to keep a copy, or **Show in Finder** to add installers to the library’s
+`Software` folder. The catalog scans subfolders and keeps distinct releases
+with the same filename. Every VM in the library can request these files.
+
+In a running VM, use **Install Software…** in Manager or under **Developer
+Tools** in AgentVM-Guest. Choose the exact item and confirm. The VM can
+stay offline with Guest Commands disabled. Guest can request the item
+while Manager is closed. The runner shares only the selected installer
+under **My Shared Files → AgentVM Setup → installers** for that request.
+Finish any native approval in Guest. A catalog request grants no access
+to saved administrator passwords.
+
+Standalone apps and apps found in ZIP archives or disk images install in
+the guest user’s **Applications** folder. Choose an app if several are
+available. An existing app with the same name requires manual review.
+Packages open in Installer. Unsupported files are available in Downloads
+for manual use. Check the result in Guest after a manual handoff.
+
+Expand **Installed Software** in Manager for the last observation and its
+time. Use **Refresh** to rescan a connected Guest. Each base revision keeps
+its own snapshot. Older Guests may need **Replace & Connect** before these
+features become available.
+
+### Install at startup from Manager
 
 On a stopped VM running macOS 15 or later, choose **Developer Tools…** from
 **More Actions**. Select local Apple installers for Xcode, Command Line Tools,

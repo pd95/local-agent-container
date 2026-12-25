@@ -232,6 +232,27 @@ enabled. The proof demonstrates a clean guest-initiated shutdown and checks
 that the CLI can request shutdown on the next boot. It removes its disposable
 VMs and base after a pass and retains the seed.
 
+### Offline installer library
+
+Use the prepared restore seed and **AgentVM Console-Free Proof** on My Mac.
+Run `VMGuestCommandProofTests/preparesOfflineInstallerProof()` first.
+For the Codex path, place both full Apple silicon packages named
+`codex-package-aarch64-apple-darwin-0.172.0.tar.gz` and
+`codex-package-aarch64-apple-darwin-0.177.3.tar.gz` in
+`agentvm/.agentvm/installers`. Run the following tests individually.
+
+1. In `installsFromGuestWithoutManagerOrCommands()`, open **Install Software…**
+   in the proof Guest and install 0.172.0. The test checks the original boot,
+   another offline VM, staging cleanup and the original and managed copies.
+2. In `upgradesOfflineCodexFromManager()`, use **Install Software…** in the
+   proof Manager to choose 0.177.3. The test verifies the upgrade and inventory,
+   stops the VM and removes the proof workspace.
+
+For an independent app check, prepare a fresh pair and run
+`VMGuestCommandProofTests/installsOfflineApplicationFormats()`. It creates
+synthetic applications and stages a standalone bundle, ZIP and disk image
+on one offline boot. The test checks inventory and removes the workspace.
+
 ### Offline Guest updates
 
 Build the **AgentVM** scheme twice without changing the Guest sources. Check
