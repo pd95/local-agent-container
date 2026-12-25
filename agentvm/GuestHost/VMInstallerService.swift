@@ -63,10 +63,16 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let boot: UUID?
     private let queueSupported: () -> Bool
     private var needsRecovery = false
+    private var offers: [GuestCodexOffer] = []
+    private var offerSession: GuestShutdown.Session?
+    private var downloadTask: Task<Void, Never>?
+    private var downloadingSession: GuestShutdown.Session?
+    private let releases: (String?) async throws -> [GuestCodexOffer]
+    private let download: VMCodexDownload
     private let shutdown: () -> Void
     private let firstLaunch: (UUID?) -> Void
 
-    var busy: Bool { active?.progress.busy == true }
+    var busy: Bool { active?.progress.busy == true || downloadTask != nil }
 
     func requestInventory(session: GuestShutdown.Session) -> Bool {
         guard !stopping, current() == session else { return false }
@@ -91,12 +97,38 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         storage: VMInstallerStorage, current: @escaping () -> GuestShutdown.Session?,
         queue: VMInstallationQueueStore? = nil, boot: UUID? = nil,
         queueSupported: @escaping () -> Bool = { true },
+        releases: @escaping (String?) async throws -> [GuestCodexOffer] = VMCodexReleases.fetch,
+        download: VMCodexDownload? = nil,
         shutdown: @escaping () -> Void = {},
         firstLaunch: @escaping (UUID?) -> Void = { _ in },
         report: @escaping (GuestInstallerWire.Progress) -> Void,
         inventoryStatus: @escaping (String?) -> Void = { _ in }
     ) {
         self.storage = storage
+        var provider = releases
+        var transfer = download ?? VMCodexDownload(catalog: storage.catalog)
+        #if DEBUG
+            let library = storage.catalog.library
+            let fixture = library.root.appending(path: ".codex-download-proof")
+            if AgentVMEntry.permitsInstallerDownloadProof(in: library),
+                FileManager.default.fileExists(atPath: fixture.path)
+            {
+                provider = { version in
+                    let offer = try library.read(GuestCodexOffer.self, from: fixture)
+                    guard offer.isValid, version == nil || version == offer.version else {
+                        throw AgentVMError("This release is unavailable in the proof catalog.")
+                    }
+                    return [offer]
+                }
+                transfer.transfer = { _, destination, _, _ in
+                    let file = library.root.appending(path: GuestCodexReleaseArchive.filename)
+                    try FileManager.default.copyItem(at: file, to: destination)
+                    try Data().write(to: library.root.appending(path: "download-\(UUID())"))
+                }
+            }
+        #endif
+        self.releases = provider
+        self.download = transfer
         self.queue = queue
         self.boot = boot
         self.queueSupported = queueSupported
@@ -115,12 +147,19 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
 
     func stop() async {
         stopping = true
+        downloadTask?.cancel()
+        await downloadTask?.value
         worker?.cancel()
         _ = await worker?.result
         if let active { try? storage.release(active.progress.request) }
     }
 
     func observe(_ session: GuestShutdown.Session?, at now: ContinuousClock.Instant = .now) {
+        if let session, session != downloadingSession { downloadTask?.cancel() }
+        if let session, session != offerSession {
+            offers = []
+            offerSession = nil
+        }
         guard let active, active.progress.busy else { return }
         if let session, session != active.session {
             abandon(active.progress.request)
@@ -137,6 +176,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         }
         return try queue.update { state in
             try state.edit(edit, revision: revision)
+            if state.running?.state != .downloading { downloadTask?.cancel() }
             return state
         }
     }
@@ -168,6 +208,18 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         guard !busy, worker == nil, queueSupported(), let queue, let boot else { return .accepted }
         let state = try queue.read()
         firstLaunch(state.firstLaunchJob?.id)
+        if let next = state.next, next.offer != nil, next.media == nil {
+            downloadingSession = session
+            downloadTask = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    downloadTask = nil
+                    downloadingSession = nil
+                }
+                await downloadPackage(next, revision: state.revision, boot: boot, session: session, store: queue)
+            }
+            return .accepted
+        }
         if state.next?.latestCompatible == true, state.next?.media == nil {
             let selection = await Task.detached(priority: .utility) { [storage] in
                 try? VMInstallerLibrary.latestCodex(in: storage.catalog.catalog())
@@ -179,7 +231,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             shutdown()
             return .accepted
         }
-        guard let job = try queue.update({ $0.claim(boot: boot, session: session, recovering: needsRecovery) }),
+        let recovering = needsRecovery || state.running?.state == .downloading
+        guard let job = try queue.update({ $0.claim(boot: boot, session: session, recovering: recovering) }),
             let attempt = job.attempt
         else { return .accepted }
         needsRecovery = false
@@ -197,6 +250,48 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         deadline = .now + .seconds(30)
         publish(progress)
         return .install(request: attempt, item: item)
+    }
+
+    private func downloadPackage(
+        _ job: GuestInstallationQueue.Job, revision: UUID, boot: UUID, session: GuestShutdown.Session,
+        store: VMInstallationQueueStore
+    ) async {
+        guard let approved = job.offer else { return }
+        var claimed: GuestInstallationQueue.Job?
+        do {
+            let offer: GuestCodexOffer
+            if job.downloadPinned == true {
+                offer = approved
+            } else {
+                guard let latest = try await releases(nil).first else {
+                    throw AgentVMError("The latest Codex release is unavailable. Retry or import an installer.")
+                }
+                offer = latest
+            }
+            try Task.checkCancellation()
+            guard current() == session, queueSupported(), !stopping else { return }
+            let request = try store.update {
+                try $0.beginDownload(offer, revision: revision, boot: boot, session: session)
+            }
+            claimed = request
+            let item = try await download.fetch(offer) { _ in }
+            try Task.checkCancellation()
+            guard current() == session, queueSupported(), !stopping else {
+                throw AgentVMError("The Guest session ended. Retry this version when Guest reconnects.")
+            }
+            try store.update { $0.finishDownload(request, item: item, error: nil) }
+        } catch {
+            let message =
+                error is CancellationError
+                ? "Download interrupted. Retry the selected version." : error.localizedDescription
+            try? store.update { state in
+                if let claimed {
+                    state.finishDownload(claimed, item: nil, error: message)
+                } else if state.revision == revision {
+                    state.failSelection(job, message: message)
+                }
+            }
+        }
     }
 
     func abandon(_ id: UUID) {
@@ -258,10 +353,28 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         }
         do {
             switch request.operation {
+            case .codexReleases(let version):
+                guard queueSupported() else { return .failed("Update Guest to browse downloadable versions.") }
+                let results = try await releases(version)
+                guard request.session == current(), !stopping, results.allSatisfy(\.isValid) else {
+                    return .failed("The Guest session ended.")
+                }
+                offers = results
+                offerSession = request.session
+                return .codexReleases(results)
+            case .downloadCodex(let id, let latest, let after, let revision):
+                guard offerSession == request.session, let offer = offers.first(where: { $0.id == id }),
+                    !latest || offer == offers.first
+                else {
+                    return .failed("Refresh the available Codex versions before downloading.")
+                }
+                let edit = GuestInstallationQueue.Edit.downloadCodex(offer, latest: latest, after: after)
+                return .queue(try editQueue(edit, revision: revision, session: request.session))
             case .queue:
                 guard let queue, queueSupported() else { return .failed("The installation queue is unavailable.") }
                 return .queue(try queue.read())
             case .edit(let edit, let revision):
+                if case .downloadCodex = edit { return .failed("Select a release from the Mac catalog.") }
                 return .queue(try editQueue(edit, revision: revision, session: request.session))
             case .checked(let job, let attempt, let check, let result):
                 guard let queue, queueSupported() else { return .failed("The installation queue is unavailable.") }
@@ -375,6 +488,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 return .accepted
             }
         } catch {
+            if case .codexReleases = request.operation { return .failed(error.localizedDescription) }
+            if case .downloadCodex = request.operation { return .failed(error.localizedDescription) }
             if case .edit = request.operation { return .failed(error.localizedDescription) }
             if case .prepare(let id, _, _) = request.operation { abandon(id) }
             if case .inventory = request.operation {

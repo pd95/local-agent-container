@@ -8,6 +8,7 @@ struct VMCodexDownloadTests {
     @MainActor private final class TransferState {
         var transfers = 0
         var proceed = false
+        var session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
     }
 
     @Test func acceptsOnlyStableExactPublicPackages() throws {
@@ -31,6 +32,36 @@ struct VMCodexDownloadTests {
             let invalid = try JSONSerialization.data(withJSONObject: release.merging(change) { _, new in new })
             #expect(throws: AgentVMError.self) { try VMCodexReleases.decode(invalid, exact: "1.2.3") }
         }
+    }
+
+    @Test func keepsResolvedSelectionAcrossRetryAndRejectsUnapprovedSizeIncrease() throws {
+        let approved = GuestCodexOffer(version: "1.2.3", bytes: 120, digest: String(repeating: "a", count: 64))
+        let newer = GuestCodexOffer(version: "1.2.4", bytes: 119, digest: String(repeating: "b", count: 64))
+        let larger = GuestCodexOffer(version: "1.2.5", bytes: 121, digest: String(repeating: "c", count: 64))
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        try queue.edit(.downloadCodex(approved, latest: true), revision: queue.revision)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.beginDownload(larger, revision: queue.revision, boot: boot, session: session)
+        }
+        let job = try queue.beginDownload(newer, revision: queue.revision, boot: boot, session: session)
+        #expect(job.offer == newer && job.downloadPinned == true)
+        let orphan = queue.claim(boot: boot, session: session, recovering: true)
+        #expect(orphan == nil && queue.jobs.first?.state == .failed)
+        try queue.edit(.retry(job.id), revision: queue.revision)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.beginDownload(approved, revision: queue.revision, boot: boot, session: session)
+        }
+        let retried = try queue.beginDownload(newer, revision: queue.revision, boot: boot, session: session)
+        #expect(retried.attempt != job.attempt && retried.offer == job.offer)
+        let item = GuestInstallerItem(
+            id: newer.digest, name: GuestCodexReleaseArchive.filename, version: newer.version, bytes: newer.bytes)
+        queue.finishDownload(retried, item: item, error: nil)
+        let replacement = GuestShutdown.Session(guestBoot: session.guestBoot, user: 501, app: UUID())
+        let stopped = queue.claim(boot: boot, session: replacement)
+        #expect(stopped == nil && queue.jobs.first?.state == .failed)
+        #expect(queue.jobs.first?.media == item)
     }
 
     @Test func rejectsIncompleteOrChangedContentAndAllowsRetry() async throws {
@@ -90,6 +121,157 @@ struct VMCodexDownloadTests {
         #expect(item.version == fixture.offer.version)
         #expect(transfer.transfers == 1)
         #expect(try fixture.catalog.catalog() == [item])
+    }
+
+    @Test func offlineGuestRequestsOnlyKnownReleasesAndReusesOneVerifiedDownload() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.catalog.library.root) }
+        let transfer = TransferState()
+        let download = VMCodexDownload(catalog: fixture.catalog) { source, destination, bytes, _ in
+            #expect(source == VMCodexReleases.url(fixture.offer) && bytes == fixture.offer.bytes)
+            transfer.transfers += 1
+            try FileManager.default.copyItem(at: fixture.file, to: destination)
+        }
+        for _ in 0..<2 {
+            let vm = UUID()
+            let library = fixture.catalog.library
+            let store = VMInstallationQueueStore(library: library, vm: vm)
+            try FileManager.default.createDirectory(at: library.instance(vm), withIntermediateDirectories: false)
+            let path = library.instance(vm).appending(path: "boot")
+            let storage = VMInstallerStorage(catalog: fixture.catalog, session: path)
+            try storage.prepare()
+            let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+            let service = VMInstallerService(
+                storage: storage, current: { session }, queue: store, boot: UUID(),
+                releases: { version in
+                    guard version == fixture.offer.version else { throw AgentVMError("Metadata unavailable") }
+                    return [fixture.offer]
+                }, download: download, report: { _ in })
+            func send(_ operation: GuestInstallerWire.Operation) async -> GuestInstallerWire.Reply {
+                await service.handle(.init(session: session, operation: operation))
+            }
+            let revision = try store.read().revision
+            let raw = GuestInstallationQueue.Edit.downloadCodex(fixture.offer, latest: false)
+            let request = GuestInstallerWire.Operation.downloadCodex(
+                id: fixture.offer.id, latest: false, after: nil, revision: revision)
+            guard case .failed = await send(.edit(raw, revision: revision)),
+                case .failed = await send(request),
+                case .codexReleases(let known) = await send(.codexReleases(version: fixture.offer.version))
+            else {
+                Issue.record("An unlisted request was allowed or a known release was rejected.")
+                return
+            }
+            #expect(known == [fixture.offer])
+            guard case .queue(let queued) = await send(request) else {
+                Issue.record("Could not queue the requested release.")
+                return
+            }
+            #expect(queued.jobs.first?.offer == fixture.offer)
+            _ = await send(.poll)
+            let deadline = ContinuousClock.now + .seconds(10)
+            while service.busy, .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            guard case .install(let attempt, let item) = await send(.poll),
+                case .ready(let media) = await send(.prepare(request: attempt, item: item.id, fromManager: true))
+            else {
+                Issue.record("The selected installer was not staged.")
+                return
+            }
+            #expect(media.digest == fixture.offer.digest && media.item.version == fixture.offer.version)
+            _ = await send(.release(request: attempt))
+            _ = await send(.finish(request: attempt, version: item.version))
+            #expect(try store.read().jobs.first?.state == .verified)
+            guard case .failed = await send(.codexReleases(version: nil)),
+                case .catalog(let local) = await send(.catalog)
+            else {
+                Issue.record("Local installers should remain available after metadata failure.")
+                return
+            }
+            #expect(local == [item])
+            await service.stop()
+        }
+        #expect(transfer.transfers == 1)
+    }
+
+    @Test func lastConsumerCancelsTransferAndFreshRequestCanRecover() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.catalog.library.root) }
+        let state = TransferState()
+        let download = VMCodexDownload(catalog: fixture.catalog) { _, destination, _, _ in
+            state.transfers += 1
+            try Data([1]).write(to: destination)
+            while !state.proceed { try await Task.sleep(for: .milliseconds(20)) }
+            try FileManager.default.removeItem(at: destination)
+            try FileManager.default.copyItem(at: fixture.file, to: destination)
+        }
+        let first = Task { try await download.fetch(fixture.offer) { _ in } }
+        defer { first.cancel() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while state.transfers == 0, .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(state.transfers == 1)
+        first.cancel()
+        await #expect(throws: CancellationError.self) { try await first.value }
+        #expect(try fixture.catalog.catalog().isEmpty)
+        state.proceed = true
+        let result = try await download.fetch(fixture.offer) { _ in }
+        #expect(state.transfers == 2)
+        #expect(try fixture.catalog.catalog() == [result])
+    }
+
+    @Test func changedGuestCannotUseAnOldOfferOrInheritAnInFlightDownload() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.catalog.library.root) }
+        let state = TransferState()
+        let library = fixture.catalog.library
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let path = library.instance(store.vm).appending(path: "boot")
+        let storage = VMInstallerStorage(catalog: fixture.catalog, session: path)
+        try storage.prepare()
+        let download = VMCodexDownload(catalog: fixture.catalog) { _, destination, _, _ in
+            state.transfers += 1
+            while !state.proceed { try await Task.sleep(for: .milliseconds(20)) }
+            try FileManager.default.copyItem(at: fixture.file, to: destination)
+        }
+        let service = VMInstallerService(
+            storage: storage, current: { state.session }, queue: store, boot: UUID(),
+            releases: { _ in [fixture.offer] }, download: download, report: { _ in })
+        func send(_ operation: GuestInstallerWire.Operation) async -> GuestInstallerWire.Reply {
+            await service.handle(.init(session: state.session, operation: operation))
+        }
+        let request = GuestInstallerWire.Operation.downloadCodex(
+            id: fixture.offer.id, latest: false, after: nil, revision: try store.read().revision)
+        _ = await send(.codexReleases(version: nil))
+        state.session = .init(guestBoot: state.session.guestBoot, user: 501, app: UUID())
+        guard case .failed = await send(request) else {
+            Issue.record("A new session inherited an old offer.")
+            return
+        }
+        _ = await send(.codexReleases(version: nil))
+        _ = await send(request)
+        _ = await send(.poll)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while state.transfers == 0, .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(state.transfers == 1)
+        state.session = .init(guestBoot: state.session.guestBoot, user: 501, app: UUID())
+        state.proceed = true
+        while service.busy, .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let failed = try store.read()
+        #expect(failed.jobs.first?.state == .failed)
+        #expect(try fixture.catalog.catalog().count == 1)
+        guard case .accepted = await send(.poll) else {
+            Issue.record("The replacement Guest received an unapproved installation.")
+            return
+        }
+        let job = try #require(failed.jobs.first)
+        _ = await send(.edit(.retry(job.id), revision: failed.revision))
+        _ = await send(.poll)
+        while service.busy, .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        guard case .install(_, let item) = await send(.poll) else {
+            Issue.record("The explicit retry did not reuse the verified package.")
+            return
+        }
+        #expect(item.version == fixture.offer.version && state.transfers == 1)
+        await service.stop()
     }
 
     private func makeFixture() throws -> (catalog: VMInstallerLibrary, file: URL, offer: GuestCodexOffer) {

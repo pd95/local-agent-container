@@ -103,6 +103,15 @@ struct GuestInstallerSheet: View {
                 Text("Add an installer to the Mac’s Installer Library, then refresh.")
             }
             if let queue = controller.queue {
+                GuestCodexChoices(
+                    offers: controller.offers, installed: controller.items, offlineGuest: true,
+                    browse: { version in Task { await controller.browseCodex(version: version, session: session) } },
+                    select: { offer, latest in
+                        Task {
+                            await controller.editQueue(
+                                .downloadCodex(offer, latest: latest, after: prerequisite), session: session)
+                        }
+                    })
                 GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
                 ScrollView {
                     GuestInstallationQueueView(queue: queue) { edit in
