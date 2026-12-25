@@ -202,6 +202,8 @@ struct VMAdministratorVerificationProofTests {
         }
         try runtime.request(.stop, boot: boot)
         try await runtime.waitForCleanShutdown(bootID: boot.id)
+        try #require(runtime.hasCleanShutdown(bootID: boot.id))
+        if record.refreshSourceRevisionID != nil { try #require(!runtime.refreshIsReadyToSave()) }
         return try #require(try target.summary())
     }
 

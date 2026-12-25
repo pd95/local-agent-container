@@ -1301,7 +1301,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 NSLog("Could not save refresh progress: %@", error.localizedDescription)
             }
         }
-        if shouldFinalize, requestStop(retryingRefresh: retryingRefresh) {
+        if shouldFinalize, requestStop(finalizingRefresh: true, retryingRefresh: retryingRefresh) {
             refresh.trackShutdown(evidence, until: .now + .seconds(90))
         }
         refreshRun = refresh
@@ -1328,12 +1328,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     @discardableResult
-    private func requestStop(retryingRefresh: Bool = false) -> Bool {
+    private func requestStop(finalizingRefresh: Bool = false, retryingRefresh: Bool = false) -> Bool {
         guard !finishing, boot.shutdown == nil || retryingRefresh && boot.shutdown == .forceAvailable else {
             return false
         }
-        if !retryingRefresh, machine?.state == .running, boot.guestIsConnected(), let guestStatus,
-            relayAvailable, refreshRun == nil, codexMigration == nil, runtime.canStartGuestCommands()
+        let ordinary = relayAvailable && refreshRun == nil && runtime.canStartGuestCommands()
+        let draft =
+            refreshRun != nil && refreshRun?.handledFinalizeID == nil && isOrdinarySession
+            && privateNetworkProof == nil && developerToolsJob == nil && runtime.canVerifyAdministrator()
+        if !finalizingRefresh, machine?.state == .running, boot.guestIsConnected(), let guestStatus,
+            codexMigration == nil, ordinary || draft
         {
             guestStatus.checkingShutdown = true
             shutdownProbeDeadline = .now + .seconds(5)
