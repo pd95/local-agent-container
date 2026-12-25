@@ -272,8 +272,15 @@ named `Project` and runs from its Mac folder.
 ```bash
 (
   set -o pipefail
-  /path/to/agentctl vm exec --name "$vm" -- /bin/cat '/Volumes/My Shared Files/Project/Example.swift' </dev/null |
+  if /path/to/agentctl vm exec --name "$vm" -- /bin/cat '/Volumes/My Shared Files/Project/Example.swift' </dev/null |
     /usr/bin/cmp -s Example.swift -
+  then
+    printf '%s\n' 'Files match.'
+  else
+    comparison_status=$?
+    printf '%s\n' 'Files differ or could not be read. Check both paths and retry before building.' >&2
+    exit "$comparison_status"
+  fi
 )
 ```
 
