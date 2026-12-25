@@ -7,19 +7,44 @@ import Testing
 #if DEBUG
     @MainActor
     struct VMGuestXcodeMCPProof {
-        private struct Configuration: Decodable {
+        struct Configuration: Decodable {
             let vmID: UUID
             let developerDirectory: String
             let nodePath: String
         }
 
-        private let name = "AgentVM Proof — Guest Xcode MCP"
-        private let shareName = "Guest Xcode MCP Proof"
-        private let cli = VMGuestCommandProofTests()
-        private let files = FileManager.default
+        let name = "AgentVM Proof — Guest Xcode MCP"
+        let shareName = "Guest Xcode MCP Proof"
+        let cli = VMGuestCommandProofTests()
+        let files = FileManager.default
 
         @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "guest-xcode-mcp"))
         func buildsAndTestsOfflineThenReconnectsAfterRestart() async throws {
+            let (config, runtime, share) = try proofTarget()
+            let build = cli.checkout.appending(path: "agentvm/.build")
+            let library = runtime.library
+            let token = UUID().uuidString
+            let fixture = try share.resolve().appending(path: token)
+            try files.copyItem(at: cli.checkout.appending(path: "agentvm/tests/fixtures/GuestXcodeMCP"), to: fixture)
+            defer { try? files.removeItem(at: fixture) }
+            try Data(token.utf8).write(to: fixture.appending(path: "host-marker"))
+            let guestFixture = "/Volumes/My Shared Files/\(shareName)/\(token)"
+            let work = build.appending(path: "guest-xcode-mcp-proof-\(token)")
+            try files.createDirectory(
+                at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let socketFolder = try privateSocketDirectory()
+            defer { try? files.removeItem(at: socketFolder) }
+            let socket = socketFolder.appending(path: "mcp.sock")
+            let guestTool = ["/usr/bin/env", "DEVELOPER_DIR=\(config.developerDirectory)", "/usr/bin/xcrun"]
+            let exec = ["exec", "--name", name, "--"]
+            let relayConfig = try configureRelay(
+                exec + guestTool + ["mcpbridge"], in: library, work: work, socket: socket)
+            try await verifyOfflineBuild(
+                runtime, config: config, guestTool: guestTool, token: token, guestFixture: guestFixture,
+                fixture: fixture, work: work, socket: socket, relayConfig: relayConfig)
+        }
+
+        func proofTarget() throws -> (Configuration, VMRuntime, VMSharedFolder) {
             let build = cli.checkout.appending(path: "agentvm/.build")
             let settings = build.appending(path: "guest-xcode-mcp-proof.json")
             try #require(
@@ -39,23 +64,13 @@ import Testing
             let shares = record.sharedFolders ?? []
             let share = try #require(shares.count == 1 ? shares.first : nil, "Configure a dedicated proof share.")
             try #require(share.name == shareName && share.readOnly == false)
+            return (config, runtime, share)
+        }
 
-            let token = UUID().uuidString
-            let fixture = try share.resolve().appending(path: token)
-            try files.copyItem(at: cli.checkout.appending(path: "agentvm/tests/fixtures/GuestXcodeMCP"), to: fixture)
-            defer { try? files.removeItem(at: fixture) }
-            try Data(token.utf8).write(to: fixture.appending(path: "host-marker"))
-            let guestFixture = "/Volumes/My Shared Files/\(shareName)/\(token)"
-            let work = build.appending(path: "guest-xcode-mcp-proof-\(token)")
-            try files.createDirectory(
-                at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            let socketFolder = try privateSocketDirectory()
-            defer { try? files.removeItem(at: socketFolder) }
-            let socket = socketFolder.appending(path: "mcp.sock")
-            let guestTool = ["/usr/bin/env", "DEVELOPER_DIR=\(config.developerDirectory)", "/usr/bin/xcrun"]
-            let exec = ["exec", "--name", name, "--"]
-            let relayConfig = try configureRelay(
-                exec + guestTool + ["mcpbridge"], in: library, work: work, socket: socket)
+        private func verifyOfflineBuild(
+            _ runtime: VMRuntime, config: Configuration, guestTool: [String], token: String, guestFixture: String,
+            fixture: URL, work: URL, socket: URL, relayConfig: URL
+        ) async throws {
             let progress = RestoreProofProgress()
             progress.title = "Starting the offline Xcode proof guest…"
             progress.detail = "Sign in and open AgentVM-Guest in the disposable VM if needed."
@@ -111,7 +126,10 @@ import Testing
             } catch {
                 if let boot = runtime.status(), boot.id == first || boot.id == restarted {
                     do {
-                        try await stop(runtime, boot: boot.id, forceIfNeeded: true)
+                        // A cancelled proof still owns this boot. Give cleanup its own bounded wait.
+                        try await Task { @MainActor in
+                            try await stop(runtime, boot: boot.id, forceIfNeeded: true)
+                        }.value
                     } catch {
                         Issue.record("Could not stop the proof boot: \(error.localizedDescription)")
                     }
@@ -149,20 +167,21 @@ import Testing
             if headless { try #require(status.consoleVisible == false) }
         }
 
-        private func stop(
+        func stop(
             _ runtime: VMRuntime, boot: UUID, progress: RestoreProofProgress? = nil, forceIfNeeded: Bool = false
         ) async throws {
             guard let current = runtime.status(), current.id == boot else { return }
             progress?.title = "Waiting for guest macOS to shut down…"
             progress?.detail = "If macOS asks for confirmation, open the proof console and confirm Shut Down."
+            let assisted = progress != nil && !forceIfNeeded
             if current.shutdown == nil { try runtime.request(.stop, boot: current) }
-            let deadline = ContinuousClock.now + .seconds(75)
+            let deadline = ContinuousClock.now + .seconds(assisted ? 150 : 75)
             var requestedConsole = false
             while VMFileLock.isHeld(at: runtime.lock), .now < deadline {
                 if let status = runtime.status() {
                     try #require(status.id == boot, "The selected VM started a different boot during shutdown.")
-                    if status.shutdown == .forceAvailable, status.consoleVisible == false, progress != nil,
-                        !requestedConsole
+                    if assisted || status.shutdown == .forceAvailable, status.consoleVisible == false,
+                        progress != nil, !requestedConsole
                     {
                         try runtime.request(.console, boot: status)
                         requestedConsole = true
@@ -171,7 +190,7 @@ import Testing
                         try runtime.request(.forceStop, boot: status)
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(200))
+                try await Task.sleep(for: .milliseconds(200))
             }
             try #require(!VMFileLock.isHeld(at: runtime.lock), "The selected proof runner did not release the VM.")
         }
@@ -181,7 +200,7 @@ import Testing
         ) async throws {
             progress.title = "Waiting for guest Xcode approval…"
             progress.detail =
-                "If prompted, open the proof VM’s console and approve the client and workspace in guest Xcode."
+                "If prompted, open the proof console and click the hammer in the guest’s menu bar to approve access."
             try await awaitFile(work.appending(path: "\(phase)-open.json"), process: worker, seconds: 260)
             progress.title = "Close the proof VM console to continue."
             progress.detail = "The guest stays running with networking disconnected."
@@ -194,7 +213,7 @@ import Testing
             try Data().write(to: work.appending(path: "\(phase)-headless"), options: .atomic)
         }
 
-        private func awaitFile(_ path: URL, process: Process, seconds: Int) async throws {
+        func awaitFile(_ path: URL, process: Process, seconds: Int) async throws {
             let deadline = ContinuousClock.now + .seconds(seconds)
             while !files.fileExists(atPath: path.path), process.isRunning, .now < deadline {
                 try await Task.sleep(for: .milliseconds(150))
@@ -202,7 +221,7 @@ import Testing
             try #require(files.fileExists(atPath: path.path), "The proof did not reach \(path.lastPathComponent).")
         }
 
-        private func privateSocketDirectory() throws -> URL {
+        func privateSocketDirectory() throws -> URL {
             var template = Array("/tmp/avm-xcode.XXXXXX".utf8CString)
             return try template.withUnsafeMutableBufferPointer { buffer in
                 guard let path = mkdtemp(buffer.baseAddress) else {
@@ -213,7 +232,7 @@ import Testing
             }
         }
 
-        private func configureRelay(
+        func configureRelay(
             _ arguments: [String], in library: VMLibrary, work: URL, socket: URL
         ) throws -> URL {
             let runner = try #require(Bundle.main.executableURL)
@@ -232,7 +251,7 @@ import Testing
             return path
         }
 
-        private func launchNode(
+        func launchNode(
             _ config: Configuration, script: String, arguments: [String], log: URL
         ) throws -> Process {
             try Data().write(to: log)

@@ -92,8 +92,19 @@ attachment export behavior and migration from external `container-sync` servers.
 
 ## Offline Xcode MCP in an AgentVM guest
 
-For an AgentVM guest, the Mac relay can start the guest's Xcode bridge through
-plain `vm exec` over Virtio. Follow the
+Select `guest-xcode` for the VM and `xcode` for the Mac. If you configure
+both, tell your client which server to use for each project. For the guest,
+the request follows this path:
+
+```text
+Container client → container loopback proxy → Mac managed relay
+  → plain vm exec over Virtio → guest xcrun mcpbridge → guest Xcode
+```
+
+The proxy listens on `127.0.0.1:47123` in the container and connects to the
+Mac relay over a private Unix socket. The relay launches the fixed command
+below. Plain exec keeps MCP stdout separate from diagnostics on stderr.
+Follow the
 [AgentVM guest readiness and approval steps](../agentvm/README.md#use-xcode-mcp-in-a-disconnected-agentvm-guest)
 first. The command runs on the Mac and selects the guest by name for each new
 MCP session. Use a disposable container for an invocation-scoped connection.
@@ -111,18 +122,34 @@ agentctl run --temp --mcp '{
 }'
 ```
 
-Use the Mac path to `agentctl` and the guest path to Xcode's developer
+Run this from the project folder on the Mac. Use the Mac path to `agentctl`
+and the guest path to Xcode's developer
 directory. If your Mac invocation uses a custom library or runner, export
 `AGENTVM_STATE_DIR` or `AGENTVM_RUNNER` and include the respective names in
-the definition's `env_vars`. The MCP workspace path is the path in the VM.
-When the container and VM share the same Mac project folder, the container can
-edit its copy under `/workdir` and guest Xcode sees the edits through its own
-shared mount.
+the definition's `env_vars`.
+
+For example, share the Mac folder `/Users/me/Projects/Widget` in Manager
+under the guest name **Widget Source**. With that folder as the container
+workdir, these paths refer to the same project:
+
+| Environment | Path |
+| --- | --- |
+| Mac | `/Users/me/Projects/Widget/Widget.xcodeproj` |
+| Container | `/workdir/Widget.xcodeproj` |
+| AgentVM guest | `/Volumes/My Shared Files/Widget Source/Widget.xcodeproj` |
+
+Edit files under `/workdir` in the container. Pass the **guest path** to
+`XcodeOpenWorkspace` on `guest-xcode`. Select **Read & Write** for the share
+if guest Xcode needs to write to the project.
+
+The [container proof](../agentvm/TESTING.md#verify-the-temporary-container-route)
+checks an in-place edit. If your editor replaces the file on save, verify
+the guest sees the corrected source before rebuilding. In one run the Mac
+saw the replacement while the guest still reported the previous file size.
 
 Each MCP session owns its bridge. End the MCP session explicitly or exit the
 temporary container invocation to stop its bridge. After shutting down or
-restarting the VM, start a new session for the selected guest. The built-in
-`xcode` preset continues to select Xcode on the Mac.
+restarting the VM, start a new session for the selected guest.
 
 ## Remote Xcode MCP bridge over SSH
 

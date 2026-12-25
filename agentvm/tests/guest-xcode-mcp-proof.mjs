@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [, , socketPath, evidence, fixture, project, marker] = process.argv;
+const container = socketPath === '--container';
+const policy = process.argv[7];
 const targetName = 'GuestXcodeMCPTests';
 const route = '/mcp/guest-xcode';
+const proxy = { host: '127.0.0.1', port: 47123 };
 
 function send(method, session, body) {
   return new Promise((resolve, reject) => {
@@ -17,7 +21,8 @@ function send(method, session, body) {
       headers['content-type'] = 'application/json';
       headers['content-length'] = Buffer.byteLength(payload);
     }
-    const req = request({ socketPath, path: route, method, headers, signal: AbortSignal.timeout(120_000) }, resolve);
+    const transport = container ? proxy : { socketPath };
+    const req = request({ ...transport, path: route, method, headers, signal: AbortSignal.timeout(120_000) }, resolve);
     req.on('error', reject);
     req.end(payload);
   });
@@ -139,7 +144,7 @@ async function openWorkspace(client, tools, phase) {
   assert.equal(opened.activeScheme, targetName);
   assert.equal(opened.activeRunDestination, 'My Mac');
   await save(`${phase}-open.json`, { workspaceApprovalPending: prompted });
-  await waitFor(`${phase}-headless`, 90_000);
+  if (!container && !policy) await waitFor(`${phase}-headless`, 90_000);
   return { workspaceIdentifier: opened.workspaceIdentifier };
 }
 
@@ -149,21 +154,39 @@ async function verifyBuildAndTest(client, workspace, cleanSource) {
   assert.ok(broken.errors?.some(issue => issue.classification === 'error' && issue.message?.includes(marker)),
     'The guest build did not report the deliberate compiler error.');
 
-  await writeFile(join(fixture, `${targetName}.swift`), cleanSource);
-  const built = await client.tool('BuildProject', { ...workspace, buildForTesting: true });
+  const source = join(fixture, `${targetName}.swift`);
+  await writeFile(source, cleanSource);
+  if (container) {
+    // Keep the same inode across both mounts and check the bytes before rebuilding.
+    await save('source-corrected.json', true);
+    await waitFor('guest-verified', 45_000);
+  }
+  const built = await client.tool('BuildProject', { ...workspace, buildForTesting: true }, true);
   await save('build.json', built);
+  if (built.errors?.length) console.error('Guest build diagnostics:', JSON.stringify(built.errors, null, 2));
   assert.match(built.buildResult, /^build (succeeded|successful)|^the project built successfully/i);
   assert.equal(built.errors?.some(issue => issue.classification === 'error'), false);
 
-  const listed = await client.tool('GetTestList', workspace);
-  const selected = listed.tests?.find(test =>
-    test.targetName === targetName && test.isEnabled && /(?:^|\/)testGuestBuild(?:\(\))?$/.test(test.identifier));
+  // A clean build can finish before Xcode refreshes the test plan's discovered tests.
+  const deadline = Date.now() + 30_000;
+  let listed;
+  let selected;
+  do {
+    listed = await client.tool('GetTestList', workspace);
+    selected = listed.tests?.find(test =>
+      test.targetName === targetName && test.isEnabled && /(?:^|\/)testGuestBuild(?:\(\))?$/.test(test.identifier));
+    if (selected || Date.now() >= deadline) break;
+    await delay(1_000);
+  } while (Date.now() < deadline);
+  await save('test-list.json', listed);
+  if (!selected) console.error('Guest test discovery:', JSON.stringify(listed).slice(0, 3000));
   assert.ok(selected, 'The guest did not list the named native test.');
   const tested = await client.tool('RunSomeTests', {
     ...workspace,
     tests: [{ targetName, testIdentifier: selected.identifier }],
   });
   await save('test-result.json', tested);
+  if (tested.counts?.passed !== 1) console.error('Guest test results:', JSON.stringify(tested.results, null, 2));
   assert.equal(tested.counts?.passed, 1);
   assert.equal(tested.counts?.failed, 0);
   assert.equal(tested.counts?.notRun, 0);
@@ -172,33 +195,77 @@ async function verifyBuildAndTest(client, workspace, cleanSource) {
   assert.equal(tested.results[0].targetName, targetName);
 }
 
-const sourcePath = join(fixture, `${targetName}.swift`);
-const clean = await readFile(sourcePath, 'utf8');
-await writeFile(sourcePath, `${clean}\n#error("${marker}")\n`);
+async function verifyContainer() {
+  const server = JSON.parse(execFileSync('codex', ['mcp', 'get', 'guest-xcode', '--json'], { encoding: 'utf8' }));
+  assert.equal(server.enabled, true);
+  assert.equal(server.transport.type, 'streamable_http');
+  assert.equal(server.transport.url, `http://${proxy.host}:${proxy.port}${route}`);
+  console.log('Codex registered guest-xcode through the container proxy.');
+}
 
-const first = new Client();
-const firstTools = await first.initialize();
-const workspace = await openWorkspace(first, firstTools, 'first');
-await verifyBuildAndTest(first, workspace, clean);
-await first.tool('XcodeCloseWorkspace', workspace);
-const closed = await first.stream();
-await first.close();
-await closed();
-await first.requireExpired();
+async function verifyProject() {
+  const sourcePath = join(fixture, `${targetName}.swift`);
+  const clean = await readFile(sourcePath, 'utf8');
+  await writeFile(sourcePath, `${clean}\n#error("${marker}")\n`);
+  const first = new Client();
+  const firstTools = await first.initialize();
+  const workspace = await openWorkspace(first, firstTools, 'first');
+  await verifyBuildAndTest(first, workspace, clean);
+  await first.tool('XcodeCloseWorkspace', workspace);
+  const closed = await first.stream();
+  await first.close();
+  await closed();
+  await first.requireExpired();
+}
 
-const stopping = new Client();
-await stopping.initialize();
-const stopped = await stopping.stream();
-await save('ready-to-stop.json', true);
-await stopped();
-await stopping.requireExpired();
-await save('stream-ended.json', true);
+async function verifyRestart() {
+  const stopping = new Client();
+  await stopping.initialize();
+  const stopped = await stopping.stream();
+  await save('ready-to-stop.json', true);
+  await stopped();
+  await stopping.requireExpired();
+  await save('stream-ended.json', true);
 
-await waitFor('restart-ready', 175_000);
-await stopping.requireExpired();
-const restarted = new Client();
-const restartedTools = await restarted.initialize();
-assert.notEqual(restarted.session, stopping.session);
-const reopened = await openWorkspace(restarted, restartedTools, 'restarted');
-await restarted.tool('XcodeCloseWorkspace', reopened);
-await restarted.close();
+  await waitFor('restart-ready', 175_000);
+  await stopping.requireExpired();
+  const restarted = new Client();
+  const restartedTools = await restarted.initialize();
+  assert.notEqual(restarted.session, stopping.session);
+  const reopened = await openWorkspace(restarted, restartedTools, 'restarted');
+  await restarted.tool('XcodeCloseWorkspace', reopened);
+  await restarted.close();
+}
+
+async function verifyPolicy() {
+  const client = new Client();
+  const tools = await client.initialize();
+  assert.ok(tools.some(tool => tool.name === 'XcodeOpenWorkspace'));
+  try {
+    if (policy === 'ordinary') {
+      await assert.rejects(
+        client.tool('XcodeOpenWorkspace', { path: project }), /waiting for the user to approve/i);
+    } else {
+      assert.equal(policy, 'all-agents');
+      const opened = await client.tool('XcodeOpenWorkspace', { path: project });
+      assert.equal(opened.workspacePath, project);
+      assert.ok(opened.workspaceIdentifier);
+      await client.tool('XcodeCloseWorkspace', { workspaceIdentifier: opened.workspaceIdentifier });
+    }
+    await save('policy.json', { policy });
+  } finally {
+    await client.close();
+  }
+}
+
+if (policy) {
+  await verifyPolicy();
+} else {
+  if (container) await verifyContainer();
+  await verifyProject();
+  if (container) {
+    console.log('Guest diagnostic, clean build, named native test and session closure passed.');
+  } else {
+    await verifyRestart();
+  }
+}
