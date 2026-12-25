@@ -17,6 +17,9 @@ struct GuestDeveloperToolsSection: View {
 
     var body: some View {
         VMStatusSection(title: "Developer Tools") {
+            if let problem = installers.problem, !installers.showingPicker {
+                Text(problem).foregroundStyle(.red)
+            }
             ForEach(GuestDeveloperTool.installationOrder) { tool in
                 let status = statuses[tool]
                 VStack(alignment: .leading, spacing: 4) {

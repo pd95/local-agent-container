@@ -1,0 +1,100 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct VMInstallerLibrarySheet: View {
+    let library: VMLibrary
+    var target: (VMRecord, VMBoot)?
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [GuestInstallerItem] = []
+    @State private var selected: String?
+    @State private var choosing = false
+    @State private var busy = false
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(target.map { "Install Software on \($0.0.name)" } ?? "Installer Library").font(.title2.bold())
+            Text("Every VM in this library can request these installers. Only the chosen item is shared.")
+                .foregroundStyle(.secondary)
+            if items.isEmpty && !busy {
+                Text("Import an installer or copy it into the Software folder in Finder.")
+            }
+            List(items, selection: $selected) { item in
+                VStack(alignment: .leading) {
+                    Text(item.label)
+                    Text("\(item.name) · \(item.id.prefix(6))").foregroundStyle(.secondary)
+                }
+                .tag(item.id)
+            }
+            .frame(height: 210)
+            if let problem { Text(problem).foregroundStyle(.red) }
+            HStack {
+                Button("Import…") { choosing = true }
+                Button("Show in Finder") { reveal() }
+                Button("Refresh") { Task { await refresh() } }
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                Button("Close") { dismiss() }
+                if let (record, boot) = target, let item = items.first(where: { $0.id == selected }) {
+                    Button("Install") {
+                        Task { await install(item, record: record, boot: boot) }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 600)
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.item]) { result in
+            do {
+                let url = try result.get()
+                Task { await refresh(importing: url) }
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+        .task { await refresh() }
+    }
+
+    private func refresh(importing source: URL? = nil) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        problem = nil
+        let store = VMInstallerLibrary(library: library)
+        do {
+            let result = try await Task.detached(priority: .utility) {
+                let imported = try source.map { try store.importInstaller($0) }
+                return (try store.catalog(), imported?.id)
+            }.value
+            items = result.0
+            selected = result.1 ?? items.first?.id
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    private func reveal() {
+        let store = VMInstallerLibrary(library: library)
+        do {
+            try store.prepare()
+            NSWorkspace.shared.open(store.directory)
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    private func install(_ item: GuestInstallerItem, record: VMRecord, boot: VMBoot) async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await VMRuntime(library: library, record: record).install(item, boot: boot)
+            dismiss()
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+}

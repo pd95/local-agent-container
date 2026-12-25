@@ -56,8 +56,19 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private var deadline: ContinuousClock.Instant?
     private var stopping = false
     private var connections = 0
+    private var pending: GuestInstallerItem?
 
     var busy: Bool { active?.progress.busy == true }
+
+    func request(_ item: GuestInstallerItem, session: GuestShutdown.Session) -> Bool {
+        guard !stopping, !busy, pending == nil, current() == session, item.isValid else { return false }
+        let progress = Wire.Progress(request: UUID(), item: item.id, phase: .waiting)
+        active = (session, progress)
+        pending = item
+        deadline = .now + .seconds(30)
+        report(progress)
+        return true
+    }
 
     init(
         storage: VMInstallerStorage, current: @escaping () -> GuestShutdown.Session?,
@@ -93,6 +104,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     func abandon(_ id: UUID) {
         guard var active, active.progress.request == id, active.progress.busy else { return }
         worker?.cancel()
+        pending = nil
         try? storage.release(id)
         active.progress.phase = .failed
         self.active = active
@@ -124,7 +136,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 GuestSocketIO.writeMessage(
                     reply, on: descriptor, deadline: .now + .seconds(3), limit: Wire.responseLimit)
             }
-            if !delivered, case .prepare(let id, _) = request.operation, case .ready = reply {
+            if !delivered, case .prepare(let id, _, _) = request.operation, case .ready = reply {
                 abandon(id)
             }
         }
@@ -136,7 +148,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         if case .release(let id) = request.operation, let active,
             active.session == request.session, active.progress.request == id
         {
-            if active.progress.phase == .preparing {
+            if active.progress.phase == .preparing || active.progress.phase == .waiting {
                 abandon(id)
                 return .accepted
             }
@@ -147,6 +159,11 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         }
         do {
             switch request.operation {
+            case .poll:
+                guard let pending, let active, active.session == request.session,
+                    active.progress.phase == .waiting
+                else { return .accepted }
+                return .install(request: active.progress.request, item: pending)
             case .catalog:
                 let items = try await Task.detached(priority: .utility) { [storage] in
                     try storage.catalog.catalog()
@@ -154,9 +171,22 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 guard !stopping, request.session == current() else { return .failed("The Guest session ended.") }
                 guard items.count <= 100 else { return .failed("The installer library is too large to display.") }
                 return .catalog(items)
-            case .prepare(let id, let item):
+            case .prepare(let id, let item, let fromManager):
                 guard GuestDeveloperToolsJob.isDigest(item) else { return .failed("Choose an installer again.") }
-                guard !busy, worker == nil else { return .failed("Finish the current installation first.") }
+                let matchesPending =
+                    active?.progress.phase == .waiting && active?.progress.request == id
+                    && active?.session == request.session && pending?.id == item
+                if fromManager {
+                    guard matchesPending, let deadline, .now < deadline else {
+                        return .failed("This Manager request expired. Choose the installer again.")
+                    }
+                } else if busy || active?.progress.request == id {
+                    return .failed("Finish the current installation first.")
+                }
+                guard worker == nil else {
+                    return .failed("Finish the current installation first.")
+                }
+                pending = nil
                 var progress = Wire.Progress(request: id, item: item, phase: .preparing)
                 active = (request.session, progress)
                 deadline = .now + .seconds(90)
@@ -199,7 +229,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 return .accepted
             }
         } catch {
-            if case .prepare(let id, _) = request.operation { abandon(id) }
+            if case .prepare(let id, _, _) = request.operation { abandon(id) }
             return .failed("Could not prepare the installer. Refresh the library and try again.")
         }
     }

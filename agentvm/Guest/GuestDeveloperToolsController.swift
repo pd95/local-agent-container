@@ -11,6 +11,20 @@ final class GuestInstallerController {
     private(set) var busy = false
     private(set) var message: String?
     private(set) var problem: String?
+    @ObservationIgnored private var polling = false
+
+    func poll(session: GuestShutdown.Session, show: @escaping @MainActor () -> Void) {
+        guard !polling, !busy, !showingPicker else { return }
+        polling = true
+        Task {
+            defer { polling = false }
+            guard case .install(let id, let item) = try? await GuestInstallerWire.send(.poll, session: session),
+                item.isValid, !busy, !showingPicker
+            else { return }
+            await install(item, session: session, managerRequest: id)
+            if problem != nil { show() }
+        }
+    }
 
     func refresh(session: GuestShutdown.Session) async {
         guard !busy else { return }
@@ -29,15 +43,16 @@ final class GuestInstallerController {
         }
     }
 
-    func install(_ item: GuestInstallerItem, session: GuestShutdown.Session) async {
+    func install(_ item: GuestInstallerItem, session: GuestShutdown.Session, managerRequest: UUID? = nil) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        let request = UUID()
+        let request = managerRequest ?? UUID()
         message = "Preparing installer…"
         problem = nil
         do {
-            let operation = GuestInstallerWire.Operation.prepare(request: request, item: item.id)
+            let operation = GuestInstallerWire.Operation.prepare(
+                request: request, item: item.id, fromManager: managerRequest != nil)
             guard case .ready(let media) = try await GuestInstallerWire.send(operation, session: session),
                 media.tool == .codex, media.bytes == item.bytes
             else { throw GuestDeveloperToolsError("The selected installer changed. Refresh and choose again.") }

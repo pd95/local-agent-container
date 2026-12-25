@@ -36,6 +36,27 @@ struct VMDeveloperToolsRunTests {
         var current: GuestShutdown.Session? = session
         let service = VMInstallerService(storage: storage, current: { current }, report: { _ in })
         let stage = storage.setup.appending(path: "installers")
+        try #require(service.request(item, session: session))
+        #expect(!service.request(item, session: session))
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        guard case .install(let request, let offered) = await service.handle(poll) else {
+            Issue.record("The Manager request did not reach Guest.")
+            return
+        }
+        #expect(offered == item)
+        let wrong = GuestInstallerWire.Operation.prepare(
+            request: request, item: String(repeating: "a", count: 64), fromManager: true)
+        guard case .failed = await service.handle(.init(session: session, operation: wrong)) else {
+            Issue.record("The runner accepted a different selection.")
+            return
+        }
+        service.observe(session, at: .now + .seconds(31))
+        #expect(!service.busy)
+        let late = GuestInstallerWire.Operation.prepare(request: request, item: item.id, fromManager: true)
+        guard case .failed = await service.handle(.init(session: session, operation: late)) else {
+            Issue.record("The runner accepted an expired Manager request.")
+            return
+        }
         let first = UUID()
         let pending = Task {
             await service.handle(.init(session: session, operation: .prepare(request: first, item: item.id)))
@@ -71,6 +92,11 @@ struct VMDeveloperToolsRunTests {
             }
             #expect(!service.busy)
             #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path).isEmpty)
+        }
+        current = session
+        guard case .failed = await service.handle(.init(session: session, operation: late)) else {
+            Issue.record("The runner accepted a replayed Manager request.")
+            return
         }
         await service.stop()
     }

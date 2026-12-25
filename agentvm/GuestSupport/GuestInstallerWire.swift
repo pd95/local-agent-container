@@ -8,7 +8,8 @@ enum GuestInstallerWire {
 
     enum Operation: Codable, Sendable {
         case catalog
-        case prepare(request: UUID, item: String)
+        case poll
+        case prepare(request: UUID, item: String, fromManager: Bool = false)
         case release(request: UUID)
         case finish(request: UUID, version: String?)
     }
@@ -20,6 +21,7 @@ enum GuestInstallerWire {
 
     enum Reply: Codable, Sendable {
         case catalog([GuestInstallerItem])
+        case install(request: UUID, item: GuestInstallerItem)
         case ready(GuestDeveloperToolsJob.Media)
         case accepted
         case failed(String)
@@ -27,7 +29,7 @@ enum GuestInstallerWire {
 
     struct Progress: Codable, Equatable, Sendable {
         enum Phase: String, Codable, Sendable {
-            case preparing, installing, verifying, complete, failed
+            case waiting, preparing, installing, verifying, complete, failed
         }
 
         let request: UUID
@@ -36,6 +38,17 @@ enum GuestInstallerWire {
         var version: String?
 
         var busy: Bool { phase != .complete && phase != .failed }
+
+        var title: String {
+            switch phase {
+            case .waiting: "Waiting for Guest…"
+            case .preparing: "Preparing installer…"
+            case .installing: "Installing in Guest…"
+            case .verifying: "Verifying installation…"
+            case .complete: "Installed \(version ?? "")"
+            case .failed: "Installation unconfirmed. Check Guest before retrying."
+            }
+        }
     }
 
     static func send(_ operation: Operation, session: GuestShutdown.Session) async throws -> Reply {

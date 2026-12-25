@@ -349,7 +349,7 @@ final class GuestAppState {
                         guard let shutdownSession, let build, build.identity == installed else { return nil }
                         return .init(
                             session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild(),
-                            supportsUpdate: canUpdate, execSession: session)
+                            supportsUpdate: canUpdate, execSession: session, supportsInstallers: true)
                     }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
@@ -387,6 +387,9 @@ final class GuestAppState {
                 }
                 if let job = contact?.developerToolsID, developerTools.receive(job) {
                     presentSetupOnce(showJob)
+                }
+                if reachedHost, let shutdownSession, canUpdate, !installers.busy {
+                    installers.poll(session: shutdownSession, show: showJob)
                 }
                 setupPresentation.updateConnection(reachedHost)
                 loginStatus = SMAppService.mainApp.status

@@ -229,11 +229,23 @@ struct VMRuntime {
             report == boot.guestBuild, current.guestCommandReadiness == boot.guestCommandReadiness,
             let offered = report.offered
         else { throw AgentVMError("Check the current Guest build and try again.") }
-        let approval = VMGuestUpdateController.Approval(
-            vm: record.id,
-            request: .init(
-                id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
-                offered: offered.identity))
+        let request = GuestUpdate.Request(
+            id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
+            offered: offered.identity)
+        let approval = VMGuestUpdateController.Approval(vm: record.id, action: .update(request))
+        try await sendGuestAction(approval, path: path)
+    }
+
+    func install(_ item: GuestInstallerItem, boot: VMBoot) async throws {
+        guard let current = status(), current.id == boot.id, let path = current.guestUpdateControl,
+            let report = current.liveGuestBuild(), report.supportsInstallers == true,
+            report.session == boot.guestBuild?.session
+        else { throw AgentVMError("Reconnect the selected Guest and try again.") }
+        let action = VMGuestUpdateController.Approval.Action.install(boot: boot.id, session: report.session, item: item)
+        try await sendGuestAction(.init(vm: record.id, action: action), path: path)
+    }
+
+    private func sendGuestAction(_ approval: VMGuestUpdateController.Approval, path: String) async throws {
         let accepted = try await GuestSocketIO.perform {
             Result {
                 let deadline = ContinuousClock.now + .seconds(3)
@@ -245,7 +257,7 @@ struct VMRuntime {
             }
         }.get()
         guard accepted else {
-            throw AgentVMError("Check Guest status and finish any active work before updating.")
+            throw AgentVMError("Check Guest status and finish any active work before continuing.")
         }
     }
 
@@ -899,7 +911,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     installerService?.listen(on: device)
                 }
                 guestUpdateController = try? VMGuestUpdateController(
-                    device: device, authorize: { [weak self] in self?.approveUpdate($0) == true },
+                    device: device, authorize: { [weak self] in self?.authorizeGuestAction($0) == true },
                     claim: { [weak self] in self?.claimUpdate($0) == true })
                 boot.guestUpdateControl = guestUpdateController?.path
             }
@@ -1490,7 +1502,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
             offered: offered.identity)
         automaticUpdate = true
-        if !approveUpdate(.init(vm: runtime.record.id, request: request)) { finishUpdate(.unconfirmed) }
+        if !approveUpdate(request) { finishUpdate(.unconfirmed) }
     }
 
     private func canReplaceGuest(_ request: GuestUpdate.Request) -> Bool {
@@ -1508,14 +1520,22 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         return true
     }
 
-    private func approveUpdate(_ approval: VMGuestUpdateController.Approval) -> Bool {
-        guard approval.vm == runtime.record.id, pendingUpdate == nil, canReplaceGuest(approval.request),
-            let guestStatus
-        else { return false }
-        pendingUpdate = approval.request
+    private func authorizeGuestAction(_ approval: VMGuestUpdateController.Approval) -> Bool {
+        guard approval.vm == runtime.record.id else { return false }
+        switch approval.action {
+        case .update(let request): return approveUpdate(request)
+        case .install(let id, let session, let item):
+            guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
+            return installerService?.request(item, session: session) == true
+        }
+    }
+
+    private func approveUpdate(_ request: GuestUpdate.Request) -> Bool {
+        guard pendingUpdate == nil, canReplaceGuest(request), let guestStatus else { return false }
+        pendingUpdate = request
         updateDeadline = .now + .seconds(15)
         boot.recordGuestUpdate(.launching, at: ProcessInfo.processInfo.systemUptime)
-        guestStatus.update = approval.request
+        guestStatus.update = request
         try? publish()
         return true
     }

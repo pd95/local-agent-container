@@ -6,8 +6,13 @@ import Virtualization
 @MainActor
 final class VMGuestUpdateController: NSObject, @preconcurrency VZVirtioSocketListenerDelegate {
     struct Approval: Codable, Sendable {
+        enum Action: Codable, Sendable {
+            case update(GuestUpdate.Request)
+            case install(boot: UUID, session: GuestShutdown.Session, item: GuestInstallerItem)
+        }
+
         let vm: UUID
-        let request: GuestUpdate.Request
+        let action: Action
     }
 
     nonisolated static let endpoint = "guest-update"
