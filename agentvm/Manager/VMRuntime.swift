@@ -1450,7 +1450,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }, allowRelay: { [weak self] in self?.allowRelay() }, retryRelay: { [weak self] in self?.retryRelay() },
                 turnOffRelay: { [weak self] in self?.turnOffRelay() })
             let content = VMConsoleContent(
-                machine: machine, status: consoleStatus, name: runtime.record.name,
+                display: { VMConsole(machine: machine, capturesSystemShortcuts: $0) },
+                status: consoleStatus, name: runtime.record.name,
                 approveAdministratorEnrollment: { [weak self] offer in
                     guard let self, window?.isKeyWindow == true else { return }
                     Task { await self.administratorEnrollment?.approve(offer) }
