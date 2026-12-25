@@ -6,6 +6,29 @@ import Testing
 @testable import AgentVM
 
 struct GuestStatusTests {
+    @Test(arguments: [false, true])
+    func shutdownOnlyReachesTheSelectedGuestSession(changed: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let request = GuestShutdown.Request(id: UUID(), hostBoot: UUID(), session: session)
+        let current = changed ? GuestShutdown.Session(guestBoot: session.guestBoot, user: 501, app: UUID()) : session
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], shutdown: request) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1),
+                details: {
+                    .init(
+                        macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
+                        commandLineTools: .unavailable, homebrew: .unavailable)
+                },
+                developerTools: nil, shutdownSession: current)
+        }
+        let (contact, response) = await (host, guest)
+        #expect(contact != nil)
+        #expect(response?.shutdown == (changed ? nil : request))
+    }
+
     @Test func preservesGuestAuthorizationInputAcrossBothTransports() throws {
         let session = GuestExecWire.Session(
             version: GuestExecWire.version, guestBoot: UUID(), effectiveUser: 501, appSession: UUID())

@@ -24,7 +24,7 @@ Usage: agentctl vm <command> [options]
   status --name NAME
   xcode-mcp --name NAME --approval ordinary
   xcode-mcp --name NAME --approval all-agents --confirm-all-agents
-  stop --name NAME
+  stop --name NAME [--wait]
   console --name NAME
   chatgpt sign-in [--add|ID]
   chatgpt sign-in ID --consent

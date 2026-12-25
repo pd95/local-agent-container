@@ -602,6 +602,10 @@ struct ManagerView: View {
                 }
                 if !state.needsAutomaticSetup {
                     if let boot {
+                        if let hint = boot.shutdownHint {
+                            Label(hint, systemImage: "power")
+                                .foregroundStyle(.secondary)
+                        }
                         if let warning = boot.startupWarning { Text(warning).foregroundStyle(.secondary) }
                         if state.automatic {
                             Text("Guest setup complete. Temporary SSH is off.")
@@ -872,10 +876,11 @@ struct ManagerView: View {
     private func vmPrimaryActions(_ record: VMRecord, state: VMActionState) -> some View {
         if state.needsAutomaticSetup {
             guestSetupButtons(for: record, requirement: state.requirement)
-        } else if state.boot != nil {
-            Button("Open Console") { model.request(.console, for: record) }
+        } else if let boot = state.boot {
+            Button("Open Console") { model.request(.console, for: record, bootID: boot.id) }
                 .buttonStyle(.borderedProminent)
-            Button("Shut Down") { model.request(.stop, for: record) }
+            Button("Shut Down") { model.request(.stop, for: record, bootID: boot.id) }
+                .disabled(boot.shutdown != nil)
         } else {
             let waitingForShares = shareDrafts[record.id] != nil
             Button(startButtonTitle(for: record)) {

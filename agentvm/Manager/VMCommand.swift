@@ -41,7 +41,8 @@ enum VMCommand {
                 throw AgentVMError("Use \(action) --name NAME.")
             }
             let extra = options.dropFirst(2)
-            guard extra.isEmpty || ["start", "exec", "codex", "xcode-mcp"].contains(action) else {
+            let waitForStop = action == "stop" && extra.elementsEqual(["--wait"])
+            guard extra.isEmpty || waitForStop || ["start", "exec", "codex", "xcode-mcp"].contains(action) else {
                 throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
             }
             let name = options[1]
@@ -101,6 +102,7 @@ enum VMCommand {
                         boot.privateSetupLeaseUntil != nil
                         ? "private during setup" : (boot.networkConnected ? "connected" : "disconnected")
                     print("VM: running\nNetwork: \(network)")
+                    if let hint = boot.shutdownHint { print("Shutdown: \(hint)") }
                     print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
                     print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
                     if boot.guestCommandReadiness == .revoked { print(VMGuestCommandReadiness.recovery) }
@@ -121,15 +123,26 @@ enum VMCommand {
                     print("Guest setup: \(automaticSetupStatus(runtime))")
                 }
             case "stop":
+                if waitForStop, record.temporaryClone == true {
+                    throw AgentVMError("Use stop without --wait for temporary VMs that move to Trash after shutdown.")
+                }
                 guard let boot = runtime.status() else {
                     guard !VMFileLock.isHeld(at: runtime.lock) else {
                         throw AgentVMError("The VM is starting or stopping. Try again in a moment.")
                     }
+                    if waitForStop, !runtime.hasCleanShutdown() {
+                        throw AgentVMError("The VM is stopped, but AgentVM cannot verify a clean shutdown.")
+                    }
                     print("VM: stopped")
                     return
                 }
-                try runtime.request(.stop, boot: boot)
-                print("Guest shutdown requested. Use the console if macOS asks for confirmation.")
+                if boot.shutdown == nil { try runtime.request(.stop, boot: boot) }
+                if waitForStop {
+                    try await runtime.waitForCleanShutdown(bootID: boot.id)
+                    print("VM: stopped cleanly")
+                } else {
+                    print(boot.shutdownHint ?? "Guest shutdown requested. Check vm status for progress.")
+                }
             default:
                 guard let boot = runtime.status() else { throw AgentVMError("Start the VM first.") }
                 try runtime.request(.console, boot: boot)

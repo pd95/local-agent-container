@@ -207,6 +207,14 @@ final class GuestAppState {
     @ObservationIgnored private var mcpSampledAt: ContinuousClock.Instant?
     @ObservationIgnored private var codexMigration: Task<Void, Never>?
     @ObservationIgnored private var handledCodexMigration: UUID?
+    @ObservationIgnored private let shutdownApp = UUID()
+    @ObservationIgnored private var shutdownRequest: GuestShutdown.Request?
+    @ObservationIgnored private var shutdownResult: GuestShutdown.Result?
+
+    private var shutdownSession: GuestShutdown.Session? {
+        guard isInstalled, let boot = GuestBoot.id, let user = GuestBoot.consoleUser else { return nil }
+        return .init(guestBoot: boot, user: user, app: shutdownApp)
+    }
 
     var isInstalled: Bool { GuestInstall.isInstalled }
     var builds: GuestBuildComparison { GuestInstall.builds }
@@ -265,17 +273,21 @@ final class GuestAppState {
                 let session = execSession()
                 self?.refreshMCP(session)
                 let mcp = self?.xcodeMCP
+                let shutdownSession = self?.shutdownSession
+                let shutdownResult = self?.shutdownResult
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     var restartEvidence = GuestBoot.restartEvidence()
                     restartEvidence?.unattendedSettingsReady = unattendedReadiness
                     let contact = GuestStatusWire.probeHost(
                         details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
-                        restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp)
+                        restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp,
+                        shutdownSession: shutdownSession, shutdownResult: shutdownResult)
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
                 connected = reachedHost
+                if let request = contact?.shutdown { receiveShutdown(request) }
                 additionalFilesAvailable = additionalFiles
                 if let migration = contact?.codexMigration { receiveCodexMigration(migration) }
                 if let plan = contact?.setupPlan {
@@ -312,6 +324,13 @@ final class GuestAppState {
         xcodeMCP = sample
         mcpSampledAt = .now
         nextMCPCheck = .now + .seconds(12)
+    }
+
+    private func receiveShutdown(_ request: GuestShutdown.Request) {
+        guard shutdownRequest == nil, shutdownSession == request.session, !installing else { return }
+        shutdownRequest = request
+        let outcome = GuestShutdownAction.submit(request)
+        shutdownResult = .init(request: request, outcome: outcome)
     }
 
     private func refreshMCP(_ session: GuestExecWire.Session?) {

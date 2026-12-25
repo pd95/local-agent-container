@@ -5,6 +5,22 @@ import Testing
 @testable import AgentVM
 
 struct BaseStoreTests {
+    @Test func waitsForTheSelectedBootsCleanReceipt() async throws {
+        let runtime = try makeSource()
+        defer { try? FileManager.default.removeItem(at: runtime.library.root) }
+        let boot = UUID()
+        try runtime.recordCleanShutdown(bootID: boot)
+        let lease = try VMFileLock(at: runtime.lock)
+        await #expect(throws: AgentVMError.self) {
+            try await runtime.waitForCleanShutdown(bootID: boot, timeout: .milliseconds(20))
+        }
+        lease.release()
+        try await runtime.waitForCleanShutdown(bootID: boot)
+        await #expect(throws: AgentVMError.self) { try await runtime.waitForCleanShutdown(bootID: UUID()) }
+        try runtime.clearCleanShutdown()
+        await #expect(throws: AgentVMError.self) { try await runtime.waitForCleanShutdown(bootID: boot) }
+    }
+
     @Test func savesAnIndependentReadOnlyBaseAndLeavesTheSource() throws {
         try withSource { runtime in
             let store = VMBaseStore(library: runtime.library)

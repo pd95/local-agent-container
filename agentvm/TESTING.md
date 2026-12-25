@@ -205,6 +205,24 @@ enabled. The proof demonstrates a clean guest-initiated shutdown and checks
 that the CLI can request shutdown on the next boot. It removes its disposable
 VMs and base after a pass and retains the seed.
 
+## Unattended shutdown
+
+In **AgentVM Shutdown Proof**, set \`AGENTVM_SHUTDOWN_PROOF_BASE\` in the Test
+environment to the name of a disposable macOS 27 base with automatic login
+and AgentVM-Guest opening at login. Run
+\`VMShutdownProofTests/stopsOfflineCloneWithoutGuestCommandsOrConsole()\`
+individually on My Mac. If the console opens for an older Guest, use
+**AgentVM Setup → AgentVM-Guest → Replace & Connect** and close the console.
+The proof uses the real CLI with \`stop --wait\`, checks the matching clean
+shutdown receipt and released runner lock, then moves its clone to Trash.
+An unsuccessful run leaves the named clone available for inspection.
+
+For a manual check, keep a second disposable VM running. Lock the first guest
+and use **Shut Down Guest** in its console toolbar. Verify the second VM
+stays connected and the stopped VM can be cloned. Repeat with a synthetic
+unsaved TextEdit document and check its contents after startup. If an app
+blocks shutdown, check the console and resolve the prompt before continuing.
+
 ## Offline guest Xcode MCP
 
 Prepare a disposable ordinary VM named **AgentVM Proof — Guest Xcode MCP**

@@ -64,10 +64,12 @@ can disconnect and reconnect using the console toolbar. To connect a VM that
 started disconnected, shut it down, change the saved startup setting, and
 start it again.
 
-Closing the console keeps the VM running. Use **Shut Down** or shut down inside
-macOS and confirm in the console if the guest prompts you. **Force Stop…**
-becomes available if the guest does not shut down promptly. It can lose unsaved
-guest work.
+Closing the console keeps the VM running. Choose **Shut Down** in Manager or
+the console. A signed-in user with the current AgentVM-Guest can shut down
+offline through macOS System Events, even when Guest Commands are disabled.
+If the guest needs attention, open the console to check for unsaved changes
+or a prompt. Older or unavailable Guest builds use the macOS shutdown request.
+**Force Stop…** becomes available if shutdown stalls and can lose unsaved work.
 
 Each VM remembers its console’s windowed position and size between boots.
 If a display is disconnected, AgentVM opens the console on an available screen.
@@ -195,6 +197,12 @@ Once automatic setup has turned off SSH, **Finish Verification** or
 verify SSH retirement, the guest stays isolated.
 
 ### Start and run commands without a console
+
+Use \`agentctl vm stop --name NAME\` to request shutdown and \`agentctl vm status
+--name NAME\` to check progress. Add \`--wait\` to wait up to 90 seconds for a
+clean shutdown of the selected boot. If the VM is already stopped, this checks
+its last clean shutdown record. Temporary VMs move to Trash after a clean stop
+and only support the request without \`--wait\`.
 
 In Manager, enable **Allow commands from this Mac** on a stopped VM to run
 commands as its signed-in guest user. Existing VMs and new clones default to

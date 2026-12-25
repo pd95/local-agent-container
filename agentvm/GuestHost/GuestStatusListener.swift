@@ -34,6 +34,8 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private var prefersSetupPlan = true
     private var prefersExec = true
     private var systemPolling = GuestSystemPolling()
+    var shutdown: GuestShutdown.Request?
+    var checkingShutdown = false
     var developerToolsID: UUID?
     private var activeConnection: VZVirtioSocketConnection?
 
@@ -77,9 +79,13 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         let codexArchiveJob = self.codexArchiveJob
         let migration = codexMigration()
         let plan = jobID == nil || prefersSetupPlan ? setupPlan() : nil
-        let sample = systemPolling.requestsSample(
-            at: .now, available: !request && migration == nil && observesSystem(),
-            hasFeatureFrame: plan != nil || jobID != nil)
+        let pending = shutdown
+        shutdown = nil
+        let sample =
+            checkingShutdown
+            || systemPolling.requestsSample(
+                at: .now, available: !request && migration == nil && observesSystem(),
+                hasFeatureFrame: plan != nil || jobID != nil)
         let canRequestExec = !request && !sample && migration == nil && jobID == nil && requestsExec()
         let exec = canRequestExec && (plan == nil || prefersExec)
         if canRequestExec, plan != nil { prefersExec.toggle() }
@@ -94,7 +100,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
                 return GuestStatusWire.checkGuest(
                     on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan,
                     homebrewJob: homebrewJob, onlineJob: onlineJob, codexArchiveJob: codexArchiveJob,
-                    codexMigration: migration, requestSystem: sample, requestExec: exec)
+                    codexMigration: migration, requestSystem: sample, requestExec: exec, shutdown: pending)
             }
             if let verified {
                 requestsDetails = false
