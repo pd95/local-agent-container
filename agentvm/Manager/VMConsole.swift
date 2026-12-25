@@ -136,12 +136,14 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     private static let network = NSToolbarItem.Identifier("VMNetwork")
     private static let relay = NSToolbarItem.Identifier("VMRelay")
     private static let shutdown = NSToolbarItem.Identifier("ShutDownGuest")
+    private static let manager = NSToolbarItem.Identifier("OpenVMManager")
     private static let clipboard = NSToolbarItem.Identifier("SendMacClipboard")
     private static let copyClipboard = NSToolbarItem.Identifier("CopyVMClipboard")
     private static let shortcutCapture = NSToolbarItem.Identifier("CaptureSystemShortcuts")
     private static let passwordRequest = NSToolbarItem.Identifier("ApprovePasswordRequest")
     private let status: VMConsoleStatus
     private let stop: () -> Void
+    private let openManager: () -> Void
     private let changeNetwork: (Bool) -> Void
     private let sendClipboard: () -> Void
     private let receiveClipboard: () -> Void
@@ -171,13 +173,14 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         receiveClipboard: @escaping () -> Void,
         approvePasswordRequest: @escaping (GuestPasswordRequestWire.Identity) -> Void,
         allowRelay: @escaping () -> Void = {}, retryRelay: @escaping () -> Void = {},
-        turnOffRelay: @escaping () -> Void = {}
+        turnOffRelay: @escaping () -> Void = {}, openManager: @escaping () -> Void = {}
     ) {
         self.status = status
         self.networkConnected = networkConnected
         self.networkAvailable = networkAvailable
         self.networkCanConnectLive = networkCanConnectLive
         self.stop = stop
+        self.openManager = openManager
         self.changeNetwork = changeNetwork
         self.sendClipboard = sendClipboard
         self.receiveClipboard = receiveClipboard
@@ -218,7 +221,7 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
         items.append(Self.shortcutCapture)
         if networkAvailable { items += [.space, Self.network] }
         if relayAvailable { items += [.space, Self.relay] }
-        return items + [.space, Self.shutdown]
+        return items + [.space, Self.manager, .space, Self.shutdown]
     }
 
     func updatePasswordRequest() {
@@ -308,6 +311,15 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
             item.paletteLabel = "VM Network"
             if flag { networkItem = item }
             updateNetwork(item)
+        case Self.manager:
+            item.label = "Open VM Manager"
+            item.paletteLabel = item.label
+            item.toolTip = item.label
+            item.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: item.label)
+            item.action = #selector(openManagerWindow)
+            let menuItem = NSMenuItem(title: item.label, action: #selector(openManagerWindow), keyEquivalent: "")
+            menuItem.target = self
+            item.menuFormRepresentation = menuItem
         case Self.shutdown:
             item.label = "Shut Down Guest"
             item.paletteLabel = item.label
@@ -343,6 +355,8 @@ final class VMConsoleToolbar: NSObject, NSToolbarDelegate {
     }
 
     @objc private func shutDown() { stop() }
+
+    @objc private func openManagerWindow() { openManager() }
 
     private func configureRelay(_ item: NSMenuToolbarItem) {
         let menu = NSMenu()

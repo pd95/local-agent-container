@@ -6,6 +6,25 @@ import Virtualization
 
 @MainActor
 struct VMConsoleToolbarTests {
+    @Test func opensManagerFromToolbarAndOverflow() throws {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 820, height: 560),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        var opened = 0
+        let toolbar = VMConsoleToolbar(
+            status: VMConsoleStatus(), networkConnected: false, networkAvailable: false, networkCanConnectLive: false,
+            stop: {}, changeNetwork: { _ in }, sendClipboard: {}, receiveClipboard: {},
+            approvePasswordRequest: { _ in }, openManager: { opened += 1 })
+        toolbar.attach(to: window)
+        let item = try #require(window.toolbar?.items.first { $0.label == "Open VM Manager" })
+        let overflow = try #require(item.menuFormRepresentation)
+        #expect(NSApp.sendAction(try #require(item.action), to: item.target, from: item))
+        #expect(NSApp.sendAction(try #require(overflow.action), to: overflow.target, from: overflow))
+        #expect(opened == 2)
+    }
+
     @Test func relayMenuUsesItsOwnActionsAndReportsSavedAccess() throws {
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 820, height: 560),

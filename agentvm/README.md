@@ -64,7 +64,9 @@ can disconnect and reconnect using the console toolbar. To connect a VM that
 started disconnected, shut it down, change the saved startup setting, and
 start it again.
 
-Closing the console keeps the VM running. Choose **Shut Down** in Manager or
+Use **Open VM Manager** in the console toolbar or `./agentctl vm manager` to
+open Manager or bring its existing window forward. Closing the console hides
+its Dock icon and keeps the VM running. Choose **Shut Down** in Manager or
 the console. A signed-in user with the current AgentVM-Guest can shut down
 offline through macOS System Events, even when Guest Commands are disabled.
 If the guest needs attention, open the console to check for unsaved changes

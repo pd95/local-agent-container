@@ -29,6 +29,9 @@ enum VMCommand {
         guard let action = arguments.first else { throw AgentVMError("Specify a VM command.") }
         let options = Array(arguments.dropFirst())
         switch action {
+        case "manager":
+            guard options.isEmpty else { throw AgentVMError("Use agentctl vm manager without arguments.") }
+            try await VMManagerActivation.open(library)
         case "list":
             guard options.isEmpty else { throw AgentVMError("The list command takes no options.") }
             for record in try library.records() where record.temporaryTest != true { print(record.name) }

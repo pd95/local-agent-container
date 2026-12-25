@@ -1448,7 +1448,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     guard let self, window?.isKeyWindow == true else { return }
                     Task { await self.passwordRequests?.approve(identity) }
                 }, allowRelay: { [weak self] in self?.allowRelay() }, retryRelay: { [weak self] in self?.retryRelay() },
-                turnOffRelay: { [weak self] in self?.turnOffRelay() })
+                turnOffRelay: { [weak self] in self?.turnOffRelay() },
+                openManager: { [weak self] in
+                    guard let self else { return }
+                    Task {
+                        do { try await VMManagerActivation.open(runtime.library) } catch { present(error) }
+                    }
+                })
             let content = VMConsoleContent(
                 display: { VMConsole(machine: machine, capturesSystemShortcuts: $0) },
                 status: consoleStatus, name: runtime.record.name,

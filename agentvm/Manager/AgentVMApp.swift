@@ -29,6 +29,7 @@ enum AgentVMEntry {
             Task { await VMRestoreWorker.run(arguments: arguments) }
             app.run()
         default:
+            if environment["XCTestConfigurationFilePath"] == nil, !VMManagerActivation.shared.claim() { return }
             AgentVMApp.main()
         }
     }
@@ -247,8 +248,110 @@ enum AgentVMEntry {
     #endif
 }
 
+@MainActor
+final class VMManagerActivation: NSObject {
+    static let shared = VMManagerActivation()
+    private static let center = DistributedNotificationCenter.default()
+    private static let request = Notification.Name("local.agentctl.AgentVM.Manager.open")
+    private static let response = Notification.Name("local.agentctl.AgentVM.Manager.opened")
+    private static let lock = FileManager.default.temporaryDirectory.appending(
+        path: "local.agentctl.AgentVM.manager.lock")
+    private var lease: VMFileLock?
+    private var reopen: (() -> Void)?
+    private var libraryID: String?
+    private var pendingReply: (pid: pid_t, matching: Bool)?
+
+    private static func identity(_ root: URL) -> String {
+        let path = root.standardizedFileURL.resolvingSymlinksInPath().path
+        return Data(SHA256.hash(data: Data(path.utf8))).base64EncodedString()
+    }
+
+    func claim() -> Bool {
+        do {
+            lease = try VMFileLock(at: Self.lock)
+            Self.center.addObserver(
+                self, selector: #selector(activate(_:)), name: Self.request, object: nil,
+                suspensionBehavior: .deliverImmediately)
+            return true
+        } catch {
+            if VMFileLock.isHeld(at: Self.lock) {
+                Self.center.post(name: Self.request, object: nil, userInfo: nil)
+            } else {
+                NSAlert(error: error).runModal()
+            }
+            return false
+        }
+    }
+
+    func register(_ library: VMLibrary, open: OpenWindowAction) {
+        libraryID = Self.identity(library.root)
+        reopen = { open(id: "manager") }
+    }
+
+    @objc private func activate(_ notification: Notification) {
+        guard let reopen, let libraryID else { return }
+        let matching = notification.userInfo?["library"] as? String == libraryID
+        if let window = NSApp.windows.first(where: { $0.toolbar?.identifier == "AgentVM.ManagerToolbar" }),
+            window.isVisible || window.isMiniaturized
+        {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            (window.attachedSheet ?? window).makeKeyAndOrderFront(nil)
+        } else {
+            reopen()
+        }
+        NSApp.activate()
+        if let token = notification.object as? String {
+            Self.center.post(name: Self.response, object: token, userInfo: ["matching": matching, "pid": getpid()])
+        }
+    }
+
+    static func open(_ library: VMLibrary) async throws {
+        let client = VMManagerActivation()
+        let token = UUID().uuidString
+        center.addObserver(
+            client, selector: #selector(receive(_:)), name: response, object: token,
+            suspensionBehavior: .deliverImmediately)
+        defer { center.removeObserver(client) }
+        if !VMFileLock.isHeld(at: lock) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            config.allowsRunningApplicationSubstitution = false
+            if VMLibrary.hasEnvironmentOverride() {
+                config.environment = ["AGENTVM_STATE_DIR": library.root.path]
+            }
+            _ = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config)
+        }
+        let deadline = ContinuousClock.now + .seconds(8)
+        let id = identity(library.root)
+        while .now < deadline {
+            center.post(name: request, object: token, userInfo: ["library": id])
+            try await Task.sleep(for: .milliseconds(200))
+            if let reply = client.pendingReply {
+                guard let manager = NSRunningApplication(processIdentifier: reply.pid),
+                    manager.bundleURL?.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL
+                else { throw AgentVMError("Could not identify the VM Manager process.") }
+                if NSApp.isActive { NSApp.yieldActivation(to: manager) }
+                _ = manager.activate(from: .current)
+                guard reply.matching else {
+                    throw AgentVMError("Manager is open with a different library. Check its Library Options.")
+                }
+                return
+            }
+        }
+        throw AgentVMError("Could not confirm that VM Manager opened. Check the AgentVM window.")
+    }
+
+    @objc private func receive(_ notification: Notification) {
+        guard let pid = notification.userInfo?["pid"] as? NSNumber,
+            let matching = notification.userInfo?["matching"] as? Bool
+        else { return }
+        pendingReply = (pid.int32Value, matching)
+    }
+}
+
 struct AgentVMApp: App {
     @State private var library = VMLibrary.configured()
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         Window("AgentVM", id: "manager") {
@@ -256,6 +359,7 @@ struct AgentVMApp: App {
                 ManagerView(library: library, onLibraryChange: changeLibrary)
                     .id(library.root)
                     .frame(minWidth: 580, minHeight: 380)
+                    .onAppear { VMManagerActivation.shared.register(library, open: openWindow) }
             }
         }
         .defaultSize(width: 820, height: 560)
