@@ -35,6 +35,14 @@ enum GuestClipboardTransfer {
         switch reply {
         case .copied(let text):
             try replacePasteboard(pasteboard, with: text, changeCount: changeCount)
+        case .unavailable(.empty):
+            throw AgentVMError("The VM clipboard is empty. Copy text inside the VM and try again.")
+        case .unavailable(.unsupported):
+            throw AgentVMError("The VM clipboard has no plain text. Select and copy text inside the VM.")
+        case .unavailable(.unreadable):
+            throw AgentVMError("Guest could not read the text. Allow clipboard access in the VM if prompted.")
+        case .unavailable(.tooLarge):
+            throw AgentVMError("The VM clipboard text is larger than 1 MiB.")
         case .rejected:
             throw AgentVMError("Copy plain text in the VM and allow clipboard access if macOS asks.")
         case .unconfirmed:
@@ -64,7 +72,7 @@ enum GuestClipboardTransfer {
                 return try JSONDecoder().decode(GuestConnectivityProof.self, from: Data(text.utf8))
             case .rejected:
                 throw AgentVMError("AgentVM-Guest could not sample the requested interface or guest boot.")
-            case .unconfirmed:
+            case .unconfirmed, .unavailable:
                 throw AgentVMError("AgentVM-Guest did not return the connectivity reply over Virtio.")
             }
         }

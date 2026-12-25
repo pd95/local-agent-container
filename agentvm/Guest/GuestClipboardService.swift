@@ -79,9 +79,9 @@ final class GuestClipboardService {
                     GuestClipboardWire.acknowledge(request, accepted: delivered, on: descriptor, until: deadline)
                 }
             case .read:
-                let text = readClipboard(until: deadline)
+                let result = readClipboard(until: deadline)
                 _ = await GuestSocketIO.perform {
-                    GuestClipboardWire.returnText(text, for: request, on: descriptor, until: deadline)
+                    GuestClipboardWire.returnRead(result, for: request, on: descriptor, until: deadline)
                 }
             #if DEBUG
                 case .connectivityProof(let mac):
@@ -112,11 +112,11 @@ final class GuestClipboardService {
         return pasteboard.setString(text, forType: .string)
     }
 
-    private func readClipboard(until deadline: ContinuousClock.Instant) -> String? {
-        guard isConsoleUser else { return nil }
-        let text = GuestPasswordClipboard.transferableText(from: .general)
-        guard ContinuousClock.now < deadline, isConsoleUser else { return nil }
-        return text
+    private func readClipboard(until deadline: ContinuousClock.Instant) -> GuestClipboardWire.CopyResult {
+        guard isConsoleUser else { return .rejected }
+        let result = GuestPasswordClipboard.read(from: .general)
+        guard ContinuousClock.now < deadline, isConsoleUser else { return .rejected }
+        return result
     }
 
     private var isConsoleUser: Bool {

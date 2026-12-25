@@ -58,6 +58,21 @@ struct GuestClipboardTests {
         #expect(results.0 == .copied(expected))
     }
 
+    @Test(arguments: [GuestClipboardWire.ReadFailure.empty, .unsupported, .unreadable, .tooLarge])
+    func reportsGuestClipboardReadFailure(_ failure: GuestClipboardWire.ReadFailure) async throws {
+        let sockets = try makePair()
+        defer { for socket in sockets { close(socket) } }
+        async let copy = GuestSocketIO.perform { GuestClipboardWire.copy(on: sockets[0], until: .now + .seconds(1)) }
+        async let guest = GuestSocketIO.perform {
+            let deadline = ContinuousClock.now + .seconds(1)
+            guard let request = GuestClipboardWire.receive(on: sockets[1], until: deadline) else { return false }
+            return GuestClipboardWire.returnRead(.unavailable(failure), for: request, on: sockets[1], until: deadline)
+        }
+        let (result, sent) = await (copy, guest)
+        #expect(sent)
+        #expect(result == .unavailable(failure))
+    }
+
     @Test func rejectsAPullRequestWithAPayload() throws {
         let sockets = try makePair()
         defer { for socket in sockets { close(socket) } }

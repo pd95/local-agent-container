@@ -12,11 +12,22 @@ enum GuestPasswordClipboard {
     static func isProtected(_ pasteboard: NSPasteboard) -> Bool { pasteboard.types?.contains(marker) == true }
 
     static func transferableText(from pasteboard: NSPasteboard) -> String? {
-        let count = pasteboard.changeCount
-        guard !isProtected(pasteboard) else { return nil }
-        let text = pasteboard.string(forType: .string)
-        guard pasteboard.changeCount == count, !isProtected(pasteboard) else { return nil }
+        guard case .copied(let text) = read(from: pasteboard) else { return nil }
         return text
+    }
+
+    static func read(from pasteboard: NSPasteboard) -> GuestClipboardWire.CopyResult {
+        let count = pasteboard.changeCount
+        guard let types = pasteboard.types, !types.contains(marker) else { return .rejected }
+        guard !types.isEmpty else { return .unavailable(.empty) }
+        guard types.contains(.string) else { return .unavailable(.unsupported) }
+        let text = pasteboard.string(forType: .string)
+        guard pasteboard.changeCount == count, let current = pasteboard.types, !current.contains(marker)
+        else { return .rejected }
+        guard let text else { return .unavailable(.unreadable) }
+        guard !text.isEmpty else { return .unavailable(.empty) }
+        guard text.utf8.count <= GuestClipboardWire.maximumBytes else { return .unavailable(.tooLarge) }
+        return .copied(text)
     }
 
     static func copy(_ password: String, to pasteboard: NSPasteboard, replacing changeCount: Int) -> Ownership? {
