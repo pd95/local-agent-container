@@ -151,7 +151,9 @@ final class GuestExecService: NSObject {
             xcodeMCPChanged?(current)
             return
         }
-        let verified = GuestXcodeMCP.Result(id: change.id, status: current, error: nil)
+        let verified = GuestXcodeMCP.Result(
+            id: change.id, status: current, error: nil,
+            accountID: GuestLocalAdministrator.accountID(username: change.administrator, uid: session.effectiveUser))
         let password = await GuestSocketIO.perform {
             let deadline = ContinuousClock.now + .seconds(5)
             guard GuestSocketIO.writeMessage(verified, on: descriptor, deadline: deadline), requiresChange

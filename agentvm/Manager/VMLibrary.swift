@@ -227,7 +227,10 @@ struct VMLibrary: Sendable {
         try FileManager.default.removeItem(at: retired)
     }
 
-    func publish(_ record: VMRecord, from stage: URL) throws -> VMRecord {
+    func publish(
+        _ record: VMRecord, from stage: URL, credentialSource: VMAdministratorKeychain.Subject? = nil,
+        warn: VMAdministratorKeychain.Warning = VMAdministratorKeychain.reportWarning
+    ) throws -> VMRecord {
         let lock = try VMFileLock(at: root.appending(path: "publish.lock"), wait: true)
         defer { lock.release() }
         let existing = try records()
@@ -257,6 +260,9 @@ struct VMLibrary: Sendable {
         try write(published, to: stage.appending(path: "vm.json"))
         guard renamex_np(stage.path, instance(record.id).path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not publish the VM: \(String(cString: strerror(errno)))")
+        }
+        if let credentialSource, published.temporaryTest != true {
+            VMAdministratorKeychain.Subject(vm: published).inherit(from: credentialSource, in: self, warn: warn)
         }
         return published
     }

@@ -48,6 +48,7 @@ struct VMBaseRevision: Codable, Equatable, Identifiable, Sendable {
 
 struct VMBaseStore: Sendable {
     let library: VMLibrary
+    var warn: VMAdministratorKeychain.Warning = VMAdministratorKeychain.reportWarning
 
     func revisions() throws -> [VMBaseRevision] {
         let snapshots = try library.entries(in: library.basesDirectory).map { directory in
@@ -269,6 +270,7 @@ struct VMBaseStore: Sendable {
         guard renamex_np(stage.path, directory(id).path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not publish the base: \(String(cString: strerror(errno)))")
         }
+        VMAdministratorKeychain.Subject(base: saved).inherit(from: .init(vm: source), in: library, warn: warn)
         if source.refreshSourceRevisionID != nil { try finishRefresh(source, published: saved) }
         return saved
     }

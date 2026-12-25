@@ -10,6 +10,7 @@ enum GuestStatusWire {
         var refreshAction: GuestRefreshPlan.Action?
         var supportsUnattendedUse: Bool?
         var guestSystem: VMGuestSystem?
+        var clockOffset: TimeInterval?
         var checkedSystem = false
         var xcodeMCP: GuestXcodeMCP?
         var exec: GuestExecWire.Capability?
@@ -22,6 +23,7 @@ enum GuestStatusWire {
     // Keep release and build at the top level for older Manager versions.
     private struct SystemResponse: Codable {
         let release: String
+        let guestUTC: TimeInterval?
         let build: String?
         let xcodeMCP: GuestXcodeMCP?
         let shutdownSession: GuestShutdown.Session?
@@ -34,6 +36,7 @@ enum GuestStatusWire {
             administrator: GuestAdministratorVerification.Account?
         ) {
             self.release = release
+            guestUTC = Date().timeIntervalSince1970
             self.build = build
             self.xcodeMCP = xcodeMCP
             self.shutdownSession = shutdownSession
@@ -44,6 +47,7 @@ enum GuestStatusWire {
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             release = try values.decode(String.self, forKey: .release)
+            guestUTC = try? values.decode(TimeInterval.self, forKey: .guestUTC)
             build = try values.decodeIfPresent(String.self, forKey: .build)
             xcodeMCP = try? values.decode(GuestXcodeMCP.self, forKey: .xcodeMCP)
             shutdownSession = try? values.decode(GuestShutdown.Session.self, forKey: .shutdownSession)
@@ -73,6 +77,16 @@ enum GuestStatusWire {
 
     static let port: UInt32 = 51793
     static let leaseDuration: TimeInterval = 5
+
+    static func clockOffset(
+        guest: TimeInterval?, start: TimeInterval, end: TimeInterval, elapsed: TimeInterval
+    ) -> TimeInterval? {
+        guard let guest, (0...253_402_300_799).contains(guest),
+            (0...1).contains(elapsed), (0...1).contains(end - start),
+            abs(end - start - elapsed) <= 0.25
+        else { return nil }
+        return guest - (start + end) / 2
+    }
     private static let detailsMaximumBytes = 1024
     private static let jobReportMaximumBytes = 2048
     private static let setupMaximumBytes = 4096
@@ -154,6 +168,8 @@ enum GuestStatusWire {
         if requestSystem {
             contact.checkedSystem = true
             let deadline = ContinuousClock.now + .seconds(1)
+            let start = Date().timeIntervalSince1970
+            let uptime = ProcessInfo.processInfo.systemUptime
             if GuestSocketIO.write(message(.systemRequest, bytes), on: descriptor, deadline: deadline),
                 GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.systemResponse, bytes),
                 let response = readSetup(SystemResponse.self, on: descriptor, deadline: deadline)
@@ -161,6 +177,9 @@ enum GuestStatusWire {
                 let system = VMGuestSystem(release: response.release, build: response.build)
                 if system.version != nil {
                     contact.guestSystem = system
+                    contact.clockOffset = clockOffset(
+                        guest: response.guestUTC, start: start, end: Date().timeIntervalSince1970,
+                        elapsed: ProcessInfo.processInfo.systemUptime - uptime)
                     if let mcp = response.xcodeMCP, mcp.isValid { contact.xcodeMCP = mcp }
                     if let session = response.shutdownSession, session.user != 0 {
                         contact.shutdownSession = session

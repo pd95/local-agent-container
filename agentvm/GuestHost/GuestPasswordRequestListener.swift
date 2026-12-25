@@ -106,7 +106,8 @@ final class GuestPasswordRequestListener: NSObject, @preconcurrency VZVirtioSock
             authentication === context
         else { return }
         guard authenticated, consoleIsVisible(), let store = checkedStore(), let entry = try? store.entry(),
-            entry.credential.username == request.username, requestedEntry?.generation == entry.generation
+            entry.summary.matches(username: request.username, accountID: request.accountID),
+            requestedEntry == entry.summary
         else {
             deny(request)
             return
@@ -156,7 +157,8 @@ final class GuestPasswordRequestListener: NSObject, @preconcurrency VZVirtioSock
         if let pending, .now >= pending.deadline { cancel() }
         if request.action == .request, pending == nil {
             guard identity.id != lastFinishedRequest else { return .init(status: .expired) }
-            guard let store = checkedStore(), let summary = try? store.summary(), summary.username == identity.username
+            guard let store = checkedStore(), let summary = try? store.summary(),
+                summary.matches(username: identity.username, accountID: identity.accountID)
             else {
                 return .init(status: .unavailable)
             }
@@ -176,7 +178,8 @@ final class GuestPasswordRequestListener: NSObject, @preconcurrency VZVirtioSock
             }
             let entry = approvedEntry
             cancel()
-            guard let store = checkedStore(), let entry, entry.credential.username == identity.username,
+            guard let store = checkedStore(), let entry,
+                entry.summary.matches(username: identity.username, accountID: identity.accountID),
                 (try? store.isCurrent(entry)) == true
             else {
                 return .init(status: .unavailable)

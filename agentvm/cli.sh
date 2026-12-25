@@ -11,6 +11,7 @@ Usage: agentctl vm <command> [options]
   create --base BASE [--name NAME] [--cpu CORES] [--memory-gib GiB]
                      [--network connected|disconnected] [--exec enabled|disabled]
   list
+  manager
   base save --vm NAME --name BASE
   base list
   base test --name BASE [--status|--check-again|--console|--stop|--discard]
@@ -41,7 +42,7 @@ EOF
 
 case "${1:-}" in
   -h|--help|help|"") usage; exit ;;
-  create|list|base|start|status|stop|console|exec|chatgpt|codex|xcode-mcp)
+  create|list|manager|base|start|status|stop|console|exec|chatgpt|codex|xcode-mcp)
     case "${2:-}" in -h|--help) usage; exit ;; esac ;;
   *) printf 'AgentVM: Unknown command %s. See agentctl vm --help.\n' "$1" >&2; exit 1 ;;
 esac

@@ -169,6 +169,45 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
+    @Test func fullCodexArchiveAcceptsOnlyBoundedRegularPackageMembers() throws {
+        typealias Archive = GuestCodexReleaseArchive
+        let standard = """
+            drwxr-xr-x  0 runner staff       0 Dec 23 02:26 bin/
+            -rwxr-xr-x  0 runner staff 302923248 Dec 23 02:26 bin/codex
+            -rwxr-xr-x  0 runner staff  59711888 Dec 23 02:26 bin/codex-code-mode-host
+            -rw-r--r--  0 runner staff       241 Dec 23 02:26 codex-package.json
+            -rwxr-xr-x  0 runner staff   3849760 Dec 23 02:26 codex-path/rg
+            """
+        let members = try Archive.members(Data(standard.utf8))
+        #expect(members.count == 4)
+        #expect(members.first?.bytes == 302_923_248)
+        #expect(members.first?.signed == true)
+        let invalid = [
+            "lrwxr-xr-x 0 runner staff 0 Dec 23 02:26 bin/link -> ../other",
+            "-rw-r--r-- 0 runner staff 5 Dec 23 02:26 ../outside",
+            "-rw-r--r-- 0 runner staff 5 Dec 23 02:26 codex-package.json",
+            "-rw-r--r-- 0 runner staff 5 Dec 23 02:26 codex-resources/voice/lib/../bad.dylib",
+            "-rw-r--r-- 0 runner staff 800000000 Dec 23 02:26 bin/codex-exec-server",
+        ]
+        for entry in invalid {
+            #expect(throws: GuestDeveloperToolsError.self) {
+                try Archive.members(Data((standard + "\n" + entry).utf8))
+            }
+        }
+        let missingHelper = standard.replacingOccurrences(of: "bin/codex-code-mode-host", with: "bin/codex-exec-server")
+        #expect(throws: GuestDeveloperToolsError.self) { try Archive.members(Data(missingHelper.utf8)) }
+    }
+
+    @Test func codexExecutorRequiresVerificationEvenIfTheManifestOmitsIt() throws {
+        typealias Archive = GuestCodexReleaseArchive
+        #expect(try Archive.requiresServerCheck(declared: nil, present: true))
+        #expect(try Archive.requiresServerCheck(declared: Archive.serverPath, present: false))
+        #expect(try !Archive.requiresServerCheck(declared: nil, present: false))
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try Archive.requiresServerCheck(declared: "../other", present: true)
+        }
+    }
+
     @Test func codexArchiveListingRequiresOnlyTheExpectedExecutable() {
         let entry = GuestCodexReleaseArchive.executable
         #expect(GuestCodexReleaseArchive.matchesListing(Data("\(entry)\n".utf8)))

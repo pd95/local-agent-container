@@ -10,6 +10,7 @@ enum GuestPasswordRequestWire {
         let boot: UUID
         let userID: UInt32
         let username: String
+        var accountID: UUID?
 
         var isValid: Bool {
             userID != 0 && (1...255).contains(username.utf8.count)

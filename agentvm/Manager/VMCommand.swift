@@ -29,6 +29,9 @@ enum VMCommand {
         guard let action = arguments.first else { throw AgentVMError("Specify a VM command.") }
         let options = Array(arguments.dropFirst())
         switch action {
+        case "manager":
+            guard options.isEmpty else { throw AgentVMError("Use agentctl vm manager without arguments.") }
+            try await VMManagerActivation.open(library)
         case "list":
             guard options.isEmpty else { throw AgentVMError("The list command takes no options.") }
             for record in try library.records() where record.temporaryTest != true { print(record.name) }
@@ -101,6 +104,7 @@ enum VMCommand {
                     print("VM: running\nNetwork: \(network)")
                     if let hint = boot.shutdownHint { print("Shutdown: \(hint)") }
                     print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
+                    if let hint = boot.clockHint() { print(hint) }
                     print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
                     if boot.guestCommandReadiness == .revoked { print(VMGuestCommandReadiness.recovery) }
                     if let mcp = boot.liveXcodeMCP() {

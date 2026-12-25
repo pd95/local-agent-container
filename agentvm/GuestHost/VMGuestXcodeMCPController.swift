@@ -114,10 +114,11 @@ final class VMGuestXcodeMCPController {
             update(observed)
             return ready
         }
-        guard let credential = try VMAdministratorKeychain(target: target).read(),
-            credential.username == change.administrator
+        guard let entry = try VMAdministratorKeychain(target: target).entry(),
+            !entry.summary.inherited,
+            entry.summary.matches(username: change.administrator, accountID: ready.accountID)
         else { throw AgentVMError("Save the signed-in guest administrator in Manager, then try again.") }
-        let password = credential.password
+        let password = entry.credential.password
         update(nil)
         let reply = await GuestSocketIO.perform {
             guard GuestSocketIO.writeMessage(password, on: guest, deadline: .now + .seconds(2))

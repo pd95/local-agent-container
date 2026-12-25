@@ -17865,6 +17865,10 @@ test_agentvm_command_routes_help_without_a_mac_build() {
   assert_contains "xcode-mcp --name NAME --approval ordinary"
   assert_contains "xcode-mcp --name NAME --approval all-agents --confirm-all-agents"
 
+  run_capture "$BASH" "$AGENTCTL_IMPL" vm manager --help
+  assert_status 0
+  assert_contains "  manager"
+
   run_capture "$BASH" "$AGENTCTL_IMPL" vm chatgpt --help
   assert_status 0
   assert_contains "chatgpt sign-in [--add|ID]"

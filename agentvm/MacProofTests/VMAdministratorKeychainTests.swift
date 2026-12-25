@@ -45,6 +45,42 @@ struct VMAdministratorKeychainTests {
         #expect(VMGuestAdministratorController.matchesSavedEntry(absent, nil))
     }
 
+    @Test func boundCredentialsRequireTheSameAccountEvenWhenNamesMatch() {
+        let accountID = UUID()
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let account = GuestAdministratorVerification.Account(session: session, username: "proof", accountID: accountID)
+        let legacy = VMAdministratorKeychain.Summary(username: "proof", generation: nil)
+        var bound = legacy
+        bound.accountID = accountID
+        #expect(legacy.matches(username: "proof", accountID: nil))
+        #expect(bound.matches(account))
+        #expect(!bound.matches(username: "proof", accountID: UUID()))
+        #expect(!bound.matches(username: "proof", accountID: nil))
+        #expect(!bound.matches(username: "other", accountID: accountID))
+        let grant = GuestCLTAuthorization.Request(
+            job: UUID(), manifestDigest: "proof", username: "proof", accountID: accountID)
+        var changed = grant
+        changed.accountID = UUID()
+        #expect(!grant.accepts(changed))
+        changed.accountID = nil
+        #expect(!grant.accepts(changed))
+        #expect(changed.accepts(grant))
+    }
+
+    @Test func unmatchedAccountRequiresAnExplicitReplacementBeforeReadingThePassword() throws {
+        let account = GuestAdministratorVerification.Account(
+            session: .init(guestBoot: UUID(), user: 501, app: UUID()), username: "proof", accountID: UUID())
+        let status = GuestAdministratorVerification.Status(
+            boot: UUID(), account: account, saved: false, generation: UUID())
+        let recheck = VMGuestAdministratorController.Request(vm: UUID(), status: status, candidate: nil)
+        #expect(throws: VMAdministratorKeychain.Failure.self) {
+            try recheck.requireMatchingAccountOrReplacement()
+        }
+        let replacement = VMGuestAdministratorController.Request(
+            vm: recheck.vm, status: status, candidate: try credential(1))
+        try replacement.requireMatchingAccountOrReplacement()
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
     func rejectsAConcurrentReplacementOrDeletion() throws {
         let target = VMAdministratorKeychain.Target.baseRevision(UUID())
@@ -56,13 +92,19 @@ struct VMAdministratorKeychainTests {
         let entry = try #require(try store.entry())
         let generation = try #require(entry.generation)
         #expect(try store.summary()?.generation == generation)
-        try store.replace(second, ifCurrent: entry)
+        let accountID = UUID()
+        try store.replace(second, ifCurrent: entry, accountID: accountID)
         #expect(try store.summary()?.generation != generation)
+        #expect(try store.summary()?.accountID == accountID)
         #expect(throws: VMAdministratorKeychain.Failure.self) { try store.replace(first, ifCurrent: entry) }
         #expect(try store.savedUsername() == second.username)
         let current = try #require(try store.entry())
-        try store.forget()
+        try store.replace(second, ifCurrent: current, accountID: accountID, inherited: true)
+        #expect(try store.summary()?.inherited == true)
         #expect(throws: VMAdministratorKeychain.Failure.self) { try store.replace(first, ifCurrent: current) }
+        let latest = try #require(try store.entry())
+        try store.forget()
+        #expect(throws: VMAdministratorKeychain.Failure.self) { try store.replace(first, ifCurrent: latest) }
         #expect(try store.savedUsername() == nil)
     }
 

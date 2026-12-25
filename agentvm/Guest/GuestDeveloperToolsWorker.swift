@@ -210,7 +210,8 @@ enum GuestDeveloperToolsWorker {
             let username = consoleUsername(uid)
         {
             let authorization = GuestCLTAuthorization.Request(
-                job: id, manifestDigest: request.digest, username: username)
+                job: id, manifestDigest: request.digest, username: username,
+                accountID: GuestLocalAdministrator.accountID(username: username, uid: uid))
             if let password = GuestCLTAuthorization.requestPassword(authorization),
                 consoleUsername(uid) == username, try kernelBootID() == boot
             {

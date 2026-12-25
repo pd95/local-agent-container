@@ -211,8 +211,12 @@ struct ManagerView: View {
             case .developerTools(let record):
                 if let guest = VMRuntime(library: model.library, record: record).guestVersion {
                     let target = try? VMAdministratorKeychain.Subject(vm: record).target(in: model.library)
-                    let username = target.flatMap { try? VMAdministratorKeychain(target: $0).savedUsername() }
-                    VMDeveloperToolsSheet(name: record.name, guest: guest, savedAdministrator: username) {
+                    let summary = target.flatMap { try? VMAdministratorKeychain(target: $0).summary() }
+                    let username = summary?.inherited == true ? nil : summary?.username
+                    VMDeveloperToolsSheet(
+                        name: record.name, guest: guest, savedAdministrator: username,
+                        needsAdministratorRecheck: summary?.inherited == true
+                    ) {
                         installers, usesSavedAdministrator in
                         try await model.startDeveloperTools(
                             record, installers: installers, savedAdministrator: usesSavedAdministrator ? target : nil,
@@ -610,6 +614,7 @@ struct ManagerView: View {
                             Label(hint, systemImage: "power")
                                 .foregroundStyle(.secondary)
                         }
+                        if let hint = boot.clockHint() { Text(hint).foregroundStyle(.secondary) }
                         if let warning = boot.startupWarning { Text(warning).foregroundStyle(.secondary) }
                         if state.automatic {
                             Text("Guest setup complete. Temporary SSH is off.")

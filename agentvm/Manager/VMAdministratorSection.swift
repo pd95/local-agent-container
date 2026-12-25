@@ -21,6 +21,7 @@ struct VMAdministratorSection: View {
 
     @State private var request: Request?
     @State private var username: String?
+    @State private var needsRecheck = false
     @State private var status: String?
     @State private var notice: String?
     private struct Removal {
@@ -39,7 +40,9 @@ struct VMAdministratorSection: View {
     private var title: String {
         guard let username else { return "Not Saved" }
         let check: String
-        if boot == nil {
+        if needsRecheck && !isBase && (boot == nil || live?.saved == true && live?.result == nil) {
+            check = "Recheck needed"
+        } else if boot == nil {
             check = "Unverified"
         } else if let live, live.saved, live.account.username == username {
             check = live.result?.title ?? "Not checked this session"
@@ -175,7 +178,9 @@ struct VMAdministratorSection: View {
 
     private func refresh() {
         do {
-            username = try VMAdministratorKeychain(target: subject.target(in: library)).savedUsername()
+            let summary = try VMAdministratorKeychain(target: subject.target(in: library)).summary()
+            username = summary?.username
+            needsRecheck = summary?.inherited == true
             status = nil
             notice = nil
         } catch {

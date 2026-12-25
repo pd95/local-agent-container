@@ -64,7 +64,17 @@ can disconnect and reconnect using the console toolbar. To connect a VM that
 started disconnected, shut it down, change the saved startup setting, and
 start it again.
 
-Closing the console keeps the VM running. Choose **Shut Down** in Manager or
+Manager and `agentctl vm status --name NAME` warn when two recent readings
+from the same guest boot show a difference of at least five minutes. Check the
+Mac’s clock first. In the guest, open **System Settings → General → Date & Time**.
+To stay offline, turn off **Set time and date automatically** and set the time
+manually if permitted. Verify the guest’s UTC time against the Mac with
+`date -u` on each system. The warning clears after a fresh reading within the
+threshold. Check the clock again after a cold boot or a long suspension.
+
+Use **Open VM Manager** in the console toolbar or `./agentctl vm manager` to
+open Manager or bring its existing window forward. Closing the console hides
+its Dock icon and keeps the VM running. Choose **Shut Down** in Manager or
 the console. A signed-in user with the current AgentVM-Guest can shut down
 offline through macOS System Events, even when Guest Commands are disabled.
 If the guest needs attention, open the console to check for unsaved changes
@@ -261,6 +271,32 @@ developer_dir='/Applications/Xcode.app/Contents/Developer'
 ./agentctl vm exec --name "$vm" -- /usr/bin/env "DEVELOPER_DIR=$developer_dir" /usr/bin/xcrun mcp-server status
 ```
 
+After a Mac editor saves a shared source file, a fresh guest read may briefly
+return the old bytes or report a missing file. This can happen with both
+atomic replacement and in-place writes. Before rebuilding, compare the bytes
+from the guest with the saved file on the Mac. This example uses a share
+named `Project` and runs from its Mac folder.
+
+```bash
+(
+  set -o pipefail
+  if /path/to/agentctl vm exec --name "$vm" -- /bin/cat '/Volumes/My Shared Files/Project/Example.swift' </dev/null |
+    /usr/bin/cmp -s Example.swift -
+  then
+    printf '%s\n' 'Files match.'
+  else
+    comparison_status=$?
+    printf '%s\n' 'Files differ or could not be read. Check both paths and retry before building.' >&2
+    exit "$comparison_status"
+  fi
+)
+```
+
+Use the path to your checkout’s `agentctl`.
+Build after the comparison exits successfully. If it fails, check the paths
+and retry the comparison. A fixed delay or a matching file size can miss
+stale contents.
+
 On a running VM, **Selected Xcode** and **Xcode MCP** in Manager and
 `vm status` report the guest's selected developer directory, approval policy
 and server activity. The policy action uses the guest's `xcode-select`
@@ -270,7 +306,10 @@ a client connects.
 An unverified status means AgentVM has no current reading. Check that the
 selected Xcode is ready and update AgentVM-Guest if needed.
 
-With a saved administrator for the signed-in guest user, choose **Enable…**
+If this VM’s saved entry needs a check, sign in to the guest and choose
+**Guest Administrator → Recheck** in Manager first. If the account changed,
+follow [Guest administrator passwords](#guest-administrator-passwords) to
+verify a replacement. With a saved administrator for the signed-in guest user, choose **Enable…**
 for ordinary approval, or **Allow All Agents…** for an unattended guest.
 The same choices are available from the Mac:
 
@@ -435,34 +474,13 @@ Update AgentVM-Guest before using the foreground launcher with this build.
 For saved conversations, use the exact thread ID on the private socket
 shown above. The shared history can contain threads from every provider.
 
-Models that use Code Mode require the matching `codex-code-mode-host`
-companion. The official online Codex installer includes it. If you installed
-Codex using AgentVM’s **Local File** option, download
-`codex-code-mode-host-aarch64-apple-darwin.tar.gz` from the same
-[Codex release](https://github.com/openai/codex/releases) as the installed CLI.
-From the Mac, run this once with the guest booted and guest commands ready.
-When upgrading, move the previous companion and its symlink aside before
-installing the version that matches the upgraded CLI.
-
-```bash
-./agentctl vm exec --name NAME -- /bin/sh -ec '
-  bin="$HOME/.local/bin"
-  dir="$HOME/.codex/packages/standalone/agentvm-offline"
-  test "$(readlink "$bin/codex")" = "$dir/codex"
-  test ! -e "$bin/codex-code-mode-host"
-  test ! -L "$bin/codex-code-mode-host"
-  test ! -e "$dir/codex-code-mode-host"
-  test ! -L "$dir/codex-code-mode-host"
-  file=$(mktemp "$dir/.code-mode-host.XXXXXX")
-  trap '\''rm -f "$file"'\'' EXIT
-  /usr/bin/tar -xOzf - codex-code-mode-host-aarch64-apple-darwin > "$file"
-  /usr/bin/codesign --verify --strict \
-    -R '\''=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"'\'' "$file"
-  chmod 755 "$file"
-  ln "$file" "$dir/codex-code-mode-host"
-  ln -s "$dir/codex-code-mode-host" "$bin/codex-code-mode-host"
-' < codex-code-mode-host-aarch64-apple-darwin.tar.gz
-```
+Models that use Code Mode require the matching `codex-code-mode-host`.
+Install the full Codex package through Developer Tools to keep the CLI,
+helper and resources together. If you previously installed the CLI alone,
+choose the full package in **Local File** to upgrade the managed installation.
+If you added the helper using the earlier AgentVM instructions, leave its
+symlink in place. The upgrade switches both links to the new package and
+keeps the old helper file in `agentvm-offline`.
 
 ## Guest administrator passwords
 
@@ -482,14 +500,25 @@ request on the Mac. Update AgentVM-Guest if the controls are unavailable.
 **Show Password…** requires authentication on the Mac. Entries belong to
 individual VMs and exact base revisions.
 
+After a successful **Verify and Save** or **Recheck** with the current Guest,
+AgentVM copies the account-bound password when you clone that VM or save it
+as a base. Clones and refresh drafts use the selected base revision’s entry.
+Each copy is independent. A replacement VM uses its target revision’s entry.
+Start the destination, sign in and choose **Recheck** before using the saved
+password for Developer Tools or Xcode MCP, or saving a new revision or base.
+If the signed-in account differs, use **Update Saved Credentials…** instead.
+An unverified first save, a rejected recheck or an older Guest without an
+account identifier cannot supply a new copy. Test Runs skip credential copying.
+
 To correct a base revision’s saved credentials, select the base in Manager.
 For an older revision, expand **Previous Revisions** and select the revision.
 Under **Guest Administrator**, choose **Forget Saved Credentials…** and confirm
 **Forget**. This immediately removes that revision’s entry from the Mac Keychain.
 Choose **Remember…**, enter the account name and password, and click **Save**.
 The new entry stays **Unverified** because a base revision cannot run directly.
-Save credentials separately for each clone. Updating a clone’s entry leaves
-the base entry unchanged.
+The manually saved entry won’t carry over to new clones. Verify the password
+in a running VM and save a new base or revision for future clones. Updating a
+clone’s entry leaves the base entry unchanged.
 
 Renaming keeps the saved entry. Deleting a VM or base in Manager forgets the
 saved entries for the items moved to Finder Trash. If you put the files back,
@@ -583,7 +612,11 @@ AgentVM Setup** in Finder.
 
 For a standalone local Command Line Tools installation, enable **Use saved
 administrator for Command Line Tools** to use this VM’s saved guest password
-once. If AgentVM cannot use it, approve the installation in the guest. Online
+once. If the entry needs a check, start the VM, sign in and choose
+**Guest Administrator → Recheck** in Manager. After verification, shut down
+the VM and reopen **Developer Tools…** to select the installer and enable
+the option. See [Guest administrator passwords](#guest-administrator-passwords).
+You can also approve the installation directly in the guest. Online
 Command Line Tools uses macOS’s normal installer prompt.
 
 Homebrew, Codex CLI, and Command Line Tools default to online installation from
@@ -604,11 +637,11 @@ If the saved plan also includes online tools, finish those first and then start
 the VM again to install the local Homebrew package.
 
 For offline Codex CLI setup, choose **Local File** and select
-`codex-aarch64-apple-darwin.tar.gz` from the [official Codex releases](https://github.com/openai/codex/releases/latest).
-Guest verifies the OpenAI-signed Apple silicon executable and installs it for
+`codex-package-aarch64-apple-darwin.tar.gz` from the [official Codex releases](https://github.com/openai/codex/releases/latest).
+Guest checks the package layout and OpenAI signatures and installs it for
 the signed-in guest user. In guest Terminal, run `~/.local/bin/codex --version`
 even if `~/.local/bin` is missing from your PATH. Use the same picker with a
-newer archive to update. The release archive contains the standalone CLI.
+newer archive to update. The older CLI-only archive remains supported.
 To use the Mac’s ChatGPT plan in a disconnected guest, follow
 [Sign in with ChatGPT on the Mac](#sign-in-with-chatgpt-on-the-mac).
 

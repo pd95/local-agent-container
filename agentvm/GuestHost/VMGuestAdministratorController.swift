@@ -12,6 +12,10 @@ final class VMGuestAdministratorController {
         let vm: UUID
         let status: Wire.Status
         let candidate: Store.Credential?
+
+        func requireMatchingAccountOrReplacement() throws {
+            guard candidate != nil || status.saved else { throw Store.Failure.changed }
+        }
     }
 
     struct Reply: Codable, Sendable {
@@ -66,9 +70,9 @@ final class VMGuestAdministratorController {
 
     private func status(for account: Wire.Account, boot: UUID) throws -> Wire.Status {
         let summary = try Store(target: target).summary()
-        let saved = summary?.username == account.username
+        let saved = summary?.matches(account) == true
         var status = Wire.Status(boot: boot, account: account, saved: saved, generation: summary?.generation)
-        status.canVerify = runtime.canStartGuestCommands()
+        status.canVerify = runtime.canVerifyAdministrator()
         if let previous = current()?.administrator, previous.matchesEntry(status) {
             status.result = previous.result
         }
@@ -105,14 +109,14 @@ final class VMGuestAdministratorController {
         let subject = Store.Subject(vm: runtime.record)
         guard request.vm == runtime.record.id, let boot = current(), boot.id == request.status.boot,
             boot.guestIsConnected(), let status = boot.administrator, status.matchesEntry(request.status),
-            status.canVerify, runtime.canStartGuestCommands(),
+            status.canVerify, runtime.canVerifyAdministrator(),
             try subject.target(in: runtime.library, matching: runtime.record) == target
         else { throw Store.Failure.changed }
     }
 
     static func matchesSavedEntry(_ status: Wire.Status, _ previous: Store.Entry?) -> Bool {
         status.generation == previous?.generation
-            && status.saved == (previous?.credential.username == status.account.username)
+            && status.saved == (previous?.summary.matches(status.account) == true)
     }
 
     func verify(_ request: Request, client: Int32) async throws -> Reply {
@@ -120,6 +124,7 @@ final class VMGuestAdministratorController {
         active = true
         defer { active = false }
         try validate(request)
+        try request.requireMatchingAccountOrReplacement()
         let store = Store(target: target)
         let previous = try store.entry()
         guard Self.matchesSavedEntry(request.status, previous),
@@ -152,9 +157,12 @@ final class VMGuestAdministratorController {
         defer { catalog.release() }
         try validate(request)
         guard !monitor.isClosed, try store.isCurrent(previous) else { throw Store.Failure.changed }
-        if let candidate = request.candidate {
-            guard result == .verified else { return .init(result: result) }
-            try store.replace(candidate, ifCurrent: previous)
+        if result == .verified {
+            try store.replace(credential, ifCurrent: previous, accountID: exchange.account.accountID)
+        } else if request.candidate != nil {
+            return .init(result: result)
+        } else if result == .rejected, let accountID = previous?.summary.accountID {
+            try store.replace(credential, ifCurrent: previous, accountID: accountID, inherited: true)
         }
         var updated = try status(for: exchange.account, boot: exchange.boot)
         updated.result = result

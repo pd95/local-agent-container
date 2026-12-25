@@ -7,6 +7,51 @@ import Testing
 
 @MainActor
 struct ConsolePlacementTests {
+    private struct ProofDisplay: NSViewRepresentable {
+        let view: VMConsoleDisplayView
+        let captures: Bool
+        func makeNSView(context: Context) -> VMConsoleDisplayView { view }
+        func updateNSView(_ view: VMConsoleDisplayView, context: Context) {
+            VMConsole.applyShortcutCapture(captures, to: view)
+        }
+    }
+
+    @Test func noticesPreserveTheDisplayUntilTheWindowResizes() async throws {
+        let status = VMConsoleStatus()
+        let display = VMConsoleDisplayView()
+        let content = VMConsoleContent(
+            display: { ProofDisplay(view: display, captures: $0) }, status: status, name: "Proof", forceStop: {})
+        let window = VMConsolePlacement.makeWindow(rootView: content)
+        defer { window.close() }
+        window.orderBack(nil)
+        func layout() async throws -> CGSize {
+            try await Task.sleep(for: .milliseconds(50))
+            window.contentView?.layoutSubtreeIfNeeded()
+            try #require(display.window === window)
+            return display.bounds.size
+        }
+        let initial = try await layout()
+        #expect(initial == VMConsolePlacement.preferredContentSize)
+        status.networkHint = "Network disconnected"
+        status.capturesSystemShortcuts = true
+        #expect(try await layout() == initial)
+        #expect(display.capturesSystemKeys)
+        status.shutdownHint = "Waiting for macOS"
+        status.canForceStop = true
+        status.administratorEnrollment = .init(
+            guest: .init(id: UUID(), boot: UUID(), userID: 501, username: "proof"), plan: UUID(), hostBoot: UUID())
+        #expect(try await layout() == initial)
+        status.networkHint = nil
+        status.shutdownHint = nil
+        status.administratorEnrollment = nil
+        status.capturesSystemShortcuts = false
+        #expect(try await layout() == initial)
+        #expect(!display.capturesSystemKeys)
+        let resized = CGSize(width: 1200, height: 800)
+        window.setContentSize(resized)
+        #expect(try await layout() == resized)
+    }
+
     @Test func fitsAnUndersizedFrameToTheDisplayWithTheLargestOverlap() {
         let primary = CGRect(x: 0, y: 0, width: 1200, height: 800)
         let left = CGRect(x: -1000, y: 0, width: 1000, height: 700)
