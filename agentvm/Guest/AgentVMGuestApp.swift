@@ -390,6 +390,8 @@ final class GuestAppState {
                 }
                 if reachedHost, let shutdownSession, canUpdate, !installers.busy {
                     installers.poll(session: shutdownSession, show: showJob)
+                } else if !reachedHost {
+                    installers.refreshInventory()
                 }
                 setupPresentation.updateConnection(reachedHost)
                 loginStatus = SMAppService.mainApp.status

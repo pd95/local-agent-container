@@ -51,14 +51,22 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let storage: VMInstallerStorage
     private let current: () -> GuestShutdown.Session?
     private let report: (GuestInstallerWire.Progress) -> Void
+    private let inventoryStatus: (String?) -> Void
     private var active: (session: GuestShutdown.Session, progress: GuestInstallerWire.Progress)?
     private var worker: Task<GuestDeveloperToolsJob.Media, Error>?
     private var deadline: ContinuousClock.Instant?
     private var stopping = false
     private var connections = 0
     private var pending: GuestInstallerItem?
+    private var refreshInventory = false
 
     var busy: Bool { active?.progress.busy == true }
+
+    func requestInventory(session: GuestShutdown.Session) -> Bool {
+        guard !stopping, current() == session else { return false }
+        refreshInventory = true
+        return true
+    }
 
     func request(_ item: GuestInstallerItem, session: GuestShutdown.Session) -> Bool {
         guard !stopping, !busy, pending == nil, current() == session, item.isValid else { return false }
@@ -72,11 +80,13 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
 
     init(
         storage: VMInstallerStorage, current: @escaping () -> GuestShutdown.Session?,
-        report: @escaping (GuestInstallerWire.Progress) -> Void
+        report: @escaping (GuestInstallerWire.Progress) -> Void,
+        inventoryStatus: @escaping (String?) -> Void = { _ in }
     ) {
         self.storage = storage
         self.current = current
         self.report = report
+        self.inventoryStatus = inventoryStatus
         super.init()
     }
 
@@ -128,7 +138,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             }
             let request = await GuestSocketIO.perform {
                 guard GuestSocketIO.prepare(descriptor) else { return nil as Wire.Request? }
-                return GuestSocketIO.readMessage(Wire.Request.self, on: descriptor, deadline: .now + .seconds(3))
+                return GuestSocketIO.readMessage(
+                    Wire.Request.self, on: descriptor, deadline: .now + .seconds(3), limit: Wire.responseLimit)
             }
             guard let request, !stopping else { return }
             let reply = await handle(request)
@@ -159,7 +170,21 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         }
         do {
             switch request.operation {
+            case .inventoryFailed:
+                inventoryStatus("Could not refresh Installed Software. Check Guest and try again.")
+                return .accepted
+            case .inventory(let entries):
+                let inventory = GuestSoftwareInventory(observedAt: Date(), entries: entries)
+                guard inventory.isValid else { return .failed("The software inventory is incomplete.") }
+                let path = storage.session.deletingLastPathComponent().appending(path: "software.json")
+                try storage.catalog.library.write(inventory, to: path)
+                inventoryStatus(nil)
+                return .accepted
             case .poll:
+                if refreshInventory {
+                    refreshInventory = false
+                    return .refreshInventory
+                }
                 guard let pending, let active, active.session == request.session,
                     active.progress.phase == .waiting
                 else { return .accepted }
@@ -230,6 +255,10 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             }
         } catch {
             if case .prepare(let id, _, _) = request.operation { abandon(id) }
+            if case .inventory = request.operation {
+                inventoryStatus("Could not save Installed Software. Try Refresh again.")
+                return .failed("Could not save the software inventory.")
+            }
             return .failed("Could not prepare the installer. Refresh the library and try again.")
         }
     }

@@ -12,17 +12,87 @@ final class GuestInstallerController {
     private(set) var message: String?
     private(set) var problem: String?
     @ObservationIgnored private var polling = false
+    @ObservationIgnored private var lastSession: GuestShutdown.Session?
+    @ObservationIgnored private var inventoryDue = true
+    @ObservationIgnored private var watchers: [DispatchSourceFileSystemObject] = []
+    @ObservationIgnored private var verifiedCodex: (version: String, file: GuestInstallerFile)?
+
+    private var applicationFolders: [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [URL(filePath: "/Applications"), home.appending(path: "Applications")]
+    }
+
+    func refreshInventory() { inventoryDue = true }
+
+    private func watchApplications() {
+        guard watchers.isEmpty else { return }
+        for folder in applicationFolders {
+            let fd = open(folder.path, O_EVTONLY | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            let watcher = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
+            watcher.setCancelHandler { close(fd) }
+            watcher.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.inventoryDue = true
+                    guard let self else { return }
+                    for watcher in self.watchers { watcher.cancel() }
+                    self.watchers.removeAll()
+                }
+            }
+            watcher.resume()
+            watchers.append(watcher)
+        }
+    }
+
+    private func publishInventory(session: GuestShutdown.Session) async {
+        inventoryDue = false
+        watchApplications()
+        let directories = applicationFolders
+        do {
+            var entries = try await Task.detached(priority: .utility) {
+                try GuestSoftwareInventory.applications(in: directories)
+            }.value
+            for tool in GuestDeveloperTool.installationOrder {
+                let status = await GuestToolInstallation.detect(tool)
+                guard status != .unavailable else { throw GuestDeveloperToolsError("Could not verify \(tool.title).") }
+                guard case .installed(let version, _, _) = status else { continue }
+                let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
+                let managed =
+                    tool == .codex && verifiedCodex?.version == version
+                    && (try? verifiedCodex?.file.checkedURL()) == executable
+                if tool == .codex && !managed { verifiedCodex = nil }
+                let entry = GuestSoftwareInventory.Entry(
+                    id: tool.rawValue, name: tool.title, version: version, managed: managed ? true : nil)
+                entries.append(entry)
+            }
+            _ = try await GuestInstallerWire.send(.inventory(entries), session: session)
+        } catch {
+            _ = try? await GuestInstallerWire.send(.inventoryFailed, session: session)
+        }
+    }
 
     func poll(session: GuestShutdown.Session, show: @escaping @MainActor () -> Void) {
         guard !polling, !busy, !showingPicker else { return }
         polling = true
         Task {
             defer { polling = false }
-            guard case .install(let id, let item) = try? await GuestInstallerWire.send(.poll, session: session),
+            guard let result = try? await GuestInstallerWire.send(.poll, session: session) else {
+                lastSession = nil
+                return
+            }
+            if lastSession != session {
+                lastSession = session
+                inventoryDue = true
+            }
+            if case .refreshInventory = result { inventoryDue = true }
+            if case .install(let id, let item) = result,
                 item.isValid, !busy, !showingPicker
-            else { return }
-            await install(item, session: session, managerRequest: id)
-            if problem != nil { show() }
+            {
+                await install(item, session: session, managerRequest: id)
+                if problem != nil { show() }
+            }
+            if inventoryDue, !busy { await publishInventory(session: session) }
         }
     }
 
@@ -67,6 +137,9 @@ final class GuestInstallerController {
             else { throw GuestDeveloperToolsError("Could not verify the installed Codex CLI version.") }
             showingPicker = false
             _ = try await GuestInstallerWire.send(.finish(request: request, version: actual), session: session)
+            let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
+            if let file = try? GuestInstallerFile(executable) { verifiedCodex = (actual, file) }
+            inventoryDue = true
             message = "Codex CLI \(actual) installed."
         } catch {
             try? await release(request, session: session)

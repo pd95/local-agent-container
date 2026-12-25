@@ -35,6 +35,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuildObservedAt: TimeInterval?
     var guestUpdateControl: String?
     var installer: GuestInstallerWire.Progress?
+    var inventoryProblem: String?
     var guestUpdate: GuestUpdate.Phase?
     var guestUpdateFinishedAt: TimeInterval?
     var guestUpdateSession: GuestShutdown.Session?
@@ -242,6 +243,15 @@ struct VMRuntime {
             report.session == boot.guestBuild?.session
         else { throw AgentVMError("Reconnect the selected Guest and try again.") }
         let action = VMGuestUpdateController.Approval.Action.install(boot: boot.id, session: report.session, item: item)
+        try await sendGuestAction(.init(vm: record.id, action: action), path: path)
+    }
+
+    func refreshInventory(boot: VMBoot) async throws {
+        guard let current = status(), current.id == boot.id, let path = current.guestUpdateControl,
+            let report = current.liveGuestBuild(), report.supportsInstallers == true,
+            report.session == boot.guestBuild?.session
+        else { throw AgentVMError("Reconnect the selected Guest and try again.") }
+        let action = VMGuestUpdateController.Approval.Action.inventory(boot: boot.id, session: report.session)
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
     }
 
@@ -907,6 +917,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             guard let self, !finishing else { return }
                             boot.installer = progress
                             try? publish()
+                        },
+                        inventoryStatus: { [weak self] problem in
+                            guard let self, !finishing else { return }
+                            boot.inventoryProblem = problem
+                            try? publish()
                         })
                     installerService?.listen(on: device)
                 }
@@ -1524,6 +1539,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard approval.vm == runtime.record.id else { return false }
         switch approval.action {
         case .update(let request): return approveUpdate(request)
+        case .inventory(let id, let session):
+            guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
+            return installerService?.requestInventory(session: session) == true
         case .install(let id, let session, let item):
             guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
             return installerService?.request(item, session: session) == true

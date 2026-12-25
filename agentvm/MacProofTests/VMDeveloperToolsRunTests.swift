@@ -7,6 +7,24 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func inventoryReflectsManualApplicationChangesAndSkipsLinks() throws {
+        try withRuntime { runtime in
+            let root = runtime.library.root
+            let app = root.appending(path: "Demo.app")
+            let info = app.appending(path: "Contents/Info.plist")
+            let files = FileManager.default
+            try files.createDirectory(at: info.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let plist = ["CFBundleIdentifier": "local.demo", "CFBundleShortVersionString": "1.0"]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+            try data.write(to: info)
+            try files.createSymbolicLink(at: root.appending(path: "Other.app"), withDestinationURL: app)
+            let observed = try GuestSoftwareInventory.applications(in: [root])
+            #expect(observed == [.init(id: "local.demo", name: "Demo", version: "1.0")])
+            try files.removeItem(at: app)
+            #expect(try GuestSoftwareInventory.applications(in: [root]).isEmpty)
+        }
+    }
+
     @Test func abandonedInstallerRequestsReleaseOnlyTheirOwnMediaAndAllowRetry() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let library = VMLibrary(root: root)

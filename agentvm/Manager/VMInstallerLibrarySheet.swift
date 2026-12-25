@@ -2,6 +2,49 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct VMSoftwareInventoryView: View {
+    let inventory: GuestSoftwareInventory?
+    var target: (VMRuntime, VMBoot)?
+    var snapshot = false
+    @State private var problem: String?
+
+    var body: some View {
+        DisclosureGroup("Installed Software") {
+            VStack(alignment: .leading, spacing: 8) {
+                if let inventory {
+                    let date = inventory.observedAt.formatted(date: .abbreviated, time: .shortened)
+                    Text("\(snapshot ? "Snapshot" : "Last checked") · \(date)").foregroundStyle(.secondary)
+                    if inventory.entries.isEmpty { Text("No additional software detected.") }
+                    ForEach(inventory.entries) { item in
+                        HStack {
+                            Text(item.name).help(item.id)
+                            Spacer()
+                            Text(item.version ?? "Version unknown").foregroundStyle(.secondary)
+                            if item.managed == true { Text("Installed by AgentVM").foregroundStyle(.secondary) }
+                        }
+                    }
+                } else {
+                    Text("Inventory unavailable").foregroundStyle(.secondary)
+                }
+                if let (runtime, boot) = target, boot.liveGuestBuild()?.supportsInstallers == true {
+                    Button("Refresh") {
+                        Task {
+                            do {
+                                try await runtime.refreshInventory(boot: boot)
+                                problem = nil
+                            } catch {
+                                problem = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                if let problem = problem ?? target?.1.inventoryProblem { Text(problem).foregroundStyle(.red) }
+            }
+            .padding(.top, 6)
+        }
+    }
+}
+
 struct VMInstallerLibrarySheet: View {
     let library: VMLibrary
     var target: (VMRecord, VMBoot)?
@@ -15,6 +58,12 @@ struct VMInstallerLibrarySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(target.map { "Install Software on \($0.0.name)" } ?? "Installer Library").font(.title2.bold())
+            if let (record, _) = target {
+                let inventory = GuestSoftwareInventory.read(from: library.instance(record.id))
+                if let codex = inventory?.entries.first(where: { $0.id == GuestDeveloperTool.codex.rawValue }) {
+                    Text("Installed Codex CLI · \(codex.version ?? "Version unknown")")
+                }
+            }
             Text("Every VM in this library can request these installers. Only the chosen item is shared.")
                 .foregroundStyle(.secondary)
             if items.isEmpty && !busy {

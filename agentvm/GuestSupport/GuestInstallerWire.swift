@@ -9,6 +9,8 @@ enum GuestInstallerWire {
     enum Operation: Codable, Sendable {
         case catalog
         case poll
+        case inventory([GuestSoftwareInventory.Entry])
+        case inventoryFailed
         case prepare(request: UUID, item: String, fromManager: Bool = false)
         case release(request: UUID)
         case finish(request: UUID, version: String?)
@@ -22,6 +24,7 @@ enum GuestInstallerWire {
     enum Reply: Codable, Sendable {
         case catalog([GuestInstallerItem])
         case install(request: UUID, item: GuestInstallerItem)
+        case refreshInventory
         case ready(GuestDeveloperToolsJob.Media)
         case accepted
         case failed(String)
@@ -60,7 +63,7 @@ enum GuestInstallerWire {
             let deadline = ContinuousClock.now + .seconds(90)
             guard GuestSocketIO.prepare(socketFD),
                 GuestSocketIO.connectToHost(socketFD, port: port, deadline: deadline),
-                GuestSocketIO.writeMessage(request, on: socketFD, deadline: deadline)
+                GuestSocketIO.writeMessage(request, on: socketFD, deadline: deadline, limit: responseLimit)
             else { return nil }
             return GuestSocketIO.readMessage(Reply.self, on: socketFD, deadline: deadline, limit: responseLimit)
         }

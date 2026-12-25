@@ -149,7 +149,7 @@ enum GuestToolInstallation: Equatable, Sendable {
         (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
     }
 
-    private static func boundedPlist(at url: URL) -> [String: Any]? {
+    static func boundedPlist(at url: URL) -> [String: Any]? {
         let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)

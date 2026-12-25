@@ -707,6 +707,12 @@ struct ManagerView: View {
                 }
             }
             upgradeVMRelationships(for: record)
+            if record.supportsAgentVMGuest && !state.setupActive {
+                let runtime = VMRuntime(library: model.library, record: record)
+                VMSoftwareInventoryView(
+                    inventory: GuestSoftwareInventory.read(from: runtime.directory),
+                    target: boot.map { (runtime, $0) })
+            }
             if let migration = model.codexMigrations[record.id] {
                 codexMigrationDetail(for: record, phase: migration)
             }
@@ -1199,6 +1205,7 @@ struct ManagerView: View {
                 }
             }
             administrator(for: .init(base: base))
+            VMSoftwareInventoryView(inventory: base.software, snapshot: true)
             if isCurrent, let draft {
                 HStack {
                     Text(model.readyRefreshVMs.contains(draft.id) ? "Ready to Save" : "Refresh in progress")

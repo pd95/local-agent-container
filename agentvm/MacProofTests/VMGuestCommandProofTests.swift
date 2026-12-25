@@ -115,6 +115,81 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func upgradesOfflineCodexFromManager() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library Disabled" })
+        try #require(record.baseRevisionID == bases.first?.id)
+        let vm = VMRuntime(library: work.library, record: record)
+        let store = VMInstallerLibrary(library: work.library)
+        let installers = checkout.appending(path: "agentvm/.agentvm/installers")
+        let archive = installers.appending(path: "codex-package-aarch64-apple-darwin-0.177.3.tar.gz")
+        let selected = try await Task.detached {
+            if let existing = try store.catalog().first(where: { $0.version == "0.177.3" }) { return existing }
+            return try store.importInstaller(archive)
+        }.value
+        do {
+            let start = ["start", "--name", record.name, "--headless", "--no-network", "--no-exec"]
+            let result = try await command(start, in: work.library, seconds: 65)
+            try #require(result.status == 0, "\(result.diagnostics)")
+            let boot = try #require(vm.status())
+            let deadline = ContinuousClock.now + .seconds(85)
+            while .now < deadline {
+                let inventory = GuestSoftwareInventory.read(from: vm.directory)
+                if vm.status()?.liveGuestBuild()?.supportsInstallers == true,
+                    inventory?.entries.contains(where: { $0.id == "codex" }) == true
+                {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let before = try #require(GuestSoftwareInventory.read(from: vm.directory))
+            try #require(before.entries.contains { $0.id == "codex" && $0.version == "0.172.0" })
+            let model = ManagerModel(library: work.library)
+            model.reload()
+            model.selection = record.id
+            let window = NSWindow(contentViewController: NSHostingController(rootView: ManagerView(model: model)))
+            window.title = "AgentVM — Installer Library Proof"
+            window.setContentSize(.init(width: 920, height: 750))
+            window.makeKeyAndOrderFront(nil)
+            defer { window.close() }
+            let timeout = ContinuousClock.now + .seconds(150)
+            while .now < timeout {
+                let status = try #require(vm.status())
+                try #require(status.id == boot.id && !status.networkConnected && status.guestCommandSocket == nil)
+                if status.installer?.phase == .failed {
+                    throw AgentVMError("Guest could not install the selected item.")
+                }
+                if status.installer?.phase == .complete, let after = GuestSoftwareInventory.read(from: vm.directory),
+                    after.observedAt > before.observedAt,
+                    after.entries.contains(where: { $0.id == "codex" && $0.version == selected.version })
+                {
+                    try #require(status.installer?.item == selected.id)
+                    try #require(status.consoleVisible == false)
+                    let media = vm.session(boot.id).appending(path: "setup/installers")
+                    try #require(try FileManager.default.contentsOfDirectory(atPath: media.path).isEmpty)
+                    try vm.request(.stop, boot: status)
+                    try await vm.waitForCleanShutdown(bootID: boot.id)
+                    try #require(GuestSoftwareInventory.read(from: vm.directory) == after)
+                    try work.removeCloneWorkspace(
+                        matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            throw AgentVMError("The Manager upgrade was not verified.")
+        } catch {
+            try await retireUnavailableGuest(vm)
+            throw error
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func updatesOfflineBeforeGrantingCommands() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
