@@ -34,6 +34,8 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuild: GuestBuild.Report?
     var guestBuildObservedAt: TimeInterval?
     var guestUpdateControl: String?
+    var installer: GuestInstallerWire.Progress?
+    var inventoryProblem: String?
     var guestUpdate: GuestUpdate.Phase?
     var guestUpdateFinishedAt: TimeInterval?
     var guestUpdateSession: GuestShutdown.Session?
@@ -228,11 +230,32 @@ struct VMRuntime {
             report == boot.guestBuild, current.guestCommandReadiness == boot.guestCommandReadiness,
             let offered = report.offered
         else { throw AgentVMError("Check the current Guest build and try again.") }
-        let approval = VMGuestUpdateController.Approval(
-            vm: record.id,
-            request: .init(
-                id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
-                offered: offered.identity))
+        let request = GuestUpdate.Request(
+            id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
+            offered: offered.identity)
+        let approval = VMGuestUpdateController.Approval(vm: record.id, action: .update(request))
+        try await sendGuestAction(approval, path: path)
+    }
+
+    func install(_ item: GuestInstallerItem, boot: VMBoot) async throws {
+        guard let current = status(), current.id == boot.id, let path = current.guestUpdateControl,
+            let report = current.liveGuestBuild(), report.supportsInstallers == true,
+            report.session == boot.guestBuild?.session
+        else { throw AgentVMError("Reconnect the selected Guest and try again.") }
+        let action = VMGuestUpdateController.Approval.Action.install(boot: boot.id, session: report.session, item: item)
+        try await sendGuestAction(.init(vm: record.id, action: action), path: path)
+    }
+
+    func refreshInventory(boot: VMBoot) async throws {
+        guard let current = status(), current.id == boot.id, let path = current.guestUpdateControl,
+            let report = current.liveGuestBuild(), report.supportsInstallers == true,
+            report.session == boot.guestBuild?.session
+        else { throw AgentVMError("Reconnect the selected Guest and try again.") }
+        let action = VMGuestUpdateController.Approval.Action.inventory(boot: boot.id, session: report.session)
+        try await sendGuestAction(.init(vm: record.id, action: action), path: path)
+    }
+
+    private func sendGuestAction(_ approval: VMGuestUpdateController.Approval, path: String) async throws {
         let accepted = try await GuestSocketIO.perform {
             Result {
                 let deadline = ContinuousClock.now + .seconds(3)
@@ -244,7 +267,7 @@ struct VMRuntime {
             }
         }.get()
         guard accepted else {
-            throw AgentVMError("Check Guest status and finish any active work before updating.")
+            throw AgentVMError("Check Guest status and finish any active work before continuing.")
         }
     }
 
@@ -616,6 +639,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
     private var guestUpdateController: VMGuestUpdateController?
+    private var installerStorage: VMInstallerStorage?
+    private var installerService: VMInstallerService?
     private var pendingUpdate: GuestUpdate.Request?
     private var updateDeadline: ContinuousClock.Instant?
     private lazy var offeredGuest = Bundle.main.resourceURL.flatMap {
@@ -879,8 +904,29 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 },
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
             if relayAvailable, refreshRun == nil, codexMigration == nil {
+                if let installerStorage {
+                    installerService = VMInstallerService(
+                        storage: installerStorage,
+                        current: { [weak self] in
+                            guard let self, !finishing, machine?.state == .running, boot.shutdown == nil,
+                                pendingUpdate == nil, codexMigration == nil, !checkStartupUpdate
+                            else { return nil }
+                            return boot.liveGuestBuild()?.session
+                        },
+                        report: { [weak self] progress in
+                            guard let self, !finishing else { return }
+                            boot.installer = progress
+                            try? publish()
+                        },
+                        inventoryStatus: { [weak self] problem in
+                            guard let self, !finishing else { return }
+                            boot.inventoryProblem = problem
+                            try? publish()
+                        })
+                    installerService?.listen(on: device)
+                }
                 guestUpdateController = try? VMGuestUpdateController(
-                    device: device, authorize: { [weak self] in self?.approveUpdate($0) == true },
+                    device: device, authorize: { [weak self] in self?.authorizeGuestAction($0) == true },
                     claim: { [weak self] in self?.claimUpdate($0) == true })
                 boot.guestUpdateControl = guestUpdateController?.path
             }
@@ -912,6 +958,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
             }
             advanceRelay()
+            installerService?.observe(boot.shutdownSession)
             if let updateDeadline, .now >= updateDeadline { finishUpdate(.unconfirmed) }
             advanceCodexMigration(on: vm)
             if consume(.console) { showConsole() }
@@ -1241,12 +1288,21 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             try runtime.automaticSetupAccount != nil && privateNetworkProof == .install
             ? runtime.readGuestSetupJournal() : nil
         let result = privateNetworkProof == .install ? runtime.privateSetupResult(for: journal) : nil
+        if relayAvailable, provisioning == nil, refreshRun == nil, runtime.canStartGuestCommands(),
+            installerStorage == nil
+        {
+            let storage = VMInstallerStorage(
+                catalog: VMInstallerLibrary(library: runtime.library), session: runtime.session(boot.id))
+            try storage.prepare()
+            installerStorage = storage
+        }
         let configuration = try VMHardware.configuration(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
             privateNetwork: privateNetwork, privateResult: result,
             sharedFolders: runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil),
-            developerTools: privateNetworkProof == nil ? developerToolsRun?.directory : nil)
+            developerTools: privateNetworkProof == nil ? developerToolsRun?.directory : nil,
+            setup: installerStorage?.setup)
         if let platform = configuration.platform as? VZMacPlatformConfiguration {
             runningAdministratorTarget = try .vm(
                 runtime.record.id, machineIdentity: platform.machineIdentifier.dataRepresentation)
@@ -1461,15 +1517,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
             offered: offered.identity)
         automaticUpdate = true
-        if !approveUpdate(.init(vm: runtime.record.id, request: request)) { finishUpdate(.unconfirmed) }
+        if !approveUpdate(request) { finishUpdate(.unconfirmed) }
     }
 
     private func canReplaceGuest(_ request: GuestUpdate.Request) -> Bool {
         guard !finishing, machine?.state == .running, relayAvailable, refreshRun == nil, codexMigration == nil,
+            boot.shutdown == nil,
             !automaticUpdate
                 || (!boot.networkConnected && guestCommands?.pinnedGuest == nil
                     && guestCommands?.readiness != .revoked),
-            runtime.canStartGuestCommands(), guestCommands?.hasActiveWork != true,
+            runtime.canStartGuestCommands(), guestCommands?.hasActiveWork != true, installerService?.busy != true,
             xcodeMCPController?.active != true, administratorController?.active != true,
             consoleStatus.administratorEnrollment == nil,
             consoleStatus.passwordRequest == nil, let report = boot.liveGuestBuild(), request.hostBoot == boot.id,
@@ -1478,14 +1535,25 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         return true
     }
 
-    private func approveUpdate(_ approval: VMGuestUpdateController.Approval) -> Bool {
-        guard approval.vm == runtime.record.id, pendingUpdate == nil, canReplaceGuest(approval.request),
-            let guestStatus
-        else { return false }
-        pendingUpdate = approval.request
+    private func authorizeGuestAction(_ approval: VMGuestUpdateController.Approval) -> Bool {
+        guard approval.vm == runtime.record.id else { return false }
+        switch approval.action {
+        case .update(let request): return approveUpdate(request)
+        case .inventory(let id, let session):
+            guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
+            return installerService?.requestInventory(session: session) == true
+        case .install(let id, let session, let item):
+            guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
+            return installerService?.request(item, session: session) == true
+        }
+    }
+
+    private func approveUpdate(_ request: GuestUpdate.Request) -> Bool {
+        guard pendingUpdate == nil, canReplaceGuest(request), let guestStatus else { return false }
+        pendingUpdate = request
         updateDeadline = .now + .seconds(15)
         boot.recordGuestUpdate(.launching, at: ProcessInfo.processInfo.systemUptime)
-        guestStatus.update = approval.request
+        guestStatus.update = request
         try? publish()
         return true
     }
@@ -1614,6 +1682,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             shutdownFailed("Automation unavailable. Open Console to shut down macOS.")
         case .failed:
             shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
+        case .busy:
+            boot.shutdown = nil
+            boot.shutdownHint = "Finish the installation in Guest, then request shutdown again."
+            boot.shutdownFailure = boot.shutdownHint
+            consoleStatus.shutdownHint = boot.shutdownHint
+            desktopShutdown = nil
+            forceStopDeadline = nil
+            try? publish()
         case .unconfirmed:
             updateShutdown(.waiting, hint: "Shutdown unconfirmed. Open Console to check macOS.")
         }
@@ -2107,6 +2183,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             await work?.value
             await relayTask?.value
             await forceStopWork?.value
+            await installerService?.stop()
+            installerService = nil
             consolePlacement?.flush()
             window?.close()
             window?.contentViewController = nil

@@ -1,0 +1,276 @@
+import Darwin
+import Foundation
+import Virtualization
+
+struct VMInstallerStorage: Sendable {
+    let catalog: VMInstallerLibrary
+    let session: URL
+
+    var setup: URL { session.appending(path: "setup", directoryHint: .isDirectory) }
+    private var installers: URL { setup.appending(path: "installers", directoryHint: .isDirectory) }
+
+    func prepare() throws {
+        let files = FileManager.default
+        try files.createDirectory(at: installers, withIntermediateDirectories: true)
+        guard let resources = Bundle.main.resourceURL else { throw AgentVMError("AgentVM Setup is missing.") }
+        let app = resources.appending(path: "AgentVM Setup/AgentVM-Guest.app")
+        let copy = setup.appending(path: app.lastPathComponent)
+        try files.copyItem(at: app, to: copy)
+        guard let signed = GuestBuild.signed(at: app), signed == GuestBuild.signed(at: copy) else {
+            throw AgentVMError("Could not verify the Guest in AgentVM Setup.")
+        }
+    }
+
+    func stage(_ item: String, request: UUID) throws -> GuestInstallerWire.Media {
+        let files = FileManager.default
+        let work = session.appending(path: "staging-\(request.uuidString)")
+        try files.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: work) }
+        let media = try catalog.stage(item, at: work, request: request)
+        try Task.checkCancellation()
+        let target = installers.appending(path: request.uuidString)
+        guard renamex_np(work.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw AgentVMError("Could not publish the selected installer.")
+        }
+        return media
+    }
+
+    func release(_ id: UUID) throws {
+        do {
+            try FileManager.default.removeItem(at: installers.appending(path: id.uuidString))
+        } catch CocoaError.fileNoSuchFile {
+            return
+        }
+    }
+}
+
+@MainActor
+final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListenerDelegate {
+    private typealias Wire = GuestInstallerWire
+    private let listener = VZVirtioSocketListener()
+    private let storage: VMInstallerStorage
+    private let current: () -> GuestShutdown.Session?
+    private let report: (GuestInstallerWire.Progress) -> Void
+    private let inventoryStatus: (String?) -> Void
+    private var active: (session: GuestShutdown.Session, progress: GuestInstallerWire.Progress)?
+    private var worker: Task<GuestInstallerWire.Media, Error>?
+    private var deadline: ContinuousClock.Instant?
+    private var stopping = false
+    private var connections = 0
+    private var pending: GuestInstallerItem?
+    private var refreshInventory = false
+
+    var busy: Bool { active?.progress.busy == true }
+
+    func requestInventory(session: GuestShutdown.Session) -> Bool {
+        guard !stopping, current() == session else { return false }
+        refreshInventory = true
+        return true
+    }
+
+    func request(_ item: GuestInstallerItem, session: GuestShutdown.Session) -> Bool {
+        guard !stopping, !busy, pending == nil, current() == session, item.isValid else { return false }
+        let progress = Wire.Progress(request: UUID(), item: item.id, phase: .waiting)
+        active = (session, progress)
+        pending = item
+        deadline = .now + .seconds(30)
+        report(progress)
+        return true
+    }
+
+    init(
+        storage: VMInstallerStorage, current: @escaping () -> GuestShutdown.Session?,
+        report: @escaping (GuestInstallerWire.Progress) -> Void,
+        inventoryStatus: @escaping (String?) -> Void = { _ in }
+    ) {
+        self.storage = storage
+        self.current = current
+        self.report = report
+        self.inventoryStatus = inventoryStatus
+        super.init()
+    }
+
+    func listen(on device: VZVirtioSocketDevice) {
+        listener.delegate = self
+        device.setSocketListener(listener, forPort: Wire.port)
+    }
+
+    func stop() async {
+        stopping = true
+        worker?.cancel()
+        _ = await worker?.result
+        if let active { try? storage.release(active.progress.request) }
+    }
+
+    func observe(_ session: GuestShutdown.Session?, at now: ContinuousClock.Instant = .now) {
+        guard let active, active.progress.busy else { return }
+        if let session, session != active.session {
+            abandon(active.progress.request)
+        } else if let deadline, now >= deadline {
+            abandon(active.progress.request)
+        }
+    }
+
+    func abandon(_ id: UUID) {
+        guard var active, active.progress.request == id, active.progress.busy else { return }
+        worker?.cancel()
+        pending = nil
+        try? storage.release(id)
+        active.progress.phase = .failed
+        self.active = active
+        deadline = nil
+        report(active.progress)
+    }
+
+    func listener(
+        _ listener: VZVirtioSocketListener, shouldAcceptNewConnection connection: VZVirtioSocketConnection,
+        from socketDevice: VZVirtioSocketDevice
+    ) -> Bool {
+        guard !stopping, connections < 4 else { return false }
+        let descriptor = fcntl(connection.fileDescriptor, F_DUPFD_CLOEXEC, 3)
+        guard descriptor >= 0 else { return false }
+        connections += 1
+        Task {
+            defer {
+                connections -= 1
+                close(descriptor)
+                connection.close()
+            }
+            let request = await GuestSocketIO.perform {
+                guard GuestSocketIO.prepare(descriptor) else { return nil as Wire.Request? }
+                return GuestSocketIO.readMessage(
+                    Wire.Request.self, on: descriptor, deadline: .now + .seconds(3), limit: Wire.responseLimit)
+            }
+            guard let request, !stopping else { return }
+            let reply = await handle(request)
+            let delivered = await GuestSocketIO.perform {
+                GuestSocketIO.writeMessage(
+                    reply, on: descriptor, deadline: .now + .seconds(3), limit: Wire.responseLimit)
+            }
+            if !delivered, case .prepare(let id, _, _) = request.operation, case .ready = reply {
+                abandon(id)
+            }
+        }
+        return true
+    }
+
+    func handle(_ request: GuestInstallerWire.Request) async -> GuestInstallerWire.Reply {
+        guard !stopping else { return .failed("This VM is shutting down.") }
+        if case .release(let id) = request.operation, let active,
+            active.session == request.session, active.progress.request == id
+        {
+            if active.progress.phase == .preparing || active.progress.phase == .waiting {
+                abandon(id)
+                return .accepted
+            }
+        } else if case .finish = request.operation, active?.session == request.session {
+            // The original session can finish during a brief status gap.
+        } else if request.session != current() {
+            return .failed("Reconnect AgentVM-Guest and try again.")
+        }
+        do {
+            switch request.operation {
+            case .inventoryFailed:
+                inventoryStatus("Could not refresh Installed Software. Check Guest and try again.")
+                return .accepted
+            case .inventory(let entries):
+                let inventory = GuestSoftwareInventory(observedAt: Date(), entries: entries)
+                guard inventory.isValid else { return .failed("The software inventory is incomplete.") }
+                let path = storage.session.deletingLastPathComponent().appending(path: "software.json")
+                try storage.catalog.library.write(inventory, to: path)
+                inventoryStatus(nil)
+                return .accepted
+            case .poll:
+                if refreshInventory {
+                    refreshInventory = false
+                    return .refreshInventory
+                }
+                guard let pending, let active, active.session == request.session,
+                    active.progress.phase == .waiting
+                else { return .accepted }
+                return .install(request: active.progress.request, item: pending)
+            case .catalog:
+                let items = try await Task.detached(priority: .utility) { [storage] in
+                    try storage.catalog.catalog()
+                }.value
+                guard !stopping, request.session == current() else { return .failed("The Guest session ended.") }
+                guard items.count <= 100 else { return .failed("The installer library is too large to display.") }
+                return .catalog(items)
+            case .prepare(let id, let item, let fromManager):
+                guard GuestDeveloperToolsJob.isDigest(item) else { return .failed("Choose an installer again.") }
+                let matchesPending =
+                    active?.progress.phase == .waiting && active?.progress.request == id
+                    && active?.session == request.session && pending?.id == item
+                if fromManager {
+                    guard matchesPending, let deadline, .now < deadline else {
+                        return .failed("This Manager request expired. Choose the installer again.")
+                    }
+                } else if busy || active?.progress.request == id {
+                    return .failed("Finish the current installation first.")
+                }
+                guard worker == nil else {
+                    return .failed("Finish the current installation first.")
+                }
+                pending = nil
+                var progress = Wire.Progress(request: id, item: item, phase: .preparing)
+                active = (request.session, progress)
+                deadline = .now + .seconds(90)
+                report(progress)
+                let task = Task.detached(priority: .utility) { [storage] in
+                    try storage.stage(item, request: id)
+                }
+                worker = task
+                defer { worker = nil }
+                let media = try await task.value
+                guard !stopping, request.session == current(), active?.progress.phase == .preparing else {
+                    try storage.release(id)
+                    throw AgentVMError("The Guest session ended.")
+                }
+                progress.phase = .installing
+                deadline = .now + .seconds(300)
+                active = (request.session, progress)
+                report(progress)
+                return .ready(media)
+            case .release(let id):
+                guard var active, active.session == request.session, active.progress.request == id,
+                    active.progress.phase != .preparing
+                else { return .failed("This installer request is no longer active.") }
+                try storage.release(id)
+                if active.progress.phase == .installing || active.progress.phase == .attention {
+                    active.progress.phase = .verifying
+                    self.active = active
+                    report(active.progress)
+                }
+                return .accepted
+            case .attention(let id):
+                guard var active, active.session == request.session, active.progress.request == id,
+                    active.progress.phase == .installing || active.progress.phase == .verifying
+                else { return .failed("The installer request ended.") }
+                active.progress.phase = .attention
+                self.active = active
+                deadline = .now + .seconds(6700)
+                report(active.progress)
+                return .accepted
+            case .finish(let id, let version, let manual, let verified, let needsFirstLaunch):
+                guard var active, active.session == request.session, active.progress.request == id,
+                    active.progress.phase == .verifying || active.progress.phase == .attention,
+                    version.map(GuestDetails.isVersionText) ?? true
+                else { return .failed("The installer result does not match this request.") }
+                active.progress.phase = manual ? .manual : (version != nil || verified ? .complete : .failed)
+                active.progress.version = version
+                active.progress.needsFirstLaunch = needsFirstLaunch
+                deadline = nil
+                self.active = active
+                report(active.progress)
+                return .accepted
+            }
+        } catch {
+            if case .prepare(let id, _, _) = request.operation { abandon(id) }
+            if case .inventory = request.operation {
+                inventoryStatus("Could not save Installed Software. Try Refresh again.")
+                return .failed("Could not save the software inventory.")
+            }
+            return .failed("Could not prepare the installer. Refresh the library and try again.")
+        }
+    }
+}

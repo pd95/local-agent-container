@@ -6,7 +6,9 @@ struct GuestCodexArchiveInstaller {
     private typealias Archive = GuestCodexReleaseArchive
     let commands: GuestDeveloperToolsCommand
 
-    func install(_ archive: GuestInstallerFile) throws -> GuestDeveloperToolsReport.Result {
+    func install(
+        _ archive: GuestInstallerFile, expectedVersion: String? = nil
+    ) throws -> GuestDeveloperToolsReport.Result {
         let command = GuestCodexCommand()
         let previous = try command.selection()
         let source = try archive.checkedURL()
@@ -25,13 +27,16 @@ struct GuestCodexArchiveInstaller {
             _ = try archive.checkedURL()
             try Self.verifyExecutable(candidate)
             let version = try command.version(of: candidate, using: commands)
+            guard expectedVersion == nil || expectedVersion == version else {
+                throw GuestDeveloperToolsError("The selected Codex version changed.")
+            }
             try command.installOffline(candidate, replacing: previous)
             return .init(tool: .codex, version: version)
         }
         let members = try Archive.members(entries)
         try extractPackage(members, from: try archive.checkedURL(), to: candidate)
         _ = try archive.checkedURL()
-        return try publish(candidate, command: command, previous: previous)
+        return try publish(candidate, command: command, previous: previous, expectedVersion: expectedVersion)
     }
 
     func installOnline(_ package: URL, replacing previous: String?) throws -> GuestDeveloperToolsReport.Result {
@@ -54,7 +59,7 @@ struct GuestCodexArchiveInstaller {
     }
 
     private func publish(
-        _ candidate: URL, command: GuestCodexCommand, previous: String?
+        _ candidate: URL, command: GuestCodexCommand, previous: String?, expectedVersion: String? = nil
     ) throws -> GuestDeveloperToolsReport.Result {
         let manifest = candidate.appending(path: "codex-package.json")
         let (input, size) = try GuestDeveloperToolsJob.openFile(manifest)
@@ -77,7 +82,7 @@ struct GuestCodexArchiveInstaller {
         }
         try verifyVoice(in: candidate)
         let version = try command.version(of: binary, using: commands)
-        guard version == package.version else {
+        guard version == package.version, expectedVersion == nil || expectedVersion == version else {
             throw GuestDeveloperToolsError("The Codex package version does not match.")
         }
         try command.installPackage(candidate, replacing: previous)

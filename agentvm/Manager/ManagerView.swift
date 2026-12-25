@@ -25,6 +25,8 @@ struct ManagerView: View {
 
     private enum ManagerSheet: Identifiable {
         case diskUsage
+        case installerLibrary
+        case installSoftware(VMRecord, VMBoot)
         case create(VMCreationAttempt?)
         case saveBase(VMRecord)
         case clone(VMBaseRevision)
@@ -41,6 +43,8 @@ struct ManagerView: View {
         var id: String {
             switch self {
             case .diskUsage: "disk-usage"
+            case .installerLibrary: "installer-library"
+            case .installSoftware(let record, _): "install-software-\(record.id.uuidString)"
             case .create(let attempt): "create-\(attempt?.id.uuidString ?? "new")"
             case .saveBase(let record): "save-\(record.id.uuidString)"
             case .clone(let base): "clone-\(base.id.uuidString)"
@@ -144,6 +148,10 @@ struct ManagerView: View {
         }
         .sheet(item: $sheet) { item in
             switch item {
+            case .installerLibrary:
+                VMInstallerLibrarySheet(library: model.library)
+            case .installSoftware(let record, let boot):
+                VMInstallerLibrarySheet(library: model.library, target: (record, boot))
             case .diskUsage:
                 VMLibraryDiskUsageSheet(
                     library: model.library,
@@ -421,6 +429,7 @@ struct ManagerView: View {
             Spacer(minLength: 0)
             Menu("Library Options", systemImage: "ellipsis.circle") {
                 Button("Show in Finder", action: openLibraryInFinder)
+                Button("Installer Library…") { sheet = .installerLibrary }
                 Button("Disk Usage…") { sheet = .diskUsage }
                 if onLibraryChange != nil {
                     Button("Choose Library…") { choosingLibrary = true }
@@ -576,6 +585,13 @@ struct ManagerView: View {
                     if boot.canUpdateGuest {
                         Button("Update Guest…") { guestUpdateTarget = (record, boot) }
                     }
+                    if boot.liveGuestBuild()?.supportsInstallers == true, boot.guestUpdateControl != nil {
+                        Button("Install Software…") { sheet = .installSoftware(record, boot) }
+                            .disabled(boot.installer?.busy == true || boot.guestUpdate?.pending == true)
+                    }
+                    if let progress = boot.installer {
+                        metadata("Installation", progress.title)
+                    }
                     if record.supportsAgentVMGuest, !state.setupActive, let guidance = boot.guestGuidance {
                         Text(guidance).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
@@ -691,6 +707,12 @@ struct ManagerView: View {
                 }
             }
             upgradeVMRelationships(for: record)
+            if record.supportsAgentVMGuest && !state.setupActive {
+                let runtime = VMRuntime(library: model.library, record: record)
+                VMSoftwareInventoryView(
+                    inventory: GuestSoftwareInventory.read(from: runtime.directory),
+                    target: boot.map { (runtime, $0) })
+            }
             if let migration = model.codexMigrations[record.id] {
                 codexMigrationDetail(for: record, phase: migration)
             }
@@ -1183,6 +1205,7 @@ struct ManagerView: View {
                 }
             }
             administrator(for: .init(base: base))
+            VMSoftwareInventoryView(inventory: base.software, snapshot: true)
             if isCurrent, let draft {
                 HStack {
                     Text(model.readyRefreshVMs.contains(draft.id) ? "Ready to Save" : "Refresh in progress")

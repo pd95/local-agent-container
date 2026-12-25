@@ -1,6 +1,389 @@
+import AppKit
 import Darwin
 import Foundation
 import Observation
+
+struct GuestSoftwareInstallation: Sendable {
+    let work: URL
+    let media: GuestInstallerWire.Media
+    private var files: FileManager { .default }
+
+    func copyFromShare(_ directory: URL) throws -> URL {
+        let source = directory.appending(path: media.fileName)
+        let local = work.appending(path: media.fileName)
+        if media.item.kind == .app {
+            try GuestDeveloperToolsJob.verifyInstallerMount(at: source)
+            let tree = try GuestInstallerTree(source)
+            guard tree.bytes == media.bytes, tree.digest == media.digest else {
+                throw GuestDeveloperToolsError("The shared application changed.")
+            }
+            try files.copyItem(at: source, to: local)
+            guard try GuestInstallerTree(local) == tree else {
+                throw GuestDeveloperToolsError("The copied application did not match.")
+            }
+        } else {
+            let file = try GuestInstallerFile(media, in: directory)
+            try files.copyItem(at: file.checkedURL(), to: local)
+            _ = try GuestInstallerFile(media, in: work)
+        }
+        return local
+    }
+
+    func findApplications(in local: URL) throws -> [URL] {
+        let commands = GuestDeveloperToolsCommand(work: work)
+        switch media.item.kind {
+        case .app:
+            return [local]
+        case .zip:
+            let expanded = work.appending(path: "Expanded")
+            try files.createDirectory(at: expanded, withIntermediateDirectories: false)
+            _ = try commands.run("/usr/bin/tar", ["-xkf", local.path, "-C", expanded.path], timeout: .seconds(300))
+            return try GuestInstallerTree.applications(in: expanded)
+        case .dmg:
+            let mount = files.temporaryDirectory.appending(path: "AgentVM-Mount-\(UUID().uuidString)")
+            try files.createDirectory(at: mount, withIntermediateDirectories: false)
+            defer { _ = rmdir(mount.path) }
+            _ = try commands.run(
+                "/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount.path, local.path])
+            let extracted = work.appending(path: "Applications")
+            do {
+                try files.createDirectory(at: extracted, withIntermediateDirectories: false)
+                for app in try GuestInstallerTree.applications(in: mount) {
+                    let tree = try GuestInstallerTree(app)
+                    let folder = extracted.appending(path: UUID().uuidString)
+                    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+                    let target = folder.appending(path: app.lastPathComponent)
+                    try files.copyItem(at: app, to: target)
+                    guard try GuestInstallerTree(target) == tree else {
+                        throw GuestDeveloperToolsError("The application changed during copying.")
+                    }
+                }
+            } catch {
+                _ = try commands.run("/usr/bin/hdiutil", ["detach", mount.path])
+                throw error
+            }
+            _ = try commands.run("/usr/bin/hdiutil", ["detach", mount.path])
+            return try GuestInstallerTree.applications(in: extracted)
+        default:
+            return []
+        }
+    }
+
+    @MainActor
+    func chooseApplication(_ apps: [URL]) throws -> URL {
+        if apps.count == 1, let app = apps.first { return app }
+        guard !apps.isEmpty else { throw GuestDeveloperToolsError("No application was found in this installer.") }
+        let alert = NSAlert()
+        alert.messageText = "Choose an application"
+        let picker = NSPopUpButton(frame: .init(x: 0, y: 0, width: 300, height: 26))
+        picker.addItems(withTitles: apps.enumerated().map { "\($0.offset + 1). \($0.element.lastPathComponent)" })
+        alert.accessoryView = picker
+        alert.addButton(withTitle: "Install")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        guard alert.runModal() == .alertFirstButtonReturn, apps.indices.contains(picker.indexOfSelectedItem)
+        else { throw GuestDeveloperToolsError("Installation canceled.") }
+        return apps[picker.indexOfSelectedItem]
+    }
+
+    func installApp(_ app: URL) throws -> String? {
+        let infoPath = app.appending(path: "Contents/Info.plist")
+        guard let info = GuestToolInstallation.boundedPlist(at: infoPath),
+            let identifier = info["CFBundleIdentifier"] as? String, !identifier.isEmpty,
+            let executable = info["CFBundleExecutable"] as? String, !executable.contains("/"),
+            !executable.hasPrefix("."), !executable.isEmpty,
+            files.isExecutableFile(atPath: app.appending(path: "Contents/MacOS/\(executable)").path)
+        else { throw GuestDeveloperToolsError("Choose a complete macOS application.") }
+        guard identifier != "local.agentctl.AgentVM.Guest" else {
+            throw GuestDeveloperToolsError("Use AgentVM Setup to update Guest.")
+        }
+        let applications = files.homeDirectoryForCurrentUser.appending(path: "Applications")
+        try files.createDirectory(at: applications, withIntermediateDirectories: true)
+        var directory = stat()
+        guard lstat(applications.path, &directory) == 0, directory.st_mode & S_IFMT == S_IFDIR,
+            directory.st_uid == geteuid()
+        else { throw GuestDeveloperToolsError("Could not verify your Applications folder.") }
+        let target = applications.appending(path: app.lastPathComponent)
+        let candidate = applications.appending(path: ".install-\(UUID().uuidString)")
+        let source = try GuestInstallerTree(app)
+        defer { try? files.removeItem(at: candidate) }
+        try files.copyItem(at: app, to: candidate)
+        guard try GuestInstallerTree(candidate) == source else {
+            throw GuestDeveloperToolsError("The application changed while it was copied.")
+        }
+        guard renamex_np(candidate.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw GuestDeveloperToolsError("An app with this name is already installed. Check it in Applications.")
+        }
+        guard try GuestInstallerTree(target) == source else {
+            throw GuestDeveloperToolsError("Could not verify the installed application.")
+        }
+        return (info["CFBundleShortVersionString"] as? String).flatMap { GuestDetails.isVersionText($0) ? $0 : nil }
+    }
+
+    @MainActor
+    func openManually(_ local: URL) throws {
+        let downloads = files.homeDirectoryForCurrentUser.appending(path: "Downloads")
+        let folder = downloads.appending(path: "AgentVM-\(UUID().uuidString)")
+        try files.createDirectory(
+            at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let destination = folder.appending(path: local.lastPathComponent)
+        try files.moveItem(at: local, to: destination)
+        if media.item.kind == .pkg {
+            guard NSWorkspace.shared.open(destination) else {
+                throw GuestDeveloperToolsError("Open the package in Downloads to finish installation.")
+            }
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([destination])
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class GuestInstallerController {
+    var showingPicker = false
+    private(set) var items: [GuestInstallerItem] = []
+    private(set) var installed: GuestToolInstallation?
+    private(set) var busy = false
+    private(set) var message: String?
+    private(set) var problem: String?
+    @ObservationIgnored private var polling = false
+    @ObservationIgnored private var lastSession: GuestShutdown.Session?
+    @ObservationIgnored private var inventoryDue = true
+    @ObservationIgnored private var watchers: [DispatchSourceFileSystemObject] = []
+    @ObservationIgnored private var verifiedCodex: (version: String, file: GuestInstallerFile)?
+
+    private var applicationFolders: [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [URL(filePath: "/Applications"), home.appending(path: "Applications")]
+    }
+
+    func refreshInventory() { inventoryDue = true }
+
+    private func watchApplications() {
+        guard watchers.isEmpty else { return }
+        for folder in applicationFolders {
+            let fd = open(folder.path, O_EVTONLY | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            let watcher = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
+            watcher.setCancelHandler { close(fd) }
+            watcher.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.inventoryDue = true
+                    guard let self else { return }
+                    for watcher in self.watchers { watcher.cancel() }
+                    self.watchers.removeAll()
+                }
+            }
+            watcher.resume()
+            watchers.append(watcher)
+        }
+    }
+
+    private func publishInventory(session: GuestShutdown.Session) async {
+        inventoryDue = false
+        watchApplications()
+        let directories = applicationFolders
+        do {
+            var entries = try await Task.detached(priority: .utility) {
+                try GuestSoftwareInventory.applications(in: directories)
+            }.value
+            for tool in GuestDeveloperTool.installationOrder {
+                let status = await GuestToolInstallation.detect(tool)
+                guard status != .unavailable else { throw GuestDeveloperToolsError("Could not verify \(tool.title).") }
+                guard case .installed(let version, _, _) = status else { continue }
+                let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
+                let managed =
+                    tool == .codex && verifiedCodex?.version == version
+                    && (try? verifiedCodex?.file.checkedURL()) == executable
+                if tool == .codex && !managed { verifiedCodex = nil }
+                let entry = GuestSoftwareInventory.Entry(
+                    id: tool.rawValue, name: tool.title, version: version, managed: managed ? true : nil)
+                entries.append(entry)
+            }
+            _ = try await GuestInstallerWire.send(.inventory(entries), session: session)
+        } catch {
+            _ = try? await GuestInstallerWire.send(.inventoryFailed, session: session)
+        }
+    }
+
+    func poll(session: GuestShutdown.Session, show: @escaping @MainActor () -> Void) {
+        guard !polling, !busy, !showingPicker else { return }
+        polling = true
+        Task {
+            defer { polling = false }
+            guard let result = try? await GuestInstallerWire.send(.poll, session: session) else {
+                lastSession = nil
+                return
+            }
+            if lastSession != session {
+                lastSession = session
+                inventoryDue = true
+            }
+            if case .refreshInventory = result { inventoryDue = true }
+            if case .install(let id, let item) = result,
+                item.isValid, !busy, !showingPicker
+            {
+                await install(item, session: session, managerRequest: id)
+                if problem != nil { show() }
+            }
+            if inventoryDue, !busy { await publishInventory(session: session) }
+        }
+    }
+
+    func refresh(session: GuestShutdown.Session) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        problem = nil
+        installed = await GuestToolInstallation.detect(.codex)
+        do {
+            guard case .catalog(let entries) = try await GuestInstallerWire.send(.catalog, session: session),
+                entries.allSatisfy(\.isValid)
+            else { throw GuestDeveloperToolsError("Could not read the Mac installer library.") }
+            items = entries
+        } catch {
+            items = []
+            problem = error.localizedDescription
+        }
+    }
+
+    func install(_ item: GuestInstallerItem, session: GuestShutdown.Session, managerRequest: UUID? = nil) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        let request = managerRequest ?? UUID()
+        message = "Preparing installer…"
+        problem = nil
+        do {
+            let operation = GuestInstallerWire.Operation.prepare(
+                request: request, item: item.id, fromManager: managerRequest != nil)
+            guard case .ready(let media) = try await GuestInstallerWire.send(operation, session: session),
+                media.isValid, media.item == item
+            else { throw GuestDeveloperToolsError("The selected installer changed. Refresh and choose again.") }
+            message = "Installing \(item.product)…"
+            if item.kind != .codex {
+                try await installSoftware(media, request: request, session: session)
+                inventoryDue = true
+                return
+            }
+            let version = try await Task.detached(priority: .userInitiated) {
+                try await Self.installCodex(media, request: request, expectedVersion: item.version)
+            }.value
+            try await release(request, session: session)
+            message = "Verifying installation…"
+            installed = await GuestToolInstallation.detect(.codex)
+            guard case .installed(let actual, _, true) = installed, actual == version, version == item.version
+            else { throw GuestDeveloperToolsError("Could not verify the installed Codex CLI version.") }
+            showingPicker = false
+            _ = try await GuestInstallerWire.send(.finish(request: request, version: actual), session: session)
+            let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
+            if let file = try? GuestInstallerFile(executable) { verifiedCodex = (actual, file) }
+            inventoryDue = true
+            message = "Codex CLI \(actual) installed."
+        } catch {
+            try? await release(request, session: session)
+            _ = try? await GuestInstallerWire.send(.finish(request: request, version: nil), session: session)
+            message = nil
+            problem = error.localizedDescription
+        }
+    }
+
+    private func installSoftware(
+        _ media: GuestInstallerWire.Media, request: UUID, session: GuestShutdown.Session
+    ) async throws {
+        let folder = try await Self.mountedFolder(media, request: request)
+        if let tool = media.item.kind.tool {
+            let manifest = folder.appending(path: GuestDeveloperToolsJob.filename)
+            let deadline = ContinuousClock.now + .seconds(12)
+            while !FileManager.default.fileExists(atPath: manifest.path), .now < deadline {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let job = try GuestDeveloperToolsJob.read(from: folder, id: request).job
+            guard media.matches(job) else { throw GuestDeveloperToolsError("The selected installer changed.") }
+            _ = try await GuestInstallerWire.send(.attention(request: request), session: session)
+            let controller = GuestDeveloperToolsController()
+            guard controller.receive(request, managed: true) else {
+                throw GuestDeveloperToolsError("The installer is unavailable.")
+            }
+            while controller.report?.phase.isFinished != true {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            try await release(request, session: session)
+            guard let report = controller.report, report.phase == .complete, report.message == nil,
+                let result = report.results.first(where: { $0.tool == tool }),
+                let version = result.version, result.failure == nil
+            else { throw GuestDeveloperToolsError("Check the installer result in Guest.") }
+            let status = await GuestToolInstallation.detect(tool)
+            guard case .installed(let actual, _, _) = status, actual == version else {
+                throw GuestDeveloperToolsError("Could not verify the installed tool.")
+            }
+            let finished = GuestInstallerWire.Operation.finish(
+                request: request, version: actual, needsFirstLaunch: result.needsFirstLaunch == true)
+            _ = try await GuestInstallerWire.send(finished, session: session)
+            message = result.needsFirstLaunch == true ? "Open Xcode to finish setup." : "\(tool.title) installed."
+            showingPicker = false
+            return
+        }
+        let work = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(
+            at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: work) }
+        let installer = GuestSoftwareInstallation(work: work, media: media)
+        let local = try await Task.detached { try installer.copyFromShare(folder) }.value
+        try await release(request, session: session)
+        if media.item.kind == .pkg || media.item.kind == .manual {
+            try installer.openManually(local)
+            let handoff = GuestInstallerWire.Operation.finish(request: request, version: nil, manual: true)
+            _ = try await GuestInstallerWire.send(handoff, session: session)
+            message = "Finish installation in Guest. The result has not been verified."
+        } else {
+            let apps = try await Task.detached { try installer.findApplications(in: local) }.value
+            if apps.count > 1 { _ = try await GuestInstallerWire.send(.attention(request: request), session: session) }
+            let app = try installer.chooseApplication(apps)
+            let version = try await Task.detached { try installer.installApp(app) }.value
+            let result = GuestInstallerWire.Operation.finish(request: request, version: version, verified: true)
+            _ = try await GuestInstallerWire.send(result, session: session)
+            message = "\(app.deletingPathExtension().lastPathComponent) installed."
+        }
+        showingPicker = false
+    }
+
+    private func release(_ request: UUID, session: GuestShutdown.Session) async throws {
+        guard case .accepted = try await GuestInstallerWire.send(.release(request: request), session: session)
+        else { throw GuestDeveloperToolsError("Could not release the installer.") }
+    }
+
+    private nonisolated static func mountedFolder(
+        _ media: GuestInstallerWire.Media, request: UUID
+    ) async throws -> URL {
+        let folder = GuestInstallerWire.directory.appending(path: request.uuidString)
+        let deadline = ContinuousClock.now + .seconds(12)
+        while !FileManager.default.fileExists(atPath: folder.appending(path: media.fileName).path),
+            .now < deadline
+        {
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        try GuestDeveloperToolsJob.verifyInstallerMount(at: folder)
+        return folder
+    }
+
+    private nonisolated static func installCodex(
+        _ media: GuestInstallerWire.Media, request: UUID, expectedVersion: String?
+    ) async throws -> String {
+        let folder = try await mountedFolder(media, request: request)
+        let archive = try GuestInstallerFile(media, in: folder)
+        let work = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(
+            at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: work) }
+        let result = try GuestCodexArchiveInstaller(commands: .init(work: work))
+            .install(archive, expectedVersion: expectedVersion)
+        guard let version = result.version else { throw GuestDeveloperToolsError("Codex CLI version unavailable.") }
+        return version
+    }
+}
 
 @MainActor
 @Observable
@@ -21,7 +404,7 @@ final class GuestDeveloperToolsController {
         }
     }
 
-    func receive(_ id: UUID) -> Bool {
+    func receive(_ id: UUID, managed: Bool = false) -> Bool {
         guard report?.jobID != id, work == nil, GuestInstall.isInstalled else { return false }
         hasManagedJob = true
         let result = GuestDeveloperToolsWorker.resultFile(id)
@@ -31,7 +414,7 @@ final class GuestDeveloperToolsController {
             startMonitor(id: id, process: nil, timeout: .seconds(6700))
             return true
         }
-        let share = GuestDeveloperToolsJob.guestShare
+        let share = GuestDeveloperToolsWorker.installerShare(for: id, managed: managed)
         if !FileManager.default.fileExists(atPath: share.appending(path: GuestDeveloperToolsJob.filename).path) {
             if waitingForManifest?.id != id {
                 waitingForManifest = (id, ContinuousClock.now + .seconds(6))
@@ -57,7 +440,7 @@ final class GuestDeveloperToolsController {
                     ? true : nil)
             try JSONEncoder().encode(initial).write(to: result, options: .withoutOverwriting)
             report = initial
-            process = try launchAuthorization(id)
+            process = try launchAuthorization(id, managed: managed)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
             // Another Guest process created the result. Attach to its worker.
         } catch {
@@ -77,13 +460,14 @@ final class GuestDeveloperToolsController {
         }
     }
 
-    private func launchAuthorization(_ id: UUID) throws -> Process {
+    private func launchAuthorization(_ id: UUID, managed: Bool) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw GuestDeveloperToolsError("Could not locate AgentVM-Guest.")
         }
         let process = Process()
         process.executableURL = executable
-        process.arguments = [GuestDeveloperToolsWorker.authorizeArgument, id.uuidString]
+        let argument = managed ? GuestDeveloperToolsWorker.managedArgument : GuestDeveloperToolsWorker.authorizeArgument
+        process.arguments = [argument, id.uuidString]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

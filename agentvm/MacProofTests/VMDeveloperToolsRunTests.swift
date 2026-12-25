@@ -7,6 +7,247 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func discoversNestedApplicationsWithoutDescendingIntoBundles() throws {
+        try withRuntime { runtime in
+            let root = runtime.directory
+            let first = root.appending(path: "Product/Example.app")
+            let second = root.appending(path: "Tools/Utility.app")
+            for app in [first, second] {
+                let helper = app.appending(path: "Contents/Helpers/Helper.app")
+                try FileManager.default.createDirectory(at: helper, withIntermediateDirectories: true)
+            }
+            let choices = try GuestInstallerTree.applications(in: root)
+            #expect(choices.map(\.lastPathComponent) == ["Example.app", "Utility.app"])
+        }
+    }
+
+    @Test func catalogStagesOneApplicationAndRejectsEscapingLinks() throws {
+        try withRuntime { runtime in
+            let files = FileManager.default
+            let store = VMInstallerLibrary(library: runtime.library)
+            let app = runtime.library.root.appending(path: "Example.app")
+            let executable = app.appending(path: "Contents/MacOS/Example")
+            try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1, 2, 3]).write(to: executable)
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            let plist = [
+                "CFBundleIdentifier": "local.example", "CFBundleExecutable": "Example",
+                "CFBundleShortVersionString": "1.2.3",
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+            try data.write(to: app.appending(path: "Contents/Info.plist"))
+            let link = app.appending(path: "Contents/Link")
+            try files.createSymbolicLink(atPath: link.path, withDestinationPath: "MacOS/Example")
+            let item = try store.importInstaller(app)
+            #expect(item.kind == .app && item.version == "1.2.3")
+            try files.removeItem(at: link)
+            try files.createSymbolicLink(at: link, withDestinationURL: runtime.library.root)
+            #expect(throws: GuestDeveloperToolsError.self) { try store.importInstaller(app) }
+            let stage = runtime.directory.appending(path: "stage")
+            try files.createDirectory(at: stage, withIntermediateDirectories: false)
+            let media = try store.stage(item.id, at: stage)
+            let tree = try GuestInstallerTree(stage.appending(path: media.fileName))
+            #expect(tree.digest == media.digest)
+            #expect(try store.catalog() == [item])
+        }
+    }
+
+    @Test func localFormatsPreserveToolRequestsAndExcludeRestoreImages() throws {
+        try withRuntime { runtime in
+            let store = VMInstallerLibrary(library: runtime.library)
+            try store.prepare()
+            let names = [
+                "Example.zip", "Example.dmg", "Example.pkg", "Homebrew.pkg", "Xcode.xip",
+                "Command_Line_Tools.dmg", "Manual.txt", "macOS.ipsw",
+            ]
+            for name in names { try Data([1, 2]).write(to: store.directory.appending(path: name)) }
+            let items = try store.catalog()
+            #expect(items.count == 7)
+            #expect(items.filter { $0.kind.tool != nil }.count == 3)
+            let clt = try #require(items.first { $0.kind == .commandLineTools })
+            let request = UUID()
+            let folder = runtime.directory.appending(path: request.uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let media = try store.stage(clt.id, at: folder, request: request)
+            let job = try GuestDeveloperToolsJob.read(from: folder, id: request).job
+            #expect(job.selectedTools == [.commandLineTools] && job.usesSavedAdministrator == nil)
+            #expect(job.media.first?.digest == media.digest)
+            #expect(media.matches(job))
+            let unauthorized = GuestDeveloperToolsJob(id: request, media: job.media, usesSavedAdministrator: true)
+            #expect(!media.matches(unauthorized))
+        }
+    }
+
+    @Test func inventoryReflectsManualApplicationChangesAndSkipsLinks() throws {
+        try withRuntime { runtime in
+            let root = runtime.library.root
+            let app = root.appending(path: "Demo.app")
+            let info = app.appending(path: "Contents/Info.plist")
+            let files = FileManager.default
+            try files.createDirectory(at: info.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let plist = ["CFBundleIdentifier": "local.demo", "CFBundleShortVersionString": "1.0"]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+            try data.write(to: info)
+            try files.createSymbolicLink(at: root.appending(path: "Other.app"), withDestinationURL: app)
+            let observed = try GuestSoftwareInventory.applications(in: [root])
+            #expect(observed == [.init(id: "local.demo", name: "Demo", version: "1.0")])
+            try files.removeItem(at: app)
+            #expect(try GuestSoftwareInventory.applications(in: [root]).isEmpty)
+        }
+    }
+
+    @Test func abandonedInstallerRequestsReleaseOnlyTheirOwnMediaAndAllowRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let library = VMLibrary(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try library.prepare()
+        let catalog = VMInstallerLibrary(library: library)
+        let archive = root.appending(path: GuestCodexReleaseArchive.filename)
+        let files = ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg", "codex-package.json"]
+        for name in files {
+            let target = root.appending(path: name)
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let json = #"{"version":"0.9.0","target":"aarch64-apple-darwin","variant":"codex"}"#
+            try Data(json.utf8).write(to: target)
+        }
+        let tar = Process()
+        tar.executableURL = URL(filePath: "/usr/bin/tar")
+        tar.currentDirectoryURL = root
+        tar.arguments = ["-czf", archive.path] + files
+        try tar.run()
+        tar.waitUntilExit()
+        try #require(tar.terminationStatus == 0)
+        let item = try catalog.importInstaller(archive)
+        let storage = VMInstallerStorage(catalog: catalog, session: root.appending(path: "session"))
+        try storage.prepare()
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        var current: GuestShutdown.Session? = session
+        let service = VMInstallerService(storage: storage, current: { current }, report: { _ in })
+        let stage = storage.setup.appending(path: "installers")
+        try #require(service.request(item, session: session))
+        #expect(!service.request(item, session: session))
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        guard case .install(let request, let offered) = await service.handle(poll) else {
+            Issue.record("The Manager request did not reach Guest.")
+            return
+        }
+        #expect(offered == item)
+        let wrong = GuestInstallerWire.Operation.prepare(
+            request: request, item: String(repeating: "a", count: 64), fromManager: true)
+        guard case .failed = await service.handle(.init(session: session, operation: wrong)) else {
+            Issue.record("The runner accepted a different selection.")
+            return
+        }
+        service.observe(session, at: .now + .seconds(31))
+        #expect(!service.busy)
+        let late = GuestInstallerWire.Operation.prepare(request: request, item: item.id, fromManager: true)
+        guard case .failed = await service.handle(.init(session: session, operation: late)) else {
+            Issue.record("The runner accepted an expired Manager request.")
+            return
+        }
+        let first = UUID()
+        let pending = Task {
+            await service.handle(.init(session: session, operation: .prepare(request: first, item: item.id)))
+        }
+        while !service.busy { await Task.yield() }
+        _ = await service.handle(.init(session: session, operation: .release(request: first)))
+        _ = await pending.value
+        #expect(!service.busy)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path).isEmpty)
+        for index in 0..<3 {
+            let id = UUID()
+            let reply = await service.handle(.init(session: session, operation: .prepare(request: id, item: item.id)))
+            guard case .ready = reply else {
+                Issue.record("The retry did not stage the installer.")
+                return
+            }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path) == [id.uuidString])
+            if index == 0 {
+                service.observe(nil, at: .now + .seconds(301))
+            } else if index == 1 {
+                service.observe(.init(guestBoot: session.guestBoot, user: session.user, app: UUID()))
+            } else {
+                current = nil
+                let release = GuestInstallerWire.Request(session: session, operation: .release(request: id))
+                for _ in 0..<2 {
+                    guard case .accepted = await service.handle(release) else {
+                        Issue.record("Release failed")
+                        return
+                    }
+                }
+                let result = GuestInstallerWire.Operation.finish(request: id, version: item.version)
+                _ = await service.handle(.init(session: session, operation: result))
+            }
+            #expect(!service.busy)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path).isEmpty)
+        }
+        current = session
+        guard case .failed = await service.handle(.init(session: session, operation: late)) else {
+            Issue.record("The runner accepted a replayed Manager request.")
+            return
+        }
+        await service.stop()
+    }
+
+    @Test func managedCodexSelectionSurvivesImportAndRejectsStaleFinderEntries() throws {
+        try withRuntime { runtime in
+            let files = FileManager.default
+            let library = VMInstallerLibrary(library: runtime.library)
+            let archive = runtime.library.root.appending(path: GuestCodexReleaseArchive.filename)
+            let manifest = runtime.library.root.appending(path: "codex-package.json")
+            let members = ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg"]
+            for name in members {
+                let target = runtime.library.root.appending(path: name)
+                try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data([1]).write(to: target)
+            }
+            func writeArchive(_ version: String, complete: Bool = true) throws {
+                let data = try JSONEncoder().encode([
+                    "version": version, "target": "aarch64-apple-darwin", "variant": "codex",
+                ])
+                try data.write(to: manifest)
+                let tar = Process()
+                tar.executableURL = URL(filePath: "/usr/bin/tar")
+                tar.currentDirectoryURL = runtime.library.root
+                tar.arguments = ["-czf", archive.path, manifest.lastPathComponent]
+                if complete { tar.arguments?.append(contentsOf: members) }
+                try tar.run()
+                tar.waitUntilExit()
+                try #require(tar.terminationStatus == 0)
+            }
+            try writeArchive("0.9.0", complete: false)
+            #expect(throws: GuestDeveloperToolsError.self) { try library.importInstaller(archive) }
+            try writeArchive("0.9.0")
+            let first = try library.importInstaller(archive)
+            let second = try library.importInstaller(archive)
+            try #require(first.id != second.id)
+            try writeArchive("0.10.0")
+            let extra = library.directory.appending(path: "Finder")
+            try files.createDirectory(at: extra, withIntermediateDirectories: false)
+            let added = extra.appending(path: archive.lastPathComponent)
+            try files.copyItem(at: archive, to: added)
+            try files.copyItem(at: archive, to: extra.appending(path: ".import-codex.tar.gz"))
+            try files.createSymbolicLink(at: extra.appending(path: "codex-link.tar.gz"), withDestinationURL: archive)
+            try files.removeItem(at: archive)
+            let items = try library.catalog()
+            #expect(items.contains(first) && items.contains(second))
+            #expect(items.map(\.version) == ["0.10.0", "0.9.0", "0.9.0"])
+            let folder = runtime.directory.appending(path: "stage")
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            let media = try library.stage(first.id, at: folder)
+            #expect(media.isValid && media.bytes == first.bytes)
+            _ = try GuestInstallerFile(media, in: folder)
+            try writeArchive("0.11.0")
+            try Data(contentsOf: archive).write(to: added)
+            #expect(throws: AgentVMError.self) { try library.stage(items[0].id, at: folder) }
+            try files.removeItem(at: added)
+            #expect(throws: AgentVMError.self) { try library.stage(items[0].id, at: folder) }
+            #expect(throws: AgentVMError.self) { try library.stage("../outside", at: folder) }
+            #expect(try library.catalog().count == 2)
+        }
+    }
+
     @Test func newlyStagedRefreshToolsAreNotInterruptedBeforeTheRunnerPublishesItsBoot() throws {
         try withRuntime { runtime in
             var record = runtime.record

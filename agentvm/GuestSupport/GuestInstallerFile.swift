@@ -26,6 +26,15 @@ struct GuestInstallerFile {
         _ = try checkedURL()
     }
 
+    init(_ media: GuestInstallerWire.Media, in directory: URL) throws {
+        guard media.isValid else { throw GuestDeveloperToolsError("The installer description is invalid.") }
+        try self.init(directory.appending(path: media.fileName))
+        guard identity.st_size == media.bytes,
+            try GuestDeveloperToolsJob.digest(of: file, bytes: media.bytes) == media.digest
+        else { throw GuestDeveloperToolsError("The selected installer changed before installation.") }
+        _ = try checkedURL()
+    }
+
     func checkedURL() throws -> URL {
         var opened = stat()
         var current = stat()

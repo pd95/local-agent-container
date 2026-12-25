@@ -34,7 +34,10 @@ enum AgentVMGuestEntry {
             dispatchMain()
         }
         if let mode = arguments.first,
-            [GuestDeveloperToolsWorker.authorizeArgument, GuestDeveloperToolsWorker.installArgument].contains(mode)
+            [
+                GuestDeveloperToolsWorker.authorizeArgument, GuestDeveloperToolsWorker.managedArgument,
+                GuestDeveloperToolsWorker.installArgument,
+            ].contains(mode)
         {
             GuestDeveloperToolsWorker.run(arguments)
         }
@@ -107,7 +110,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        state.installing ? .terminateCancel : .terminateNow
+        state.installing || state.installers.busy ? .terminateCancel : .terminateNow
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -148,7 +151,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         keepSetupWindowVisible(window)
     }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool { !state.installing }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { !state.installing && !state.installers.busy }
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
@@ -204,6 +207,7 @@ final class GuestAppState {
     private(set) var sessionSettings: GuestSessionSettings?
     var passwordRequestPresentation = 0
     let developerTools = GuestDeveloperToolsController()
+    let installers = GuestInstallerController()
     let passwordRequest = GuestPasswordRequestController()
     let administratorEnrollment = GuestAdministratorEnrollment()
     private(set) var administratorStatus: GuestAdministratorVerification.Status?
@@ -229,7 +233,7 @@ final class GuestAppState {
     @ObservationIgnored private var shutdownRequest: GuestShutdown.Request?
     @ObservationIgnored private var shutdownResult: GuestShutdown.Result?
 
-    private var shutdownSession: GuestShutdown.Session? {
+    var shutdownSession: GuestShutdown.Session? {
         guard isInstalled, let boot = GuestBoot.id, let user = GuestBoot.consoleUser else { return nil }
         return .init(guestBoot: boot, user: user, app: shutdownApp)
     }
@@ -348,7 +352,7 @@ final class GuestAppState {
                         guard let shutdownSession, let build, build.identity == installed else { return nil }
                         return .init(
                             session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild(),
-                            supportsUpdate: canUpdate, execSession: session)
+                            supportsUpdate: canUpdate, execSession: session, supportsInstallers: true)
                     }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
@@ -358,7 +362,7 @@ final class GuestAppState {
                 if !reachedHost || administrator != administratorStatus?.account { administratorStatus = nil }
                 if contact?.checkedAdministrator == true { administratorStatus = contact?.administrator }
                 administratorEnrollment.receivedStatus(administratorStatus)
-                if let request = contact?.shutdown { receiveShutdown(request) }
+                if let request = contact?.shutdown { await receiveShutdown(request) }
                 if let update = contact?.update, canUpdate, let offered = await GuestInstall.mountedBuild(),
                     canUpdateNow(update, offered: offered)
                 {
@@ -387,6 +391,11 @@ final class GuestAppState {
                 if let job = contact?.developerToolsID, developerTools.receive(job) {
                     presentSetupOnce(showJob)
                 }
+                if reachedHost, let shutdownSession, canUpdate, !installers.busy {
+                    installers.poll(session: shutdownSession, show: showJob)
+                } else if !reachedHost {
+                    installers.refreshInventory()
+                }
                 setupPresentation.updateConnection(reachedHost)
                 loginStatus = SMAppService.mainApp.status
                 do {
@@ -409,6 +418,7 @@ final class GuestAppState {
     private var canUpdate: Bool {
         !installing && !requestingRestart && shutdownRequest == nil && codexMigration == nil
             && setupPlan?.isComplete != false && !developerTools.hasManagedJob && !administratorEnrollment.busy
+            && !installers.busy
     }
 
     private func canUpdateNow(_ request: GuestUpdate.Request, offered: GuestBuild) -> Bool {
@@ -417,9 +427,17 @@ final class GuestAppState {
             .init(session: shutdownSession, installed: installed, offered: offered, supportsUpdate: true))
     }
 
-    private func receiveShutdown(_ request: GuestShutdown.Request) {
-        guard shutdownRequest == nil, shutdownSession == request.session, !installing else { return }
+    private func receiveShutdown(_ request: GuestShutdown.Request) async {
+        guard shutdownRequest == nil, shutdownSession == request.session else { return }
+        if installing || installers.busy {
+            shutdownResult = .init(request: request, outcome: .busy)
+            return
+        }
         shutdownRequest = request
+        if installers.showingPicker {
+            installers.showingPicker = false
+            try? await Task.sleep(for: .milliseconds(400))
+        }
         let outcome = GuestShutdownAction.submit(request)
         shutdownResult = .init(request: request, outcome: outcome)
     }

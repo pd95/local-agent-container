@@ -25,7 +25,13 @@ struct BaseStoreTests {
         try withSource { runtime in
             let store = VMBaseStore(library: runtime.library)
             try runtime.recordCleanShutdown(bootID: UUID())
+            let source = runtime.directory.appending(path: "software.json")
+            let inventory = GuestSoftwareInventory(
+                observedAt: Date(), entries: [.init(id: "codex", name: "Codex CLI", version: "0.172.0")])
+            try runtime.library.write(inventory, to: source)
             let base = try store.save(source: runtime.record, name: "Reusable")
+            try runtime.library.write(GuestSoftwareInventory(observedAt: Date(), entries: []), to: source)
+            #expect(try store.snapshot(base.id).software == inventory)
             #expect(base.sourceVMID == runtime.record.id)
             #expect(try runtime.library.records() == [runtime.record])
             #expect(try store.revisions() == [base])

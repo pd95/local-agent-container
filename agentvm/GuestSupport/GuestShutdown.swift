@@ -14,7 +14,7 @@ enum GuestShutdown {
     }
 
     enum Outcome: String, Codable, Sendable {
-        case submitted, denied, failed, unconfirmed
+        case submitted, denied, failed, unconfirmed, busy
     }
 
     struct Result: Codable, Equatable, Sendable {
