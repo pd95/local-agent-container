@@ -348,7 +348,7 @@ final class GuestAppState {
                         guard let shutdownSession, let build, build.identity == installed else { return nil }
                         return .init(
                             session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild(),
-                            supportsUpdate: canUpdate)
+                            supportsUpdate: canUpdate, execSession: session)
                     }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }

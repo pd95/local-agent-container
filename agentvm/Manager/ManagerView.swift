@@ -329,7 +329,8 @@ struct ManagerView: View {
             if target.boot.guestCommandReadiness != nil, target.boot.guestCommandReadiness != .revoked {
                 Text(
                     """
-                    AgentVM will replace Guest and reconnect. Finish any active work first. +                    Command access ends when replacement starts. To use commands again, shut down and start +                    with Guest Commands enabled.
+                    Finish active work before updating. Guest Commands will end when replacement starts. \
+                    To use commands again, shut down and start with Guest Commands enabled.
                     """)
             } else {
                 Text("AgentVM will replace Guest and reconnect.")
@@ -605,6 +606,19 @@ struct ManagerView: View {
                             state.starting || state.setupActive || state.saving || model.trashing.contains(record.id))
                     }
                     if record.isCloneSource && record.supportsAgentVMGuest {
+                        GridRow {
+                            Text("Guest Updates on Startup").foregroundStyle(.secondary)
+                            Toggle(
+                                "Update Guest automatically when offline",
+                                isOn: Binding(
+                                    get: { record.automaticGuestUpdates != false },
+                                    set: { model.setAutomaticGuestUpdates($0, for: record) })
+                            )
+                            .disabled(
+                                state.starting || state.setupActive || state.saving
+                                    || model.trashing.contains(record.id)
+                            )
+                        }
                         GridRow {
                             Text("Guest Commands on Startup").foregroundStyle(.secondary)
                             Toggle(

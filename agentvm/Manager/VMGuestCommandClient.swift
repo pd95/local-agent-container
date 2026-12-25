@@ -69,6 +69,7 @@ enum VMGuestCommandClient {
             guard let current = runtime.status(), current.id == boot.id, current.shutdown == nil else {
                 throw AgentVMError("The selected VM stopped or restarted while waiting for Guest.")
             }
+            if let failure = current.startupUpdateFailure { throw AgentVMError(failure) }
             switch current.guestCommandReadiness {
             case .unsupported:
                 throw failure(.unsupported, vm: runtime.record.name)

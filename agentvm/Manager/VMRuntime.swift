@@ -37,6 +37,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestUpdate: GuestUpdate.Phase?
     var guestUpdateFinishedAt: TimeInterval?
     var guestUpdateSession: GuestShutdown.Session?
+    var startupUpdateFailure: String?
     var clockReading: ClockReading?
     var xcodeMCP: GuestXcodeMCP?
     var xcodeMCPObservedAt: TimeInterval?
@@ -149,6 +150,13 @@ struct VMBoot: Codable, Equatable, Sendable {
 
     var canUpdateGuest: Bool { canUpdateGuest(at: ProcessInfo.processInfo.systemUptime) }
 
+    mutating func recordGuestUpdate(_ phase: GuestUpdate.Phase, at uptime: TimeInterval) {
+        guestUpdate = phase
+        startupUpdateFailure = nil
+        guestUpdateFinishedAt = phase.pending ? nil : uptime
+        guestUpdateSession = guestBuild?.session
+    }
+
     private func canUpdateGuest(at uptime: TimeInterval) -> Bool {
         guard guestUpdateControl != nil, guestUpdate?.pending != true, let report = liveGuestBuild(at: uptime),
             report.supportsUpdate, let offered = report.offered
@@ -158,6 +166,17 @@ struct VMBoot: Codable, Equatable, Sendable {
 
     func hasVerifiedGuestSetup(_ journal: VMGuestSetupJournal?) -> Bool {
         privateSetupEnded == true && journal?.provesCompletion == true && journal?.coldBootID == id
+    }
+}
+
+struct GuestStartupCheck {
+    private var remainingSamples = 4
+
+    mutating func isComplete(_ report: GuestBuild.Report?) -> Bool {
+        // Early contacts can precede the setup mount or time out during signature verification.
+        // Legacy Guests never report a build, so keep this wait bounded.
+        remainingSamples -= 1
+        return report?.offered != nil || remainingSamples <= 0
     }
 }
 
@@ -269,6 +288,17 @@ struct VMRuntime {
         }
     }
 
+    func setAutomaticGuestUpdates(_ enabled: Bool) throws {
+        guard record.isCloneSource, record.supportsAgentVMGuest else {
+            throw AgentVMError("Guest updates require an ordinary VM with macOS 15 or later.")
+        }
+        try updateStoppedRecord(busy: "Shut down this VM before changing automatic Guest updates.") {
+            var updated = record
+            updated.automaticGuestUpdates = enabled ? nil : false
+            try library.write(updated, to: directory.appending(path: "vm.json"))
+        }
+    }
+
     func rename(_ enteredName: String) throws {
         guard record.temporaryTest != true else { throw AgentVMError("Temporary test VMs cannot be renamed.") }
         let name = try VMCreation.validatedName(enteredName, requiresName: true)
@@ -352,13 +382,14 @@ struct VMRuntime {
         showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
         installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false,
         savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Entry)? = nil,
-        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false
+        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false, skipGuestUpdate: Bool = false
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
         try requireCurrentRecord()
         try checkPrivateSetupBoot(nil, bootID: bootID, provisioning: nil)
         if let running = status() {
+            guard !skipGuestUpdate else { throw AgentVMError("Use --no-guest-update when starting a stopped VM.") }
             guard password == nil, installers == nil else { throw AgentVMError("This VM is already running.") }
             guard offline != true || !running.networkConnected else {
                 throw AgentVMError("Shut down the running VM before starting it without networking.")
@@ -428,7 +459,7 @@ struct VMRuntime {
             let runner = try spawn(
                 bootID: bootID, showConsole: showConsole, offline: offline, provisioning: provisioning,
                 developerTools: toolsRun != nil, cltAuthorization: grant,
-                guestCommands: grantsCommands && toolsRun == nil)
+                guestCommands: grantsCommands && toolsRun == nil, skipGuestUpdate: skipGuestUpdate)
             process = runner
             return try await waitForBoot(runner, id: bootID)
         } catch {
@@ -487,7 +518,8 @@ struct VMRuntime {
     func spawn(
         bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil,
         privateNetworkProof: VMPrivateSetupProof? = nil, developerTools: Bool = false,
-        cltAuthorization: GuestCLTAuthorization.Grant? = nil, guestCommands: Bool = false
+        cltAuthorization: GuestCLTAuthorization.Grant? = nil, guestCommands: Bool = false,
+        skipGuestUpdate: Bool = false
     ) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw AgentVMError("Could not locate the AgentVM executable.")
@@ -504,6 +536,7 @@ struct VMRuntime {
         if let privateNetworkProof { process.arguments?.append(privateNetworkProof.rawValue) }
         if developerTools { process.arguments?.append("developer-tools") }
         if guestCommands { process.arguments?.append("guest-commands") }
+        if skipGuestUpdate { process.arguments?.append("no-guest-update") }
         try Data().write(to: logFile, options: .atomic)
         let log = try FileHandle(forWritingTo: logFile)
         defer { try? log.close() }
@@ -591,6 +624,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var guestCommands: VMGuestCommandSocket?
     private var xcodeMCPController: VMGuestXcodeMCPController?
     private let startsGuestCommands: Bool
+    private var checkStartupUpdate: Bool
+    private var startupCheck = GuestStartupCheck()
+    private var automaticUpdate = false
     private var passwordRequests: GuestPasswordRequestListener?
     private var administratorEnrollment: GuestAdministratorEnrollmentListener?
     private var administratorController: VMGuestAdministratorController?
@@ -639,7 +675,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     init(
         runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?,
         privateNetworkProof: VMPrivateSetupProof?, developerTools: Bool = false,
-        cltGrant: GuestCLTAuthorization.Grant? = nil, startsGuestCommands: Bool = false
+        cltGrant: GuestCLTAuthorization.Grant? = nil, startsGuestCommands: Bool = false, skipGuestUpdate: Bool = false
     ) {
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
@@ -648,6 +684,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         self.privateNetworkProof = privateNetworkProof
         startsDeveloperTools = developerTools
         self.startsGuestCommands = startsGuestCommands
+        checkStartupUpdate =
+            !skipGuestUpdate && runtime.record.automaticGuestUpdates != false
+            && !connected && provisioning == nil && privateNetworkProof == nil && !developerTools
         self.cltGrant = cltGrant
     }
 
@@ -835,8 +874,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     return isOrdinarySession && (refreshRun == nil || passwordRequests != nil)
                 },
                 requestsExec: { [weak self] in
-                    guard let commands = self?.guestCommands else { return false }
-                    return commands.readiness != .revoked
+                    guard let self, let commands = guestCommands else { return false }
+                    return commands.readiness != .revoked && !checkStartupUpdate && boot.guestUpdate?.pending != true
                 },
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
             if relayAvailable, refreshRun == nil, codexMigration == nil {
@@ -845,6 +884,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     claim: { [weak self] in self?.claimUpdate($0) == true })
                 boot.guestUpdateControl = guestUpdateController?.path
             }
+            checkStartupUpdate = checkStartupUpdate && guestUpdateController != nil && runtime.canStartGuestCommands()
+            guestStatus?.checkingUpdate = checkStartupUpdate
         }
         cltGrant = nil
         var statusWarning: String?
@@ -1304,9 +1345,26 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.guestBuild = contact.guestBuild
             if boot.guestBuild?.offered != offeredGuest { boot.guestBuild?.offered = nil }
             boot.guestBuildObservedAt = boot.guestBuild == nil ? nil : uptime
+            if let report = boot.liveGuestBuild(), report.session != boot.guestUpdateSession {
+                boot.startupUpdateFailure = nil
+            }
+            if checkStartupUpdate, startupCheck.isComplete(boot.liveGuestBuild()) {
+                checkStartupUpdate = false
+                guestStatus?.checkingUpdate = false
+                startAutomaticUpdate()
+            }
             if let request = pendingUpdate, let report = boot.liveGuestBuild() {
                 if boot.guestUpdate == .reconnecting, request.confirms(report) {
-                    finishUpdate(.updated)
+                    if automaticUpdate, let guestCommands {
+                        if let session = report.execSession, session.version == GuestExecWire.version {
+                            guestCommands.requiredSession = session
+                            finishUpdate(.updated)
+                        } else {
+                            finishUpdate(.unconfirmed)
+                        }
+                    } else {
+                        finishUpdate(.updated)
+                    }
                 } else if !request.matches(report) {
                     finishUpdate(.unconfirmed)
                 }
@@ -1394,8 +1452,23 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
+    private func startAutomaticUpdate() {
+        guard !boot.networkConnected, guestCommands?.pinnedGuest == nil, guestCommands?.readiness != .revoked,
+            let report = boot.liveGuestBuild(), report.supportsUpdate, let offered = report.offered,
+            report.installed.needsUpdate(from: offered)
+        else { return }
+        let request = GuestUpdate.Request(
+            id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
+            offered: offered.identity)
+        automaticUpdate = true
+        if !approveUpdate(.init(vm: runtime.record.id, request: request)) { finishUpdate(.unconfirmed) }
+    }
+
     private func canReplaceGuest(_ request: GuestUpdate.Request) -> Bool {
         guard !finishing, machine?.state == .running, relayAvailable, refreshRun == nil, codexMigration == nil,
+            !automaticUpdate
+                || (!boot.networkConnected && guestCommands?.pinnedGuest == nil
+                    && guestCommands?.readiness != .revoked),
             runtime.canStartGuestCommands(), guestCommands?.hasActiveWork != true,
             xcodeMCPController?.active != true, administratorController?.active != true,
             consoleStatus.administratorEnrollment == nil,
@@ -1411,7 +1484,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         else { return false }
         pendingUpdate = approval.request
         updateDeadline = .now + .seconds(15)
-        boot.guestUpdate = .launching
+        boot.recordGuestUpdate(.launching, at: ProcessInfo.processInfo.systemUptime)
         guestStatus.update = approval.request
         try? publish()
         return true
@@ -1424,20 +1497,25 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.guestUpdate = .reconnecting
         self.updateDeadline = .now + .seconds(45)
         guestStatus?.checkingUpdate = true
-        guestCommands?.revoke()
+        if !automaticUpdate { guestCommands?.revoke() }
         boot.guestCommandReadiness = guestCommands?.readiness
         try? publish()
         return true
     }
 
     private func finishUpdate(_ result: GuestUpdate.Phase) {
+        boot.recordGuestUpdate(result, at: ProcessInfo.processInfo.systemUptime)
+        if automaticUpdate, result == .unconfirmed {
+            guestCommands?.revoke()
+            boot.guestCommandReadiness = guestCommands?.readiness
+            boot.startupUpdateFailure =
+                "Couldn’t confirm the Guest update. Open Console and check AgentVM-Guest in AgentVM Setup."
+        }
+        automaticUpdate = false
         guestStatus?.checkingUpdate = false
         guestStatus?.update = nil
         pendingUpdate = nil
         updateDeadline = nil
-        boot.guestUpdate = result
-        boot.guestUpdateFinishedAt = ProcessInfo.processInfo.systemUptime
-        boot.guestUpdateSession = boot.guestBuild?.session
         try? publish()
     }
 

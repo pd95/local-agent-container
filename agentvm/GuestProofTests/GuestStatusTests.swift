@@ -239,6 +239,34 @@ struct GuestStatusTests {
         #expect(boot.guestGuidance(at: 132) == nil)
     }
 
+    @Test func startupWaitsForTheSetupMountButAllowsLegacyGuests() {
+        var check = GuestStartupCheck()
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let installed = GuestBuild(identity: Data(repeating: 1, count: 20))
+        var report = GuestBuild.Report(session: session, installed: installed, supportsUpdate: true)
+        let first = check.isComplete(nil)
+        let second = check.isComplete(report)
+        #expect(!first && !second)
+        report.offered = GuestBuild(identity: Data(repeating: 2, count: 20))
+        let complete = check.isComplete(report)
+        #expect(complete)
+        var legacy = GuestStartupCheck()
+        let attempts = (0..<4).map { _ in legacy.isComplete(nil) }
+        #expect(attempts == [false, false, false, true])
+    }
+
+    @Test func manualRecoveryClearsTheStartupFailureWithoutRestoringCommandAccess() {
+        var boot = VMBoot(id: UUID(), networkConnected: false, guestCommandReadiness: .revoked)
+        boot.recordGuestUpdate(.unconfirmed, at: 100)
+        boot.startupUpdateFailure = "Unconfirmed"
+        boot.recordGuestUpdate(.launching, at: 101)
+        #expect(boot.startupUpdateFailure == nil)
+        #expect(boot.guestGuidance(at: 101)?.contains("Updating") == true)
+        boot.recordGuestUpdate(.updated, at: 102)
+        #expect(boot.startupUpdateFailure == nil)
+        #expect(boot.guestCommandReadiness == .revoked)
+    }
+
     @Test(arguments: [true, false])
     func guestBuildReportsRequireTheCurrentSession(matching: Bool) async throws {
         let sockets = try makeSocketPair()

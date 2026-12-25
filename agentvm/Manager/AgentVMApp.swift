@@ -54,9 +54,10 @@ enum AgentVMEntry {
             let developerTools = options.contains("developer-tools")
             let authorizesCLT = options.contains("authorize-clt")
             let guestCommands = options.contains("guest-commands")
+            let skipGuestUpdate = options.contains("no-guest-update")
             guard arguments.count >= 6, proofs.count <= 1, Set(options).count == options.count,
                 proofs.count + (provisionsGuest ? 1 : 0) + (developerTools ? 1 : 0) + (authorizesCLT ? 1 : 0)
-                    + (guestCommands ? 1 : 0)
+                    + (guestCommands ? 1 : 0) + (skipGuestUpdate ? 1 : 0)
                     == options.count,
                 !guestCommands || (!provisionsGuest && !developerTools && privateNetworkProof == nil),
                 !developerTools || privateNetworkProof == nil || privateNetworkProof == .verify,
@@ -84,7 +85,7 @@ enum AgentVMEntry {
                 runtime: VMRuntime(library: library, record: record), bootID: boot,
                 showOnStart: arguments[4] == "console", connected: arguments[5] == "online",
                 provisioning: provisioning, privateNetworkProof: privateNetworkProof, developerTools: developerTools,
-                cltGrant: cltGrant, startsGuestCommands: guestCommands)
+                cltGrant: cltGrant, startsGuestCommands: guestCommands, skipGuestUpdate: skipGuestUpdate)
             let application = NSApplication.shared
             application.setActivationPolicy(.accessory)
             application.delegate = runner

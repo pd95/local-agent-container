@@ -34,7 +34,7 @@ extension VMRuntime {
     func startWithGuestSetup(
         showConsole: Bool, offline: Bool? = nil, password: String? = nil,
         installers: VMInstallerSelection? = nil,
-        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false,
+        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false, skipGuestUpdate: Bool = false,
         progress: (VMGuestSetupCoordinator.Phase) -> Void = { _ in }
     ) async throws -> VMStartup {
         let requirement = try startRequirement()
@@ -47,7 +47,7 @@ extension VMRuntime {
             let boot = try await start(
                 showConsole: showConsole, offline: offline, password: password, installers: installers,
                 resumeSetupPlan: resumeSetupPlan, guestCommands: guestCommands,
-                requiresGuestCommands: requiresGuestCommands)
+                requiresGuestCommands: requiresGuestCommands, skipGuestUpdate: skipGuestUpdate)
             return VMStartup(boot: boot)
         case .automaticPassword, .verifyGuestSetup:
             let runner = try await VMGuestSetupCoordinator(runtime: self).runAutomaticSetup(

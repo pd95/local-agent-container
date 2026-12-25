@@ -37,6 +37,75 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func updatesOfflineBeforeGrantingCommands() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.guestUpdate)
+        let checkpoint = try #require(try work.reservation())
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        try #require(records.count == 3 && bases.count == 1)
+        let base = try #require(bases.first)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Guest Update " + suffix })
+            try #require(record.baseRevisionID == base.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let disabled = vms[0]
+        let enabled = vms[1]
+        let start = ["start", "--name", enabled.record.name, "--headless", "--no-network"]
+        let withoutUpdate = try await command(start + ["--no-guest-update"], in: work.library, seconds: 65)
+        try #require(withoutUpdate.status == 0, "\(withoutUpdate.diagnostics)")
+        let deadline = ContinuousClock.now + .seconds(70)
+        while enabled.status()?.canUpdateGuest != true, .now < deadline {
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        let original = try #require(enabled.status())
+        try #require(original.canUpdateGuest && original.guestUpdate == nil)
+        let prior = try #require(original.liveGuestBuild())
+        let first = try await disabled.start(showConsole: false, offline: true, guestCommands: false)
+        let replacement = try await waitForStartupUpdate(disabled, target: prior.offered?.identity)
+        try #require(replacement.id == first.id && replacement.guestCommandReadiness == nil)
+        try #require(replacement.guestCommandSocket == nil)
+        let unaffected = try #require(enabled.status())
+        try #require(unaffected.id == original.id && unaffected.guestUpdate == nil)
+        try #require(unaffected.liveGuestBuild()?.session == prior.session)
+        try enabled.request(.stop, boot: original)
+        try await enabled.waitForCleanShutdown(bootID: original.id)
+        let result = try await command(
+            start + ["--allow-exec", "--wait-for-guest"], in: work.library, seconds: 160)
+        try #require(result.status == 0, "\(result.diagnostics)")
+        let ready = try await waitForStartupUpdate(enabled, target: prior.offered?.identity)
+        try #require(ready.id != original.id && ready.guestCommandReadiness == .ready)
+        let probe = try await command(
+            ["exec", "--name", enabled.record.name, "--", "/usr/bin/true"], in: work.library)
+        try #require(probe.status == 0)
+        for vm in vms {
+            let boot = try #require(vm.status())
+            try vm.request(.stop, boot: boot)
+            try await vm.waitForCleanShutdown(bootID: boot.id)
+        }
+        try work.removeCloneWorkspace(
+            matching: checkpoint, records: records, revisions: bases, workspace: .guestUpdate)
+    }
+
+    private func waitForStartupUpdate(_ vm: VMRuntime, target: Data?) async throws -> VMBoot {
+        let deadline = ContinuousClock.now + .seconds(85)
+        while .now < deadline {
+            let boot = try #require(vm.status())
+            try #require(!boot.networkConnected && boot.consoleVisible == false)
+            if let failure = boot.startupUpdateFailure { throw AgentVMError(failure) }
+            if boot.guestUpdate == .updated, let report = boot.liveGuestBuild() {
+                try #require(report.installed.identity == target && !boot.canUpdateGuest)
+                return boot
+            }
+            try #require(boot.guestCommandReadiness != .ready)
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        throw AgentVMError("Timed out waiting for the signed Guest replacement.")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func updatesTwoOfflineGuestsWithoutOpeningAConsole() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
@@ -97,7 +166,8 @@ struct VMGuestCommandProofTests {
     }
 
     private func updateProofBoot(_ vm: VMRuntime, commands: Bool) async throws -> VMBoot {
-        let started = try await vm.start(showConsole: false, offline: true, guestCommands: commands)
+        let started = try await vm.start(
+            showConsole: false, offline: true, guestCommands: commands, skipGuestUpdate: true)
         let deadline = ContinuousClock.now + .seconds(75)
         while .now < deadline {
             let boot = try #require(vm.status())
@@ -157,6 +227,8 @@ struct VMGuestCommandProofTests {
     }
 
     @Test func parsesGuestWaitAndKeepsExecOptIn() throws {
+        #expect(try VMStartFlags(["--no-guest-update"][...]).skipGuestUpdate)
+        #expect(try !VMStartFlags([]).skipGuestUpdate)
         let arguments = ["--headless", "--allow-exec", "--wait-for-guest", "--guest-timeout", "15"]
         let flags = try VMStartFlags(arguments[...])
         #expect(flags.headless && flags.wait && flags.guestCommands == true && flags.timeout == 15)

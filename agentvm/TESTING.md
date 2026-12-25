@@ -237,9 +237,17 @@ VMs and base after a pass and retains the seed.
 In **AgentVM Console-Free Proof**, use the prepared restore seed and run
 `VMGuestCommandProofTests/preparesOfflineGuestUpdateProof()`. This creates
 two disposable clones with the current update-capable Guest. Build a different
-Guest revision with the same signing configuration before running
-`updatesTwoOfflineGuestsWithoutOpeningAConsole()`. A Manager-only edit leaves
-the Guest fingerprint unchanged.
+Guest revision with the same signing configuration before running either
+proof below. A Manager-only edit leaves the Guest fingerprint unchanged.
+Each proof consumes its own pair of clones.
+
+Run `VMGuestCommandProofTests/updatesOfflineBeforeGrantingCommands()` for
+automatic startup. It starts one clone with `--no-guest-update`, updates the
+other with commands disabled, checks isolation, then starts the first with
+`--allow-exec --wait-for-guest` and runs `/usr/bin/true`. Both replacements
+must match the signed offer without networking or a console.
+
+For manual approval run `updatesTwoOfflineGuestsWithoutOpeningAConsole()`.
 
 In the proof Manager, choose **Update Guest…** on the first clone, cancel, and
 check the original build is still connected. Choose it again and confirm.

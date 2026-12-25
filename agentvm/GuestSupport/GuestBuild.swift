@@ -13,9 +13,11 @@ struct GuestBuild: Codable, Equatable, Sendable {
         let installed: GuestBuild
         var offered: GuestBuild?
         var supportsUpdate = false
+        var execSession: GuestExecWire.Session?
 
         var isValid: Bool {
             session.user != 0 && installed.isValid && (offered?.isValid ?? true)
+                && (execSession.map { $0.guestBoot == session.guestBoot && $0.effectiveUser == session.user } ?? true)
         }
     }
 

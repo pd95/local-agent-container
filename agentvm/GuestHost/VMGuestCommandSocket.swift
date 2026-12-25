@@ -183,9 +183,14 @@ struct VMGuestCommandSession {
     private var lastContact: SuspendingClock.Instant?
     private var missedCapabilityReplies = 0
     private(set) var readiness: VMGuestCommandReadiness = .waiting
+    var requiredSession: GuestExecWire.Session?
 
     mutating func observe(_ contact: GuestStatusWire.Contact, at now: SuspendingClock.Instant) {
         guard readiness != .revoked, contact.checkedExec else { return }
+        if let requiredSession, contact.exec?.session != requiredSession {
+            revoke()
+            return
+        }
         expire(at: now)
         guard readiness != .revoked else { return }
         guard let capability = contact.exec else {
@@ -209,6 +214,7 @@ struct VMGuestCommandSession {
             return
         }
         pinned = session
+        requiredSession = nil
         lastContact = now
         readiness = .ready
     }
@@ -232,6 +238,10 @@ final class VMGuestCommandSocket {
     private var session = VMGuestCommandSession()
     var readiness: VMGuestCommandReadiness { session.readiness }
     var pinnedGuest: GuestExecWire.Session? { session.pinned }
+    var requiredSession: GuestExecWire.Session? {
+        get { session.requiredSession }
+        set { session.requiredSession = newValue }
+    }
     var canOpenAIRoute: (() -> Bool)?
     private var openAIRoute: VMOpenAIRoute?
     var hasOpenAIRoute: Bool { openAIRoute != nil }

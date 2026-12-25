@@ -69,7 +69,8 @@ enum VMCommand {
                 }
                 let started = try await runtime.startWithGuestSetup(
                     showConsole: !flags.headless, offline: flags.offline ? true : nil, password: password,
-                    guestCommands: flags.guestCommands, requiresGuestCommands: flags.wait
+                    guestCommands: flags.guestCommands, requiresGuestCommands: flags.wait,
+                    skipGuestUpdate: flags.skipGuestUpdate
                 ) { print($0.rawValue) }
                 if let warning = started.boot.startupWarning { print(warning) }
                 if flags.wait {
@@ -431,6 +432,7 @@ struct VMStartFlags {
     var offline = false
     var password = false
     var guestCommands: Bool?
+    var skipGuestUpdate = false
     var wait = false
     var timeout = 120
 
@@ -442,6 +444,7 @@ struct VMStartFlags {
             switch option {
             case "--headless": headless = true
             case "--no-network": offline = true
+            case "--no-guest-update": skipGuestUpdate = true
             case "--password-stdin": password = true
             case "--allow-exec", "--no-exec":
                 guard guestCommands == nil else { throw AgentVMError("Choose --allow-exec or --no-exec.") }
