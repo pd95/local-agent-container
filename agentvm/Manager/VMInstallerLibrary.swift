@@ -6,6 +6,54 @@ struct VMInstallerLibrary: Sendable {
     let library: VMLibrary
 
     var directory: URL { library.root.appending(path: "Software", directoryHint: .isDirectory) }
+    var managedState: URL { library.root.appending(path: ".installer-state", directoryHint: .isDirectory) }
+
+    func prepareManagedState() throws {
+        try prepare()
+        try FileManager.default.createDirectory(
+            at: managedState, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try library.requireOwnedDirectory(managedState)
+    }
+
+    func receiptFile(_ id: String) -> URL { managedState.appending(path: "\(id).json") }
+
+    func existing(_ offer: GuestCodexOffer) throws -> GuestInstallerItem? {
+        let candidates = try entries().filter {
+            $0.item.kind == .codex && $0.item.version == offer.version && $0.item.bytes == offer.bytes
+        }
+        for entry in candidates {
+            if try Self.matches(entry.url, offer: offer) { return entry.item }
+        }
+        return nil
+    }
+
+    private static func matches(_ file: URL, offer: GuestCodexOffer) throws -> Bool {
+        let (handle, bytes) = try GuestDeveloperToolsJob.openFile(file)
+        defer { try? handle.close() }
+        guard bytes == offer.bytes else { return false }
+        return try GuestDeveloperToolsJob.digest(of: handle, bytes: bytes) == offer.digest
+    }
+
+    func importDownload(_ file: URL, offer: GuestCodexOffer) throws -> GuestInstallerItem {
+        guard offer.isValid, file.lastPathComponent == GuestCodexReleaseArchive.filename,
+            try Self.matches(file, offer: offer), try entry(at: file).item.version == offer.version
+        else { throw AgentVMError("The downloaded Codex package did not match the selected release.") }
+        try Task.checkCancellation()
+        if let existing = try existing(offer) { return existing }
+        let item = try importInstaller(file)
+        try library.write(offer, to: receiptFile(item.id))
+        return item
+    }
+
+    func managedOffer(for item: GuestInstallerItem) -> GuestCodexOffer? {
+        guard item.isValid, item.kind == .codex,
+            let offer = try? library.read(GuestCodexOffer.self, from: receiptFile(item.id)),
+            offer.isValid, offer.version == item.version, offer.bytes == item.bytes,
+            let entry = try? entries().first(where: { $0.item == item }),
+            (try? Self.matches(entry.url, offer: offer)) == true
+        else { return nil }
+        return offer
+    }
 
     func prepare() throws {
         try library.prepareRoot()
