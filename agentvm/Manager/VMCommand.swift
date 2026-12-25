@@ -46,10 +46,7 @@ enum VMCommand {
                 throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
             }
             let name = options[1]
-            let match = try library.records().first { $0.name == name && $0.temporaryTest != true }
-            guard var record = match else {
-                throw AgentVMError("No VM named “\(name)”.")
-            }
+            var record = try findVM(named: name, in: library.records(), library: library)
             if action == "start", record.refreshSourceRevisionID != nil {
                 let store = VMBaseStore(library: library)
                 if let revisions = try? store.revisions() {
@@ -168,6 +165,18 @@ enum VMCommand {
         }
     }
 
+    static func findVM(named name: String, in records: [VMRecord], library: VMLibrary) throws -> VMRecord {
+        let visible = records.filter { $0.temporaryTest != true }
+        let exact = visible.filter { $0.name == name }
+        let key = library.canonicalName(name)
+        let matches = exact.isEmpty ? visible.filter { library.canonicalName($0.name) == key } : exact
+        guard let record = matches.first else { throw AgentVMError("No VM named “\(name)”.") }
+        guard matches.count == 1 else {
+            throw AgentVMError("More than one VM matches “\(name)”. Check the exact name with agentctl vm list.")
+        }
+        return record
+    }
+
     private static func base(_ arguments: [String], library: VMLibrary) async throws {
         let store = VMBaseStore(library: library)
         if arguments == ["list"] {
@@ -183,10 +192,7 @@ enum VMCommand {
         }
         let sourceName = arguments[2]
         let baseName = arguments[4]
-        let match = try library.records().first { $0.name == sourceName && $0.temporaryTest != true }
-        guard let source = match else {
-            throw AgentVMError("No VM named “\(sourceName)”.")
-        }
+        let source = try findVM(named: sourceName, in: library.records(), library: library)
         let saved = try await Task.detached(priority: .userInitiated) {
             try store.save(source: source, name: baseName)
         }.value
