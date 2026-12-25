@@ -106,6 +106,16 @@ struct GuestSetupView: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if let build = state.availableBuild {
+                Text("AgentVM Setup has a different build of AgentVM-Guest.")
+                buildRow("Available", build: build)
+                HStack {
+                    Button("Later", action: state.dismissUpdate)
+                    Spacer()
+                    Button("Review Build…") { Task { await state.reviewUpdate() } }
+                }
+                Divider()
+            }
             if state.updateConfirmed {
                 Text("To use vm exec or vm codex again, shut down the VM and start it with Guest Commands enabled.")
                     .fixedSize(horizontal: false, vertical: true)

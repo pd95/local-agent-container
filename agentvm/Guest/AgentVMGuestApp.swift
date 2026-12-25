@@ -79,6 +79,8 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 showInstalledWindow = true
             } else if arguments.contains(GuestInstall.showSetupArgument) {
                 showInstalledWindow = true
+            } else {
+                state.checkForUpdate { [weak self] in self?.showSetup() }
             }
         }
         if showInstalledWindow || state.opensSetupOnLaunch { state.presentSetupOnce(showSetup) }
@@ -139,6 +141,7 @@ final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
         state.clearUpdateConfirmation()
+        state.dismissUpdate()
         state.administratorEnrollment.cancel()
         if !state.isInstalled {
             NSApp.terminate(nil)
@@ -178,6 +181,7 @@ final class GuestAppState {
     private(set) var connected = false
     private(set) var installing = false
     private(set) var updateConfirmed = false
+    private(set) var availableBuild: GuestBuild?
     private(set) var loginStatus = SMAppService.mainApp.status
     private(set) var problem: String?
     private(set) var additionalFilesAvailable = false
@@ -258,6 +262,40 @@ final class GuestAppState {
 
     func clearUpdateConfirmation() {
         updateConfirmed = false
+    }
+
+    func checkForUpdate(show: @escaping @MainActor () -> Void) {
+        guard let installed = builds.installed, installed.identity == runningInstallation?.signingIdentity
+        else { return }
+        Task { [weak self] in
+            let deadline = ContinuousClock.now + .seconds(20)
+            while .now < deadline {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, !presentedSetup, !installing, shutdownRequest == nil else { return }
+                guard connected, let mounted = await GuestInstall.mountedBuild() else { continue }
+                guard !presentedSetup, connected, !installing, shutdownRequest == nil, codexMigration == nil,
+                    setupPlan?.isComplete != false, !developerTools.hasManagedJob
+                else { return }
+                let comparison = GuestBuildComparison(
+                    opened: mounted, installed: installed, hasInstallation: true, isFromSetupShare: true)
+                guard let replacement = comparison.replacement else { return }
+                availableBuild = replacement
+                show()
+                return
+            }
+        }
+    }
+
+    func dismissUpdate() { availableBuild = nil }
+
+    func reviewUpdate() async {
+        guard let availableBuild, !installing, shutdownRequest == nil else { return }
+        dismissUpdate()
+        do {
+            try await GuestInstall.reviewMountedBuild(availableBuild)
+        } catch {
+            problem = error.localizedDescription
+        }
     }
 
     func startStatusUpdates(
