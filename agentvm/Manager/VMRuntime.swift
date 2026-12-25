@@ -1127,7 +1127,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func publish() throws {
         #if DEBUG
-            boot.consoleVisible = window?.isVisible == true
+            boot.consoleVisible = window?.isVisible == true && window?.isMiniaturized == false
             boot.networkAttached = machine?.networkDevices.contains { $0.attachment != nil }
         #endif
         try runtime.library.write(boot, to: runtime.statusFile)
@@ -1463,8 +1463,17 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             toolbar.attach(to: newWindow)
             newWindow.setContentSize(VMConsolePlacement.preferredContentSize)
             let placement = VMConsolePlacement(runtime: runtime) { [weak self] in
-                self?.passwordRequests?.consoleClosed()
-                self?.administratorEnrollment?.revoke()
+                guard let self else { return }
+                passwordRequests?.consoleClosed()
+                administratorEnrollment?.revoke()
+                // AppKit calls windowWillClose before the window leaves the screen.
+                Task { @MainActor [weak self] in
+                    guard let self, !finishing, let window, !window.isVisible, !window.isMiniaturized else { return }
+                    NSApp.setActivationPolicy(.accessory)
+                    #if DEBUG
+                        try? publish()
+                    #endif
+                }
             }
             placement.restore(on: newWindow)
             window = newWindow
@@ -1473,6 +1482,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             consolePlacement = placement
         }
         NSApp.setActivationPolicy(.regular)
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
         #if DEBUG
