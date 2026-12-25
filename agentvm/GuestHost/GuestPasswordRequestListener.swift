@@ -29,6 +29,8 @@ final class GuestPasswordRequestListener: NSObject, @preconcurrency VZVirtioSock
     private let consoleIsVisible: () -> Bool
     private let onUpdate: (GuestPasswordRequestWire.Identity?, Bool) -> Void
     private var pending: Pending?
+    private var requestedEntry: VMAdministratorKeychain.Summary?
+    private var approvedEntry: VMAdministratorKeychain.Entry?
     private var lastFinishedRequest: UUID?
     private var expires: Task<Void, Never>?
     private var authentication: LAContext?
@@ -70,6 +72,8 @@ final class GuestPasswordRequestListener: NSObject, @preconcurrency VZVirtioSock
         authentication = nil
         if let pending { lastFinishedRequest = pending.identity.id }
         pending = nil
+        requestedEntry = nil
+        approvedEntry = nil
         expires?.cancel()
         expires = nil
         onUpdate(nil, false)
@@ -101,10 +105,13 @@ final class GuestPasswordRequestListener: NSObject, @preconcurrency VZVirtioSock
         guard let current = self.pending, current.matches(request, status: .waiting), current.authenticating,
             authentication === context
         else { return }
-        guard authenticated, consoleIsVisible(), checkedStore() != nil else {
+        guard authenticated, consoleIsVisible(), let store = checkedStore(), let entry = try? store.entry(),
+            entry.credential.username == request.username, requestedEntry?.generation == entry.generation
+        else {
             deny(request)
             return
         }
+        approvedEntry = entry
         setStatus(.approved, for: current.identity, duration: .seconds(30))
     }
 
@@ -149,9 +156,11 @@ final class GuestPasswordRequestListener: NSObject, @preconcurrency VZVirtioSock
         if let pending, .now >= pending.deadline { cancel() }
         if request.action == .request, pending == nil {
             guard identity.id != lastFinishedRequest else { return .init(status: .expired) }
-            guard let store = checkedStore(), (try? store.savedUsername()) == identity.username else {
+            guard let store = checkedStore(), let summary = try? store.summary(), summary.username == identity.username
+            else {
                 return .init(status: .unavailable)
             }
+            requestedEntry = summary
             setStatus(.waiting, for: identity, duration: .seconds(60))
         }
         guard let pending, pending.identity == identity else { return .init(status: .expired) }
@@ -165,12 +174,14 @@ final class GuestPasswordRequestListener: NSObject, @preconcurrency VZVirtioSock
             guard pending.permitsCopy(for: identity, consoleVisible: consoleIsVisible()) else {
                 return .init(status: .denied)
             }
+            let entry = approvedEntry
             cancel()
-            guard let store = checkedStore(), let entry = try? store.read(), entry.username == identity.username
+            guard let store = checkedStore(), let entry, entry.credential.username == identity.username,
+                (try? store.isCurrent(entry)) == true
             else {
                 return .init(status: .unavailable)
             }
-            return .init(status: .copied, password: entry.password)
+            return .init(status: .copied, password: entry.credential.password)
         }
     }
 

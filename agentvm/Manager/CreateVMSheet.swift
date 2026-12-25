@@ -460,6 +460,7 @@ struct CreateVMSheet: View {
             .formStyle(.columns)
             if VMAdministratorKeychain.accessGroup != nil {
                 Toggle("Remember guest administrator in Mac Keychain", isOn: $rememberAdministrator)
+                    .help("The first save is unverified. Choose Recheck after signing in to the VM.")
             }
             Toggle("Enable Remote Login (SSH)", isOn: $remoteLogin)
                 .disabled(installGuestAutomatically)

@@ -7,7 +7,7 @@ import Observation
 final class GuestAdministratorEnrollment {
     enum Phase: Equatable {
         case idle, validating, waiting, saving, saved, denied, expired, alreadySaved, incorrect, notAdministrator
-        case unavailable
+        case unavailable, verified
     }
 
     private(set) var phase = Phase.idle
@@ -15,13 +15,50 @@ final class GuestAdministratorEnrollment {
     @ObservationIgnored private var socket: Int32?
 
     var busy: Bool { phase == .validating || phase == .waiting || phase == .saving }
+    private(set) var checking: GuestAdministratorVerification.Status?
+
+    var checkMessage: String? {
+        switch phase {
+        case .waiting: "Approve the request in the VM console on your Mac."
+        case .denied: "The Mac declined the request."
+        case .expired: "Mac approval expired. Choose Recheck to try again."
+        case .unavailable: "Unable to check. Open the VM console on your Mac and try again."
+        default: nil
+        }
+    }
+
+    func receivedStatus(_ status: GuestAdministratorVerification.Status?) {
+        guard let checking, !busy else { return }
+        if status != checking { cancel() }
+    }
 
     var username: String? { Self.consoleIdentity(UUID())?.username }
+
+    func requestCheck(_ status: GuestAdministratorVerification.Status, password: String? = nil) {
+        guard work == nil else { return }
+        checking = password == nil ? status : nil
+        guard GuestInstall.isInstalled, let guest = Self.consoleIdentity(UUID()) else {
+            phase = .unavailable
+            return
+        }
+        let offer = GuestAdministratorEnrollmentWire.Offer(
+            guest: guest, plan: UUID(), hostBoot: status.boot, operation: password == nil ? .recheck : .update,
+            status: status)
+        guard offer.isLive else {
+            phase = .unavailable
+            return
+        }
+        work = Task {
+            defer { work = nil }
+            await submit(password, offer: offer)
+        }
+    }
 
     func begin(password: String, plan: GuestSetupPlan) {
         guard work == nil, GuestInstall.isInstalled, plan.offersAdministratorEnrollment == true,
             let boot = plan.bootID, let guest = Self.consoleIdentity(UUID())
         else { return }
+        checking = nil
         phase = .validating
         let offer = GuestAdministratorEnrollmentWire.Offer(guest: guest, plan: plan.id, hostBoot: boot)
         work = Task {
@@ -43,9 +80,10 @@ final class GuestAdministratorEnrollment {
         work?.cancel()
         if let socket { _ = shutdown(socket, SHUT_RDWR) }
         phase = .idle
+        checking = nil
     }
 
-    private func submit(_ password: String, offer: GuestAdministratorEnrollmentWire.Offer) async {
+    private func submit(_ password: String?, offer: GuestAdministratorEnrollmentWire.Offer) async {
         guard Self.consoleIdentity(offer.guest.id) == offer.guest else {
             phase = .unavailable
             return
@@ -69,9 +107,14 @@ final class GuestAdministratorEnrollment {
                 GuestSocketIO.writeMessage(offer, on: descriptor, deadline: deadline)
             else { return nil as GuestAdministratorEnrollmentWire.Reply? }
             return GuestSocketIO.readMessage(
-                GuestAdministratorEnrollmentWire.Reply.self, on: descriptor, deadline: .now + .seconds(65))
+                GuestAdministratorEnrollmentWire.Reply.self, on: descriptor,
+                deadline: .now + .seconds(offer.operation == .recheck ? 85 : 65))
         }
         guard !Task.isCancelled else { return }
+        if offer.operation == .recheck, let decision, decision.isSubmissionResult {
+            receive(decision.status)
+            return
+        }
         guard let decision, decision.isApprovalDecision else {
             phase = .unavailable
             return
@@ -80,7 +123,7 @@ final class GuestAdministratorEnrollment {
             receive(decision.status)
             return
         }
-        guard Self.consoleIdentity(offer.guest.id) == offer.guest else {
+        guard let password, Self.consoleIdentity(offer.guest.id) == offer.guest else {
             phase = .unavailable
             return
         }
@@ -90,7 +133,8 @@ final class GuestAdministratorEnrollment {
             let submission = GuestAdministratorEnrollmentWire.Submission(challenge: challenge, password: password)
             guard GuestSocketIO.writeMessage(submission, on: descriptor, deadline: deadline) else { return nil }
             return GuestSocketIO.readMessage(
-                GuestAdministratorEnrollmentWire.Reply.self, on: descriptor, deadline: deadline)
+                GuestAdministratorEnrollmentWire.Reply.self, on: descriptor,
+                deadline: offer.operation == .update ? .now + .seconds(25) : deadline)
         }
         guard !Task.isCancelled else { return }
         guard let result, result.isSubmissionResult else {
@@ -103,6 +147,8 @@ final class GuestAdministratorEnrollment {
     private func receive(_ status: GuestAdministratorEnrollmentWire.Status) {
         switch status {
         case .saved: phase = .saved
+        case .verified: phase = .verified
+        case .rejected: phase = .incorrect
         case .denied: phase = .denied
         case .expired: phase = .expired
         case .alreadySaved: phase = .alreadySaved

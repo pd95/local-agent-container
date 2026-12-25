@@ -64,6 +64,7 @@ struct AssistedRestoreCheckpoint {
         case developerToolsKeychain = "developer-tools-keychain-work"
         case passwordCopy = "guest-password-copy-work"
         case administratorEnrollment = "administrator-enrollment-work"
+        case administratorVerification = "administrator-verification-work"
     }
 
     let library: VMLibrary

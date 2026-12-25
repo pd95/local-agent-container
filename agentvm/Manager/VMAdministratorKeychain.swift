@@ -6,7 +6,7 @@ import Security
 import Virtualization
 
 struct VMAdministratorKeychain {
-    struct Credential: Codable {
+    struct Credential: Codable, Sendable {
         let username: String
         let password: String
 
@@ -20,6 +20,17 @@ struct VMAdministratorKeychain {
             self.username = username
             self.password = password
         }
+    }
+
+    struct Entry: Sendable {
+        let credential: Credential
+        let generation: UUID?
+        fileprivate let data: Data
+    }
+
+    struct Summary: Equatable, Sendable {
+        let username: String
+        let generation: UUID?
     }
 
     enum Target: Hashable, Sendable {
@@ -118,7 +129,19 @@ struct VMAdministratorKeychain {
             defer { catalog.release() }
             let target = try target(in: library, matching: expected)
             guard expectedTarget == nil || expectedTarget == target else { throw Failure.changed }
-            try VMAdministratorKeychain(target: target).save(credential)
+            let store = VMAdministratorKeychain(target: target)
+            guard try store.addIfAbsent(credential) else {
+                throw AgentVMError("A password is already saved. Start the VM and verify the replacement in Manager.")
+            }
+        }
+
+        func forget(in library: VMLibrary, expectedTarget: Target, expected: Summary) throws {
+            let catalog = try VMFileLock(at: library.root.appending(path: "publish.lock"))
+            defer { catalog.release() }
+            guard try target(in: library) == expectedTarget else { throw Failure.changed }
+            let store = VMAdministratorKeychain(target: expectedTarget)
+            guard try store.summary() == expected else { throw Failure.changed }
+            try store.forget()
         }
 
         private func readOwned(_ name: String, in parent: Int32, limit: Int) throws -> Data {
@@ -145,7 +168,7 @@ struct VMAdministratorKeychain {
             case .unavailable: "Unlock the Mac Keychain and try again."
             case .missing: "This item has no saved administrator password."
             case .invalid: "The saved administrator entry is unreadable. Update it to continue."
-            case .changed: "The VM or base revision changed. Reopen its administrator settings."
+            case .changed: "The VM, guest session or saved entry changed. Reopen its administrator settings."
             case .operation(let status): "The Mac Keychain operation failed (\(status))."
             }
         }
@@ -176,34 +199,79 @@ struct VMAdministratorKeychain {
     }
 
     func savedUsername() throws -> String? {
+        try summary()?.username
+    }
+
+    func summary() throws -> Summary? {
         var selection = try query()
         selection[kSecReturnAttributes as String] = true
         guard let value = try matching(selection) else { return nil }
         guard let attributes = value as? [String: Any], let name = attributes[kSecAttrLabel as String] as? String else {
             throw Failure.invalid
         }
-        return name
+        let generation = try Self.generation(attributes)
+        return Summary(username: name, generation: generation)
     }
 
     func read() throws -> Credential? {
+        try entry()?.credential
+    }
+
+    func entry() throws -> Entry? {
         var selection = try query()
+        selection[kSecReturnAttributes as String] = true
         selection[kSecReturnData as String] = true
         guard let value = try matching(selection) else { return nil }
-        guard let data = value as? Data, data.count <= 4096,
+        guard let attributes = value as? [String: Any],
+            let data = attributes[kSecValueData as String] as? Data, data.count <= 4096,
             let entry = try? JSONDecoder().decode(Credential.self, from: data),
-            let credential = try? Credential(username: entry.username, password: entry.password)
+            let credential = try? Credential(username: entry.username, password: entry.password),
+            attributes[kSecAttrLabel as String] as? String == credential.username
         else {
             throw Failure.invalid
         }
-        return credential
+        return Entry(credential: credential, generation: try Self.generation(attributes), data: data)
+    }
+
+    private static func generation(_ attributes: [String: Any]) throws -> UUID? {
+        guard let value = attributes[kSecAttrGeneric as String] else { return nil }
+        guard let data = value as? Data, let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) else {
+            throw Failure.invalid
+        }
+        return id
+    }
+
+    private func values(for credential: Credential) throws -> [String: Any] {
+        [
+            kSecValueData as String: try JSONEncoder().encode(credential),
+            kSecAttrLabel as String: credential.username,
+            kSecAttrGeneric as String: Data(UUID().uuidString.utf8),
+        ]
+    }
+
+    func replace(_ credential: Credential, ifCurrent previous: Entry?) throws {
+        guard let previous else {
+            guard try addIfAbsent(credential) else { throw Failure.changed }
+            return
+        }
+        guard try isCurrent(previous) else { throw Failure.changed }
+        var selection = try query()
+        if let generation = previous.generation {
+            selection[kSecAttrGeneric as String] = Data(generation.uuidString.utf8)
+        }
+        let status = SecItemUpdate(selection as CFDictionary, try values(for: credential) as CFDictionary)
+        if status == errSecItemNotFound { throw Failure.changed }
+        try Self.check(status)
+    }
+
+    func isCurrent(_ previous: Entry?) throws -> Bool {
+        let current = try entry()
+        return current?.generation == previous?.generation && current?.data == previous?.data
     }
 
     func save(_ credential: Credential) throws {
         let selection = try query()
-        let values: [String: Any] = [
-            kSecValueData as String: try JSONEncoder().encode(credential),
-            kSecAttrLabel as String: credential.username,
-        ]
+        let values = try values(for: credential)
         let status = SecItemUpdate(selection as CFDictionary, values as CFDictionary)
         if status != errSecItemNotFound {
             try Self.check(status)
@@ -225,9 +293,7 @@ struct VMAdministratorKeychain {
     }
 
     func addIfAbsent(_ credential: Credential) throws -> Bool {
-        var item = try query()
-        item[kSecValueData as String] = try JSONEncoder().encode(credential)
-        item[kSecAttrLabel as String] = credential.username
+        var item = try query().merging(values(for: credential)) { _, value in value }
         item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let status = SecItemAdd(item as CFDictionary, nil)
         if status == errSecDuplicateItem { return false }

@@ -581,7 +581,7 @@ struct ManagerView: View {
                     }
                 }
             }
-            if record.temporaryTest != true { administrator(for: .init(vm: record)) }
+            if record.temporaryTest != true { administrator(for: .init(vm: record), boot: boot) }
             if state.setupActive {
                 ProgressView(model.guestSetupProgress[record.id]?.rawValue ?? "Starting private guest setup…")
             } else {
@@ -1146,10 +1146,12 @@ struct ManagerView: View {
         }
     }
 
-    private func administrator(for subject: VMAdministratorKeychain.Subject) -> some View {
-        VMAdministratorSection(subject: subject, library: model.library, revision: model.administratorRevision)
-            .id(subject.item)
-            .id(model.library.root)
+    private func administrator(for subject: VMAdministratorKeychain.Subject, boot: VMBoot? = nil) -> some View {
+        VMAdministratorSection(
+            subject: subject, library: model.library, revision: model.administratorRevision, boot: boot
+        )
+        .id(subject.item)
+        .id(model.library.root)
     }
 
     private func cloneBaseButton(_ base: VMBaseRevision) -> some View {

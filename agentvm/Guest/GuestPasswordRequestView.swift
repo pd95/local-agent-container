@@ -16,6 +16,7 @@ struct GuestPasswordRequestView: View {
         case .approved:
             HStack {
                 Button("Copy Password", systemImage: "doc.on.doc", action: controller.copy)
+                    .disabled(!connected)
                 Button("Cancel", action: controller.cancel)
             }
             Text("Copy within 30 seconds.").foregroundStyle(.secondary)

@@ -36,6 +36,10 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private var systemPolling = GuestSystemPolling()
     var shutdown: GuestShutdown.Request?
     var checkingShutdown = false
+    var administrator: GuestAdministratorVerification.Status? {
+        didSet { if administrator != oldValue { refreshAdministrator = true } }
+    }
+    private var refreshAdministrator = false
     var developerToolsID: UUID?
     private var activeConnection: VZVirtioSocketConnection?
 
@@ -80,12 +84,14 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         let migration = codexMigration()
         let plan = jobID == nil || prefersSetupPlan ? setupPlan() : nil
         let pending = shutdown
+        let administrator = self.administrator
         shutdown = nil
         let sample =
-            checkingShutdown
+            checkingShutdown || refreshAdministrator
             || systemPolling.requestsSample(
                 at: .now, available: !request && migration == nil && observesSystem(),
                 hasFeatureFrame: plan != nil || jobID != nil)
+        refreshAdministrator = false
         let canRequestExec = !request && !sample && migration == nil && jobID == nil && requestsExec()
         let exec = canRequestExec && (plan == nil || prefersExec)
         if canRequestExec, plan != nil { prefersExec.toggle() }
@@ -100,7 +106,8 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
                 return GuestStatusWire.checkGuest(
                     on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan,
                     homebrewJob: homebrewJob, onlineJob: onlineJob, codexArchiveJob: codexArchiveJob,
-                    codexMigration: migration, requestSystem: sample, requestExec: exec, shutdown: pending)
+                    codexMigration: migration, requestSystem: sample, requestExec: exec, shutdown: pending,
+                    administrator: administrator)
             }
             if let verified {
                 requestsDetails = false

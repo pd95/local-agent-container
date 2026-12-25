@@ -153,6 +153,19 @@ base revisions in an owned proof library.
 3. Run `readsRenamedVMAndExactBaseRevisionPasswordsAfterRebuild()`.
 4. Run `removesTheIsolatedKeychainProof()` to remove all proof entries and files.
 
+Run `VMAdministratorKeychainTests/rejectsAConcurrentReplacementOrDeletion()` to
+check stale writes. With the reusable restore seed from **AgentVM Prepare Proof**,
+run `VMAdministratorVerificationProofTests/verifiesAndReplacesSavedAdministratorOffline()`.
+It prepares a disposable account and clone, verifies a first save with Guest
+Commands disabled, rejects a wrong candidate, rechecks a stale entry and verifies
+its replacement. It checks clean shutdown and removes its own entry and library.
+
+For the Guest controls, open a disposable VM with a saved password and the
+current AgentVM-Guest. Choose **Recheck** and decline in the console. Repeat
+with approval and check the reported result. Try **Update…** with a wrong
+password, then recheck the original. Approve a correct update and compare the
+result in Manager. Restart the VM and check that the new session starts unchecked.
+
 In the same scheme, run `VMDeveloperToolsProofTests/preparesGuestForSavedAdministratorCLT()`
 and then `installsAndCompilesCLTWithTheSavedAdministrator()`. The first test
 prepares a copy of the reusable restore seed. The second verifies offline

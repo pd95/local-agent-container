@@ -190,6 +190,8 @@ final class GuestAppState {
     let developerTools = GuestDeveloperToolsController()
     let passwordRequest = GuestPasswordRequestController()
     let administratorEnrollment = GuestAdministratorEnrollment()
+    private(set) var administratorStatus: GuestAdministratorVerification.Status?
+    @ObservationIgnored private var administratorService: GuestAdministratorVerificationService?
     @ObservationIgnored private let runningInstallation = GuestInstall.runningInstallation()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
@@ -263,6 +265,7 @@ final class GuestAppState {
         showJob: @escaping @MainActor () -> Void
     ) {
         guard statusTask == nil else { return }
+        administratorService = GuestAdministratorVerificationService()
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
                 let report = self?.developerTools.report
@@ -275,18 +278,22 @@ final class GuestAppState {
                 let mcp = self?.xcodeMCP
                 let shutdownSession = self?.shutdownSession
                 let shutdownResult = self?.shutdownResult
+                let administrator = self?.administratorService?.account
                 let (contact, additionalFiles) = await GuestSocketIO.perform {
                     var restartEvidence = GuestBoot.restartEvidence()
                     restartEvidence?.unattendedSettingsReady = unattendedReadiness
                     let contact = GuestStatusWire.probeHost(
                         details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
                         restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp,
-                        shutdownSession: shutdownSession, shutdownResult: shutdownResult)
+                        shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator)
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
                 connected = reachedHost
+                if !reachedHost || administrator != administratorStatus?.account { administratorStatus = nil }
+                if contact?.checkedAdministrator == true { administratorStatus = contact?.administrator }
+                administratorEnrollment.receivedStatus(administratorStatus)
                 if let request = contact?.shutdown { receiveShutdown(request) }
                 additionalFilesAvailable = additionalFiles
                 if let migration = contact?.codexMigration { receiveCodexMigration(migration) }

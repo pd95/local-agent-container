@@ -16,6 +16,7 @@ enum GuestStatusWire {
         var checkedExec = false
         var shutdownSession: GuestShutdown.Session?
         var shutdownResult: GuestShutdown.Result?
+        var administrator: GuestAdministratorVerification.Account?
     }
 
     // Keep release and build at the top level for older Manager versions.
@@ -25,16 +26,19 @@ enum GuestStatusWire {
         let xcodeMCP: GuestXcodeMCP?
         let shutdownSession: GuestShutdown.Session?
         let shutdownResult: GuestShutdown.Result?
+        let administrator: GuestAdministratorVerification.Account?
 
         init(
             release: String, build: String?, xcodeMCP: GuestXcodeMCP?,
-            shutdownSession: GuestShutdown.Session?, shutdownResult: GuestShutdown.Result?
+            shutdownSession: GuestShutdown.Session?, shutdownResult: GuestShutdown.Result?,
+            administrator: GuestAdministratorVerification.Account?
         ) {
             self.release = release
             self.build = build
             self.xcodeMCP = xcodeMCP
             self.shutdownSession = shutdownSession
             self.shutdownResult = shutdownResult
+            self.administrator = administrator
         }
 
         init(from decoder: Decoder) throws {
@@ -44,6 +48,7 @@ enum GuestStatusWire {
             xcodeMCP = try? values.decode(GuestXcodeMCP.self, forKey: .xcodeMCP)
             shutdownSession = try? values.decode(GuestShutdown.Session.self, forKey: .shutdownSession)
             shutdownResult = try? values.decode(GuestShutdown.Result.self, forKey: .shutdownResult)
+            administrator = try? values.decode(GuestAdministratorVerification.Account.self, forKey: .administrator)
         }
     }
 
@@ -62,6 +67,8 @@ enum GuestStatusWire {
         var setupPlan: GuestSetupPlan?
         var codexMigration: GuestCodexMigration.Request?
         var shutdown: GuestShutdown.Request?
+        var checkedAdministrator = false
+        var administrator: GuestAdministratorVerification.Status?
     }
 
     static let port: UInt32 = 51793
@@ -96,6 +103,7 @@ enum GuestStatusWire {
         case execRequest
         case execResponse
         case shutdownRequest
+        case administratorStatus
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -107,7 +115,7 @@ enum GuestStatusWire {
         setupAction: GuestSetupPlan.Action? = nil, restartEvidence: GuestSetupPlan.RestartEvidence? = nil,
         refreshAction: GuestRefreshPlan.Action? = nil, execSession: GuestExecWire.Session? = nil,
         xcodeMCP: GuestXcodeMCP? = nil, shutdownSession: GuestShutdown.Session? = nil,
-        shutdownResult: GuestShutdown.Result? = nil
+        shutdownResult: GuestShutdown.Result? = nil, administrator: GuestAdministratorVerification.Account? = nil
     ) -> HostContact? {
         let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
         guard descriptor >= 0 else { return nil }
@@ -119,7 +127,7 @@ enum GuestStatusWire {
             on: descriptor, deadline: deadline, details: details,
             developerTools: developerTools, setupAction: setupAction, restartEvidence: restartEvidence,
             refreshAction: refreshAction, execSession: execSession, xcodeMCP: xcodeMCP,
-            shutdownSession: shutdownSession, shutdownResult: shutdownResult)
+            shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator)
     }
 
     static func checkGuest(
@@ -127,7 +135,7 @@ enum GuestStatusWire {
         setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false,
         codexArchiveJob: Bool = false, codexMigration: GuestCodexMigration.Request? = nil,
         requestSystem: Bool = false, requestExec: Bool = false, shutdown: GuestShutdown.Request? = nil,
-        nonce: UUID = UUID()
+        administrator: GuestAdministratorVerification.Status? = nil, nonce: UUID = UUID()
     ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
@@ -158,6 +166,14 @@ enum GuestStatusWire {
                         contact.shutdownSession = session
                         if response.shutdownResult?.request.session == session {
                             contact.shutdownResult = response.shutdownResult
+                        }
+                    }
+                    if let account = response.administrator, account.isValid {
+                        contact.administrator = account
+                        if let administrator, administrator.account == account {
+                            _ = sendSetup(
+                                administrator, kind: .administratorStatus, on: descriptor, nonce: bytes,
+                                deadline: deadline)
                         }
                     }
                 }
@@ -234,7 +250,8 @@ enum GuestStatusWire {
         developerTools: GuestDeveloperToolsReport?, setupAction: GuestSetupPlan.Action? = nil,
         restartEvidence: GuestSetupPlan.RestartEvidence? = nil, refreshAction: GuestRefreshPlan.Action? = nil,
         execSession: GuestExecWire.Session? = nil, xcodeMCP: GuestXcodeMCP? = nil,
-        shutdownSession: GuestShutdown.Session? = nil, shutdownResult: GuestShutdown.Result? = nil
+        shutdownSession: GuestShutdown.Session? = nil, shutdownResult: GuestShutdown.Result? = nil,
+        administrator: GuestAdministratorVerification.Account? = nil
     ) -> HostContact? {
         guard let nonce = handshake(on: descriptor, deadline: deadline) else { return nil }
         let responseDeadline = ContinuousClock.now + .seconds(1)
@@ -257,8 +274,20 @@ enum GuestStatusWire {
             let sample = xcodeMCP.flatMap { $0.session == execSession && $0.isValid ? $0 : nil }
             let response = SystemResponse(
                 release: system.release, build: system.build, xcodeMCP: sample,
-                shutdownSession: shutdownSession, shutdownResult: shutdownResult)
+                shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator)
             _ = sendSetup(response, kind: .systemResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
+            if let administrator {
+                var contact = HostContact(checkedAdministrator: true)
+                if GuestSocketIO.read(count: 20, on: descriptor, deadline: responseDeadline)
+                    == message(.administratorStatus, nonce),
+                    let status = readSetup(
+                        GuestAdministratorVerification.Status.self, on: descriptor, deadline: responseDeadline),
+                    status.account == administrator
+                {
+                    contact.administrator = status
+                }
+                return contact
+            }
         } else if next == message(.codexFullHomeRequest, nonce) || next == message(.recoverableCodexRequest, nonce),
             let request = readSetup(GuestCodexMigration.Request.self, on: descriptor, deadline: responseDeadline),
             request.format == GuestCodexMigration.currentFormat,

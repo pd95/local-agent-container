@@ -12,7 +12,8 @@ final class GuestClipboardService {
     #endif
 
     init?() {
-        guard GuestInstall.isInstalled, geteuid() != 0, let listener = Self.makeListener() else { return nil }
+        guard GuestInstall.isInstalled, geteuid() != 0, let listener = Self.makeListener(port: GuestClipboardWire.port)
+        else { return nil }
         source = DispatchSource.makeReadSource(fileDescriptor: listener, queue: .main)
         source.setCancelHandler { close(listener) }
         source.setEventHandler { [weak self] in
@@ -23,20 +24,22 @@ final class GuestClipboardService {
 
     deinit { source.cancel() }
 
-    private static func makeListener() -> Int32? {
+    static func makeListener(port: UInt32) -> Int32? {
         let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
         guard descriptor >= 0 else { return nil }
         var address = sockaddr_vm()
         address.svm_len = UInt8(MemoryLayout<sockaddr_vm>.size)
         address.svm_family = sa_family_t(AF_VSOCK)
         address.svm_cid = UInt32.max
-        address.svm_port = GuestClipboardWire.port
+        address.svm_port = port
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_vm>.size))
             }
         }
-        guard bound == 0, listen(descriptor, 1) == 0, GuestSocketIO.prepare(descriptor) else {
+        guard bound == 0, listen(descriptor, 1) == 0, GuestSocketIO.prepare(descriptor),
+            fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0
+        else {
             close(descriptor)
             return nil
         }

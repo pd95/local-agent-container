@@ -12,6 +12,7 @@ struct GuestSetupView: View {
     @State private var headerHeight: CGFloat = 64
     @State private var collapsedToolJob: UUID?
     @State private var showsAdministratorEnrollment = false
+    @State private var updatingAdministrator: GuestAdministratorVerification.Status?
     @State private var confirmingUninstall = false
     @AppStorage("guestSetup.administratorEnrollmentDeferred") private var deferredAdministratorPlan = ""
 
@@ -54,6 +55,14 @@ struct GuestSetupView: View {
         .sheet(isPresented: $showsAdministratorEnrollment) {
             if let plan = state.setupPlan {
                 GuestAdministratorEnrollmentSheet(enrollment: state.administratorEnrollment, plan: plan)
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { updatingAdministrator != nil }, set: { if !$0 { updatingAdministrator = nil } })
+        ) {
+            if let status = updatingAdministrator {
+                GuestAdministratorEnrollmentSheet(enrollment: state.administratorEnrollment, status: status)
             }
         }
         .alert("Uninstall AgentVM-Guest?", isPresented: $confirmingUninstall) {
@@ -273,8 +282,31 @@ struct GuestSetupView: View {
             ) { pane in
                 openSystemSettings(pane)
             }
-            GuestPasswordRequestView(controller: state.passwordRequest, connected: state.connected)
-                .id(Section.passwordRequest)
+            if let status = state.administratorStatus, status.saved {
+                let enrollment = state.administratorEnrollment
+                let message = enrollment.checking?.matchesEntry(status) == true ? enrollment.checkMessage : nil
+                HStack {
+                    Text(status.canVerify ? status.result?.title ?? "Not checked this session" : "Unable to check")
+                    Spacer()
+                    Button("Recheck") { state.administratorEnrollment.requestCheck(status) }
+                    Button("Update…") {
+                        state.administratorEnrollment.cancel()
+                        updatingAdministrator = status
+                    }
+                }
+                .disabled(enrollment.busy || !state.connected || !status.canVerify)
+                if let message, message != status.result?.title {
+                    Text(message).foregroundStyle(.secondary)
+                }
+                if enrollment.busy, enrollment.checking != nil {
+                    Button("Cancel", action: enrollment.cancel)
+                }
+            }
+            GuestPasswordRequestView(
+                controller: state.passwordRequest,
+                connected: state.connected && state.administratorStatus?.saved == true
+            )
+            .id(Section.passwordRequest)
             if showEnrollment, !showOptionalStep {
                 Button("Save Administrator Password on Mac…") { showsAdministratorEnrollment = true }
             }

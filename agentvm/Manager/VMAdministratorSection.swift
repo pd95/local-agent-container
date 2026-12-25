@@ -5,14 +5,16 @@ struct VMAdministratorSection: View {
     let subject: VMAdministratorKeychain.Subject
     let library: VMLibrary
     let revision: Int
+    let boot: VMBoot?
 
     private enum Action: String {
-        case save, show
+        case save, show, recheck
     }
 
     private struct Request: Identifiable {
         let action: Action
         let target: VMAdministratorKeychain.Target
+        let boot: VMBoot?
 
         var id: String { action.rawValue }
     }
@@ -21,7 +23,31 @@ struct VMAdministratorSection: View {
     @State private var username: String?
     @State private var status: String?
     @State private var notice: String?
-    @State private var forgetTarget: VMAdministratorKeychain.Target?
+    private struct Removal {
+        let target: VMAdministratorKeychain.Target
+        let summary: VMAdministratorKeychain.Summary
+    }
+
+    @State private var removal: Removal?
+
+    private var live: GuestAdministratorVerification.Status? {
+        guard let boot, boot.guestIsConnected(), boot.shutdown == nil, boot.administrator?.canVerify == true
+        else { return nil }
+        return boot.administrator
+    }
+
+    private var title: String {
+        guard let username else { return "Not Saved" }
+        let check: String
+        if boot == nil {
+            check = "Unverified"
+        } else if let live, live.saved, live.account.username == username {
+            check = live.result?.title ?? "Not checked this session"
+        } else {
+            check = "Unable to check"
+        }
+        return "\(username) · Saved · \(check)"
+    }
 
     var body: some View {
         LabeledContent("Guest Administrator") {
@@ -29,13 +55,26 @@ struct VMAdministratorSection: View {
                 Button(status, action: refresh).buttonStyle(.link)
                     .help(notice ?? status)
             } else {
-                Menu(username.map { "\($0) · Saved in Mac Keychain" } ?? "Not Saved") {
-                    Button(username == nil ? "Remember…" : "Update Saved Credentials…") { open(.save) }
+                Menu(title) {
+                    if username == nil {
+                        Button("Remember…") { open(.save) }.disabled(boot != nil && live == nil)
+                    }
                     if username != nil {
+                        if case .vm = subject.item {
+                            Button("Update Saved Credentials…") { open(.save) }
+                                .disabled(live == nil)
+                                .help("Start the VM and sign in with AgentVM-Guest running.")
+                            Button("Recheck") { open(.recheck) }
+                                .disabled(live?.saved != true)
+                        }
                         Button("Show Password…") { open(.show) }
                         Button("Forget Saved Credentials…", role: .destructive) {
                             do {
-                                forgetTarget = try subject.target(in: library)
+                                let target = try subject.target(in: library)
+                                guard let summary = try checkedStore(target).summary() else {
+                                    throw VMAdministratorKeychain.Failure.missing
+                                }
+                                removal = Removal(target: target, summary: summary)
                             } catch {
                                 notice = error.localizedDescription
                             }
@@ -47,14 +86,37 @@ struct VMAdministratorSection: View {
             }
         }
         .task(id: revision) { refresh() }
+        .onChange(of: boot?.administrator) { refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refresh()
         }
         .sheet(item: $request, onDismiss: refresh) { request in
             switch request.action {
             case .save:
-                VMAdministratorForm(name: subject.name, username: username ?? subject.suggestedUsername) { entry in
-                    try subject.save(entry, in: library, expectedTarget: request.target)
+                VMAdministratorForm(
+                    name: subject.name,
+                    username: request.boot?.administrator?.account.username ?? username ?? subject.suggestedUsername,
+                    verify: request.boot != nil, base: isBase
+                ) { entry in
+                    _ = try checkedStore(request.target)
+                    if let boot = request.boot, case .vm(let id) = subject.item {
+                        let result = try await VMGuestAdministrator.verify(vm: id, boot: boot, candidate: entry)
+                        guard result == .verified else { throw AgentVMError(result.title) }
+                    } else {
+                        if case .vm(let id) = subject.item {
+                            let lock = library.instance(id).appending(path: "runner.lock")
+                            guard !VMFileLock.isHeld(at: lock) else { throw VMAdministratorKeychain.Failure.changed }
+                        }
+                        try subject.save(entry, in: library, expectedTarget: request.target)
+                    }
+                }
+            case .recheck:
+                VMAdministratorRecheck {
+                    _ = try checkedStore(request.target)
+                    guard let boot = request.boot, case .vm(let id) = subject.item else {
+                        throw VMAdministratorKeychain.Failure.unavailable
+                    }
+                    return try await VMGuestAdministrator.verify(vm: id, boot: boot)
                 }
             case .show:
                 VMAdministratorDisclosure(name: subject.name) {
@@ -69,12 +131,12 @@ struct VMAdministratorSection: View {
         }
         .confirmationDialog(
             "Forget saved credentials?",
-            isPresented: Binding(get: { forgetTarget != nil }, set: { if !$0 { forgetTarget = nil } }),
-            titleVisibility: .visible, presenting: forgetTarget
-        ) { target in
+            isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
+            titleVisibility: .visible, presenting: removal
+        ) { removal in
             Button("Forget", role: .destructive) {
                 do {
-                    try checkedStore(target).forget()
+                    try subject.forget(in: library, expectedTarget: removal.target, expected: removal.summary)
                     refresh()
                 } catch {
                     notice = error.localizedDescription
@@ -95,10 +157,15 @@ struct VMAdministratorSection: View {
 
     private func open(_ action: Action) {
         do {
-            request = Request(action: action, target: try subject.target(in: library))
+            request = Request(action: action, target: try subject.target(in: library), boot: boot)
         } catch {
             notice = error.localizedDescription
         }
+    }
+
+    private var isBase: Bool {
+        if case .baseRevision = subject.item { return true }
+        return false
     }
 
     private func checkedStore(_ target: VMAdministratorKeychain.Target) throws -> VMAdministratorKeychain {
@@ -121,14 +188,22 @@ struct VMAdministratorSection: View {
 
 private struct VMAdministratorForm: View {
     let name: String
-    let submit: (VMAdministratorKeychain.Credential) throws -> Void
+    let verify: Bool
+    let base: Bool
+    let submit: (VMAdministratorKeychain.Credential) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var username: String
     @State private var password = ""
     @State private var notice: String?
+    @State private var work: Task<Void, Never>?
 
-    init(name: String, username: String, submit: @escaping (VMAdministratorKeychain.Credential) throws -> Void) {
+    init(
+        name: String, username: String, verify: Bool, base: Bool,
+        submit: @escaping (VMAdministratorKeychain.Credential) async throws -> Void
+    ) {
         self.name = name
+        self.verify = verify
+        self.base = base
         _username = State(initialValue: username)
         self.submit = submit
     }
@@ -138,30 +213,65 @@ private struct VMAdministratorForm: View {
             Text("Guest Administrator").font(.title2.bold())
             Text(name).foregroundStyle(.secondary)
             Form {
-                TextField("Account Name", text: $username).autocorrectionDisabled()
+                if verify {
+                    LabeledContent("Signed-in Account", value: username)
+                } else {
+                    TextField("Account Name", text: $username).autocorrectionDisabled()
+                }
                 SecureField("Guest Password", text: $password)
             }
             .formStyle(.columns)
-            Text("Save the current guest password in the Mac Keychain.").foregroundStyle(.secondary)
+            .disabled(work != nil)
+            Text(explanation).foregroundStyle(.secondary)
             if let notice { Text(notice).foregroundStyle(.red) }
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save", action: save).keyboardShortcut(.defaultAction)
-                    .disabled(username.isEmpty || password.isEmpty)
+                Button(verify ? "Verify and Save" : "Save", action: save).keyboardShortcut(.defaultAction)
+                    .disabled(username.isEmpty || password.isEmpty || work != nil)
             }
         }
         .padding(24)
         .frame(width: 420)
-        .onDisappear { password = "" }
+        .onDisappear {
+            work?.cancel()
+            password = ""
+        }
+    }
+
+    private var explanation: String {
+        if verify { return "Check the password in this VM before saving it in the Mac Keychain." }
+        if base { return "Save an unverified password for this revision. Verification requires a running VM." }
+        return "Save an unverified password. Start the VM and choose Recheck to verify it."
     }
 
     private func save() {
-        do {
-            try submit(.init(username: username, password: password))
-            dismiss()
-        } catch {
-            notice = error.localizedDescription
+        work = Task {
+            defer { work = nil }
+            do {
+                try await submit(.init(username: username, password: password))
+                dismiss()
+            } catch {
+                if !Task.isCancelled { notice = error.localizedDescription }
+            }
+        }
+    }
+}
+
+private struct VMAdministratorRecheck: View {
+    let check: () async throws -> GuestAdministratorVerification.Result
+    @Environment(\.dismiss) private var dismiss
+    @State private var message: String?
+
+    var body: some View {
+        VStack(spacing: 16) {
+            if let message { Text(message) } else { ProgressView("Checking the saved password…") }
+            Button(message == nil ? "Cancel" : "Close") { dismiss() }.keyboardShortcut(.cancelAction)
+        }
+        .padding(24)
+        .frame(width: 360)
+        .task {
+            do { message = try await check().title } catch { message = error.localizedDescription }
         }
     }
 }

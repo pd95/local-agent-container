@@ -22,6 +22,7 @@ struct GuestPasswordSheet: View {
             SecureField("Guest Password", text: $password)
             if VMAdministratorKeychain.accessGroup != nil {
                 Toggle("Remember guest administrator in Mac Keychain", isOn: $rememberAdministrator)
+                    .help("The first save is unverified. Choose Recheck after signing in to the VM.")
             }
             HStack {
                 Spacer()
