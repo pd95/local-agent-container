@@ -6,6 +6,91 @@ import Testing
 @MainActor
 struct VMAdministratorVerificationProofTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
+    func distinguishesFreshAccountsWithIdenticalShortNames() async throws {
+        try #require(VMAdministratorKeychain.accessGroup != nil)
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let account = VMGuestAccount(
+            fullName: "Administrator Identity Proof", username: "identityproof", installGuestAutomatically: true)
+        let progress = RestoreProofProgress()
+        progress.show()
+        defer { progress.close() }
+        var previous: (GuestAdministratorVerification.Account, VMAdministratorKeychain.Credential)?
+        for round in 1...2 {
+            let (work, leases) = try await seed.workingCopy(for: .administratorVerification, guestAccount: account)
+            defer { for lease in leases.reversed() { lease.release() } }
+            let checkpoint = try #require(try work.reservation())
+            let source = try #require(try work.preparedVM(matching: checkpoint))
+            let runtime = VMRuntime(library: work.library, record: source)
+            let password = UUID().uuidString + "aA7!"
+            let candidate = try VMAdministratorKeychain.Credential(username: account.username, password: password)
+            _ = try await VMGuestSetupCoordinator(runtime: runtime).runAutomaticSetup(
+                password: password, until: .retired
+            ) { phase in progress.title = "Account \(round) · \(phase.rawValue)" }
+            let donor = try VMGuestCommandProofTests().useRetiredDonor(runtime, work: work, matching: checkpoint)
+            var options = VMCloneOptions(vm: donor)
+            options.name = "AgentVM Proof — New Account \(round)"
+            let record = try await VMCloneStore(library: work.library).createVM(from: donor, options: options)
+            let ordinary = VMRuntime(library: work.library, record: record)
+            let store = try store(for: .init(vm: record), in: work.library)
+            try #require(try store.summary() == nil)
+            var owned: VMAdministratorKeychain.Entry?
+            defer {
+                do {
+                    try work.removeVerifiedLibrary(matching: checkpoint, clone: record) {
+                        if let owned {
+                            guard try store.isCurrent(owned) else { throw VMAdministratorKeychain.Failure.changed }
+                            try store.forget()
+                        }
+                    }
+                } catch {
+                    Issue.record("Could not remove the isolated account proof. \(error.localizedDescription)")
+                }
+            }
+            if let previous {
+                try #require(try store.addIfAbsent(previous.1, accountID: previous.0.accountID, inherited: true))
+                owned = try store.entry()
+            }
+            let boot = try await ordinary.start(showConsole: false, offline: true, guestCommands: false)
+            do {
+                let current = try await waitForAdministrator(ordinary, boot: boot, saved: false)
+                let identity = try #require(current.administrator?.account)
+                let id = try #require(identity.accountID)
+                if let previous {
+                    try #require(identity.username == previous.0.username)
+                    try #require(identity.session.user == previous.0.session.user)
+                    try #require(id != previous.0.accountID)
+                    let stale = try #require(owned)
+                    try #require(!stale.summary.matches(identity))
+                    var blocked = false
+                    do {
+                        _ = try await VMGuestAdministrator.verify(vm: record.id, boot: current)
+                    } catch let error as AgentVMError {
+                        blocked = error.message == VMAdministratorKeychain.Failure.changed.localizedDescription
+                    }
+                    try #require(blocked && (try store.isCurrent(stale)))
+                }
+                let result = try await VMGuestAdministrator.verify(vm: record.id, boot: current, candidate: candidate)
+                try #require(result == .verified)
+                owned = try store.entry()
+                try #require(owned?.summary.accountID == id && owned?.summary.inherited == false)
+                let verified = try await waitForAdministrator(ordinary, boot: boot, saved: true)
+                let checked = try await VMGuestAdministrator.verify(vm: record.id, boot: verified)
+                try #require(checked == .verified)
+                owned = try store.entry()
+                try #require(owned != nil)
+                previous = (identity, candidate)
+            } catch {
+                try ordinary.request(.stop, boot: boot)
+                try await ordinary.waitForCleanShutdown(bootID: boot.id)
+                throw error
+            }
+            try ordinary.request(.stop, boot: boot)
+            try await ordinary.waitForCleanShutdown(bootID: boot.id)
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
     func verifiesAndReplacesSavedAdministratorOffline() async throws {
         try #require(VMAdministratorKeychain.accessGroup != nil, "Use a signed Keychain-enabled build.")
         let seed = try AssistedRestoreCheckpoint()
