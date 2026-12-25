@@ -6,6 +6,7 @@ enum GuestAdministratorVerification {
     struct Account: Codable, Equatable, Sendable {
         let session: GuestShutdown.Session
         let username: String
+        var accountID: UUID?
 
         var isValid: Bool {
             session.user != 0 && (1...255).contains(username.utf8.count)

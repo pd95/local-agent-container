@@ -24,13 +24,25 @@ struct VMAdministratorKeychain {
 
     struct Entry: Sendable {
         let credential: Credential
-        let generation: UUID?
+        let summary: Summary
+        var generation: UUID? { summary.generation }
         fileprivate let data: Data
     }
 
     struct Summary: Equatable, Sendable {
         let username: String
         let generation: UUID?
+        var accountID: UUID?
+        var inherited = false
+        var tag: Data?
+
+        func matches(username: String, accountID: UUID?) -> Bool {
+            self.username == username && (self.accountID == nil || self.accountID == accountID)
+        }
+
+        func matches(_ account: GuestAdministratorVerification.Account) -> Bool {
+            matches(username: account.username, accountID: account.accountID)
+        }
     }
 
     enum Target: Hashable, Sendable {
@@ -206,11 +218,8 @@ struct VMAdministratorKeychain {
         var selection = try query()
         selection[kSecReturnAttributes as String] = true
         guard let value = try matching(selection) else { return nil }
-        guard let attributes = value as? [String: Any], let name = attributes[kSecAttrLabel as String] as? String else {
-            throw Failure.invalid
-        }
-        let generation = try Self.generation(attributes)
-        return Summary(username: name, generation: generation)
+        guard let attributes = value as? [String: Any] else { throw Failure.invalid }
+        return try Self.summary(attributes)
     }
 
     func read() throws -> Credential? {
@@ -230,43 +239,64 @@ struct VMAdministratorKeychain {
         else {
             throw Failure.invalid
         }
-        return Entry(credential: credential, generation: try Self.generation(attributes), data: data)
+        return Entry(credential: credential, summary: try Self.summary(attributes), data: data)
     }
 
-    private static func generation(_ attributes: [String: Any]) throws -> UUID? {
-        guard let value = attributes[kSecAttrGeneric as String] else { return nil }
-        guard let data = value as? Data, let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) else {
+    private static func summary(_ attributes: [String: Any]) throws -> Summary {
+        guard let username = attributes[kSecAttrLabel as String] as? String else { throw Failure.invalid }
+        guard let value = attributes[kSecAttrGeneric as String] else {
+            return Summary(username: username, generation: nil)
+        }
+        guard let data = value as? Data else { throw Failure.invalid }
+        let fields = String(decoding: data, as: UTF8.self).components(separatedBy: ":")
+        guard let generation = UUID(uuidString: fields[0]) else { throw Failure.invalid }
+        if fields.count == 1 { return Summary(username: username, generation: generation, tag: data) }
+        guard fields.count == 3, let accountID = UUID(uuidString: fields[1]),
+            fields[2] == "verified" || fields[2] == "inherited"
+        else {
             throw Failure.invalid
         }
-        return id
+        return Summary(
+            username: username, generation: generation, accountID: accountID, inherited: fields[2] == "inherited",
+            tag: data)
     }
 
-    private func values(for credential: Credential) throws -> [String: Any] {
-        [
+    private func values(
+        for credential: Credential, accountID: UUID? = nil, inherited: Bool = false
+    ) throws -> [String: Any] {
+        var tag = UUID().uuidString
+        if let accountID {
+            tag += ":\(accountID.uuidString):\(inherited ? "inherited" : "verified")"
+        }
+        return [
             kSecValueData as String: try JSONEncoder().encode(credential),
             kSecAttrLabel as String: credential.username,
-            kSecAttrGeneric as String: Data(UUID().uuidString.utf8),
+            kSecAttrGeneric as String: Data(tag.utf8),
         ]
     }
 
-    func replace(_ credential: Credential, ifCurrent previous: Entry?) throws {
+    func replace(
+        _ credential: Credential, ifCurrent previous: Entry?, accountID: UUID? = nil, inherited: Bool = false
+    ) throws {
         guard let previous else {
-            guard try addIfAbsent(credential) else { throw Failure.changed }
+            guard try addIfAbsent(credential, accountID: accountID, inherited: inherited) else {
+                throw Failure.changed
+            }
             return
         }
         guard try isCurrent(previous) else { throw Failure.changed }
         var selection = try query()
-        if let generation = previous.generation {
-            selection[kSecAttrGeneric as String] = Data(generation.uuidString.utf8)
-        }
-        let status = SecItemUpdate(selection as CFDictionary, try values(for: credential) as CFDictionary)
+        selection[kSecAttrGeneric as String] = previous.summary.tag
+        let status = SecItemUpdate(
+            selection as CFDictionary,
+            try values(for: credential, accountID: accountID, inherited: inherited) as CFDictionary)
         if status == errSecItemNotFound { throw Failure.changed }
         try Self.check(status)
     }
 
     func isCurrent(_ previous: Entry?) throws -> Bool {
         let current = try entry()
-        return current?.generation == previous?.generation && current?.data == previous?.data
+        return current?.summary == previous?.summary && current?.data == previous?.data
     }
 
     func save(_ credential: Credential) throws {
@@ -292,8 +322,10 @@ struct VMAdministratorKeychain {
         if status != errSecItemNotFound { try Self.check(status) }
     }
 
-    func addIfAbsent(_ credential: Credential) throws -> Bool {
-        var item = try query().merging(values(for: credential)) { _, value in value }
+    func addIfAbsent(_ credential: Credential, accountID: UUID? = nil, inherited: Bool = false) throws -> Bool {
+        var item = try query().merging(values(for: credential, accountID: accountID, inherited: inherited)) {
+            _, value in value
+        }
         item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let status = SecItemAdd(item as CFDictionary, nil)
         if status == errSecDuplicateItem { return false }

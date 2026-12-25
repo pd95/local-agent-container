@@ -23,6 +23,7 @@ struct GuestXcodeMCP: Codable, Equatable, Sendable {
         let id: UUID
         let status: GuestXcodeMCP?
         let error: String?
+        var accountID: UUID?
     }
 
     enum AuthorizationFailure: Int32 {

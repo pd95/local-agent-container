@@ -131,7 +131,9 @@ final class GuestPasswordRequestController {
         guard let evidence = GuestBoot.restartEvidence(), let user = getpwuid(evidence.consoleUser),
             let username = String(validatingCString: user.pointee.pw_name)
         else { return nil }
-        return .init(id: id, boot: evidence.guestBoot, userID: evidence.consoleUser, username: username)
+        return .init(
+            id: id, boot: evidence.guestBoot, userID: evidence.consoleUser, username: username,
+            accountID: GuestLocalAdministrator.accountID(username: username, uid: evidence.consoleUser))
     }
 
     private static func exchange(

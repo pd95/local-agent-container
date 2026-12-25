@@ -297,15 +297,15 @@ final class ManagerModel {
             starting.remove(record.id)
             reload()
         }
-        let authorization: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Credential)?
+        let authorization: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Entry)?
         if let savedAdministrator {
             let subject = VMAdministratorKeychain.Subject(vm: record)
             guard installers.isLocalCLTOnly, try subject.target(in: library) == savedAdministrator else {
                 throw VMAdministratorKeychain.Failure.changed
             }
             do {
-                guard let entry = try VMAdministratorKeychain(target: savedAdministrator).read(),
-                    entry.username == expectedUsername
+                guard let entry = try VMAdministratorKeychain(target: savedAdministrator).entry(),
+                    entry.credential.username == expectedUsername, !entry.summary.inherited
                 else { throw VMAdministratorKeychain.Failure.changed }
                 authorization = (savedAdministrator, entry)
             } catch {

@@ -6,7 +6,21 @@ import OpenDirectory
 enum GuestLocalAdministrator {
     enum Verification: Sendable { case accepted, incorrect, notAdministrator, unavailable }
 
-    static func verify(username: String, uid: uid_t, password: String) -> Verification {
+    static func accountID(username: String, uid: uid_t) -> UUID? {
+        guard uid != 0, let node = try? ODNode(session: .default(), type: UInt32(kODNodeTypeLocalNodes)),
+            let record = try? node.record(withRecordType: kODRecordTypeUsers, name: username, attributes: nil),
+            let value = try? record.values(forAttribute: kODAttributeTypeUniqueID).first as? String,
+            UInt32(value) == uid
+        else { return nil }
+        return accountID(for: record)
+    }
+
+    private static func accountID(for record: ODRecord) -> UUID? {
+        guard let value = try? record.values(forAttribute: kODAttributeTypeGUID).first as? String else { return nil }
+        return UUID(uuidString: value)
+    }
+
+    static func verify(username: String, uid: uid_t, password: String, accountID: UUID? = nil) -> Verification {
         guard uid != 0, GuestCLTAuthorization.supportsPassword(password) else { return .unavailable }
         var stage = GuestCLTAuthorization.VerificationFailure.Stage.node
         do {
@@ -14,7 +28,7 @@ enum GuestLocalAdministrator {
             stage = .account
             let record = try node.record(withRecordType: kODRecordTypeUsers, name: username, attributes: nil)
             guard let value = try record.values(forAttribute: kODAttributeTypeUniqueID).first as? String,
-                UInt32(value) == uid
+                UInt32(value) == uid, accountID == nil || self.accountID(for: record) == accountID
             else { return .unavailable }
             let administrators = try node.record(
                 withRecordType: kODRecordTypeGroups,
@@ -43,7 +57,9 @@ final class GuestAdministratorVerificationService {
         guard let boot = GuestBoot.id, let user = GuestBoot.consoleUser, let record = getpwuid(user),
             let name = String(validatingCString: record.pointee.pw_name)
         else { return nil }
-        let account = Wire.Account(session: .init(guestBoot: boot, user: user, app: app), username: name)
+        let account = Wire.Account(
+            session: .init(guestBoot: boot, user: user, app: app), username: name,
+            accountID: GuestLocalAdministrator.accountID(username: name, uid: user))
         return account.isValid ? account : nil
     }
 
@@ -93,7 +109,8 @@ final class GuestAdministratorVerificationService {
                     let password = GuestSocketIO.readMessage(String.self, on: descriptor, deadline: deadline)
                 else { return Wire.Result.unavailable }
                 switch GuestLocalAdministrator.verify(
-                    username: account.username, uid: account.session.user, password: password)
+                    username: account.username, uid: account.session.user, password: password,
+                    accountID: account.accountID)
                 {
                 case .accepted: return .verified
                 case .incorrect: return .rejected

@@ -66,7 +66,7 @@ final class VMGuestAdministratorController {
 
     private func status(for account: Wire.Account, boot: UUID) throws -> Wire.Status {
         let summary = try Store(target: target).summary()
-        let saved = summary?.username == account.username
+        let saved = summary?.matches(account) == true
         var status = Wire.Status(boot: boot, account: account, saved: saved, generation: summary?.generation)
         status.canVerify = runtime.canStartGuestCommands()
         if let previous = current()?.administrator, previous.matchesEntry(status) {
@@ -112,7 +112,7 @@ final class VMGuestAdministratorController {
 
     static func matchesSavedEntry(_ status: Wire.Status, _ previous: Store.Entry?) -> Bool {
         status.generation == previous?.generation
-            && status.saved == (previous?.credential.username == status.account.username)
+            && status.saved == (previous?.summary.matches(status.account) == true)
     }
 
     func verify(_ request: Request, client: Int32) async throws -> Reply {
@@ -123,6 +123,7 @@ final class VMGuestAdministratorController {
         let store = Store(target: target)
         let previous = try store.entry()
         guard Self.matchesSavedEntry(request.status, previous),
+            request.candidate != nil || request.status.saved,
             let credential = request.candidate ?? previous?.credential,
             credential.username == request.status.account.username,
             GuestCLTAuthorization.supportsPassword(credential.password)
@@ -152,9 +153,12 @@ final class VMGuestAdministratorController {
         defer { catalog.release() }
         try validate(request)
         guard !monitor.isClosed, try store.isCurrent(previous) else { throw Store.Failure.changed }
-        if let candidate = request.candidate {
-            guard result == .verified else { return .init(result: result) }
-            try store.replace(candidate, ifCurrent: previous)
+        if result == .verified {
+            try store.replace(credential, ifCurrent: previous, accountID: exchange.account.accountID)
+        } else if request.candidate != nil {
+            return .init(result: result)
+        } else if result == .rejected, let accountID = previous?.summary.accountID {
+            try store.replace(credential, ifCurrent: previous, accountID: accountID, inherited: true)
         }
         var updated = try status(for: exchange.account, boot: exchange.boot)
         updated.result = result

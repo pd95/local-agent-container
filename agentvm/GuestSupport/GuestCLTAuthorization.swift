@@ -33,6 +33,12 @@ enum GuestCLTAuthorization {
         let job: UUID
         let manifestDigest: String
         let username: String
+        var accountID: UUID?
+
+        func accepts(_ request: Self) -> Bool {
+            job == request.job && manifestDigest == request.manifestDigest && username == request.username
+                && (accountID == nil || accountID == request.accountID)
+        }
     }
 
     struct Grant: Codable, Sendable {
@@ -40,6 +46,7 @@ enum GuestCLTAuthorization {
         let machineIdentifier: String
         let request: Request
         let password: String
+        var generation: UUID?
 
         var isValid: Bool {
             GuestCLTAuthorization.supportsPassword(password) && GuestDeveloperToolsJob.isDigest(machineIdentifier)

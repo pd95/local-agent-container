@@ -67,7 +67,7 @@ final class GuestCLTAuthorizationListener: NSObject, @preconcurrency VZVirtioSoc
     }
 
     private func takePassword(for request: GuestCLTAuthorization.Request?) -> String? {
-        guard let grant, request == grant.request, .now < expires, isCurrent() else { return nil }
+        guard let grant, let request, grant.request.accepts(request), .now < expires, isCurrent() else { return nil }
         self.grant = nil
         device.removeSocketListener(forPort: GuestCLTAuthorization.port)
         return grant.password

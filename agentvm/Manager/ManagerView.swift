@@ -211,7 +211,8 @@ struct ManagerView: View {
             case .developerTools(let record):
                 if let guest = VMRuntime(library: model.library, record: record).guestVersion {
                     let target = try? VMAdministratorKeychain.Subject(vm: record).target(in: model.library)
-                    let username = target.flatMap { try? VMAdministratorKeychain(target: $0).savedUsername() }
+                    let summary = target.flatMap { try? VMAdministratorKeychain(target: $0).summary() }
+                    let username = summary?.inherited == true ? nil : summary?.username
                     VMDeveloperToolsSheet(name: record.name, guest: guest, savedAdministrator: username) {
                         installers, usesSavedAdministrator in
                         try await model.startDeveloperTools(

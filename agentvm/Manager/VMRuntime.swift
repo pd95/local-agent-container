@@ -264,7 +264,7 @@ struct VMRuntime {
     func start(
         showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
         installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false,
-        savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Credential)? = nil,
+        savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Entry)? = nil,
         guestCommands: Bool? = nil, requiresGuestCommands: Bool = false
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
@@ -321,17 +321,20 @@ struct VMRuntime {
         do {
             try Task.checkCancellation()
             let grant: GuestCLTAuthorization.Grant?
-            if let (target, credential) = savedAdministrator, let toolsRun {
+            if let (target, entry) = savedAdministrator, let toolsRun {
                 let subject = VMAdministratorKeychain.Subject(vm: record)
-                guard case .vm(record.id, let machineIdentifier) = target, try subject.target(in: library) == target
+                guard case .vm(record.id, let machineIdentifier) = target, try subject.target(in: library) == target,
+                    !entry.summary.inherited, try VMAdministratorKeychain(target: target).isCurrent(entry)
                 else {
                     throw VMAdministratorKeychain.Failure.changed
                 }
                 let manifest = try GuestDeveloperToolsJob.read(from: toolsRun.run.directory, id: bootID)
                 grant = .init(
                     vm: record.id, machineIdentifier: machineIdentifier,
-                    request: .init(job: bootID, manifestDigest: manifest.digest, username: credential.username),
-                    password: credential.password)
+                    request: .init(
+                        job: bootID, manifestDigest: manifest.digest, username: entry.credential.username,
+                        accountID: entry.summary.accountID),
+                    password: entry.credential.password, generation: entry.generation)
             } else {
                 grant = nil
             }
@@ -690,11 +693,17 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 let job = grant.request.job
                 let id = grant.machineIdentifier
                 let target = VMAdministratorKeychain.Target.vm(runtime.record.id, machineIdentifier: id)
+                let generation = grant.generation
+                let request = grant.request
                 cltAuthorization = GuestCLTAuthorizationListener(device: device, grant: grant) { [weak self] in
                     guard let self else { return false }
                     let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
-                    return !finishing && boot.shutdown == nil && activeDeveloperToolsID == job
-                        && (try? subject.target(in: runtime.library)) == target
+                    guard !finishing, boot.shutdown == nil, activeDeveloperToolsID == job,
+                        (try? subject.target(in: runtime.library)) == target,
+                        let summary = try? VMAdministratorKeychain(target: target).summary()
+                    else { return false }
+                    return summary.generation == generation && !summary.inherited
+                        && summary.matches(username: request.username, accountID: request.accountID)
                 }
             }
             if relayAvailable, refreshRun == nil, codexMigration == nil {
@@ -1561,7 +1570,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard let account, account.isValid, passwordRequests != nil, boot.shutdown == nil,
             let target = runningAdministratorTarget,
             let summary = try? VMAdministratorKeychain(target: target).summary(),
-            summary.username == account.username
+            summary.matches(account)
         else { return nil }
         return .init(boot: boot.id, account: account, saved: true, generation: summary.generation, canVerify: false)
     }
