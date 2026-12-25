@@ -216,13 +216,15 @@ enum GuestDeveloperToolsWorker {
             {
                 var compiler = stat()
                 cltWasAbsent = lstat(GuestToolInstallation.cltCompiler, &compiler) == -1 && errno == ENOENT
-                switch GuestCLTNativeAuthorization.run(command: command, username: username, password: password) {
+                switch GuestCLTNativeAuthorization.run(
+                    command: command, username: username, password: password, expectedUser: uid)
+                {
                 case .executed(let result):
                     nativeResult = result
                     usedSavedAdministrator = true
-                case .rejected:
+                case .verificationFailed(.credentialsInvalid):
                     rejectedSavedAdministrator = true
-                case .unavailable:
+                case .verificationFailed, .authorizationDenied, .unavailable:
                     break
                 case .uncertain:
                     retainStage = true

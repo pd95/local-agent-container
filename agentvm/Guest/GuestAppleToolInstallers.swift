@@ -196,10 +196,12 @@ struct GuestAppleToolInstallers {
         return .init(tool: .xcode, version: version, build: build)
     }
 
-    func verifyXcode(_ app: URL, codeHash: String? = nil) throws -> (version: String, build: String?) {
+    func verifyXcode(
+        _ app: URL, codeHash: String? = nil, timeout: Duration = .seconds(60)
+    ) throws -> (version: String, build: String?) {
         var requirement = "-R=anchor apple and identifier \"com.apple.dt.Xcode\""
         if let codeHash { requirement += " and cdhash H\"\(codeHash)\"" }
-        _ = try commands.run("/usr/bin/codesign", ["--verify", "--strict", requirement, app.path])
+        _ = try commands.run("/usr/bin/codesign", ["--verify", "--strict", requirement, app.path], timeout: timeout)
         let bundle = Bundle(url: app)
         let info = bundle?.infoDictionary
         let guest = GuestMacOSVersion(ProcessInfo.processInfo.operatingSystemVersion)

@@ -10,8 +10,30 @@ enum GuestStatusWire {
         var refreshAction: GuestRefreshPlan.Action?
         var supportsUnattendedUse: Bool?
         var guestSystem: VMGuestSystem?
+        var checkedSystem = false
+        var xcodeMCP: GuestXcodeMCP?
         var exec: GuestExecWire.Capability?
         var checkedExec = false
+    }
+
+    // Keep release and build at the top level for older Manager versions.
+    private struct SystemResponse: Codable {
+        let release: String
+        let build: String?
+        let xcodeMCP: GuestXcodeMCP?
+
+        init(release: String, build: String?, xcodeMCP: GuestXcodeMCP?) {
+            self.release = release
+            self.build = build
+            self.xcodeMCP = xcodeMCP
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            release = try values.decode(String.self, forKey: .release)
+            build = try values.decodeIfPresent(String.self, forKey: .build)
+            xcodeMCP = try? values.decode(GuestXcodeMCP.self, forKey: .xcodeMCP)
+        }
     }
 
     // Keep the legacy action fields at the top level for older Manager versions.
@@ -70,7 +92,8 @@ enum GuestStatusWire {
     static func probeHost(
         details: @escaping () -> GuestDetails, developerTools: GuestDeveloperToolsReport?,
         setupAction: GuestSetupPlan.Action? = nil, restartEvidence: GuestSetupPlan.RestartEvidence? = nil,
-        refreshAction: GuestRefreshPlan.Action? = nil, execSession: GuestExecWire.Session? = nil
+        refreshAction: GuestRefreshPlan.Action? = nil, execSession: GuestExecWire.Session? = nil,
+        xcodeMCP: GuestXcodeMCP? = nil
     ) -> HostContact? {
         let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
         guard descriptor >= 0 else { return nil }
@@ -81,7 +104,7 @@ enum GuestStatusWire {
         return respondToHost(
             on: descriptor, deadline: deadline, details: details,
             developerTools: developerTools, setupAction: setupAction, restartEvidence: restartEvidence,
-            refreshAction: refreshAction, execSession: execSession)
+            refreshAction: refreshAction, execSession: execSession, xcodeMCP: xcodeMCP)
     }
 
     static func checkGuest(
@@ -101,12 +124,17 @@ enum GuestStatusWire {
         var contact = Contact(details: requestDetails ? readDetails(on: descriptor, nonce: bytes) : nil)
         if requestDetails { return contact }
         if requestSystem {
+            contact.checkedSystem = true
             let deadline = ContinuousClock.now + .seconds(1)
             if GuestSocketIO.write(message(.systemRequest, bytes), on: descriptor, deadline: deadline),
                 GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.systemResponse, bytes),
-                let system = readSetup(VMGuestSystem.self, on: descriptor, deadline: deadline), system.version != nil
+                let response = readSetup(SystemResponse.self, on: descriptor, deadline: deadline)
             {
-                contact.guestSystem = system
+                let system = VMGuestSystem(release: response.release, build: response.build)
+                if system.version != nil {
+                    contact.guestSystem = system
+                    if let mcp = response.xcodeMCP, mcp.isValid { contact.xcodeMCP = mcp }
+                }
             }
             return contact
         }
@@ -179,7 +207,7 @@ enum GuestStatusWire {
         on descriptor: Int32, deadline: ContinuousClock.Instant, details: () -> GuestDetails,
         developerTools: GuestDeveloperToolsReport?, setupAction: GuestSetupPlan.Action? = nil,
         restartEvidence: GuestSetupPlan.RestartEvidence? = nil, refreshAction: GuestRefreshPlan.Action? = nil,
-        execSession: GuestExecWire.Session? = nil
+        execSession: GuestExecWire.Session? = nil, xcodeMCP: GuestXcodeMCP? = nil
     ) -> HostContact? {
         guard let nonce = handshake(on: descriptor, deadline: deadline) else { return nil }
         let responseDeadline = ContinuousClock.now + .seconds(1)
@@ -194,7 +222,9 @@ enum GuestStatusWire {
         } else if next == message(.systemRequest, nonce), let system = restartEvidence?.guestSystem,
             system.version != nil
         {
-            _ = sendSetup(system, kind: .systemResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
+            let sample = xcodeMCP.flatMap { $0.session == execSession && $0.isValid ? $0 : nil }
+            let response = SystemResponse(release: system.release, build: system.build, xcodeMCP: sample)
+            _ = sendSetup(response, kind: .systemResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
         } else if next == message(.codexFullHomeRequest, nonce) || next == message(.recoverableCodexRequest, nonce),
             let request = readSetup(GuestCodexMigration.Request.self, on: descriptor, deadline: responseDeadline),
             request.format == GuestCodexMigration.currentFormat,

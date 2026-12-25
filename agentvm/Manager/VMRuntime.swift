@@ -19,6 +19,9 @@ struct VMBoot: Codable, Equatable, Sendable {
     var lastGuestContact: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSystem: VMGuestSystem?
+    var xcodeMCP: GuestXcodeMCP?
+    var xcodeMCPObservedAt: TimeInterval?
+    var xcodeMCPControl: String?
     var previousGuestSystem: VMGuestSystem?
     var guestSetupCompleted: Bool?
     var installerShare: InstallerShare?
@@ -43,6 +46,13 @@ struct VMBoot: Codable, Equatable, Sendable {
     func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard let lastGuestContact else { return false }
         return (0...GuestStatusWire.leaseDuration).contains(uptime - lastGuestContact)
+    }
+
+    func liveXcodeMCP(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GuestXcodeMCP? {
+        guard shutdown == nil, guestIsConnected(at: uptime), let observed = xcodeMCPObservedAt,
+            (0...20).contains(uptime - observed), let xcodeMCP, xcodeMCP.isValid
+        else { return nil }
+        return xcodeMCP
     }
 
     func hasVerifiedGuestSetup(_ journal: VMGuestSetupJournal?) -> Bool {
@@ -419,6 +429,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
     private var guestCommands: VMGuestCommandSocket?
+    private var xcodeMCPController: VMGuestXcodeMCPController?
     private let startsGuestCommands: Bool
     private var passwordRequests: GuestPasswordRequestListener?
     private var administratorEnrollment: GuestAdministratorEnrollmentListener?
@@ -623,6 +634,23 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     return !finishing && boot.shutdown == nil && activeDeveloperToolsID == job
                         && (try? subject.target(in: runtime.library)) == target
                 }
+            }
+            if relayAvailable, refreshRun == nil, codexMigration == nil {
+                xcodeMCPController = try? VMGuestXcodeMCPController(
+                    runtime: runtime, device: device,
+                    current: { [weak self] in
+                        guard let self, !finishing, relayAvailable, machine?.state == .running,
+                            boot.shutdown == nil, refreshRun == nil, codexMigration == nil
+                        else { return nil }
+                        return boot
+                    },
+                    update: { [weak self] status in
+                        guard let self else { return }
+                        boot.xcodeMCP = status
+                        boot.xcodeMCPObservedAt = status == nil ? nil : ProcessInfo.processInfo.systemUptime
+                        try? publish()
+                    })
+                boot.xcodeMCPControl = xcodeMCPController?.path
             }
             guestStatus = GuestStatusListener(
                 device: device, requestsDetails: runtime.record.temporaryTest == true,
@@ -1080,7 +1108,15 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func recordGuestContact(_ contact: GuestStatusWire.Contact) {
         guard !finishing, machine?.state == .running else { return }
+        if !boot.guestIsConnected() || (contact.checkedExec && contact.exec?.session != boot.xcodeMCP?.session) {
+            boot.xcodeMCP = nil
+            boot.xcodeMCPObservedAt = nil
+        }
         boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        if contact.checkedSystem, xcodeMCPController?.active != true {
+            boot.xcodeMCP = contact.xcodeMCP
+            boot.xcodeMCPObservedAt = contact.xcodeMCP == nil ? nil : boot.lastGuestContact
+        }
         if let guestCommands {
             guestCommands.observe(contact)
             boot.guestCommandReadiness = guestCommands.readiness
@@ -1578,6 +1614,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         finishing = true
         guestCommands?.revoke()
         guestCommands = nil
+        xcodeMCPController = nil
         passwordRequests?.stop()
         passwordRequests = nil
         administratorEnrollment?.stop()

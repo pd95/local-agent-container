@@ -36,12 +36,12 @@ enum VMCommand {
             try await base(options, library: library)
         case "create":
             try await create(options, library: library)
-        case "start", "status", "stop", "console", "exec", "codex":
+        case "start", "status", "stop", "console", "exec", "codex", "xcode-mcp":
             guard options.count >= 2, options[0] == "--name" else {
                 throw AgentVMError("Use \(action) --name NAME.")
             }
             let extra = options.dropFirst(2)
-            guard extra.isEmpty || action == "start" || action == "exec" || action == "codex" else {
+            guard extra.isEmpty || ["start", "exec", "codex", "xcode-mcp"].contains(action) else {
                 throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
             }
             let name = options[1]
@@ -87,6 +87,14 @@ enum VMCommand {
                 guard let boot = runtime.status() else { throw AgentVMError("Start the selected VM first.") }
                 let status = try await VMGuestCodexClient.run(extra, in: runtime, boot: boot)
                 exit(status)
+            case "xcode-mcp":
+                let policy = try VMGuestXcodeMCP.parse(extra)
+                guard let boot = runtime.status(), boot.liveXcodeMCP() != nil else {
+                    throw AgentVMError("Start the VM and check Xcode MCP status with vm status --name NAME.")
+                }
+                let operation = try VMGuestXcodeMCP(runtime: runtime, boot: boot, policy: policy)
+                let status = try await operation.apply()
+                print("Xcode MCP: \(status.summary)")
             case "status":
                 if let boot = runtime.status() {
                     let network =
@@ -95,6 +103,15 @@ enum VMCommand {
                     print("VM: running\nNetwork: \(network)")
                     print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
                     print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
+                    if let mcp = boot.liveXcodeMCP() {
+                        print("Selected Xcode: \(mcp.installation)")
+                        print("Xcode MCP: \(mcp.summary)")
+                        if mcp.permission == .ordinary {
+                            print("Open the console and click the hammer in the guest’s menu bar for Xcode requests.")
+                        }
+                    } else {
+                        print("Xcode MCP: Unverified · Check the selected Xcode and update AgentVM-Guest if needed.")
+                    }
                     if let relay = boot.relay { print("Relay: \(relay.detail)") }
                 } else {
                     print(VMFileLock.isHeld(at: runtime.lock) ? "VM: starting or stopping" : "VM: stopped")
