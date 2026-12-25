@@ -97,6 +97,10 @@ struct GuestSetupView: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if state.updateConfirmed {
+                Text("To use vm exec or vm codex again, shut down the VM and start it with Guest Commands enabled.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if state.isInstalled {
                 installedSetup
             } else {
@@ -171,7 +175,12 @@ struct GuestSetupView: View {
                 "Could not verify both builds. You can open the installed copy."
             }
         case .replace:
-            "Replace the installed build with this copy. Your Open at Login preference is preserved."
+            """
+            Replace the installed build with this copy. Your Open at Login preference is preserved.
+
+            If you use vm exec or vm codex, replacing AgentVM-Guest ends command access for this run. \
+            Shut down the VM and start it with Guest Commands enabled to reconnect.
+            """
         }
     }
 

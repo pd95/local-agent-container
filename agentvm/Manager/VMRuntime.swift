@@ -757,7 +757,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private var relayGuestHint: String {
         if guestCommands == nil { return "Enable Guest Commands for this VM’s next start." }
-        if guestCommands?.readiness == .revoked { return "Guest command access ended. Restart the VM to reconnect." }
+        if guestCommands?.readiness == .revoked { return VMGuestCommandReadiness.recovery }
         if guestCommands?.readiness == .unsupported || guestCommands?.readiness == .ready {
             return "Update AgentVM-Guest using AgentVM Setup, then restart the VM."
         }

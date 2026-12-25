@@ -529,6 +529,11 @@ struct ManagerView: View {
                     metadata("AgentVM-Guest", guestStatusLabel(for: boot, refreshing: pendingRefresh))
                     if record.isCloneSource && record.supportsAgentVMGuest {
                         metadata("Guest Commands", boot.guestCommandReadiness?.title ?? "Disabled")
+                        if boot.guestCommandReadiness == .revoked {
+                            Text(VMGuestCommandReadiness.recovery)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         let mcp = boot.liveXcodeMCP()
                         if let mcp {
                             GridRow {

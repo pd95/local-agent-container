@@ -5,6 +5,44 @@ import Testing
 @testable import AgentVM
 
 struct VMGuestCommandSessionTests {
+    @MainActor
+    @Test(arguments: [["--online"], ["--online", "--serve"]])
+    func codexChecksCommandAccessBeforeOpeningAnAccount(options: [String]) async {
+        let record = VMRecord(
+            id: UUID(), name: "Proof", release: "27.3", build: "proof", diskGiB: 80, cpuCount: 4, memoryGiB: 8)
+        let runtime = VMRuntime(library: VMLibrary(root: FileManager.default.temporaryDirectory), record: record)
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        for readiness: VMGuestCommandReadiness? in [.revoked, .unsupported, .waiting, nil] {
+            boot.guestCommandReadiness = readiness
+            boot.guestCommandSocket = readiness == nil ? nil : "unused"
+            do {
+                _ = try await VMGuestCodexClient.run(options[...], in: runtime, boot: boot) { _ in
+                    throw AgentVMError("Unexpected account request")
+                }
+                Issue.record("Codex opened a route without command access.")
+            } catch {
+                let message = error.localizedDescription
+                switch readiness {
+                case .revoked: #expect(message == VMGuestCommandReadiness.recovery)
+                case .unsupported: #expect(message.contains("Update AgentVM-Guest"))
+                case .waiting: #expect(message.contains("Wait for AgentVM-Guest"))
+                case nil: #expect(message.contains("--allow-exec"))
+                case .ready: Issue.record("Unexpected readiness")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    @Test func codexDistinguishesRevocationDuringConnectionFromOtherRelayFailures() {
+        #expect(VMGuestCodexClient.relayFailure(.revoked)?.message == VMGuestCommandReadiness.recovery)
+        #expect(VMGuestCodexClient.relayFailure(.ready) == nil)
+        #expect(VMGuestCodexClient.relayFailure(.busy)?.message.contains("already has a relay") == true)
+        #expect(VMGuestCodexClient.relayFailure(.unsupported)?.message.contains("Update AgentVM-Guest") == true)
+        #expect(VMGuestCodexClient.relayFailure(.relayUnavailable)?.message != VMGuestCommandReadiness.recovery)
+        #expect(VMGuestCodexClient.relayFailure(.waiting)?.message != VMGuestCommandReadiness.recovery)
+    }
+
     @Test func toleratesMissedPollsAndExpiresAfterAwakeGracePeriod() {
         let now = SuspendingClock.now
         let session = identity()

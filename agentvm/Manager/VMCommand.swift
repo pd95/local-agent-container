@@ -103,6 +103,7 @@ enum VMCommand {
                     print("VM: running\nNetwork: \(network)")
                     print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
                     print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
+                    if boot.guestCommandReadiness == .revoked { print(VMGuestCommandReadiness.recovery) }
                     if let mcp = boot.liveXcodeMCP() {
                         print("Selected Xcode: \(mcp.installation)")
                         print("Xcode MCP: \(mcp.summary)")

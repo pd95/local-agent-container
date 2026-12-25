@@ -165,7 +165,9 @@ enum VMGuestCommandClient {
         case .unsupported:
             AgentVMError("Update AgentVM-Guest from AgentVM Setup in the selected VM.")
         case .revoked:
-            AgentVMError("Guest command access ended for this run. Shut down and start the VM again.")
+            AgentVMError(VMGuestCommandReadiness.recovery)
+        case .relayUnavailable:
+            AgentVMError("The selected VM cannot start a relay right now.")
         case .wrongVM:
             AgentVMError("The runner does not match the selected VM and boot.")
         case .busy:
