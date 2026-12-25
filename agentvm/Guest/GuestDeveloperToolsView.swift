@@ -10,6 +10,8 @@ struct GuestDeveloperToolsSection: View {
 
     let report: GuestDeveloperToolsReport?
     let offersManualInstall: Bool
+    let installers: GuestInstallerController
+    let session: GuestShutdown.Session?
     @State private var selectedTool: GuestDeveloperTool?
     @State private var statuses: [GuestDeveloperTool: GuestToolInstallation] = [:]
 
@@ -20,6 +22,13 @@ struct GuestDeveloperToolsSection: View {
                 VStack(alignment: .leading, spacing: 4) {
                     SetupStatusRow(
                         marker: marker(for: status), title: tool.title, value: status?.summary ?? "Checking…")
+                    if tool == .codex, offersManualInstall, session != nil {
+                        Button(status?.isInstalled == true ? "Upgrade…" : "Install…") {
+                            installers.showingPicker = true
+                        }
+                        .accessibilityLabel("Install Codex CLI")
+                        .padding(.leading, 24)
+                    }
                     if tool == .xcode || tool == .commandLineTools,
                         offersManualInstall, let status, !status.isInstalled
                     {
@@ -36,6 +45,14 @@ struct GuestDeveloperToolsSection: View {
         }
         .sheet(item: $selectedTool) { tool in
             GuestDeveloperToolSheet(tool: tool, status: statuses[tool]) { statuses[tool] = $0 }
+        }
+        .sheet(
+            isPresented: Binding(get: { installers.showingPicker }, set: { installers.showingPicker = $0 }),
+            onDismiss: {
+                if let installed = installers.installed { statuses[.codex] = installed }
+            }
+        ) {
+            if let session { GuestInstallerSheet(controller: installers, session: session) }
         }
         .onChange(of: offersManualInstall) { _, allowed in
             if !allowed { selectedTool = nil }
@@ -54,6 +71,51 @@ struct GuestDeveloperToolsSection: View {
     private func refresh(for tool: GuestDeveloperTool) -> Refresh {
         let result = report?.results.first { $0.tool == tool && $0.version != nil && $0.failure == nil }
         return Refresh(result: result, finishedJob: report?.phase.isFinished == true ? report?.jobID : nil)
+    }
+}
+
+struct GuestInstallerSheet: View {
+    let controller: GuestInstallerController
+    let session: GuestShutdown.Session
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Install Software").font(.title2.bold())
+            if let installed = controller.installed { Text("Installed Codex CLI · \(installed.summary)") }
+            if !controller.items.isEmpty {
+                Picker("Installer", selection: $selection) {
+                    ForEach(controller.items) { item in
+                        Text("\(item.label) · \(item.id.prefix(6))").tag(Optional(item.id))
+                    }
+                }
+                .disabled(controller.busy)
+            } else if !controller.busy && controller.problem == nil {
+                Text("No local Codex installer. Add one to the Mac’s Installer Library, then refresh.")
+            }
+            if let message = controller.message { Text(message) }
+            if let problem = controller.problem { Text(problem).foregroundStyle(.red) }
+            HStack {
+                Button("Refresh") { Task { await refresh() } }
+                Spacer()
+                Button("Close") { dismiss() }
+                if let item = controller.items.first(where: { $0.id == selection }) {
+                    Button("Install") { Task { await controller.install(item, session: session) } }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .disabled(controller.busy)
+        }
+        .padding(24)
+        .frame(width: 450)
+        .interactiveDismissDisabled(controller.busy)
+        .task { await refresh() }
+    }
+
+    private func refresh() async {
+        await controller.refresh(session: session)
+        selection = controller.items.first?.id
     }
 }
 

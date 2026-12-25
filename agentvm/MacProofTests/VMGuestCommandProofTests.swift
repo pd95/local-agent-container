@@ -12,11 +12,89 @@ struct VMGuestCommandProofTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func preparesOfflineGuestUpdateProof() async throws {
+        try await prepareClones(workspace: .guestUpdate, title: "Guest Update")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func preparesOfflineInstallerProof() async throws {
+        try await prepareClones(workspace: .installerLibrary, title: "Installer Library")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func installsFromGuestWithoutManagerOrCommands() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        try #require(records.count == 3 && bases.count == 1)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == bases.first?.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let catalog = VMInstallerLibrary(library: work.library)
+        let installers = checkout.appending(path: "agentvm/.agentvm/installers")
+        let archive = installers.appending(path: "codex-package-aarch64-apple-darwin-0.172.0.tar.gz")
+        let original = try VMFileIdentity(of: archive)
+        let item = try await Task.detached {
+            if let existing = try catalog.catalog().first { return existing }
+            return try catalog.importInstaller(archive)
+        }.value
+        try #require(item.version == "0.172.0")
+        do {
+            for vm in vms {
+                let args = ["start", "--name", vm.record.name, "--headless", "--no-network", "--no-exec"]
+                let result = try await command(args, in: work.library, seconds: 70)
+                try #require(result.status == 0, "\(result.diagnostics)")
+            }
+            let deadline = ContinuousClock.now + .seconds(100)
+            while .now < deadline, vms.contains(where: { $0.status()?.liveGuestBuild() == nil }) {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let boots = try vms.map { try #require($0.status()) }
+            for boot in boots {
+                try #require(!boot.networkConnected && boot.guestCommandSocket == nil && boot.installerShare == nil)
+            }
+            try vms[0].request(.console, boot: boots[0])
+            let timeout = ContinuousClock.now + .seconds(190)
+            var sawStaging = false
+            while .now < timeout {
+                let current = try #require(vms[0].status())
+                let other = try #require(vms[1].status())
+                try #require(current.id == boots[0].id && other.id == boots[1].id)
+                try #require(!current.networkConnected && current.guestCommandSocket == nil && other.installer == nil)
+                let first = vms[0].session(current.id).appending(path: "setup/installers")
+                let second = vms[1].session(other.id).appending(path: "setup/installers")
+                let staged = try FileManager.default.contentsOfDirectory(atPath: first.path)
+                try #require(try FileManager.default.contentsOfDirectory(atPath: second.path).isEmpty)
+                if !staged.isEmpty { sawStaging = true }
+                if let progress = current.installer, !progress.busy {
+                    try #require(progress.phase == .complete && progress.version == item.version)
+                    try #require(sawStaging && staged.isEmpty)
+                    try #require(try VMFileIdentity(of: archive) == original)
+                    try #require(try catalog.catalog() == [item])
+                    for (vm, boot) in zip(vms, boots) {
+                        try vm.request(.stop, boot: boot)
+                        try await vm.waitForCleanShutdown(bootID: boot.id)
+                    }
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            throw AgentVMError("The Guest installation was not confirmed.")
+        } catch {
+            for vm in vms { try await retireUnavailableGuest(vm) }
+            throw error
+        }
+    }
+
+    private func prepareClones(workspace: AssistedRestoreCheckpoint.Workspace, title: String) async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
         let account = VMGuestAccount(
-            fullName: "Guest Update Proof", username: "updateproof", installGuestAutomatically: true)
-        let (work, leases) = try await seed.workingCopy(for: .guestUpdate, guestAccount: account)
+            fullName: title + " Proof", username: "updateproof", installGuestAutomatically: true)
+        let (work, leases) = try await seed.workingCopy(for: workspace, guestAccount: account)
         defer { for lease in leases.reversed() { lease.release() } }
         let checkpoint = try #require(try work.reservation())
         let source = try #require(try work.preparedVM(matching: checkpoint))
@@ -28,10 +106,10 @@ struct VMGuestCommandProofTests {
             password: UUID().uuidString + "aA7!", until: .retired
         ) { phase in progress.title = phase.rawValue }
         let donor = try useRetiredDonor(runtime, work: work, matching: checkpoint)
-        let base = try VMBaseStore(library: work.library).save(source: donor, name: "AgentVM Proof — Guest Update Base")
+        let base = try VMBaseStore(library: work.library).save(source: donor, name: "AgentVM Proof — \(title) Base")
         for name in ["Disabled", "Enabled"] {
             var options = VMCloneOptions(base: base)
-            options.name = "AgentVM Proof — Guest Update " + name
+            options.name = "AgentVM Proof — \(title) " + name
             _ = try await VMCloneStore(library: work.library).createVM(from: base, options: options)
         }
     }

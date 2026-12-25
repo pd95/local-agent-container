@@ -34,6 +34,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuild: GuestBuild.Report?
     var guestBuildObservedAt: TimeInterval?
     var guestUpdateControl: String?
+    var installer: GuestInstallerWire.Progress?
     var guestUpdate: GuestUpdate.Phase?
     var guestUpdateFinishedAt: TimeInterval?
     var guestUpdateSession: GuestShutdown.Session?
@@ -616,6 +617,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
     private var guestUpdateController: VMGuestUpdateController?
+    private var installerStorage: VMInstallerStorage?
+    private var installerService: VMInstallerService?
     private var pendingUpdate: GuestUpdate.Request?
     private var updateDeadline: ContinuousClock.Instant?
     private lazy var offeredGuest = Bundle.main.resourceURL.flatMap {
@@ -879,6 +882,22 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 },
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
             if relayAvailable, refreshRun == nil, codexMigration == nil {
+                if let installerStorage {
+                    installerService = VMInstallerService(
+                        storage: installerStorage,
+                        current: { [weak self] in
+                            guard let self, !finishing, machine?.state == .running, boot.shutdown == nil,
+                                pendingUpdate == nil, codexMigration == nil, !checkStartupUpdate
+                            else { return nil }
+                            return boot.liveGuestBuild()?.session
+                        },
+                        report: { [weak self] progress in
+                            guard let self, !finishing else { return }
+                            boot.installer = progress
+                            try? publish()
+                        })
+                    installerService?.listen(on: device)
+                }
                 guestUpdateController = try? VMGuestUpdateController(
                     device: device, authorize: { [weak self] in self?.approveUpdate($0) == true },
                     claim: { [weak self] in self?.claimUpdate($0) == true })
@@ -912,6 +931,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
             }
             advanceRelay()
+            installerService?.observe(boot.shutdownSession)
             if let updateDeadline, .now >= updateDeadline { finishUpdate(.unconfirmed) }
             advanceCodexMigration(on: vm)
             if consume(.console) { showConsole() }
@@ -1241,12 +1261,21 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             try runtime.automaticSetupAccount != nil && privateNetworkProof == .install
             ? runtime.readGuestSetupJournal() : nil
         let result = privateNetworkProof == .install ? runtime.privateSetupResult(for: journal) : nil
+        if relayAvailable, provisioning == nil, refreshRun == nil, runtime.canStartGuestCommands(),
+            installerStorage == nil
+        {
+            let storage = VMInstallerStorage(
+                catalog: VMInstallerLibrary(library: runtime.library), session: runtime.session(boot.id))
+            try storage.prepare()
+            installerStorage = storage
+        }
         let configuration = try VMHardware.configuration(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
             privateNetwork: privateNetwork, privateResult: result,
             sharedFolders: runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil),
-            developerTools: privateNetworkProof == nil ? developerToolsRun?.directory : nil)
+            developerTools: privateNetworkProof == nil ? developerToolsRun?.directory : nil,
+            setup: installerStorage?.setup)
         if let platform = configuration.platform as? VZMacPlatformConfiguration {
             runningAdministratorTarget = try .vm(
                 runtime.record.id, machineIdentity: platform.machineIdentifier.dataRepresentation)
@@ -1466,10 +1495,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func canReplaceGuest(_ request: GuestUpdate.Request) -> Bool {
         guard !finishing, machine?.state == .running, relayAvailable, refreshRun == nil, codexMigration == nil,
+            boot.shutdown == nil,
             !automaticUpdate
                 || (!boot.networkConnected && guestCommands?.pinnedGuest == nil
                     && guestCommands?.readiness != .revoked),
-            runtime.canStartGuestCommands(), guestCommands?.hasActiveWork != true,
+            runtime.canStartGuestCommands(), guestCommands?.hasActiveWork != true, installerService?.busy != true,
             xcodeMCPController?.active != true, administratorController?.active != true,
             consoleStatus.administratorEnrollment == nil,
             consoleStatus.passwordRequest == nil, let report = boot.liveGuestBuild(), request.hostBoot == boot.id,
@@ -1614,6 +1644,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             shutdownFailed("Automation unavailable. Open Console to shut down macOS.")
         case .failed:
             shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
+        case .busy:
+            boot.shutdown = nil
+            boot.shutdownHint = "Finish the installation in Guest, then request shutdown again."
+            boot.shutdownFailure = boot.shutdownHint
+            consoleStatus.shutdownHint = boot.shutdownHint
+            desktopShutdown = nil
+            forceStopDeadline = nil
+            try? publish()
         case .unconfirmed:
             updateShutdown(.waiting, hint: "Shutdown unconfirmed. Open Console to check macOS.")
         }
@@ -2107,6 +2145,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             await work?.value
             await relayTask?.value
             await forceStopWork?.value
+            await installerService?.stop()
+            installerService = nil
             consolePlacement?.flush()
             window?.close()
             window?.contentViewController = nil

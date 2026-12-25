@@ -6,9 +6,10 @@ enum GuestSetupShare {
     static func attach(
         to configuration: VZVirtualMachineConfiguration, privateResult: URL? = nil,
         sharedFolders: [VMSharedFolder] = [],
-        developerTools: URL? = nil
+        developerTools: URL? = nil, setup: URL? = nil
     ) throws {
-        guard let directory = Bundle.main.resourceURL?.appending(path: "AgentVM Setup", directoryHint: .isDirectory),
+        let defaultSetup = Bundle.main.resourceURL?.appending(path: "AgentVM Setup", directoryHint: .isDirectory)
+        guard let directory = setup ?? defaultSetup,
             let app = Bundle(url: directory.appending(path: "AgentVM-Guest.app")),
             app.bundleIdentifier == "local.agentctl.AgentVM.Guest"
         else {

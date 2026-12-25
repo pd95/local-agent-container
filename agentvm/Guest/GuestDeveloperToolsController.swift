@@ -4,6 +4,93 @@ import Observation
 
 @MainActor
 @Observable
+final class GuestInstallerController {
+    var showingPicker = false
+    private(set) var items: [GuestInstallerItem] = []
+    private(set) var installed: GuestToolInstallation?
+    private(set) var busy = false
+    private(set) var message: String?
+    private(set) var problem: String?
+
+    func refresh(session: GuestShutdown.Session) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        problem = nil
+        installed = await GuestToolInstallation.detect(.codex)
+        do {
+            guard case .catalog(let entries) = try await GuestInstallerWire.send(.catalog, session: session),
+                entries.allSatisfy(\.isValid)
+            else { throw GuestDeveloperToolsError("Could not read the Mac installer library.") }
+            items = entries
+        } catch {
+            items = []
+            problem = error.localizedDescription
+        }
+    }
+
+    func install(_ item: GuestInstallerItem, session: GuestShutdown.Session) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        let request = UUID()
+        message = "Preparing installer…"
+        problem = nil
+        do {
+            let operation = GuestInstallerWire.Operation.prepare(request: request, item: item.id)
+            guard case .ready(let media) = try await GuestInstallerWire.send(operation, session: session),
+                media.tool == .codex, media.bytes == item.bytes
+            else { throw GuestDeveloperToolsError("The selected installer changed. Refresh and choose again.") }
+            message = "Installing Codex CLI…"
+            let version = try await Task.detached(priority: .userInitiated) {
+                try await Self.installCodex(media, request: request, expectedVersion: item.version)
+            }.value
+            try await release(request, session: session)
+            message = "Verifying installation…"
+            installed = await GuestToolInstallation.detect(.codex)
+            guard case .installed(let actual, _, true) = installed, actual == version, version == item.version
+            else { throw GuestDeveloperToolsError("Could not verify the installed Codex CLI version.") }
+            showingPicker = false
+            _ = try await GuestInstallerWire.send(.finish(request: request, version: actual), session: session)
+            message = "Codex CLI \(actual) installed."
+        } catch {
+            try? await release(request, session: session)
+            _ = try? await GuestInstallerWire.send(.finish(request: request, version: nil), session: session)
+            message = nil
+            problem = error.localizedDescription
+        }
+    }
+
+    private func release(_ request: UUID, session: GuestShutdown.Session) async throws {
+        guard case .accepted = try await GuestInstallerWire.send(.release(request: request), session: session)
+        else { throw GuestDeveloperToolsError("Could not release the installer.") }
+    }
+
+    private nonisolated static func installCodex(
+        _ media: GuestDeveloperToolsJob.Media, request: UUID, expectedVersion: String?
+    ) async throws -> String {
+        let folder = GuestInstallerWire.directory.appending(path: request.uuidString)
+        let deadline = ContinuousClock.now + .seconds(12)
+        while !FileManager.default.fileExists(atPath: folder.appending(path: media.fileName).path),
+            .now < deadline
+        {
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        try GuestDeveloperToolsJob.verifyInstallerMount(at: folder)
+        let archive = try GuestInstallerFile(media, in: folder)
+        let work = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(
+            at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: work) }
+        let result = try GuestCodexArchiveInstaller(commands: .init(work: work))
+            .install(archive, expectedVersion: expectedVersion)
+        guard let version = result.version else { throw GuestDeveloperToolsError("Codex CLI version unavailable.") }
+        return version
+    }
+}
+
+@MainActor
+@Observable
 final class GuestDeveloperToolsController {
     private(set) var report: GuestDeveloperToolsReport?
     private(set) var hasManagedJob = false

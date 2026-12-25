@@ -7,6 +7,74 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func abandonedInstallerRequestsReleaseOnlyTheirOwnMediaAndAllowRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let library = VMLibrary(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try library.prepare()
+        let catalog = VMInstallerLibrary(library: library)
+        let archive = root.appending(path: GuestCodexReleaseArchive.filename)
+        let files = ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg", "codex-package.json"]
+        for name in files {
+            let target = root.appending(path: name)
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let json = #"{"version":"0.9.0","target":"aarch64-apple-darwin","variant":"codex"}"#
+            try Data(json.utf8).write(to: target)
+        }
+        let tar = Process()
+        tar.executableURL = URL(filePath: "/usr/bin/tar")
+        tar.currentDirectoryURL = root
+        tar.arguments = ["-czf", archive.path] + files
+        try tar.run()
+        tar.waitUntilExit()
+        try #require(tar.terminationStatus == 0)
+        let item = try catalog.importInstaller(archive)
+        let storage = VMInstallerStorage(catalog: catalog, session: root.appending(path: "session"))
+        try storage.prepare()
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        var current: GuestShutdown.Session? = session
+        let service = VMInstallerService(storage: storage, current: { current }, report: { _ in })
+        let stage = storage.setup.appending(path: "installers")
+        let first = UUID()
+        let pending = Task {
+            await service.handle(.init(session: session, operation: .prepare(request: first, item: item.id)))
+        }
+        while !service.busy { await Task.yield() }
+        _ = await service.handle(.init(session: session, operation: .release(request: first)))
+        _ = await pending.value
+        #expect(!service.busy)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path).isEmpty)
+        for index in 0..<3 {
+            let id = UUID()
+            let reply = await service.handle(.init(session: session, operation: .prepare(request: id, item: item.id)))
+            guard case .ready = reply else {
+                Issue.record("The retry did not stage the installer.")
+                return
+            }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path) == [id.uuidString])
+            if index == 0 {
+                service.observe(nil, at: .now + .seconds(301))
+            } else if index == 1 {
+                service.observe(.init(guestBoot: session.guestBoot, user: session.user, app: UUID()))
+            } else {
+                current = nil
+                let release = GuestInstallerWire.Request(session: session, operation: .release(request: id))
+                for _ in 0..<2 {
+                    guard case .accepted = await service.handle(release) else {
+                        Issue.record("Release failed")
+                        return
+                    }
+                }
+                let result = GuestInstallerWire.Operation.finish(request: id, version: item.version)
+                _ = await service.handle(.init(session: session, operation: result))
+            }
+            #expect(!service.busy)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path).isEmpty)
+        }
+        await service.stop()
+    }
+
     @Test func managedCodexSelectionSurvivesImportAndRejectsStaleFinderEntries() throws {
         try withRuntime { runtime in
             let files = FileManager.default

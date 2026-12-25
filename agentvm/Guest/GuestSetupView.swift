@@ -285,7 +285,8 @@ struct GuestSetupView: View {
                 if plan != nil { Divider() }
                 GuestDeveloperToolsSection(
                     report: report,
-                    offersManualInstall: !state.developerTools.hasManagedJob && !state.additionalFilesAvailable)
+                    offersManualInstall: !state.developerTools.hasManagedJob && !state.additionalFilesAvailable,
+                    installers: state.installers, session: state.connected ? state.shutdownSession : nil)
             }
             if state.additionalFilesAvailable, nextAction != .additionalFiles {
                 Button("Open Additional Files", systemImage: "folder", action: state.openAdditionalFiles)

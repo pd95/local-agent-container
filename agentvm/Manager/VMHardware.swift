@@ -74,7 +74,7 @@ enum VMHardware {
         privateNetwork: VZNetworkDeviceAttachment? = nil,
         privateResult: URL? = nil,
         sharedFolders: [VMSharedFolder] = [],
-        developerTools: URL? = nil
+        developerTools: URL? = nil, setup: URL? = nil
     ) throws -> VZVirtualMachineConfiguration {
         try VMResourceBounds.host().validate(cpu: cpuCount, memory: memoryGiB)
         guard
@@ -116,7 +116,7 @@ enum VMHardware {
         if offersGuestSetup {
             try GuestSetupShare.attach(
                 to: configuration, privateResult: privateResult, sharedFolders: sharedFolders,
-                developerTools: developerTools)
+                developerTools: developerTools, setup: setup)
         }
         let disk = try bootDisk(at: directory.appending(path: "disk.asif"), baseDisk: baseDisk)
         let attachment = try VZDiskImageStorageDeviceAttachment(diskImage: disk)
