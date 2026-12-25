@@ -33,7 +33,8 @@ Usage: agentctl vm <command> [options]
 
 Set AGENTVM_STATE_DIR to select a library, or AGENTVM_RUNNER to select a built AgentVM executable.
 --install-guest enables automatic sign-in and opens AgentVM-Guest at login. SSH is temporary.
-All agents can open guest projects, including writable shares, without approval.
+With --approval all-agents, every agent in the guest can open projects without
+client or workspace approval, including projects in writable shared folders.
 This guest-wide Xcode policy can persist after restart. Check each clone separately.
 EOF
 }
