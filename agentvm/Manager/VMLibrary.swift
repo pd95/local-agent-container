@@ -33,7 +33,9 @@ struct VMLibrary: Sendable {
     }
 
     private static var preferences: UserDefaults {
-        UserDefaults(suiteName: "local.agentctl.AgentVM.Manager") ?? .standard
+        let managerBundleID = "local.agentctl.AgentVM.Manager"
+        if Bundle.main.bundleIdentifier == managerBundleID { return .standard }
+        return UserDefaults(suiteName: managerBundleID) ?? .standard
     }
     private static let locationKey = "LibraryLocation"
 
