@@ -610,6 +610,7 @@ struct ManagerView: View {
                             Label(hint, systemImage: "power")
                                 .foregroundStyle(.secondary)
                         }
+                        if let hint = boot.clockHint() { Text(hint).foregroundStyle(.secondary) }
                         if let warning = boot.startupWarning { Text(warning).foregroundStyle(.secondary) }
                         if state.automatic {
                             Text("Guest setup complete. Temporary SSH is off.")

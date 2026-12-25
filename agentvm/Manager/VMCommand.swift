@@ -104,6 +104,7 @@ enum VMCommand {
                     print("VM: running\nNetwork: \(network)")
                     if let hint = boot.shutdownHint { print("Shutdown: \(hint)") }
                     print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
+                    if let hint = boot.clockHint() { print(hint) }
                     print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
                     if boot.guestCommandReadiness == .revoked { print(VMGuestCommandReadiness.recovery) }
                     if let mcp = boot.liveXcodeMCP() {

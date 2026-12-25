@@ -165,8 +165,57 @@ struct GuestStatusTests {
             }
             let (contact, _) = await (host, guest)
             #expect(contact?.guestSystem == system)
+            #expect(abs(try #require(contact?.clockOffset)) < 1)
             #expect(contact?.xcodeMCP == (active ? sample : nil))
         }
+    }
+
+    @Test func rejectsUnreliableClockSamples() {
+        #expect(GuestStatusWire.clockOffset(guest: 500, start: 100, end: 101, elapsed: 1) == 399.5)
+        #expect(GuestStatusWire.clockOffset(guest: nil, start: 100, end: 101, elapsed: 1) == nil)
+        #expect(GuestStatusWire.clockOffset(guest: .infinity, start: 100, end: 101, elapsed: 1) == nil)
+        #expect(GuestStatusWire.clockOffset(guest: 500, start: 100, end: 102, elapsed: 2) == nil)
+        #expect(GuestStatusWire.clockOffset(guest: 500, start: 100, end: 101, elapsed: 0.1) == nil)
+    }
+
+    @Test func warnsOnlyForPersistentClockOffsetsOnTheSameGuestBoot() {
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        var contact = GuestStatusWire.Contact(details: nil, clockOffset: -600, checkedSystem: true)
+        contact.shutdownSession = .init(guestBoot: UUID(), user: 501, app: UUID())
+        func receive(_ uptime: TimeInterval) {
+            boot.observeClock(contact, at: uptime)
+            boot.lastGuestContact = uptime
+        }
+        receive(100)
+        #expect(boot.clockHint(at: 100) == nil)
+        boot.lastGuestContact = 114
+        receive(115)
+        #expect(boot.clockHint(at: 115)?.contains("10 minutes behind") == true)
+        #expect(boot.clockHint(at: 121) == nil)
+        boot.lastGuestContact = 136
+        #expect(boot.clockHint(at: 136) == nil)
+        receive(137)
+        #expect(boot.clockHint(at: 137) == nil)
+        contact.clockOffset = 600
+        receive(138)
+        #expect(boot.clockHint(at: 138) == nil)
+        receive(139)
+        #expect(boot.clockHint(at: 139)?.contains("10 minutes ahead") == true)
+        contact.shutdownSession = .init(guestBoot: UUID(), user: 501, app: UUID())
+        receive(140)
+        #expect(boot.clockHint(at: 140) == nil)
+        receive(141)
+        contact.clockOffset = 299
+        receive(142)
+        #expect(boot.clockHint(at: 142) == nil)
+        contact.clockOffset = -600
+        receive(143)
+        receive(150)
+        #expect(boot.clockHint(at: 150) == nil)
+        receive(151)
+        contact.clockOffset = nil
+        receive(152)
+        #expect(boot.clockHint(at: 152) == nil)
     }
 
     @Test func reportsOnlyUnambiguousPermissionsAndExpiresStaleSamples() {

@@ -5,6 +5,13 @@ import SwiftUI
 import Virtualization
 
 struct VMBoot: Codable, Equatable, Sendable {
+    struct ClockReading: Codable, Equatable, Sendable {
+        let guestBoot: UUID
+        let observedAt: TimeInterval
+        let minutes: Int
+        let confirmed: Bool
+    }
+
     enum Shutdown: String, Codable, Sendable {
         case waiting, forceAvailable, forcing
     }
@@ -24,6 +31,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var lastGuestContact: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSystem: VMGuestSystem?
+    var clockReading: ClockReading?
     var xcodeMCP: GuestXcodeMCP?
     var xcodeMCPObservedAt: TimeInterval?
     var xcodeMCPControl: String?
@@ -51,6 +59,33 @@ struct VMBoot: Codable, Equatable, Sendable {
     func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard let lastGuestContact else { return false }
         return (0...GuestStatusWire.leaseDuration).contains(uptime - lastGuestContact)
+    }
+
+    mutating func observeClock(_ contact: GuestStatusWire.Contact, at uptime: TimeInterval) {
+        if !guestIsConnected(at: uptime) { clockReading = nil }
+        guard contact.checkedSystem else { return }
+        guard let guestBoot = contact.shutdownSession?.guestBoot, let offset = contact.clockOffset,
+            abs(offset) >= 300
+        else {
+            clockReading = nil
+            return
+        }
+        let confirmed =
+            clockReading.map {
+                $0.guestBoot == guestBoot && (0...20).contains(uptime - $0.observedAt)
+                    && ($0.minutes < 0) == (offset < 0)
+            } ?? false
+        clockReading = ClockReading(
+            guestBoot: guestBoot, observedAt: uptime, minutes: Int((offset / 60).rounded()), confirmed: confirmed)
+    }
+
+    func clockHint(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
+        guard shutdown == nil, guestIsConnected(at: uptime), let reading = clockReading, reading.confirmed,
+            (0...20).contains(uptime - reading.observedAt)
+        else { return nil }
+        let direction = reading.minutes < 0 ? "behind" : "ahead of"
+        return "Guest clock is about \(reading.minutes.magnitude) minutes \(direction) this Mac. "
+            + "Check Date & Time in the guest."
     }
 
     func liveXcodeMCP(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GuestXcodeMCP? {
@@ -1141,7 +1176,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if !boot.guestIsConnected() { boot.shutdownSession = nil }
         if !boot.guestIsConnected() { boot.administrator = nil }
-        boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        let uptime = ProcessInfo.processInfo.systemUptime
+        boot.observeClock(contact, at: uptime)
+        boot.lastGuestContact = uptime
         if contact.checkedSystem, xcodeMCPController?.active != true {
             boot.xcodeMCP = contact.xcodeMCP
             boot.xcodeMCPObservedAt = contact.xcodeMCP == nil ? nil : boot.lastGuestContact
