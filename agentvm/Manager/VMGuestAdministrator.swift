@@ -11,6 +11,7 @@ enum VMGuestAdministrator {
             boot.shutdown == nil, boot.guestIsConnected()
         else { throw AgentVMError("Sign in to the VM and open the current AgentVM-Guest to verify the password.") }
         let request = Controller.Request(vm: vm, status: status, candidate: candidate)
+        try request.requireMatchingAccountOrReplacement()
         let peer = try await GuestSocketIO.perform {
             Result {
                 try VMGuestCommandLocal.connectPeer(

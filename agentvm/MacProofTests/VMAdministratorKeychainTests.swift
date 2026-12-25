@@ -67,6 +67,20 @@ struct VMAdministratorKeychainTests {
         #expect(changed.accepts(grant))
     }
 
+    @Test func unmatchedAccountRequiresAnExplicitReplacementBeforeReadingThePassword() throws {
+        let account = GuestAdministratorVerification.Account(
+            session: .init(guestBoot: UUID(), user: 501, app: UUID()), username: "proof", accountID: UUID())
+        let status = GuestAdministratorVerification.Status(
+            boot: UUID(), account: account, saved: false, generation: UUID())
+        let recheck = VMGuestAdministratorController.Request(vm: UUID(), status: status, candidate: nil)
+        #expect(throws: VMAdministratorKeychain.Failure.self) {
+            try recheck.requireMatchingAccountOrReplacement()
+        }
+        let replacement = VMGuestAdministratorController.Request(
+            vm: recheck.vm, status: status, candidate: try credential(1))
+        try replacement.requireMatchingAccountOrReplacement()
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
     func rejectsAConcurrentReplacementOrDeletion() throws {
         let target = VMAdministratorKeychain.Target.baseRevision(UUID())

@@ -12,6 +12,10 @@ final class VMGuestAdministratorController {
         let vm: UUID
         let status: Wire.Status
         let candidate: Store.Credential?
+
+        func requireMatchingAccountOrReplacement() throws {
+            guard candidate != nil || status.saved else { throw Store.Failure.changed }
+        }
     }
 
     struct Reply: Codable, Sendable {
@@ -120,10 +124,10 @@ final class VMGuestAdministratorController {
         active = true
         defer { active = false }
         try validate(request)
+        try request.requireMatchingAccountOrReplacement()
         let store = Store(target: target)
         let previous = try store.entry()
         guard Self.matchesSavedEntry(request.status, previous),
-            request.candidate != nil || request.status.saved,
             let credential = request.candidate ?? previous?.credential,
             credential.username == request.status.account.username,
             GuestCLTAuthorization.supportsPassword(credential.password)

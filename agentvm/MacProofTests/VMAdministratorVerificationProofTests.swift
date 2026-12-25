@@ -53,7 +53,7 @@ struct VMAdministratorVerificationProofTests {
             }
             let boot = try await ordinary.start(showConsole: false, offline: true, guestCommands: false)
             do {
-                let current = try await waitForAdministrator(ordinary, boot: boot, saved: false)
+                var current = try await waitForAdministrator(ordinary, boot: boot, saved: false)
                 let identity = try #require(current.administrator?.account)
                 let id = try #require(identity.accountID)
                 if let previous {
@@ -61,14 +61,17 @@ struct VMAdministratorVerificationProofTests {
                     try #require(identity.session.user == previous.0.session.user)
                     try #require(id != previous.0.accountID)
                     let stale = try #require(owned)
+                    try #require(stale.summary.inherited && stale.generation == current.administrator?.generation)
                     try #require(!stale.summary.matches(identity))
                     var blocked = false
                     do {
                         _ = try await VMGuestAdministrator.verify(vm: record.id, boot: current)
-                    } catch let error as AgentVMError {
-                        blocked = error.message == VMAdministratorKeychain.Failure.changed.localizedDescription
+                    } catch VMAdministratorKeychain.Failure.changed {
+                        blocked = true
                     }
                     try #require(blocked && (try store.isCurrent(stale)))
+                    current = try await waitForAdministrator(ordinary, boot: boot, saved: false)
+                    try #require(current.administrator?.account == identity)
                 }
                 let result = try await VMGuestAdministrator.verify(vm: record.id, boot: current, candidate: candidate)
                 try #require(result == .verified)
@@ -80,10 +83,14 @@ struct VMAdministratorVerificationProofTests {
                 owned = try store.entry()
                 try #require(owned != nil)
                 previous = (identity, candidate)
-            } catch {
-                try ordinary.request(.stop, boot: boot)
-                try await ordinary.waitForCleanShutdown(bootID: boot.id)
-                throw error
+            } catch let failure {
+                do {
+                    try ordinary.request(.stop, boot: boot)
+                    try await ordinary.waitForCleanShutdown(bootID: boot.id)
+                } catch {
+                    Issue.record("Could not stop the disposable guest. \(error.localizedDescription)")
+                }
+                throw failure
             }
             try ordinary.request(.stop, boot: boot)
             try await ordinary.waitForCleanShutdown(bootID: boot.id)
@@ -299,7 +306,8 @@ struct VMAdministratorVerificationProofTests {
         while .now < deadline {
             let current = try #require(runtime.status())
             try #require(current.id == boot.id && !current.networkConnected && current.guestCommandSocket == nil)
-            if current.guestIsConnected(), let status = current.administrator, status.saved == saved,
+            if current.guestIsConnected(), current.administratorControl != nil,
+                let status = current.administrator, status.canVerify, status.saved == saved,
                 status.generation == (try store.summary()?.generation)
             {
                 return current
