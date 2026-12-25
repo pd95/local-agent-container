@@ -34,22 +34,37 @@ enum GuestInstall {
     }
 
     static func mountedBuild() async -> GuestBuild? {
-        let source = GuestDeveloperToolsWorker.mountedApp
-        return await Task.detached(priority: .utility) {
-            guard isMounted(source) else { return nil }
-            return build(at: source)
-        }.value
+        await Task.detached(priority: .utility) { signedSetupBuild() }.value
     }
 
-    static func reviewMountedBuild(_ expected: GuestBuild) async throws {
+    nonisolated static func signedSetupBuild() -> GuestBuild? {
+        let source = GuestDeveloperToolsWorker.mountedApp
+        guard isMounted(source) else { return nil }
+        return build(at: source)
+    }
+
+    static func reviewMountedBuild(_ expected: GuestBuild, updateID: UUID? = nil) async throws {
         guard await mountedBuild() == expected else {
             throw GuestInstallError("The build in AgentVM Setup changed. Open it in Finder to compare again.")
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.allowsRunningApplicationSubstitution = false
         configuration.createsNewApplicationInstance = true
+        if let updateID { configuration.arguments = [GuestUpdate.launchArgument, updateID.uuidString] }
         _ = try await NSWorkspace.shared.openApplication(
             at: GuestDeveloperToolsWorker.mountedApp, configuration: configuration)
+    }
+
+    static func performApprovedUpdate(_ id: UUID) async throws {
+        guard isFromSetupShare, let installed = builds.installed, let offered = builds.replacement,
+            let boot = GuestBoot.id, let user = GuestBoot.consoleUser
+        else { throw GuestInstallError("Check the installed Guest and the copy in AgentVM Setup.") }
+        let claim = GuestUpdate.Claim(
+            id: id, guestBoot: boot, user: user, installed: installed.identity, offered: offered.identity)
+        guard await GuestSocketIO.perform({ claim.approved() }), GuestBoot.consoleUser == user,
+            try signingIdentity(at: Bundle.main.bundleURL) == offered.identity
+        else { throw GuestInstallError("The update approval expired or the Guest build changed.") }
+        try await installAndOpen(openAtLogin: false, replacing: installed, approval: claim)
     }
 
     static let builds: GuestBuildComparison = {
@@ -124,7 +139,9 @@ enum GuestInstall {
         return .init(device: info.st_dev, inode: info.st_ino, signingIdentity: identity)
     }
 
-    static func installAndOpen(openAtLogin: Bool, replacing expected: GuestBuild? = nil) async throws {
+    static func installAndOpen(
+        openAtLogin: Bool, replacing expected: GuestBuild? = nil, approval: GuestUpdate.Claim? = nil
+    ) async throws {
         let files = FileManager.default
         try files.createDirectory(
             at: applications, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -133,6 +150,9 @@ enum GuestInstall {
         defer { close(lock) }
         let source = Bundle.main.bundleURL
         let identifier = try signingIdentity(at: source)
+        guard approval == nil || identifier == approval?.offered else {
+            throw GuestInstallError("The approved Guest build changed.")
+        }
         if let expected {
             guard isFromSetupShare else {
                 throw GuestInstallError("Open AgentVM Setup to replace the installed copy.")
@@ -156,6 +176,13 @@ enum GuestInstall {
             try requireOwnedDirectory(destination)
             try validate(destination, identity: expected.identity)
             try validate(staged, identity: identifier)
+            if let approval {
+                guard GuestBoot.id == approval.guestBoot, GuestBoot.consoleUser == approval.user,
+                    isFromSetupShare, try signingIdentity(at: source) == identifier
+                else {
+                    throw GuestInstallError("The approved Guest build changed.")
+                }
+            }
             guard renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
                 throw GuestInstallError("Could not replace AgentVM-Guest in Applications.")
             }
@@ -245,34 +272,14 @@ enum GuestInstall {
     }
 
     private nonisolated static func signingIdentity(at url: URL) throws -> Data {
-        var code: SecStaticCode?
-        var info: CFDictionary?
-        let flags = SecCSFlags(rawValue: kSecCSStrictValidate)
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
-            let code, SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess,
-            SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-            let details = info as? [String: Any],
-            details[kSecCodeInfoIdentifier as String] as? String == "local.agentctl.AgentVM.Guest",
-            let identity = details[kSecCodeInfoUnique as String] as? Data
-        else {
+        guard let identity = GuestBuild.signedIdentity(at: url) else {
             throw GuestInstallError("Could not validate the AgentVM-Guest app signature.")
         }
         return identity
     }
 
     private nonisolated static func build(at url: URL) -> GuestBuild? {
-        guard let identity = try? signingIdentity(at: url) else { return nil }
-        let metadata = url.appending(path: "Contents/Resources/GuestBuildRevision.txt")
-        let revision = try? readRevision(at: metadata)
-        return GuestBuild(identity: identity, revision: revision)
-    }
-
-    private nonisolated static func readRevision(at url: URL) throws -> String? {
-        let (file, size) = try GuestDeveloperToolsJob.openFile(url)
-        defer { try? file.close() }
-        let limit = GuestBuild.maximumRevisionBytes
-        guard size <= Int64(limit), let data = try file.read(upToCount: limit + 1) else { return nil }
-        return GuestBuild.parseRevision(data)
+        GuestBuild.signed(at: url)
     }
 
     private static func validate(_ url: URL, identity: Data) throws {

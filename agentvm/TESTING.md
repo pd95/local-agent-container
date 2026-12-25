@@ -232,6 +232,37 @@ enabled. The proof demonstrates a clean guest-initiated shutdown and checks
 that the CLI can request shutdown on the next boot. It removes its disposable
 VMs and base after a pass and retains the seed.
 
+### Offline Guest updates
+
+Build the **AgentVM** scheme twice without changing the Guest sources. Check
+that Manager and the embedded Guest share the version from `VERSION` and the
+same increasing build number. Run `GuestPackagingTests` and `GuestBuildTests`
+in **AgentVM Mac Proofs** to check the signed labels, legacy fallback and
+fingerprint comparison. A new build number alone should leave the installed
+Guest connected without offering a replacement.
+
+In **AgentVM Console-Free Proof**, use the prepared restore seed and run
+`VMGuestCommandProofTests/preparesOfflineGuestUpdateProof()`. This creates
+two disposable clones with the current update-capable Guest. Build a different
+Guest revision with the same signing configuration before running either
+proof below. A Manager-only edit leaves the Guest fingerprint unchanged.
+Each proof consumes its own pair of clones.
+
+Run `VMGuestCommandProofTests/updatesOfflineBeforeGrantingCommands()` for
+automatic startup. It starts one clone with `--no-guest-update`, updates the
+other with commands disabled, checks isolation, then starts the first with
+`--allow-exec --wait-for-guest` and runs `/usr/bin/true`. Both replacements
+must match the signed offer without networking or a console.
+
+For manual approval run `updatesTwoOfflineGuestsWithoutOpeningAConsole()`.
+
+In the proof Manager, choose **Update Guest…** on the first clone, cancel, and
+check the original build is still connected. Choose it again and confirm.
+The proof checks a fresh signed build and session with commands disabled,
+then checks the second clone still has its original session and command access.
+It updates that clone through the same approval path, checks ended access,
+confirms both CLI reports and cleanly stops and removes the fixtures.
+
 ## Unattended shutdown
 
 In **AgentVM Shutdown Proof**, set \`AGENTVM_SHUTDOWN_PROOF_BASE\` in the Test

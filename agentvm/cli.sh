@@ -16,13 +16,14 @@ Usage: agentctl vm <command> [options]
   base list
   base test --name BASE [--status|--check-again|--console|--stop|--discard]
   start --name NAME [--headless] [--no-network] [--password-stdin]
+                    [--no-guest-update]
                     [--allow-exec|--no-exec] [--wait-for-guest [--guest-timeout SECONDS]]
   exec --name NAME [--tty] -- COMMAND [ARGUMENT ...]
   exec --name NAME --tty
   codex --name NAME --online [--tty] [--model SLUG] [-- CODEX ARGUMENTS]
   codex --name NAME --online --serve
   codex --name NAME --disable-relay
-  status --name NAME
+  status --name NAME [--details]
   xcode-mcp --name NAME --approval ordinary
   xcode-mcp --name NAME --approval all-agents --confirm-all-agents
   stop --name NAME [--wait]
@@ -34,6 +35,7 @@ Usage: agentctl vm <command> [options]
 
 Set AGENTVM_STATE_DIR to select a library, or AGENTVM_RUNNER to select a built AgentVM executable.
 --install-guest enables automatic sign-in and opens AgentVM-Guest at login. SSH is temporary.
+--no-guest-update skips automatic Guest replacement for this offline startup.
 With --approval all-agents, every agent in the guest can open projects without
 client or workspace approval, including projects in writable shared folders.
 This guest-wide Xcode policy can persist after restart. Check each clone separately.

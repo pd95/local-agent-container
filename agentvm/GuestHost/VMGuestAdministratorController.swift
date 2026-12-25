@@ -31,7 +31,7 @@ final class VMGuestAdministratorController {
     private let listener: any DispatchSourceRead
     private let current: () -> VMBoot?
     private let update: (Wire.Status?) -> Void
-    private var active = false
+    private(set) var active = false
 
     init(
         runtime: VMRuntime, target: Store.Target, device: VZVirtioSocketDevice,

@@ -577,6 +577,15 @@ final class ManagerModel {
         reload()
     }
 
+    func setAutomaticGuestUpdates(_ enabled: Bool, for record: VMRecord) {
+        do {
+            try VMRuntime(library: library, record: record).setAutomaticGuestUpdates(enabled)
+        } catch {
+            notice = error.localizedDescription
+        }
+        reload()
+    }
+
     func moveToTrash(_ item: VMLibraryTrash.Candidate) async {
         guard trashing.isDisjoint(with: item.ids) else { return }
         trashing.formUnion(item.ids)

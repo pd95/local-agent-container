@@ -12,6 +12,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var baseRevisionID: UUID?
     var networkOnStart: Bool?
     var guestCommandsOnStart: Bool?
+    var automaticGuestUpdates: Bool?
     var guestAccount: VMGuestAccount?
     var temporaryTest: Bool?
     var refreshSourceRevisionID: UUID?

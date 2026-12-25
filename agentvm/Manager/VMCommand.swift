@@ -45,7 +45,11 @@ enum VMCommand {
             }
             let extra = options.dropFirst(2)
             let waitForStop = action == "stop" && extra.elementsEqual(["--wait"])
-            guard extra.isEmpty || waitForStop || ["start", "exec", "codex", "xcode-mcp"].contains(action) else {
+            let showDetails = action == "status" && extra.elementsEqual(["--details"])
+            guard
+                extra.isEmpty || waitForStop || showDetails
+                    || ["start", "exec", "codex", "xcode-mcp"].contains(action)
+            else {
                 throw AgentVMError("Use \(action) --name NAME. See agentctl vm --help for startup options.")
             }
             let name = options[1]
@@ -69,7 +73,8 @@ enum VMCommand {
                 }
                 let started = try await runtime.startWithGuestSetup(
                     showConsole: !flags.headless, offline: flags.offline ? true : nil, password: password,
-                    guestCommands: flags.guestCommands, requiresGuestCommands: flags.wait
+                    guestCommands: flags.guestCommands, requiresGuestCommands: flags.wait,
+                    skipGuestUpdate: flags.skipGuestUpdate
                 ) { print($0.rawValue) }
                 if let warning = started.boot.startupWarning { print(warning) }
                 if flags.wait {
@@ -103,7 +108,15 @@ enum VMCommand {
                         ? "private during setup" : (boot.networkConnected ? "connected" : "disconnected")
                     print("VM: running\nNetwork: \(network)")
                     if let hint = boot.shutdownHint { print("Shutdown: \(hint)") }
-                    print("AgentVM-Guest: \(boot.guestIsConnected() ? "connected" : "disconnected")")
+                    print("AgentVM-Guest: \(boot.guestStatus)")
+                    if let report = boot.liveGuestBuild() {
+                        if let offered = report.offered { print("Guest in AgentVM Setup: \(offered.label)") }
+                        if showDetails {
+                            print("Installed Guest details: \(report.installed.details)")
+                            if let offered = report.offered { print("Setup Guest details: \(offered.details)") }
+                        }
+                    }
+                    if record.supportsAgentVMGuest, let guidance = boot.guestGuidance { print(guidance) }
                     if let hint = boot.clockHint() { print(hint) }
                     print("Guest commands: \(boot.guestCommandReadiness?.title ?? "Disabled")")
                     if boot.guestCommandReadiness == .revoked { print(VMGuestCommandReadiness.recovery) }
@@ -430,6 +443,7 @@ struct VMStartFlags {
     var offline = false
     var password = false
     var guestCommands: Bool?
+    var skipGuestUpdate = false
     var wait = false
     var timeout = 120
 
@@ -441,6 +455,7 @@ struct VMStartFlags {
             switch option {
             case "--headless": headless = true
             case "--no-network": offline = true
+            case "--no-guest-update": skipGuestUpdate = true
             case "--password-stdin": password = true
             case "--allow-exec", "--no-exec":
                 guard guestCommands == nil else { throw AgentVMError("Choose --allow-exec or --no-exec.") }

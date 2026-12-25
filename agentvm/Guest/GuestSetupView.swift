@@ -177,6 +177,7 @@ struct GuestSetupView: View {
             Text(build?.label ?? "Unavailable")
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
+                .help(build?.details ?? "Build information unavailable")
         }
         .accessibilityElement(children: .combine)
     }
@@ -190,6 +191,10 @@ struct GuestSetupView: View {
                 "This build is already installed."
             } else if !state.builds.isFromSetupShare {
                 "To replace the installed copy, open AgentVM-Guest from AgentVM Setup."
+            } else if let opened = state.builds.opened, let installed = state.builds.installed,
+                !installed.needsUpdate(from: opened)
+            {
+                "Both builds use the same Guest code. Open the installed app to connect."
             } else {
                 "Could not verify both builds. You can open the installed copy."
             }

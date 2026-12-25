@@ -170,6 +170,130 @@ struct GuestStatusTests {
         }
     }
 
+    @Test func guestBuildEvidenceExpiresIndependentlyOfHeartbeats() {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let installed = GuestBuild(identity: Data(repeating: 1, count: 20))
+        let offered = GuestBuild(identity: Data(repeating: 2, count: 20))
+        let report = GuestBuild.Report(session: session, installed: installed, offered: offered)
+        var boot = VMBoot(id: UUID(), networkConnected: false, shutdownSession: session, lastGuestContact: 100)
+        boot.guestBuild = report
+        boot.guestBuildObservedAt = 100
+        #expect(boot.liveGuestBuild(at: 101) == report)
+        #expect(boot.liveGuestBuild(at: 106) == nil)
+        boot.lastGuestContact = 121
+        #expect(boot.liveGuestBuild(at: 121) == nil)
+        boot.guestBuildObservedAt = 121
+        boot.shutdownSession = .init(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        #expect(boot.liveGuestBuild(at: 121) == nil)
+    }
+
+    @Test func guestUpdateRequiresTheApprovedSourceAndAReconnectedTarget() {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let installed = GuestBuild(identity: Data(repeating: 1, count: 20))
+        let offered = GuestBuild(identity: Data(repeating: 2, count: 20))
+        let request = GuestUpdate.Request(
+            id: UUID(), hostBoot: UUID(), session: session, installed: installed.identity, offered: offered.identity)
+        var report = GuestBuild.Report(session: session, installed: installed, offered: offered)
+        #expect(!request.matches(report))
+        report.supportsUpdate = true
+        #expect(request.matches(report))
+        #expect(!request.confirms(report))
+        let claim = GuestUpdate.Claim(
+            id: request.id, guestBoot: session.guestBoot, user: session.user, installed: installed.identity,
+            offered: offered.identity)
+        #expect(claim.matches(request))
+        let stale = GuestUpdate.Claim(
+            id: UUID(), guestBoot: session.guestBoot, user: session.user, installed: installed.identity,
+            offered: offered.identity)
+        #expect(!stale.matches(request))
+        let newSession = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        let replacement = GuestBuild.Report(session: newSession, installed: offered, offered: offered)
+        #expect(request.confirms(replacement))
+        #expect(!request.matches(replacement))
+        #expect(!request.confirms(.init(session: session, installed: offered, offered: offered)))
+        #expect(!request.confirms(.init(session: newSession, installed: installed, offered: offered)))
+        let other = GuestShutdown.Session(guestBoot: session.guestBoot, user: 502, app: UUID())
+        #expect(!request.confirms(.init(session: other, installed: offered, offered: offered)))
+    }
+
+    @Test func updateNoticesYieldToDisconnectAndFreshEvidence() {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let build = GuestBuild(identity: Data(repeating: 1, count: 20))
+        var boot = VMBoot(id: UUID(), networkConnected: false, shutdownSession: session, lastGuestContact: 100)
+        boot.guestBuild = .init(session: session, installed: build, offered: build)
+        boot.guestBuildObservedAt = 100
+        boot.guestUpdateFinishedAt = 100
+        boot.guestUpdateSession = session
+        boot.guestUpdate = .updated
+        #expect(boot.guestGuidance(at: 101)?.contains("reconnected") == true)
+        #expect(boot.guestGuidance(at: 106)?.contains("sign in") == true)
+        boot.lastGuestContact = 131
+        boot.guestBuildObservedAt = 131
+        #expect(boot.guestGuidance(at: 131) == nil)
+        boot.guestUpdate = .unconfirmed
+        boot.guestUpdateFinishedAt = 131
+        #expect(boot.guestGuidance(at: 132)?.contains("confirm") == true)
+        let replacement = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        boot.shutdownSession = replacement
+        boot.guestBuild = .init(session: replacement, installed: build, offered: build)
+        #expect(boot.guestGuidance(at: 132) == nil)
+    }
+
+    @Test func startupWaitsForTheSetupMountButAllowsLegacyGuests() {
+        var check = GuestStartupCheck()
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let installed = GuestBuild(identity: Data(repeating: 1, count: 20))
+        var report = GuestBuild.Report(session: session, installed: installed, supportsUpdate: true)
+        let first = check.isComplete(nil)
+        let second = check.isComplete(report)
+        #expect(!first && !second)
+        report.offered = GuestBuild(identity: Data(repeating: 2, count: 20))
+        let complete = check.isComplete(report)
+        #expect(complete)
+        var legacy = GuestStartupCheck()
+        let attempts = (0..<4).map { _ in legacy.isComplete(nil) }
+        #expect(attempts == [false, false, false, true])
+    }
+
+    @Test func manualRecoveryClearsTheStartupFailureWithoutRestoringCommandAccess() {
+        var boot = VMBoot(id: UUID(), networkConnected: false, guestCommandReadiness: .revoked)
+        boot.recordGuestUpdate(.unconfirmed, at: 100)
+        boot.startupUpdateFailure = "Unconfirmed"
+        boot.recordGuestUpdate(.launching, at: 101)
+        #expect(boot.startupUpdateFailure == nil)
+        #expect(boot.guestGuidance(at: 101)?.contains("Updating") == true)
+        boot.recordGuestUpdate(.updated, at: 102)
+        #expect(boot.startupUpdateFailure == nil)
+        #expect(boot.guestCommandReadiness == .revoked)
+    }
+
+    @Test(arguments: [true, false])
+    func guestBuildReportsRequireTheCurrentSession(matching: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let other = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        let report = GuestBuild.Report(
+            session: matching ? session : other, installed: .init(identity: Data(repeating: 1, count: 20)),
+            offered: .init(identity: Data(repeating: 2, count: 20)))
+        let evidence = GuestSetupPlan.RestartEvidence(
+            guestBoot: session.guestBoot, consoleUser: session.user, guestSystem: .init(release: "27.3", build: nil))
+        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], requestSystem: true) }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1),
+                details: {
+                    .init(
+                        macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
+                        commandLineTools: .unavailable, homebrew: .unavailable)
+                },
+                developerTools: nil, restartEvidence: evidence, shutdownSession: session, guestBuild: { report })
+        }
+        let (contact, _) = await (host, guest)
+        #expect(contact?.guestBuild == (matching ? report : nil))
+        #expect(contact?.exec == nil)
+    }
+
     @Test func rejectsUnreliableClockSamples() {
         #expect(GuestStatusWire.clockOffset(guest: 500, start: 100, end: 101, elapsed: 1) == 399.5)
         #expect(GuestStatusWire.clockOffset(guest: nil, start: 100, end: 101, elapsed: 1) == nil)

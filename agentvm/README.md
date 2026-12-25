@@ -92,8 +92,40 @@ Mac, then paste normally inside the guest. Use **Copy VM Clipboard to Mac**
 after copying plain text in the guest. If the Mac clipboard changes during
 the transfer, AgentVM keeps the newer contents. The signed-in guest needs the
 current AgentVM-Guest app running. This works with VM networking disconnected.
-To update, open AgentVM-Guest from **My Shared Files → AgentVM Setup** and
-choose **Replace & Connect** when the builds differ.
+
+Manager and Guest use the repository’s `VERSION` and a shared, automatically
+assigned local build number, such as **0.8.2 (Build 52)**. Each Guest build
+reserves the next number in `agentvm/.build/AgentVM-build-numbers`. Canceled
+builds can leave gaps. Deleting that directory resets the sequence, and other
+checkouts have their own numbers. The numbers identify builds within a checkout.
+
+Manager, `agentctl vm status --name NAME` and the Guest comparison show the
+installed and offered versions when available. Hover over a version in the
+app to see its Git revision and signed ID. Use `agentctl vm status --name NAME --details`
+for these details in the CLI. Older Guests may show **Version unavailable**. A new build number
+alone never requires replacement.
+
+On ordinary offline starts, AgentVM automatically updates a compatible Guest
+when the signed copy in AgentVM Setup has different Guest code. Changes to
+Manager or the Git revision alone skip replacement. The guest must sign in
+and run AgentVM-Guest. The console can stay closed.
+
+Guest Commands stay disabled unless enabled for this boot. With
+`agentctl vm start --name NAME --headless --no-network --allow-exec --wait-for-guest`,
+AgentVM waits for the signed replacement and its command session before
+reporting readiness. Check Manager or `agentctl vm status --name NAME` for progress.
+
+To skip automatic replacement, turn off **Guest Updates on Startup** in
+Manager while the VM is stopped, or pass `--no-guest-update` for one start.
+To update a running compatible Guest, finish active work and confirm
+**Update Guest…** in Manager. This ends existing command access. To use
+commands again, shut down normally and start with Guest Commands enabled.
+
+Older Guests need a one-time manual upgrade. Open AgentVM-Guest from
+**My Shared Files → AgentVM Setup** in the console and choose
+**Replace & Connect**. If an update fails, check the installed app there
+and use the same manual route if needed. Start a new boot with Guest
+Commands enabled if access ended.
 
 Use **More Actions** or Control-click the VM’s sidebar row for **Rename…** and
 **Clone…**. You can clone a stopped VM and start its copy in one step with

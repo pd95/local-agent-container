@@ -78,6 +78,20 @@ struct VMGuestCommandSessionTests {
         #expect(access.readiness == .revoked)
     }
 
+    @Test func pinsOnlyTheVerifiedReplacementSession() {
+        let expected = identity()
+        var access = VMGuestCommandSession()
+        access.requiredSession = expected
+        var wrong = VMGuestCommandSession()
+        wrong.requiredSession = expected
+        wrong.observe(contact(identity()), at: .now)
+        #expect(wrong.readiness == .revoked && wrong.pinned == nil)
+        wrong.observe(contact(expected), at: .now)
+        #expect(wrong.readiness == .revoked && wrong.pinned == nil)
+        access.observe(contact(expected), at: .now)
+        #expect(access.readiness == .ready && access.pinned == expected)
+    }
+
     @Test(arguments: [false, true])
     func immediatelyRevokesOnConfirmedLossOrChange(changed: Bool) {
         let now = SuspendingClock.now

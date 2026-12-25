@@ -68,6 +68,7 @@ struct ManagerView: View {
     @State private var itemToTrash: VMLibraryTrash.Candidate?
     @State private var credentialsToRetry: [VMLibraryTrash.CredentialRetry] = []
     @State private var forceStopTarget: ForceStopTarget?
+    @State private var guestUpdateTarget: (record: VMRecord, boot: VMBoot)?
     @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
     @State private var expandedSetupPlans: [UUID: UUID] = [:]
     @State private var collapsedToolResults: [UUID: UUID] = [:]
@@ -308,6 +309,33 @@ struct ManagerView: View {
                 Text("AgentVM will create a new library in \(selection.root.path).")
             }
         }
+        .confirmationDialog(
+            "Update Guest on “\(guestUpdateTarget?.record.name ?? "")”?",
+            isPresented: Binding(get: { guestUpdateTarget != nil }, set: { if !$0 { guestUpdateTarget = nil } }),
+            titleVisibility: .visible, presenting: guestUpdateTarget
+        ) { target in
+            Button("Update Guest") {
+                Task {
+                    do {
+                        try await VMRuntime(library: model.library, record: target.record)
+                            .approveGuestUpdate(target.boot)
+                    } catch {
+                        model.notice = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { target in
+            if target.boot.guestCommandReadiness != nil, target.boot.guestCommandReadiness != .revoked {
+                Text(
+                    """
+                    Finish active work before updating. Guest Commands will end when replacement starts. \
+                    To use commands again, shut down and start with Guest Commands enabled.
+                    """)
+            } else {
+                Text("AgentVM will replace Guest and reconnect.")
+            }
+        }
         .alert(
             "Force Stop “\(forceStopTarget?.record.name ?? "")”?",
             isPresented: Binding(get: { forceStopTarget != nil }, set: { if !$0 { forceStopTarget = nil } }),
@@ -534,7 +562,23 @@ struct ManagerView: View {
                     } else {
                         metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
                     }
-                    metadata("AgentVM-Guest", guestStatusLabel(for: boot, refreshing: pendingRefresh))
+                    GridRow {
+                        Text("AgentVM-Guest").foregroundStyle(.secondary)
+                        Text(guestStatusLabel(for: boot, refreshing: pendingRefresh))
+                            .help(boot.liveGuestBuild()?.installed.details ?? "Build information unavailable")
+                    }
+                    if let offered = boot.liveGuestBuild()?.offered {
+                        GridRow {
+                            Text("Guest in AgentVM Setup").foregroundStyle(.secondary)
+                            Text(offered.label).help(offered.details)
+                        }
+                    }
+                    if boot.canUpdateGuest {
+                        Button("Update Guest…") { guestUpdateTarget = (record, boot) }
+                    }
+                    if record.supportsAgentVMGuest, !state.setupActive, let guidance = boot.guestGuidance {
+                        Text(guidance).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     if record.isCloneSource && record.supportsAgentVMGuest {
                         metadata("Guest Commands", boot.guestCommandReadiness?.title ?? "Disabled")
                         if boot.guestCommandReadiness == .revoked {
@@ -572,6 +616,19 @@ struct ManagerView: View {
                             state.starting || state.setupActive || state.saving || model.trashing.contains(record.id))
                     }
                     if record.isCloneSource && record.supportsAgentVMGuest {
+                        GridRow {
+                            Text("Guest Updates on Startup").foregroundStyle(.secondary)
+                            Toggle(
+                                "Update Guest automatically when offline",
+                                isOn: Binding(
+                                    get: { record.automaticGuestUpdates != false },
+                                    set: { model.setAutomaticGuestUpdates($0, for: record) })
+                            )
+                            .disabled(
+                                state.starting || state.setupActive || state.saving
+                                    || model.trashing.contains(record.id)
+                            )
+                        }
                         GridRow {
                             Text("Guest Commands on Startup").foregroundStyle(.secondary)
                             Toggle(
@@ -1293,7 +1350,7 @@ struct ManagerView: View {
     }
 
     private func guestStatusLabel(for boot: VMBoot, refreshing: Bool) -> String {
-        if boot.guestIsConnected() { return "Connected" }
+        if boot.guestIsConnected() { return boot.guestStatus }
         return refreshing || boot.guestSetupCompleted == true ? "Disconnected" : "Setup in progress"
     }
 
