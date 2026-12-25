@@ -7,6 +7,64 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func managedCodexSelectionSurvivesImportAndRejectsStaleFinderEntries() throws {
+        try withRuntime { runtime in
+            let files = FileManager.default
+            let library = VMInstallerLibrary(library: runtime.library)
+            let archive = runtime.library.root.appending(path: GuestCodexReleaseArchive.filename)
+            let manifest = runtime.library.root.appending(path: "codex-package.json")
+            let members = ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg"]
+            for name in members {
+                let target = runtime.library.root.appending(path: name)
+                try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data([1]).write(to: target)
+            }
+            func writeArchive(_ version: String, complete: Bool = true) throws {
+                let data = try JSONEncoder().encode([
+                    "version": version, "target": "aarch64-apple-darwin", "variant": "codex",
+                ])
+                try data.write(to: manifest)
+                let tar = Process()
+                tar.executableURL = URL(filePath: "/usr/bin/tar")
+                tar.currentDirectoryURL = runtime.library.root
+                tar.arguments = ["-czf", archive.path, manifest.lastPathComponent]
+                if complete { tar.arguments?.append(contentsOf: members) }
+                try tar.run()
+                tar.waitUntilExit()
+                try #require(tar.terminationStatus == 0)
+            }
+            try writeArchive("0.9.0", complete: false)
+            #expect(throws: GuestDeveloperToolsError.self) { try library.importInstaller(archive) }
+            try writeArchive("0.9.0")
+            let first = try library.importInstaller(archive)
+            let second = try library.importInstaller(archive)
+            try #require(first.id != second.id)
+            try writeArchive("0.10.0")
+            let extra = library.directory.appending(path: "Finder")
+            try files.createDirectory(at: extra, withIntermediateDirectories: false)
+            let added = extra.appending(path: archive.lastPathComponent)
+            try files.copyItem(at: archive, to: added)
+            try files.copyItem(at: archive, to: extra.appending(path: ".import-codex.tar.gz"))
+            try files.createSymbolicLink(at: extra.appending(path: "codex-link.tar.gz"), withDestinationURL: archive)
+            try files.removeItem(at: archive)
+            let items = try library.catalog()
+            #expect(items.contains(first) && items.contains(second))
+            #expect(items.map(\.version) == ["0.10.0", "0.9.0", "0.9.0"])
+            let folder = runtime.directory.appending(path: "stage")
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            let media = try library.stage(first.id, at: folder)
+            #expect(media.isValid && media.bytes == first.bytes)
+            _ = try GuestInstallerFile(media, in: folder)
+            try writeArchive("0.11.0")
+            try Data(contentsOf: archive).write(to: added)
+            #expect(throws: AgentVMError.self) { try library.stage(items[0].id, at: folder) }
+            try files.removeItem(at: added)
+            #expect(throws: AgentVMError.self) { try library.stage(items[0].id, at: folder) }
+            #expect(throws: AgentVMError.self) { try library.stage("../outside", at: folder) }
+            #expect(try library.catalog().count == 2)
+        }
+    }
+
     @Test func newlyStagedRefreshToolsAreNotInterruptedBeforeTheRunnerPublishesItsBoot() throws {
         try withRuntime { runtime in
             var record = runtime.record
