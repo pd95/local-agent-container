@@ -32,6 +32,10 @@ struct ConsolePlacementTests {
         }
         let initial = try await layout()
         #expect(initial == VMConsolePlacement.preferredContentSize)
+        let point = display.convert(NSPoint(x: initial.width / 2, y: initial.height - 55), to: nil)
+        let hit = window.contentView?.hitTest(point)
+        let second = VMConsoleStatus()
+        second.networkHint = "Other VM"
         status.networkHint = "Network disconnected"
         status.capturesSystemShortcuts = true
         #expect(try await layout() == initial)
@@ -41,6 +45,11 @@ struct ConsolePlacementTests {
         status.administratorEnrollment = .init(
             guest: .init(id: UUID(), boot: UUID(), userID: 501, username: "proof"), plan: UUID(), hostBoot: UUID())
         #expect(try await layout() == initial)
+        status.noticesHidden = true
+        #expect(try await layout() == initial)
+        #expect(window.contentView?.hitTest(point) === hit)
+        #expect(status.noticeCount == 3 && !second.noticesHidden && second.noticeCount == 1)
+        status.noticesHidden = false
         status.networkHint = nil
         status.shutdownHint = nil
         status.administratorEnrollment = nil

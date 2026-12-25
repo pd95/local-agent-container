@@ -21,6 +21,63 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func routesClosedConsoleInstallationApproval() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == bases.first?.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let vm = vms[0]
+        let other = vms[1]
+        let items = try makeProofApplications(in: VMInstallerLibrary(library: work.library), multipleApps: true)
+        let zip = try #require(items.first { $0.kind == .zip })
+        do {
+            let boot = try await startOfflineQueue(vm)
+            let second = try await startOfflineQueue(other)
+            let first = try await readyForQueue(vm, boot: boot)
+            try await vm.install(zip, boot: first)
+            let deadline = ContinuousClock.now + .seconds(75)
+            while .now < deadline, vm.status()?.installer?.phase != .attention {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let current = try #require(vm.status())
+            let request = try #require(current.attention(for: vm.record.id).first)
+            try #require(request.actionable && request.id.reason == .installation)
+            try #require(current.consoleVisible == false && current.guestCommandSocket == nil)
+            try #require(other.status()?.attention(for: other.record.id).isEmpty == true)
+            try other.openAttention(request.id.notificationID)
+            try vm.openAttention(request.id.notificationID)
+            let until = ContinuousClock.now + .seconds(140)
+            while .now < until, vm.status()?.installer?.busy == true {
+                try #require(other.status()?.consoleVisible == false)
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let resolved = try #require(vm.status())
+            try #require(resolved.installer?.phase == .failed && resolved.attention(for: vm.record.id).isEmpty)
+            try #require(resolved.consoleVisible == true && resolved.id == boot.id)
+            try vm.openAttention(request.id.notificationID)
+            try #require(!FileManager.default.fileExists(atPath: vm.attentionFile(request.id).path))
+            try #require(other.status()?.id == second.id && other.status()?.installer == nil)
+            for (runtime, current) in [(vm, boot), (other, second)] {
+                try runtime.request(.stop, boot: current)
+                try await runtime.waitForCleanShutdown(bootID: current.id)
+            }
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+        } catch {
+            for runtime in vms { try await retireUnavailableGuest(runtime) }
+            throw error
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func schedulesOfflineInstallationAndStopsOnlyItsOwnBoot() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
@@ -293,12 +350,15 @@ struct VMGuestCommandProofTests {
         }
     }
 
-    private func makeProofApplications(in store: VMInstallerLibrary) throws -> [GuestInstallerItem] {
+    private func makeProofApplications(
+        in store: VMInstallerLibrary, multipleApps: Bool = false
+    ) throws -> [GuestInstallerItem] {
         let root = store.library.root.appending(path: UUID().uuidString)
         let files = FileManager.default
         try files.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: root) }
-        return try ["app", "zip", "dmg"].map { format in
+        let formats = multipleApps ? ["zip"] : ["app", "zip", "dmg"]
+        return try formats.map { format in
             let folder = root.appending(path: format)
             let app = folder.appending(path: "Nested/Proof-\(format).app")
             let executable = app.appending(path: "Contents/MacOS/Proof")
@@ -311,6 +371,9 @@ struct VMGuestCommandProofTests {
             ]
             let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             try data.write(to: app.appending(path: "Contents/Info.plist"))
+            if multipleApps {
+                try files.copyItem(at: app, to: folder.appending(path: "Nested/Second.app"))
+            }
             if format == "app" { return try store.importInstaller(app) }
             let archive = root.appending(path: "Proof.\(format)")
             let process = Process()

@@ -90,6 +90,11 @@ struct ManagerView: View {
 
     var body: some View {
         trashDialogs(libraryContent)
+            .task(id: model.library.root) {
+                if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                    VMAttentionNotifications.shared.register(in: model.library)
+                }
+            }
     }
 
     private var libraryContent: some View {
@@ -440,6 +445,16 @@ struct ManagerView: View {
             Menu("Library Options", systemImage: "ellipsis.circle") {
                 Button("Show in Finder", action: openLibraryInFinder)
                 Button("Installer Library…") { sheet = .installerLibrary }
+                Button("Enable VM Notifications…") {
+                    Task {
+                        do {
+                            model.notice = try await VMAttentionNotifications.shared.enable()
+                        } catch {
+                            model.notice = error.localizedDescription
+                        }
+                    }
+                }
+                .help("Receive alerts when a VM needs attention in the background.")
                 Button("Disk Usage…") { sheet = .diskUsage }
                 if onLibraryChange != nil {
                     Button("Choose Library…") { choosingLibrary = true }

@@ -124,6 +124,8 @@ struct VMInstallationQueueTests {
             }
         }
         try queue.edit(.checkXcode, revision: queue.revision)
+        let recheck = try #require(queue.waiting.last)
+        try queue.edit(.move(recheck.id, earlier: true), revision: queue.revision)
         let pending = queue.claim(boot: boot, session: session)
         let check = try #require(pending)
         try queue.checked(
