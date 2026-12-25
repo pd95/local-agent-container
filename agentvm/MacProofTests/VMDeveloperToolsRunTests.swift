@@ -341,6 +341,74 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
+    @Test func keepsPausedQueueIntactWhenStartingDeveloperTools() throws {
+        try withRuntime { runtime in
+            let item = GuestInstallerItem(
+                id: String(repeating: "a", count: 64), name: "Codex.tar.gz", version: "0.172.0", bytes: 42)
+            let store = runtime.installationQueue
+            try store.update {
+                try $0.edit(.add(item), revision: $0.revision)
+                try $0.edit(.pause(true), revision: $0.revision)
+            }
+            let before = try store.read()
+            let job = try #require(before.jobs.first)
+            #expect(throws: AgentVMError.self) {
+                try runtime.checkInstallerStartup(automated: true, requirement: .normal)
+            }
+            try runtime.checkInstallerStartup(automated: false, requirement: .normal)
+            #expect(try store.read() == before)
+            try store.update { try $0.edit(.cancel(job.id), revision: $0.revision) }
+            try runtime.checkInstallerStartup(automated: true, requirement: .normal)
+            #expect(try store.read().paused)
+        }
+    }
+
+    @Test(arguments: [GuestDeveloperTool.codex, .xcode])
+    func savedSetupPreservesQueuedWorkInsteadOfReportingMissingMedia(_ tool: GuestDeveloperTool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let media = root.appending(path: tool == .codex ? "codex-0.177.3.tar.gz" : "Xcode.xip")
+        try Data([1, 2]).write(to: media)
+        let selection = VMInstallerSelection(tools: [tool: media], additionalFiles: [])
+        let plan = try VMSetupPlan(id: UUID(), installers: selection)
+        var record = VMRecord(
+            id: UUID(), name: "Setup Fixture", release: "27.3", build: "proof", diskGiB: 4, cpuCount: 4, memoryGiB: 8)
+        record.setupPlan = plan
+        let runtime = VMRuntime(library: library, record: record)
+        try FileManager.default.createDirectory(at: runtime.directory, withIntermediateDirectories: false)
+        let progress = VMSetupProgress(plan: plan, supportsGuest: record.supportsAgentVMGuest)
+        try library.write(progress, to: runtime.directory.appending(path: VMSetupProgress.filename))
+        let item = GuestInstallerItem(
+            id: String(repeating: "a", count: 64), name: "Codex.tar.gz", version: "0.172.0", bytes: 42)
+        let store = runtime.installationQueue
+        try store.update {
+            try $0.edit(.add(item), revision: $0.revision)
+            try $0.edit(.pause(true), revision: $0.revision)
+        }
+        let before = try store.read()
+        do {
+            _ = try await runtime.stageSavedSetup(bootID: UUID(), requirement: .normal)
+            Issue.record("Startup proceeded despite the pending installation.")
+        } catch {
+            #expect(error.localizedDescription.contains("Installation Queue"))
+        }
+        #expect(try store.read() == before)
+        #expect(try runtime.setupHistory()?[.init(tool)]?.latest.reason != .savedMediaUnavailable)
+        let claimed = try store.update {
+            try $0.edit(.pause(false), revision: $0.revision)
+            return $0.claim(boot: UUID(), session: .init(guestBoot: UUID(), user: 501, app: UUID()))
+        }
+        let job = try #require(claimed)
+        let session = try #require(job.session)
+        let attempt = try #require(job.attempt)
+        try store.update {
+            $0.record(.init(request: attempt, item: item.id, phase: .complete, version: item.version), session: session)
+        }
+        try runtime.checkInstallerStartup(automated: true, requirement: .normal)
+    }
+
     @Test func defaultsNewOnlineToolsToTheOfficialSourceAndKeepsSavedLocalInstallers() {
         let pkg = URL(filePath: "/tmp/CLT.pkg")
         var draft = VMInstallerDraft(.init(tools: [.commandLineTools: pkg], additionalFiles: []))

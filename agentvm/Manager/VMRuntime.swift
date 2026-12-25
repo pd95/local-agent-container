@@ -658,8 +658,16 @@ struct VMRuntime {
             throw AgentVMError("The VM’s guest setup state changed before the installer share could be prepared.")
         }
         try VMInstallerSelection.checkGuestSupport(guestVersion?.major ?? 0, automated: automated)
+        if automated { try checkQueueBeforeDeveloperTools() }
         try VMSharedFolder.requireInstallerShareNameAvailable(in: record.sharedFolders ?? [])
         if requirement != .verifyGuestSetup { try requireGuestSetupComplete() }
+    }
+
+    func checkQueueBeforeDeveloperTools() throws {
+        guard try !installationQueue.read().hasUnfinishedWork else {
+            throw AgentVMError(
+                "Finish or cancel pending work in Installation Queue before starting Developer Tools.")
+        }
     }
 
     @MainActor

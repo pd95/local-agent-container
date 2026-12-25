@@ -116,6 +116,11 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     var running: Job? { jobs.first { $0.state == .running || $0.state == .checking } }
     var waiting: [Job] { jobs.filter { $0.state == .waiting } }
     var canStartNow: Bool { !paused && running == nil && waiting.isEmpty }
+    var hasUnfinishedWork: Bool {
+        jobs.contains {
+            ($0.state != .verified && $0.state != .canceled) || $0.needsFirstLaunch == true || $0.superseded == true
+        }
+    }
     var next: Job? { canDispatch ? waiting.first { blocker(for: $0) == nil } : nil }
     var firstLaunchJob: Job? { jobs.first { $0.needsFirstLaunch == true && $0.superseded != true } }
     private var canDispatch: Bool { !paused && running == nil }
@@ -201,10 +206,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     }
 
     mutating func schedule(_ edit: Edit, revision: UUID, shutdownBoot: UUID?) throws {
-        let finished = jobs.allSatisfy {
-            ($0.state == .verified || $0.state == .canceled) && $0.needsFirstLaunch != true && $0.superseded != true
-        }
-        guard canStartNow, finished else {
+        guard canStartNow, !hasUnfinishedWork else {
             throw GuestDeveloperToolsError("Finish the existing queue before starting a dedicated installation boot.")
         }
         let count = jobs.count

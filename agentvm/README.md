@@ -654,8 +654,9 @@ for manual use. Check the result in Guest after a manual handoff.
 
 Expand **Installed Software** in Manager for the last observation and its
 time. Use **Refresh** to rescan a connected Guest. Each base revision keeps
-its own snapshot. Older Guests may need **Replace & Connect** before these
-features become available.
+its own snapshot. Guests that support single installations can continue
+using that workflow until updated. Use **Replace & Connect** to get the
+queue and other new features.
 
 ### Installation Queue
 
@@ -703,6 +704,12 @@ alerts for requests that need interaction. The console, sidebar and
 `vm status` continue to show requests when alerts are disabled.
 
 ### Install at startup from Manager
+
+Initial setup and **Developer Tools…** use a separate startup job with their
+own approval and media checks. Finish or cancel unresolved queue work first,
+even for another tool. AgentVM preserves the queue when it refuses startup
+and keeps queue dispatch unavailable on a Developer Tools boot. You can
+still share Additional Files without starting a tool installation.
 
 On a stopped VM running macOS 15 or later, choose **Developer Tools…** from
 **More Actions**. Select local Apple installers for Xcode, Command Line Tools,
