@@ -8,6 +8,8 @@ struct GuestCodexCommand {
     private var bin: URL { executable.deletingLastPathComponent() }
     private var standalone: URL { home.appending(path: ".codex/packages/standalone", directoryHint: .isDirectory) }
     private var offline: URL { standalone.appending(path: "agentvm-offline/codex") }
+    private var package: URL { standalone.appending(path: "agentvm-offline/package") }
+    private var packageExecutable: URL { package.appending(path: "bin/codex") }
 
     func selection() throws -> String? {
         var info = stat()
@@ -23,7 +25,8 @@ struct GuestCodexCommand {
         let link = try files.destinationOfSymbolicLink(atPath: executable.path)
         let target = absoluteTarget(link)
         let managed = [
-            offline, standalone.appending(path: "current/bin/codex"), standalone.appending(path: "current/codex"),
+            offline, packageExecutable, standalone.appending(path: "current/bin/codex"),
+            standalone.appending(path: "current/codex"),
         ]
         guard managed.contains(where: { $0.path == target }) else { throw conflictingInstallation }
         return link
@@ -65,6 +68,9 @@ struct GuestCodexCommand {
     }
 
     func installOffline(_ candidate: URL, replacing previous: String?) throws {
+        if let previous, absoluteTarget(previous) != offline.path {
+            throw GuestDeveloperToolsError("Choose the full Codex package to update this installation.")
+        }
         guard candidate.deletingLastPathComponent().path == offline.deletingLastPathComponent().path,
             try selection() == previous
         else { throw conflictingInstallation }
@@ -81,20 +87,71 @@ struct GuestCodexCommand {
         try select(offline, replacing: previous)
     }
 
-    func selectOnlineIfNeeded(using commands: GuestDeveloperToolsCommand) throws {
-        guard let selected = try selection(), absoluteTarget(selected) == offline.path else { return }
-        // A reinstall of the selected online release may leave the offline link intact.
-        let candidates = [standalone.appending(path: "current/bin/codex"), standalone.appending(path: "current/codex")]
-        guard let official = candidates.first(where: { files.isExecutableFile(atPath: $0.path) }),
-            official.resolvingSymlinksInPath().path.hasPrefix(standalone.appending(path: "releases").path + "/")
-        else { throw GuestDeveloperToolsError("The official Codex installer did not publish an online release.") }
-        _ = try version(of: official, using: commands)
-        try select(official, replacing: selected)
+    func installPackage(_ candidate: URL, replacing previous: String?) throws {
+        guard candidate.deletingLastPathComponent() == package.deletingLastPathComponent(),
+            try selection() == previous
+        else { throw conflictingInstallation }
+        let helper = bin.appending(path: "codex-code-mode-host")
+        let helperTarget = package.appending(path: "bin/codex-code-mode-host")
+        var info = stat()
+        let oldHelper: String?
+        if lstat(helper.path, &info) == 0 {
+            guard info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFLNK else { throw conflictingInstallation }
+            let link = try files.destinationOfSymbolicLink(atPath: helper.path)
+            let allowed = [
+                helperTarget, offline.deletingLastPathComponent().appending(path: helper.lastPathComponent),
+                standalone.appending(path: "current/bin/codex-code-mode-host"),
+            ]
+            guard allowed.contains(where: { $0.path == absoluteTarget(link) }) else { throw conflictingInstallation }
+            oldHelper = link
+        } else {
+            guard errno == ENOENT else { throw conflictingInstallation }
+            oldHelper = nil
+        }
+        let replacing = lstat(package.path, &info) == 0
+        if replacing {
+            guard info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFDIR,
+                files.fileExists(atPath: package.appending(path: ".agentvm-package").path)
+            else { throw conflictingInstallation }
+        } else if errno != ENOENT {
+            throw conflictingInstallation
+        }
+        try Data().write(to: candidate.appending(path: ".agentvm-package"), options: .withoutOverwriting)
+        try prepare(bin)
+        let mode = replacing ? RENAME_SWAP : RENAME_EXCL
+        guard renamex_np(candidate.path, package.path, UInt32(mode)) == 0 else { throw conflictingInstallation }
+        do {
+            try select(helperTarget, at: helper, replacing: oldHelper)
+            do {
+                try select(packageExecutable, replacing: previous)
+            } catch {
+                if let oldHelper {
+                    let original = URL(fileURLWithPath: absoluteTarget(oldHelper))
+                    try select(original, at: helper, replacing: helperTarget.path)
+                } else if (try? files.destinationOfSymbolicLink(atPath: helper.path)) == helperTarget.path {
+                    try files.removeItem(at: helper)
+                }
+                throw error
+            }
+        } catch {
+            if replacing {
+                guard renamex_np(candidate.path, package.path, UInt32(RENAME_SWAP)) == 0 else {
+                    throw GuestDeveloperToolsError("Could not restore the previous Codex package.")
+                }
+            } else {
+                try files.removeItem(at: package)
+            }
+            throw error
+        }
     }
 
     private func select(_ target: URL, replacing previous: String?) throws {
         try prepare(bin)
         guard try selection() == previous else { throw conflictingInstallation }
+        try select(target, at: executable, replacing: previous)
+    }
+
+    private func select(_ target: URL, at executable: URL, replacing previous: String?) throws {
         if let previous, absoluteTarget(previous) == target.path { return }
         let temporary = bin.appending(path: ".codex-\(UUID().uuidString)")
         try files.createSymbolicLink(atPath: temporary.path, withDestinationPath: target.path)

@@ -120,18 +120,23 @@ struct GuestOnlineToolInstaller {
 
     private func installCodex() throws -> GuestDeveloperToolsReport.Result {
         let command = GuestCodexCommand()
-        _ = try command.selection()
+        let previous = try command.selection()
         let script = try download("https://chatgpt.com/codex/install.sh", for: .codex)
         let shellPath = getpwuid(geteuid())?.pointee.pw_shell
         let shell = shellPath.map { String(cString: $0) } ?? "/bin/zsh"
-        let arguments = ["CODEX_NON_INTERACTIVE=true", "SHELL=\(shell)", "/bin/sh", script.path]
+        let home = commands.work.appending(path: "codex-home")
+        let bin = commands.work.appending(path: "codex-bin")
+        let arguments = [
+            "CODEX_NON_INTERACTIVE=true", "SHELL=\(shell)", "CODEX_HOME=\(home.path)",
+            "CODEX_INSTALL_DIR=\(bin.path)", "/bin/sh", script.path,
+        ]
         _ = try commands.run("/usr/bin/env", arguments, timeout: .seconds(600))
-        try command.selectOnlineIfNeeded(using: commands)
-        guard try command.selection() != nil else {
-            throw GuestDeveloperToolsError("The Codex installer did not publish its standalone executable.")
+        let standalone = home.appending(path: "packages/standalone")
+        let package = standalone.appending(path: "current").resolvingSymlinksInPath()
+        guard package.deletingLastPathComponent().path == standalone.appending(path: "releases").path else {
+            throw GuestDeveloperToolsError("The Codex installer did not publish its standalone package.")
         }
-        let version = try command.version(of: command.executable, using: commands)
-        return .init(tool: .codex, version: version)
+        return try GuestCodexArchiveInstaller(commands: commands).installOnline(package, replacing: previous)
     }
 
     private func download(_ address: String, for tool: GuestDeveloperTool) throws -> URL {

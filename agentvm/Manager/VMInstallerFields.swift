@@ -69,6 +69,8 @@ struct VMInstallerFields: View {
         VStack(alignment: .leading, spacing: 4) {
             if let url = draft.installers[tool] {
                 Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
+            } else if tool == .codex {
+                Text(GuestCodexReleaseArchive.filename).font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Button("Choose File…") { chooseInstaller(for: tool) }

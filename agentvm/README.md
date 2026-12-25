@@ -437,34 +437,10 @@ Update AgentVM-Guest before using the foreground launcher with this build.
 For saved conversations, use the exact thread ID on the private socket
 shown above. The shared history can contain threads from every provider.
 
-Models that use Code Mode require the matching `codex-code-mode-host`
-companion. The official online Codex installer includes it. If you installed
-Codex using AgentVM’s **Local File** option, download
-`codex-code-mode-host-aarch64-apple-darwin.tar.gz` from the same
-[Codex release](https://github.com/openai/codex/releases) as the installed CLI.
-From the Mac, run this once with the guest booted and guest commands ready.
-When upgrading, move the previous companion and its symlink aside before
-installing the version that matches the upgraded CLI.
-
-```bash
-./agentctl vm exec --name NAME -- /bin/sh -ec '
-  bin="$HOME/.local/bin"
-  dir="$HOME/.codex/packages/standalone/agentvm-offline"
-  test "$(readlink "$bin/codex")" = "$dir/codex"
-  test ! -e "$bin/codex-code-mode-host"
-  test ! -L "$bin/codex-code-mode-host"
-  test ! -e "$dir/codex-code-mode-host"
-  test ! -L "$dir/codex-code-mode-host"
-  file=$(mktemp "$dir/.code-mode-host.XXXXXX")
-  trap '\''rm -f "$file"'\'' EXIT
-  /usr/bin/tar -xOzf - codex-code-mode-host-aarch64-apple-darwin > "$file"
-  /usr/bin/codesign --verify --strict \
-    -R '\''=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"'\'' "$file"
-  chmod 755 "$file"
-  ln "$file" "$dir/codex-code-mode-host"
-  ln -s "$dir/codex-code-mode-host" "$bin/codex-code-mode-host"
-' < codex-code-mode-host-aarch64-apple-darwin.tar.gz
-```
+Models that use Code Mode require the matching `codex-code-mode-host`.
+Install the full Codex package through Developer Tools to keep the CLI,
+helper and resources together. If you previously installed the CLI alone,
+choose the full package in **Local File** to upgrade the managed installation.
 
 ## Guest administrator passwords
 
@@ -606,11 +582,11 @@ If the saved plan also includes online tools, finish those first and then start
 the VM again to install the local Homebrew package.
 
 For offline Codex CLI setup, choose **Local File** and select
-`codex-aarch64-apple-darwin.tar.gz` from the [official Codex releases](https://github.com/openai/codex/releases/latest).
-Guest verifies the OpenAI-signed Apple silicon executable and installs it for
+`codex-package-aarch64-apple-darwin.tar.gz` from the [official Codex releases](https://github.com/openai/codex/releases/latest).
+Guest checks the package layout and OpenAI signatures and installs it for
 the signed-in guest user. In guest Terminal, run `~/.local/bin/codex --version`
 even if `~/.local/bin` is missing from your PATH. Use the same picker with a
-newer archive to update. The release archive contains the standalone CLI.
+newer archive to update. The older CLI-only archive remains supported.
 To use the Mac’s ChatGPT plan in a disconnected guest, follow
 [Sign in with ChatGPT on the Mac](#sign-in-with-chatgpt-on-the-mac).
 
