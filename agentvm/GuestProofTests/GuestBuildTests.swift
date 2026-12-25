@@ -34,7 +34,7 @@ struct GuestBuildTests {
         #expect(other.replacement == nil)
         #expect(other.action == .openInstalled)
         #expect(!shared.matchesInstallation)
-        #expect(opened.label != different.label)
+        #expect(opened.details != different.details)
     }
 
     @Test func unverifiableCopyCannotReplaceExistingInstallation() {
@@ -54,13 +54,35 @@ struct GuestBuildTests {
         #expect(GuestBuild.parseRevision(Data(repeating: 0x61, count: 67)) == nil)
     }
 
+    @Test func readableVersionsKeepDiagnosticsSeparateAndDecodeLegacyReports() throws {
+        let legacy = try JSONDecoder().decode(
+            GuestBuild.self, from: Data(#"{"identity":"AQ==","revision":"0123456789ab+"}"#.utf8))
+        #expect(legacy.label == "Version unavailable")
+        #expect(legacy.details == "Git 0123456789ab+ · ID 01")
+        var current = legacy
+        current.version = "0.8.2"
+        current.buildNumber = "52"
+        #expect(current.label == "0.8.2 (Build 52)")
+        let roundTrip = try JSONDecoder().decode(GuestBuild.self, from: JSONEncoder().encode(current))
+        #expect(roundTrip == current)
+        current.buildNumber = "52\n"
+        #expect(current.label == "0.8.2 (Build unknown)")
+        current.version = "0.8.2+"
+        #expect(current.label == "Version unavailable")
+    }
+
     @Test func promptsOnlyForDifferentGuestInputsWhenBothFingerprintsAreAvailable() {
         let fingerprint = String(repeating: "a", count: 64)
         var installed = opened
         installed.fingerprint = fingerprint
+        installed.version = "0.8.2"
+        installed.buildNumber = "52"
         var offered = different
+        offered.version = "0.8.2"
+        offered.buildNumber = "53"
         offered.revision = "f0123456789a"
         offered.fingerprint = fingerprint
+        #expect(installed.label != offered.label)
         #expect(!installed.needsUpdate(from: offered))
         let comparison = GuestBuildComparison(
             opened: offered, installed: installed, hasInstallation: true, isFromSetupShare: true)

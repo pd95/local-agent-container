@@ -177,6 +177,7 @@ struct GuestSetupView: View {
             Text(build?.label ?? "Unavailable")
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
+                .help(build?.details ?? "Build information unavailable")
         }
         .accessibilityElement(children: .combine)
     }

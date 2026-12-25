@@ -234,6 +234,13 @@ VMs and base after a pass and retains the seed.
 
 ### Offline Guest updates
 
+Build the **AgentVM** scheme twice without changing the Guest sources. Check
+that Manager and the embedded Guest share the version from `VERSION` and the
+same increasing build number. Run `GuestPackagingTests` and `GuestBuildTests`
+in **AgentVM Mac Proofs** to check the signed labels, legacy fallback and
+fingerprint comparison. A new build number alone should leave the installed
+Guest connected without offering a replacement.
+
 In **AgentVM Console-Free Proof**, use the prepared restore seed and run
 `VMGuestCommandProofTests/preparesOfflineGuestUpdateProof()`. This creates
 two disposable clones with the current update-capable Guest. Build a different

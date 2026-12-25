@@ -63,8 +63,16 @@ struct VMGuestCommandProofTests {
         let original = try #require(enabled.status())
         try #require(original.canUpdateGuest && original.guestUpdate == nil)
         let prior = try #require(original.liveGuestBuild())
+        let offered = try #require(prior.offered)
+        let status = ["status", "--name", enabled.record.name]
+        let summary = try await command(status, in: work.library)
+        try #require(summary.status == 0 && summary.text.contains(prior.installed.label))
+        try #require(summary.text.contains(offered.label) && !summary.text.contains(offered.details))
+        let details = try await command(status + ["--details"], in: work.library)
+        try #require(details.status == 0 && details.text.contains(prior.installed.details))
+        try #require(details.text.contains(offered.details))
         let first = try await disabled.start(showConsole: false, offline: true, guestCommands: false)
-        let replacement = try await waitForStartupUpdate(disabled, target: prior.offered?.identity)
+        let replacement = try await waitForStartupUpdate(disabled, target: offered.identity)
         try #require(replacement.id == first.id && replacement.guestCommandReadiness == nil)
         try #require(replacement.guestCommandSocket == nil)
         let unaffected = try #require(enabled.status())
@@ -75,7 +83,7 @@ struct VMGuestCommandProofTests {
         let result = try await command(
             start + ["--allow-exec", "--wait-for-guest"], in: work.library, seconds: 160)
         try #require(result.status == 0, "\(result.diagnostics)")
-        let ready = try await waitForStartupUpdate(enabled, target: prior.offered?.identity)
+        let ready = try await waitForStartupUpdate(enabled, target: offered.identity)
         try #require(ready.id != original.id && ready.guestCommandReadiness == .ready)
         let probe = try await command(
             ["exec", "--name", enabled.record.name, "--", "/usr/bin/true"], in: work.library)

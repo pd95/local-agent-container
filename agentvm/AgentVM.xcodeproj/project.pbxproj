@@ -118,6 +118,7 @@
 			buildConfigurationList = A10000000000000000000021 /* Build configuration list for PBXNativeTarget "AgentVM" */;
 			buildPhases = (
 				A10000000000000000000015 /* Lint Swift Sources */,
+				A10000000000000000000056 /* Stamp Manager Version */,
 				A10000000000000000000010 /* Sources */,
 				A10000000000000000000012 /* Resources */,
 				A10000000000000000000044 /* Embed Guest App */,
@@ -161,6 +162,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = A10000000000000000000046 /* Build configuration list for PBXNativeTarget "AgentVM-Guest" */;
 			buildPhases = (
+				A10000000000000000000055 /* Stamp Guest Version */,
 				A10000000000000000000047 /* Sources */,
 				A10000000000000000000054 /* Stamp Guest Build */,
 			);
@@ -225,6 +227,42 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		A10000000000000000000055 /* Stamp Guest Version */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/../VERSION",
+				"$(PROJECT_DIR)/stamp-bundle-version.sh",
+			);
+			name = "Stamp Guest Version";
+			outputPaths = (
+				"$(PROJECT_DIR)/.build/Metadata/$(CONFIGURATION)/$(TARGET_NAME).plist",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "exec /bin/bash \"$PROJECT_DIR/stamp-bundle-version.sh\" \"$PROJECT_DIR\" \"$SCRIPT_OUTPUT_FILE_0\"\n";
+		};
+		A10000000000000000000056 /* Stamp Manager Version */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/../VERSION",
+				"$(PROJECT_DIR)/stamp-bundle-version.sh",
+				"$(BUILT_PRODUCTS_DIR)/AgentVM-Guest.app/Contents/Info.plist",
+			);
+			name = "Stamp Manager Version";
+			outputPaths = (
+				"$(PROJECT_DIR)/.build/Metadata/$(CONFIGURATION)/$(TARGET_NAME).plist",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "exec /bin/bash \"$PROJECT_DIR/stamp-bundle-version.sh\" \"$PROJECT_DIR\" \"$SCRIPT_OUTPUT_FILE_0\" \"$SCRIPT_INPUT_FILE_2\"\n";
+		};
 		A10000000000000000000015 /* Lint Swift Sources */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -340,7 +378,8 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = A10000000000000000000059 /* Signing.xcconfig */;
 			buildSettings = {
-				GENERATE_INFOPLIST_FILE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(PROJECT_DIR)/.build/Metadata/$(CONFIGURATION)/$(TARGET_NAME).plist";
 				PRODUCT_BUNDLE_IDENTIFIER = local.agentctl.AgentVM.Manager;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
@@ -350,7 +389,8 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = A10000000000000000000059 /* Signing.xcconfig */;
 			buildSettings = {
-				GENERATE_INFOPLIST_FILE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(PROJECT_DIR)/.build/Metadata/$(CONFIGURATION)/$(TARGET_NAME).plist";
 				PRODUCT_BUNDLE_IDENTIFIER = local.agentctl.AgentVM.Manager;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
@@ -382,7 +422,8 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = A1000000000000000000005A /* GuestSigning.xcconfig */;
 			buildSettings = {
-				GENERATE_INFOPLIST_FILE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(PROJECT_DIR)/.build/Metadata/$(CONFIGURATION)/$(TARGET_NAME).plist";
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSAppleEventsUsageDescription = "AgentVM-Guest requests a restart or shutdown when you choose that action for this VM.";
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
@@ -395,7 +436,8 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = A1000000000000000000005A /* GuestSigning.xcconfig */;
 			buildSettings = {
-				GENERATE_INFOPLIST_FILE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "$(PROJECT_DIR)/.build/Metadata/$(CONFIGURATION)/$(TARGET_NAME).plist";
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSAppleEventsUsageDescription = "AgentVM-Guest requests a restart or shutdown when you choose that action for this VM.";
 				MACOSX_DEPLOYMENT_TARGET = 15.0;

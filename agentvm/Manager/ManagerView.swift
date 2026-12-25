@@ -562,7 +562,17 @@ struct ManagerView: View {
                     } else {
                         metadata("Network", boot.networkConnected ? "Connected" : "Disconnected")
                     }
-                    metadata("AgentVM-Guest", guestStatusLabel(for: boot, refreshing: pendingRefresh))
+                    GridRow {
+                        Text("AgentVM-Guest").foregroundStyle(.secondary)
+                        Text(guestStatusLabel(for: boot, refreshing: pendingRefresh))
+                            .help(boot.liveGuestBuild()?.installed.details ?? "Build information unavailable")
+                    }
+                    if let offered = boot.liveGuestBuild()?.offered {
+                        GridRow {
+                            Text("Guest in AgentVM Setup").foregroundStyle(.secondary)
+                            Text(offered.label).help(offered.details)
+                        }
+                    }
                     if boot.canUpdateGuest {
                         Button("Update Guest…") { guestUpdateTarget = (record, boot) }
                     }

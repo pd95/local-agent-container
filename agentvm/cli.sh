@@ -23,7 +23,7 @@ Usage: agentctl vm <command> [options]
   codex --name NAME --online [--tty] [--model SLUG] [-- CODEX ARGUMENTS]
   codex --name NAME --online --serve
   codex --name NAME --disable-relay
-  status --name NAME
+  status --name NAME [--details]
   xcode-mcp --name NAME --approval ordinary
   xcode-mcp --name NAME --approval all-agents --confirm-all-agents
   stop --name NAME [--wait]

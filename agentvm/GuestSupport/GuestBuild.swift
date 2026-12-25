@@ -7,6 +7,8 @@ struct GuestBuild: Codable, Equatable, Sendable {
     let identity: Data
     var revision: String?
     var fingerprint: String?
+    var version: String?
+    var buildNumber: String?
 
     struct Report: Codable, Equatable, Sendable {
         let session: GuestShutdown.Session
@@ -26,7 +28,7 @@ struct GuestBuild: Codable, Equatable, Sendable {
             && (fingerprint.map { Self.parseFingerprint(Data(($0 + "\n").utf8)) == $0 } ?? true)
     }
 
-    static func signedIdentity(at url: URL) -> Data? {
+    private static func signedInformation(at url: URL) -> (identity: Data, plist: [String: Any]?)? {
         var code: SecStaticCode?
         var info: CFDictionary?
         let flags = SecCSFlags(rawValue: kSecCSStrictValidate)
@@ -37,11 +39,15 @@ struct GuestBuild: Codable, Equatable, Sendable {
             details[kSecCodeInfoIdentifier as String] as? String == "local.agentctl.AgentVM.Guest",
             let identity = details[kSecCodeInfoUnique as String] as? Data, identity.count == 20
         else { return nil }
-        return identity
+        return (identity, details[kSecCodeInfoPList as String] as? [String: Any])
+    }
+
+    static func signedIdentity(at url: URL) -> Data? {
+        signedInformation(at: url)?.identity
     }
 
     static func signed(at url: URL) -> GuestBuild? {
-        guard let identity = signedIdentity(at: url) else { return nil }
+        guard let signed = signedInformation(at: url) else { return nil }
         let resources = url.appending(path: "Contents/Resources")
         func metadata(_ name: String) -> Data? {
             guard let (file, size) = try? GuestDeveloperToolsJob.openFile(resources.appending(path: name))
@@ -51,8 +57,10 @@ struct GuestBuild: Codable, Equatable, Sendable {
             return try? file.read(upToCount: maximumRevisionBytes + 1)
         }
         return GuestBuild(
-            identity: identity, revision: metadata("GuestBuildRevision.txt").flatMap(parseRevision),
-            fingerprint: metadata("GuestBuildFingerprint.txt").flatMap(parseFingerprint))
+            identity: signed.identity, revision: metadata("GuestBuildRevision.txt").flatMap(parseRevision),
+            fingerprint: metadata("GuestBuildFingerprint.txt").flatMap(parseFingerprint),
+            version: signed.plist?["CFBundleShortVersionString"] as? String,
+            buildNumber: signed.plist?["CFBundleVersion"] as? String)
     }
 
     static func parseFingerprint(_ data: Data) -> String? {
@@ -74,9 +82,17 @@ struct GuestBuild: Codable, Equatable, Sendable {
     }
 
     var label: String {
+        guard let version, version.utf8.count <= 32, version.wholeMatch(of: /[0-9]+\.[0-9]+\.[0-9]+/) != nil
+        else { return "Version unavailable" }
+        guard let buildNumber, buildNumber.utf8.count <= 12, buildNumber.wholeMatch(of: /[1-9][0-9]*/) != nil
+        else { return "\(version) (Build unknown)" }
+        return "\(version) (Build \(buildNumber))"
+    }
+
+    var details: String {
         let identifier = identity.prefix(5).map { String(format: "%02x", $0) }.joined()
-        if let revision { return "Git \(revision) · Build \(identifier)" }
-        return "Build \(identifier)"
+        if let revision { return "Git \(revision) · ID \(identifier)" }
+        return "ID \(identifier)"
     }
 }
 

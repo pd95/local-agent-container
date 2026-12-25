@@ -112,7 +112,7 @@ struct VMBoot: Codable, Equatable, Sendable {
 
     var guestStatus: String {
         guard guestIsConnected() else { return "Disconnected" }
-        guard let report = liveGuestBuild() else { return "Connected · Build unknown" }
+        guard let report = liveGuestBuild() else { return "Connected · Version unavailable" }
         return "Connected · \(report.installed.label)"
     }
 
