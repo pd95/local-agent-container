@@ -7,6 +7,77 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func discoversNestedApplicationsWithoutDescendingIntoBundles() throws {
+        try withRuntime { runtime in
+            let root = runtime.directory
+            let first = root.appending(path: "Product/Example.app")
+            let second = root.appending(path: "Tools/Utility.app")
+            for app in [first, second] {
+                let helper = app.appending(path: "Contents/Helpers/Helper.app")
+                try FileManager.default.createDirectory(at: helper, withIntermediateDirectories: true)
+            }
+            let choices = try GuestInstallerTree.applications(in: root)
+            #expect(choices.map(\.lastPathComponent) == ["Example.app", "Utility.app"])
+        }
+    }
+
+    @Test func catalogStagesOneApplicationAndRejectsEscapingLinks() throws {
+        try withRuntime { runtime in
+            let files = FileManager.default
+            let store = VMInstallerLibrary(library: runtime.library)
+            let app = runtime.library.root.appending(path: "Example.app")
+            let executable = app.appending(path: "Contents/MacOS/Example")
+            try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1, 2, 3]).write(to: executable)
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            let plist = [
+                "CFBundleIdentifier": "local.example", "CFBundleExecutable": "Example",
+                "CFBundleShortVersionString": "1.2.3",
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+            try data.write(to: app.appending(path: "Contents/Info.plist"))
+            let link = app.appending(path: "Contents/Link")
+            try files.createSymbolicLink(atPath: link.path, withDestinationPath: "MacOS/Example")
+            let item = try store.importInstaller(app)
+            #expect(item.kind == .app && item.version == "1.2.3")
+            try files.removeItem(at: link)
+            try files.createSymbolicLink(at: link, withDestinationURL: runtime.library.root)
+            #expect(throws: GuestDeveloperToolsError.self) { try store.importInstaller(app) }
+            let stage = runtime.directory.appending(path: "stage")
+            try files.createDirectory(at: stage, withIntermediateDirectories: false)
+            let media = try store.stage(item.id, at: stage)
+            let tree = try GuestInstallerTree(stage.appending(path: media.fileName))
+            #expect(tree.digest == media.digest)
+            #expect(try store.catalog() == [item])
+        }
+    }
+
+    @Test func localFormatsPreserveToolRequestsAndExcludeRestoreImages() throws {
+        try withRuntime { runtime in
+            let store = VMInstallerLibrary(library: runtime.library)
+            try store.prepare()
+            let names = [
+                "Example.zip", "Example.dmg", "Example.pkg", "Homebrew.pkg", "Xcode.xip",
+                "Command_Line_Tools.dmg", "Manual.txt", "macOS.ipsw",
+            ]
+            for name in names { try Data([1, 2]).write(to: store.directory.appending(path: name)) }
+            let items = try store.catalog()
+            #expect(items.count == 7)
+            #expect(items.filter { $0.kind.tool != nil }.count == 3)
+            let clt = try #require(items.first { $0.kind == .commandLineTools })
+            let request = UUID()
+            let folder = runtime.directory.appending(path: request.uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let media = try store.stage(clt.id, at: folder, request: request)
+            let job = try GuestDeveloperToolsJob.read(from: folder, id: request).job
+            #expect(job.selectedTools == [.commandLineTools] && job.usesSavedAdministrator == nil)
+            #expect(job.media.first?.digest == media.digest)
+            #expect(media.matches(job))
+            let unauthorized = GuestDeveloperToolsJob(id: request, media: job.media, usesSavedAdministrator: true)
+            #expect(!media.matches(unauthorized))
+        }
+    }
+
     @Test func inventoryReflectsManualApplicationChangesAndSkipsLinks() throws {
         try withRuntime { runtime in
             let root = runtime.library.root

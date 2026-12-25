@@ -26,10 +26,10 @@ struct GuestDeveloperToolsSection: View {
                     SetupStatusRow(
                         marker: marker(for: status), title: tool.title, value: status?.summary ?? "Checking…")
                     if tool == .codex, offersManualInstall, session != nil {
-                        Button(status?.isInstalled == true ? "Upgrade…" : "Install…") {
+                        Button("Install Software…") {
                             installers.showingPicker = true
                         }
-                        .accessibilityLabel("Install Codex CLI")
+                        .accessibilityLabel("Install Software")
                         .padding(.leading, 24)
                     }
                     if tool == .xcode || tool == .commandLineTools,
@@ -86,7 +86,11 @@ struct GuestInstallerSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Install Software").font(.title2.bold())
-            if let installed = controller.installed { Text("Installed Codex CLI · \(installed.summary)") }
+            if controller.items.first(where: { $0.id == selection })?.kind == .codex,
+                let installed = controller.installed
+            {
+                Text("Installed Codex CLI · \(installed.summary)")
+            }
             if !controller.items.isEmpty {
                 Picker("Installer", selection: $selection) {
                     ForEach(controller.items) { item in
@@ -95,7 +99,7 @@ struct GuestInstallerSheet: View {
                 }
                 .disabled(controller.busy)
             } else if !controller.busy && controller.problem == nil {
-                Text("No local Codex installer. Add one to the Mac’s Installer Library, then refresh.")
+                Text("Add an installer to the Mac’s Installer Library, then refresh.")
             }
             if let message = controller.message { Text(message) }
             if let problem = controller.problem { Text(problem).foregroundStyle(.red) }
@@ -104,8 +108,10 @@ struct GuestInstallerSheet: View {
                 Spacer()
                 Button("Close") { dismiss() }
                 if let item = controller.items.first(where: { $0.id == selection }) {
-                    Button("Install") { Task { await controller.install(item, session: session) } }
-                        .keyboardShortcut(.defaultAction)
+                    Button(item.kind == .manual ? "Open in Finder" : "Install") {
+                        Task { await controller.install(item, session: session) }
+                    }
+                    .keyboardShortcut(.defaultAction)
                 }
             }
             .disabled(controller.busy)
@@ -118,7 +124,7 @@ struct GuestInstallerSheet: View {
 
     private func refresh() async {
         await controller.refresh(session: session)
-        selection = controller.items.first?.id
+        selection = (controller.items.first(where: { $0.kind == .codex }) ?? controller.items.first)?.id
     }
 }
 

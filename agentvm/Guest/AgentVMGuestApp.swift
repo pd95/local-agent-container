@@ -34,7 +34,10 @@ enum AgentVMGuestEntry {
             dispatchMain()
         }
         if let mode = arguments.first,
-            [GuestDeveloperToolsWorker.authorizeArgument, GuestDeveloperToolsWorker.installArgument].contains(mode)
+            [
+                GuestDeveloperToolsWorker.authorizeArgument, GuestDeveloperToolsWorker.managedArgument,
+                GuestDeveloperToolsWorker.installArgument,
+            ].contains(mode)
         {
             GuestDeveloperToolsWorker.run(arguments)
         }

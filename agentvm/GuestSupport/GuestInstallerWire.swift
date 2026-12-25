@@ -13,7 +13,10 @@ enum GuestInstallerWire {
         case inventoryFailed
         case prepare(request: UUID, item: String, fromManager: Bool = false)
         case release(request: UUID)
-        case finish(request: UUID, version: String?)
+        case finish(
+            request: UUID, version: String?, manual: Bool = false, verified: Bool = false,
+            needsFirstLaunch: Bool = false)
+        case attention(request: UUID)
     }
 
     struct Request: Codable, Sendable {
@@ -21,35 +24,58 @@ enum GuestInstallerWire {
         let operation: Operation
     }
 
+    struct Media: Codable, Sendable {
+        let item: GuestInstallerItem
+        let digest: String
+        let fileName: String
+
+        var bytes: Int64 { item.bytes }
+
+        func matches(_ job: GuestDeveloperToolsJob) -> Bool {
+            guard let tool = item.kind.tool, job.media.count == 1, let media = job.media.first else { return false }
+            return media.tool == tool && media.fileName == fileName && media.bytes == bytes && media.digest == digest
+                && job.usesSavedAdministrator != true && !job.needsNetwork && job.hasAdditionalFiles != true
+        }
+        var isValid: Bool {
+            item.isValid && GuestDeveloperToolsJob.isDigest(digest) && !fileName.contains("/")
+                && !fileName.hasPrefix(".") && !fileName.isEmpty
+        }
+    }
+
     enum Reply: Codable, Sendable {
         case catalog([GuestInstallerItem])
         case install(request: UUID, item: GuestInstallerItem)
         case refreshInventory
-        case ready(GuestDeveloperToolsJob.Media)
+        case ready(Media)
         case accepted
         case failed(String)
     }
 
     struct Progress: Codable, Equatable, Sendable {
         enum Phase: String, Codable, Sendable {
-            case waiting, preparing, installing, verifying, complete, failed
+            case waiting, preparing, installing, attention, verifying, complete, manual, failed
         }
 
         let request: UUID
         let item: String
         var phase: Phase
         var version: String?
+        var needsFirstLaunch: Bool?
 
-        var busy: Bool { phase != .complete && phase != .failed }
+        var busy: Bool { phase != .complete && phase != .failed && phase != .manual }
 
         var title: String {
             switch phase {
-            case .waiting: "Waiting for Guest…"
-            case .preparing: "Preparing installer…"
-            case .installing: "Installing in Guest…"
-            case .verifying: "Verifying installation…"
-            case .complete: "Installed \(version ?? "")"
-            case .failed: "Installation unconfirmed. Check Guest before retrying."
+            case .waiting: return "Waiting for Guest…"
+            case .preparing: return "Preparing installer…"
+            case .installing: return "Installing in Guest…"
+            case .attention: return "Open Console to continue in Guest."
+            case .verifying: return "Verifying installation…"
+            case .complete:
+                if needsFirstLaunch == true { return "Open Xcode to finish setup." }
+                return version.map { "Installed \($0)" } ?? "Installed"
+            case .manual: return "Finish in Guest. Installation unverified."
+            case .failed: return "Installation unconfirmed. Check Guest before retrying."
             }
         }
     }

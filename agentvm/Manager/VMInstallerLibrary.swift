@@ -21,7 +21,7 @@ struct VMInstallerLibrary: Sendable {
     func importInstaller(_ source: URL) throws -> GuestInstallerItem {
         try prepare()
         let original = try entry(at: source)
-        let product = directory.appending(path: "Codex CLI", directoryHint: .isDirectory)
+        let product = directory.appending(path: original.item.product, directoryHint: .isDirectory)
         let folder = product.appending(path: original.item.version ?? "Unversioned", directoryHint: .isDirectory)
         for path in [product, folder] {
             try FileManager.default.createDirectory(
@@ -45,32 +45,54 @@ struct VMInstallerLibrary: Sendable {
         return try entry(at: alternate).item
     }
 
-    func stage(_ id: String, at destination: URL) throws -> GuestDeveloperToolsJob.Media {
+    func stage(_ id: String, at destination: URL, request: UUID? = nil) throws -> GuestInstallerWire.Media {
         guard GuestDeveloperToolsJob.isDigest(id), let selected = try entries().first(where: { $0.item.id == id })
         else { throw AgentVMError("This installer changed or disappeared. Refresh and choose again.") }
-        let file = destination.appending(path: "codex.tar.gz")
+        let item = selected.item
+        let format = item.kind == .codex ? "tar.gz" : selected.url.pathExtension.lowercased()
+        let name = item.kind.tool.map { "\($0.rawValue).\(format)" } ?? item.name
+        let file = destination.appending(path: name)
         try copy(selected, to: file)
+        if item.kind == .app {
+            let tree = try GuestInstallerTree(file)
+            guard tree == selected.tree else { throw AgentVMError("The selected application changed.") }
+            return .init(item: item, digest: tree.digest, fileName: name)
+        }
         let (input, bytes) = try GuestDeveloperToolsJob.openFile(file)
         defer { try? input.close() }
         let digest = try GuestDeveloperToolsJob.digest(of: input, bytes: bytes)
-        return .init(tool: .codex, format: "tar.gz", bytes: bytes, digest: digest)
+        if let tool = item.kind.tool, tool != .codex, let request {
+            let media = GuestDeveloperToolsJob.Media(tool: tool, format: format, bytes: bytes, digest: digest)
+            let job = GuestDeveloperToolsJob(id: request, media: [media])
+            guard job.isValid else { throw AgentVMError("This installer format is unavailable.") }
+            try library.write(job, to: destination.appending(path: GuestDeveloperToolsJob.filename))
+        }
+        return .init(item: item, digest: digest, fileName: name)
     }
 
     private struct Entry {
         let item: GuestInstallerItem
         let url: URL
         let identity: Identity
+        let tree: GuestInstallerTree?
     }
 
     private struct Identity: Encodable, Equatable {
-        let file: VMFileIdentity
+        let device: dev_t
+        let inode: ino_t
+        let size: Int64
+        let modified: Int
+        let modifiedNanoseconds: Int
         let changed: Int
         let nanoseconds: Int
 
         init(_ url: URL) throws {
-            file = try VMFileIdentity(of: url)
-            var info = stat()
-            guard lstat(url.path, &info) == 0 else { throw AgentVMError("The installer disappeared.") }
+            let info = try VMInstallerFolderCopy.sourceStatus(url)
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modified = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
             changed = info.st_ctimespec.tv_sec
             nanoseconds = info.st_ctimespec.tv_nsec
         }
@@ -87,8 +109,8 @@ struct VMInstallerLibrary: Sendable {
                 at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
             for child in children {
                 guard let status = try? VMInstallerFolderCopy.sourceStatus(child) else { continue }
-                if status.st_mode & S_IFMT == S_IFDIR {
-                    if child.pathExtension.lowercased() != "app" { folders.append(child) }
+                if status.st_mode & S_IFMT == S_IFDIR && child.pathExtension.lowercased() != "app" {
+                    folders.append(child)
                 } else if let item = try? entry(at: child) {
                     results.append(item)
                 }
@@ -99,22 +121,53 @@ struct VMInstallerLibrary: Sendable {
 
     private func entry(at url: URL) throws -> Entry {
         let name = url.lastPathComponent
-        guard name.lowercased().hasPrefix("codex-"), name.lowercased().hasSuffix(".tar.gz") else {
-            throw AgentVMError("Choose a Codex CLI archive.")
-        }
+        let kind = try Self.kind(of: url)
         let identity = try Identity(url)
-        guard identity.file.size > 0, identity.file.size <= GuestCodexReleaseArchive.maximumBytes else {
+        guard identity.size > 0, kind != .codex || identity.size <= GuestCodexReleaseArchive.maximumBytes else {
             throw AgentVMError("The Codex archive has an invalid size.")
         }
-        let version = try Self.codexVersion(url)
+        var version: String?
+        var tree: GuestInstallerTree?
+        if kind == .codex {
+            version = try Self.codexVersion(url)
+        } else if kind == .app {
+            guard let info = GuestToolInstallation.boundedPlist(at: url.appending(path: "Contents/Info.plist")),
+                info["CFBundleIdentifier"] is String, let executable = info["CFBundleExecutable"] as? String,
+                !executable.contains("/"), !executable.hasPrefix("."),
+                FileManager.default.isExecutableFile(atPath: url.appending(path: "Contents/MacOS/\(executable)").path)
+            else { throw AgentVMError("Choose a complete application bundle.") }
+            tree = try GuestInstallerTree(url)
+            version = (info["CFBundleShortVersionString"] as? String).flatMap {
+                GuestDetails.isVersionText($0) ? $0 : nil
+            }
+        }
         guard try Identity(url) == identity else { throw AgentVMError("The installer changed.") }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        let data = try encoder.encode(identity) + Data(version.utf8) + Data(url.resolvingSymlinksInPath().path.utf8)
+        let data =
+            try encoder.encode(identity) + Data((version ?? "").utf8)
+            + Data((tree?.digest ?? "").utf8) + Data(url.resolvingSymlinksInPath().path.utf8)
         let id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let item = GuestInstallerItem(id: id, name: name, version: version, bytes: identity.file.size)
+        let item = GuestInstallerItem(
+            id: id, name: name, version: version, bytes: tree?.bytes ?? identity.size, kind: kind)
         guard item.isValid else { throw AgentVMError("The installer name or version is invalid.") }
-        return Entry(item: item, url: url, identity: identity)
+        return Entry(item: item, url: url, identity: identity, tree: tree)
+    }
+
+    private static func kind(of url: URL) throws -> GuestInstallerItem.Kind {
+        let name = url.lastPathComponent.lowercased()
+        let ext = url.pathExtension.lowercased()
+        let status = try VMInstallerFolderCopy.sourceStatus(url)
+        if status.st_mode & S_IFMT == S_IFDIR, ext == "app" { return .app }
+        guard status.st_mode & S_IFMT == S_IFREG, ext != "ipsw", ext != "app" else {
+            throw AgentVMError("Choose a supported installer or a file for manual installation.")
+        }
+        if name.hasPrefix("codex-"), name.hasSuffix(".tar.gz") { return .codex }
+        if name.hasPrefix("xcode"), GuestDeveloperTool.xcode.extensions.contains(ext) { return .xcode }
+        if name.hasPrefix("command_line_tools"), ["pkg", "dmg"].contains(ext) { return .commandLineTools }
+        if name.hasPrefix("homebrew"), ext == "pkg" { return .homebrew }
+        if ["zip", "dmg", "pkg"].contains(ext), let kind = GuestInstallerItem.Kind(rawValue: ext) { return kind }
+        return .manual
     }
 
     private func copy(_ source: Entry, to destination: URL) throws {
@@ -122,8 +175,14 @@ struct VMInstallerLibrary: Sendable {
         guard try Identity(source.url) == identity else {
             throw AgentVMError("This installer changed. Refresh and choose again.")
         }
+        if let tree = source.tree {
+            let status = try VMInstallerFolderCopy.sourceStatus(source.url)
+            try VMInstallerFolderCopy.copy(source.url, to: destination, identity: status)
+            guard try GuestInstallerTree(destination) == tree else { throw AgentVMError("The application changed.") }
+            return
+        }
         try VMBaseStore.copyFile(at: source.url, to: destination, mode: 0o400)
-        guard try Identity(source.url) == identity, try VMFileIdentity(of: destination).size == identity.file.size
+        guard try Identity(source.url) == identity, try VMFileIdentity(of: destination).size == identity.size
         else { throw AgentVMError("The installer changed while being copied.") }
     }
 

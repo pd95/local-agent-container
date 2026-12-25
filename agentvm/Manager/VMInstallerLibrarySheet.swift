@@ -58,7 +58,7 @@ struct VMInstallerLibrarySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(target.map { "Install Software on \($0.0.name)" } ?? "Installer Library").font(.title2.bold())
-            if let (record, _) = target {
+            if let (record, _) = target, items.first(where: { $0.id == selected })?.kind == .codex {
                 let inventory = GuestSoftwareInventory.read(from: library.instance(record.id))
                 if let codex = inventory?.entries.first(where: { $0.id == GuestDeveloperTool.codex.rawValue }) {
                     Text("Installed Codex CLI · \(codex.version ?? "Version unknown")")
@@ -86,7 +86,7 @@ struct VMInstallerLibrarySheet: View {
                 if busy { ProgressView().controlSize(.small) }
                 Button("Close") { dismiss() }
                 if let (record, boot) = target, let item = items.first(where: { $0.id == selected }) {
-                    Button("Install") {
+                    Button(item.kind == .manual ? "Open in Guest" : "Install") {
                         Task { await install(item, record: record, boot: boot) }
                     }
                     .keyboardShortcut(.defaultAction)

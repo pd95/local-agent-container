@@ -21,12 +21,12 @@ struct VMInstallerStorage: Sendable {
         }
     }
 
-    func stage(_ item: String, request: UUID) throws -> GuestDeveloperToolsJob.Media {
+    func stage(_ item: String, request: UUID) throws -> GuestInstallerWire.Media {
         let files = FileManager.default
         let work = session.appending(path: "staging-\(request.uuidString)")
         try files.createDirectory(at: work, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: work) }
-        let media = try catalog.stage(item, at: work)
+        let media = try catalog.stage(item, at: work, request: request)
         try Task.checkCancellation()
         let target = installers.appending(path: request.uuidString)
         guard renamex_np(work.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
@@ -53,7 +53,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let report: (GuestInstallerWire.Progress) -> Void
     private let inventoryStatus: (String?) -> Void
     private var active: (session: GuestShutdown.Session, progress: GuestInstallerWire.Progress)?
-    private var worker: Task<GuestDeveloperToolsJob.Media, Error>?
+    private var worker: Task<GuestInstallerWire.Media, Error>?
     private var deadline: ContinuousClock.Instant?
     private var stopping = false
     private var connections = 0
@@ -236,18 +236,29 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     active.progress.phase != .preparing
                 else { return .failed("This installer request is no longer active.") }
                 try storage.release(id)
-                if active.progress.phase == .installing {
+                if active.progress.phase == .installing || active.progress.phase == .attention {
                     active.progress.phase = .verifying
                     self.active = active
                     report(active.progress)
                 }
                 return .accepted
-            case .finish(let id, let version):
+            case .attention(let id):
                 guard var active, active.session == request.session, active.progress.request == id,
-                    active.progress.phase == .verifying, version.map(GuestInstallerItem.isVersion) ?? true
+                    active.progress.phase == .installing || active.progress.phase == .verifying
+                else { return .failed("The installer request ended.") }
+                active.progress.phase = .attention
+                self.active = active
+                deadline = .now + .seconds(6700)
+                report(active.progress)
+                return .accepted
+            case .finish(let id, let version, let manual, let verified, let needsFirstLaunch):
+                guard var active, active.session == request.session, active.progress.request == id,
+                    active.progress.phase == .verifying || active.progress.phase == .attention,
+                    version.map(GuestDetails.isVersionText) ?? true
                 else { return .failed("The installer result does not match this request.") }
-                active.progress.phase = version == nil ? .failed : .complete
+                active.progress.phase = manual ? .manual : (version != nil || verified ? .complete : .failed)
                 active.progress.version = version
+                active.progress.needsFirstLaunch = needsFirstLaunch
                 deadline = nil
                 self.active = active
                 report(active.progress)
