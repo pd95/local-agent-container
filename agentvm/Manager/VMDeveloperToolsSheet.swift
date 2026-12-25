@@ -5,6 +5,7 @@ struct VMDeveloperToolsSheet: View {
     let guest: GuestMacOSVersion
     let replacement: VMInstallerSelection?
     let savedAdministrator: String?
+    let needsAdministratorRecheck: Bool
     let submit: (VMInstallerSelection, Bool) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -15,12 +16,14 @@ struct VMDeveloperToolsSheet: View {
 
     init(
         name: String, guest: GuestMacOSVersion, replacement: VMInstallerSelection? = nil,
-        savedAdministrator: String? = nil, submit: @escaping (VMInstallerSelection, Bool) async throws -> Void
+        savedAdministrator: String? = nil, needsAdministratorRecheck: Bool = false,
+        submit: @escaping (VMInstallerSelection, Bool) async throws -> Void
     ) {
         self.name = name
         self.guest = guest
         self.replacement = replacement
         self.savedAdministrator = savedAdministrator
+        self.needsAdministratorRecheck = needsAdministratorRecheck
         self.submit = submit
         _draft = State(initialValue: VMInstallerDraft(replacement))
     }
@@ -39,6 +42,13 @@ struct VMDeveloperToolsSheet: View {
                 if let savedAdministrator, draft.selection.isLocalCLTOnly {
                     Toggle("Use saved administrator for Command Line Tools", isOn: $useSavedAdministrator)
                         .help("Use the saved guest password for \(savedAdministrator) for this installation.")
+                } else if needsAdministratorRecheck, draft.selection.isLocalCLTOnly {
+                    Text(
+                        "To use the saved password, start this VM, sign in and choose Guest Administrator → Recheck. "
+                            + "Shut down the VM and reopen Developer Tools after verification."
+                    )
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 if !useSavedAdministrator {
                     Text("If macOS asks, approve the administrator prompt inside the VM.")

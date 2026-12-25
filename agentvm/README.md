@@ -298,7 +298,10 @@ a client connects.
 An unverified status means AgentVM has no current reading. Check that the
 selected Xcode is ready and update AgentVM-Guest if needed.
 
-With a saved administrator for the signed-in guest user, choose **Enable…**
+If this VM’s saved entry needs a check, sign in to the guest and choose
+**Guest Administrator → Recheck** in Manager first. If the account changed,
+follow [Guest administrator passwords](#guest-administrator-passwords) to
+verify a replacement. With a saved administrator for the signed-in guest user, choose **Enable…**
 for ordinary approval, or **Allow All Agents…** for an unattended guest.
 The same choices are available from the Mac:
 
@@ -598,7 +601,11 @@ AgentVM Setup** in Finder.
 
 For a standalone local Command Line Tools installation, enable **Use saved
 administrator for Command Line Tools** to use this VM’s saved guest password
-once. If AgentVM cannot use it, approve the installation in the guest. Online
+once. If the entry needs a check, start the VM, sign in and choose
+**Guest Administrator → Recheck** in Manager. After verification, shut down
+the VM and reopen **Developer Tools…** to select the installer and enable
+the option. See [Guest administrator passwords](#guest-administrator-passwords).
+You can also approve the installation directly in the guest. Online
 Command Line Tools uses macOS’s normal installer prompt.
 
 Homebrew, Codex CLI, and Command Line Tools default to online installation from

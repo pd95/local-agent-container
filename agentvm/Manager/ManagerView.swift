@@ -213,7 +213,10 @@ struct ManagerView: View {
                     let target = try? VMAdministratorKeychain.Subject(vm: record).target(in: model.library)
                     let summary = target.flatMap { try? VMAdministratorKeychain(target: $0).summary() }
                     let username = summary?.inherited == true ? nil : summary?.username
-                    VMDeveloperToolsSheet(name: record.name, guest: guest, savedAdministrator: username) {
+                    VMDeveloperToolsSheet(
+                        name: record.name, guest: guest, savedAdministrator: username,
+                        needsAdministratorRecheck: summary?.inherited == true
+                    ) {
                         installers, usesSavedAdministrator in
                         try await model.startDeveloperTools(
                             record, installers: installers, savedAdministrator: usesSavedAdministrator ? target : nil,
