@@ -64,6 +64,14 @@ can disconnect and reconnect using the console toolbar. To connect a VM that
 started disconnected, shut it down, change the saved startup setting, and
 start it again.
 
+Manager and `agentctl vm status --name NAME` warn when two recent readings
+from the same guest boot show a difference of at least five minutes. Check the
+Mac’s clock first. In the guest, open **System Settings → General → Date & Time**.
+To stay offline, turn off **Set time and date automatically** and set the time
+manually if permitted. Verify the guest’s UTC time against the Mac with
+`date -u` on each system. The warning clears after a fresh reading within the
+threshold. Check the clock again after a cold boot or a long suspension.
+
 Use **Open VM Manager** in the console toolbar or `./agentctl vm manager` to
 open Manager or bring its existing window forward. Closing the console hides
 its Dock icon and keeps the VM running. Choose **Shut Down** in Manager or
