@@ -7,6 +7,7 @@ struct VMSharedFoldersOverview: View {
     }
 
     let record: VMRecord
+    let library: VMLibrary
     let editable: Bool
     @Binding var draft: Draft?
     let apply: (Draft) throws -> Void
@@ -18,7 +19,8 @@ struct VMSharedFoldersOverview: View {
     var body: some View {
         if editable {
             VStack(alignment: .leading, spacing: 10) {
-                VMSharedFoldersEditor(supported: record.supportsSharedFolders, folders: editingFolders)
+                VMSharedFoldersEditor(
+                    library: library, supported: record.supportsSharedFolders, folders: editingFolders)
                 if let draft {
                     HStack {
                         Button("Cancel", action: discardDraft)
@@ -56,6 +58,7 @@ struct VMSharedFoldersOverview: View {
                         VMSharedFolderSource(folder: folder)
                     }
                 }
+                VMSharedLibraryWarning(library: library, folders: saved)
             }
         }
     }

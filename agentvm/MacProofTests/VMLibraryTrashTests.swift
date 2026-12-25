@@ -7,6 +7,26 @@ import Testing
 
 @MainActor
 struct VMLibraryTrashTests {
+    @Test(arguments: [false, true])
+    func detectsSharesContainingTheActiveLibrary(readOnly: Bool) throws {
+        try withFixture { library, _, _, source in
+            let parent = library.root.deletingLastPathComponent()
+            let alias = library.root.appending(path: "alias")
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: library.root)
+            let sibling = parent.appending(path: library.root.lastPathComponent + "-project")
+            try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: sibling) }
+            for url in [library.root, parent, alias, URL(filePath: "/")] {
+                let share = try VMSharedFolder(directory: url, name: "Proof", readOnly: readOnly || url.path == "/")
+                #expect(share.containsLibrary(library))
+            }
+            for url in [sibling, library.instance(source.id)] {
+                let share = try VMSharedFolder(directory: url, readOnly: readOnly)
+                #expect(!share.containsLibrary(library))
+            }
+        }
+    }
+
     @Test(arguments: ["private-setup.lock", "launch.lock", "runner.lock"])
     func refusesToTrashABusyVMWithoutABootStatus(lock: String) throws {
         try withFixture { library, trash, base, source in

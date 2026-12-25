@@ -163,9 +163,12 @@ struct ManagerView: View {
             case .saveBase(let vm):
                 SaveVMBaseSheet(source: vm) { try await model.saveBase(from: vm, name: $0) }
             case .clone(let base):
-                CloneVMSheet(base: base) { try await model.createClone(from: base, options: $0) }
+                CloneVMSheet(base: base, library: model.library) {
+                    try await model.createClone(from: base, options: $0)
+                }
             case .cloneVM(let source):
-                CloneVMSheet(vm: source, name: model.suggestedCloneName(for: source)) { options, start in
+                CloneVMSheet(vm: source, library: model.library, name: model.suggestedCloneName(for: source)) {
+                    options, start in
                     let copy = try await model.createClone(from: source, options: options)
                     if start { Task { await model.start(copy) } }
                 }
@@ -173,7 +176,8 @@ struct ManagerView: View {
                 if let upgrade = VMBaseUpgrade(source: source, revisions: model.bases) {
                     let runtime = VMRuntime(library: model.library, record: source)
                     UpgradeBaseSheet(
-                        source: source, upgrade: upgrade, name: model.suggestedUpgradeName(for: source),
+                        source: source, library: model.library, upgrade: upgrade,
+                        name: model.suggestedUpgradeName(for: source),
                         sourceSupportsGuest: (runtime.guestVersion?.major ?? 0) >= 15
                     ) {
                         target, options in
@@ -633,7 +637,7 @@ struct ManagerView: View {
             }
             if record.isCloneSource {
                 VMSharedFoldersOverview(
-                    record: record, editable: editable,
+                    record: record, library: model.library, editable: editable,
                     draft: Binding(get: { shareDrafts[record.id] }, set: { shareDrafts[record.id] = $0 })
                 ) { draft in
                     try model.updateSharedFolders(record, folders: draft.folders, replacing: draft.original)

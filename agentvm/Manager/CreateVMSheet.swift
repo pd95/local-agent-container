@@ -117,7 +117,8 @@ struct CreateVMSheet: View {
             }
             .formStyle(.columns)
             Divider()
-            VMSharedFoldersEditor(supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
+            VMSharedFoldersEditor(
+                library: library, supported: supportsSharedFolders, folders: $sharedFolders, limitListHeight: false)
             if configuresGuest, installGuestAutomatically, !sharedFolders.isEmpty {
                 Text("Shared folders appear the next time you start the VM after automatic Guest setup finishes.")
                     .font(.callout)

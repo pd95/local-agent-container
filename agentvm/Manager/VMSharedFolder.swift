@@ -109,6 +109,11 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
         return URL(filePath: String(cString: path), directoryHint: .isDirectory)
     }
 
+    func containsLibrary(_ library: VMLibrary) -> Bool {
+        let root = Self.physicalDirectory(library.root) ?? library.root.resolvingSymlinksInPath()
+        return root.pathComponents.starts(with: URL(filePath: path, directoryHint: .isDirectory).pathComponents)
+    }
+
     private static func checkAccess(to folder: URL, readOnly: Bool) throws {
         let files = FileManager.default
         guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
