@@ -614,7 +614,7 @@ struct ManagerView: View {
                                 boot.guestUpdate?.pending == true
                                     || (boot.installer?.busy == true && boot.liveGuestBuild()?.supportsQueue != true))
                     }
-                    if let progress = boot.installer, progress.phase != .attention {
+                    if let progress = boot.installer, progress.phase != .attention, progress.needsFirstLaunch != true {
                         metadata("Installation", progress.title)
                     }
                     if record.supportsAgentVMGuest, !state.setupActive, let guidance = boot.guestGuidance {

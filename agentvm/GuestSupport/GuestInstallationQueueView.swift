@@ -2,6 +2,7 @@ import SwiftUI
 
 struct GuestInstallationQueueView: View {
     let queue: GuestInstallationQueue
+    var stopped = false
     let edit: (GuestInstallationQueue.Edit) -> Void
     @State private var retryUnverified: GuestInstallationQueue.Job?
 
@@ -25,6 +26,16 @@ struct GuestInstallationQueueView: View {
                 }
                 HStack {
                     Button(queue.paused ? "Resume" : "Pause") { edit(.pause(!queue.paused)) }
+                    Button(stopped ? "Check First Launch on Next Startup" : "Check First Launch") { edit(.checkXcode) }
+                        .help("Check the installed Xcode in Guest without an installer.")
+                        .disabled(xcodeCheckPending)
+                    if queue.firstLaunchJob != nil {
+                        Button(stopped ? "Open Xcode on Next Startup" : "Open Xcode for Setup") {
+                            edit(.openXcodeForSetup)
+                        }
+                        .help("Finish setup in Guest, then check first launch.")
+                        .disabled(xcodeCheckPending)
+                    }
                     Spacer()
                     Button("Clear Completed") { edit(.clearCompleted) }
                         .disabled(!queue.jobs.contains { $0.state == .verified || $0.state == .canceled })
@@ -45,6 +56,10 @@ struct GuestInstallationQueueView: View {
         }
     }
 
+    private var xcodeCheckPending: Bool {
+        queue.waiting.contains(where: \.firstLaunchCheck) || queue.running?.firstLaunchCheck == true
+    }
+
     private func status(_ job: GuestInstallationQueue.Job) -> String {
         if job.state == .waiting, let blocker = queue.blocker(for: job) {
             return "Requires \(blocker.target.title) · \(blocker.title)"
@@ -62,7 +77,7 @@ struct GuestInstallationQueueView: View {
             Button("Cancel") { edit(.cancel(job.id)) }
         case .interrupted:
             Button("Check Installation") { edit(.check(job.id)) }
-                .disabled(queue.running != nil)
+                .disabled(queue.running != nil || stopped)
             if job.checkInconclusive == true {
                 Button("Retry…") { retryUnverified = job }
             }
@@ -72,6 +87,10 @@ struct GuestInstallationQueueView: View {
             Button("Dismiss") { edit(.discard(job.id)) }
         case .manual:
             Button("Dismiss") { edit(.discard(job.id)) }
+        case .verified:
+            if job.needsFirstLaunch == true || job.superseded == true {
+                Button("Dismiss") { edit(.discard(job.id)) }
+            }
         default: EmptyView()
         }
     }

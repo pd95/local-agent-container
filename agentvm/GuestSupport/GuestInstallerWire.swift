@@ -18,7 +18,7 @@ enum GuestInstallerWire {
         case release(request: UUID)
         case finish(
             request: UUID, version: String?, manual: Bool = false, verified: Bool = false,
-            needsFirstLaunch: Bool = false)
+            needsFirstLaunch: Bool = false, build: String? = nil)
         case attention(request: UUID)
         case continuing(request: UUID)
     }
@@ -51,6 +51,7 @@ enum GuestInstallerWire {
         case install(request: UUID, item: GuestInstallerItem)
         case queue(GuestInstallationQueue)
         case check(job: UUID, attempt: UUID, check: UUID, target: GuestInstallationQueue.Target)
+        case checkXcode(job: UUID, attempt: UUID, check: UUID, launchForSetup: Bool)
         case refreshInventory
         case ready(Media)
         case accepted
@@ -66,6 +67,7 @@ enum GuestInstallerWire {
         let item: String
         var phase: Phase
         var version: String?
+        var build: String?
         var needsFirstLaunch: Bool?
 
         var busy: Bool { phase != .complete && phase != .failed && phase != .manual }

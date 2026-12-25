@@ -228,6 +228,19 @@ final class GuestInstallerController {
                 inventoryDue = true
             }
             if case .refreshInventory = result { inventoryDue = true }
+            if case .checkXcode(let job, let attempt, let check, let launchForSetup) = result {
+                var observed = await GuestSetupXcode.checkFirstLaunch()
+                if launchForSetup, case .xcode(_, _, false) = observed {
+                    if NSWorkspace.shared.open(GuestSetupXcode.application) {
+                        observed = await GuestSetupXcode.checkFirstLaunch()
+                    } else {
+                        observed = .unknown
+                    }
+                }
+                _ = try? await GuestInstallerWire.send(
+                    .checked(job: job, attempt: attempt, check: check, result: observed), session: session)
+                inventoryDue = true
+            }
             if case .check(let job, let attempt, let check, let target) = result {
                 let observed = await observe(target)
                 _ = try? await GuestInstallerWire.send(
@@ -390,7 +403,8 @@ final class GuestInstallerController {
                 throw GuestDeveloperToolsError("Could not verify the installed tool.")
             }
             let finished = GuestInstallerWire.Operation.finish(
-                request: request, version: actual, needsFirstLaunch: result.needsFirstLaunch == true)
+                request: request, version: actual, needsFirstLaunch: result.needsFirstLaunch == true,
+                build: result.build)
             _ = try await GuestInstallerWire.send(finished, session: session)
             message = result.needsFirstLaunch == true ? "Open Xcode to finish setup." : "\(tool.title) installed."
             showingPicker = false

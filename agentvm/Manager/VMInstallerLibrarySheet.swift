@@ -222,7 +222,7 @@ struct VMInstallationQueueView: View {
     var body: some View {
         VStack(alignment: .leading) {
             if let queue {
-                GuestInstallationQueueView(queue: queue) { edit in
+                GuestInstallationQueueView(queue: queue, stopped: boot == nil) { edit in
                     Task {
                         editing = true
                         defer { editing = false }

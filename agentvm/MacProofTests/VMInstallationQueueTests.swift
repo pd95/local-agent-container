@@ -80,6 +80,75 @@ struct VMInstallationQueueTests {
         #expect(automatic == nil)
     }
 
+    @Test func checksXcodeWithoutMediaAndResolvesOnlyTheMatchingBuild() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        let xcode = GuestInstallerItem(
+            id: String(repeating: "c", count: 64), name: "Xcode.xip", version: nil, bytes: 55, kind: .xcode)
+        try queue.edit(.add(xcode), revision: queue.revision)
+        let install = queue.claim(boot: boot, session: session)
+        let job = try #require(install)
+        let attempt = try #require(job.attempt)
+        queue.record(
+            .init(
+                request: attempt, item: xcode.id, phase: .complete, version: "27.3", build: "27C47",
+                needsFirstLaunch: true), session: session)
+        try queue.edit(.add(other, after: job.id), revision: queue.revision)
+        #expect(queue.next == nil)
+        for result in [
+            GuestInstallationQueue.Observation.unknown, .xcode(version: "27.3", build: "27C48", ready: true),
+            .xcode(version: "27.3", build: "27C47", ready: false), .xcode(version: "27.3", build: "27C47", ready: true),
+        ] {
+            try queue.edit(.checkXcode, revision: queue.revision)
+            let claimed = queue.claim(boot: boot, session: session)
+            let check = try #require(claimed)
+            #expect(check.media == nil && check.firstLaunchCheck)
+            try queue.checked(
+                job: check.id, attempt: try #require(check.attempt), check: try #require(check.check),
+                session: session, result: result)
+            if case .xcode("27.3", "27C47", true) = result {
+                #expect(queue.jobs.first?.needsFirstLaunch == false)
+                #expect(queue.next?.media == other)
+                #expect(queue.firstLaunchJob == nil)
+            } else {
+                #expect(queue.jobs.first?.needsFirstLaunch == true)
+                #expect(queue.next == nil)
+            }
+            if case .xcode("27.3", "27C48", true) = result {
+                #expect(queue.firstLaunchJob == nil)
+                #expect(queue.jobs.first?.superseded == true)
+                var dismissed = queue
+                try dismissed.edit(.discard(job.id), revision: dismissed.revision)
+                #expect(dismissed.jobs.first?.state == .canceled)
+                #expect(dismissed.next == nil)
+            }
+        }
+        try queue.edit(.checkXcode, revision: queue.revision)
+        let pending = queue.claim(boot: boot, session: session)
+        let check = try #require(pending)
+        try queue.checked(
+            job: check.id, attempt: try #require(check.attempt), check: try #require(check.check),
+            session: session, result: .xcode(version: "27.3", build: "27C47", ready: false))
+        #expect(queue.firstLaunchJob?.id == job.id)
+        #expect(queue.next == nil)
+        try queue.edit(.openXcodeForSetup, revision: queue.revision)
+        let launch = try #require(queue.waiting.last)
+        try queue.edit(.cancel(launch.id), revision: queue.revision)
+        #expect(queue.next == nil && queue.firstLaunchJob?.id == job.id)
+    }
+
+    @Test func neverLaunchesXcodeTwiceForTheSameRequest() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        try queue.edit(.openXcodeForSetup, revision: queue.revision)
+        let first = queue.claim(boot: boot, session: session)
+        #expect(first?.launchForSetup == true)
+        let repeated = queue.claim(boot: boot, session: session)
+        #expect(repeated?.launchForSetup == nil && repeated?.check == first?.check)
+        let restarted = queue.claim(boot: UUID(), session: session)
+        #expect(restarted?.launchForSetup == nil && restarted?.check != first?.check)
+    }
+
     @Test func keepsPauseAndChecksInterruptedWorkBeforeDispatchingAnotherJob() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()

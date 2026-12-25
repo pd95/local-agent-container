@@ -64,6 +64,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let queueSupported: () -> Bool
     private var needsRecovery = false
     private let shutdown: () -> Void
+    private let firstLaunch: (UUID?) -> Void
 
     var busy: Bool { active?.progress.busy == true }
 
@@ -91,6 +92,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         queue: VMInstallationQueueStore? = nil, boot: UUID? = nil,
         queueSupported: @escaping () -> Bool = { true },
         shutdown: @escaping () -> Void = {},
+        firstLaunch: @escaping (UUID?) -> Void = { _ in },
         report: @escaping (GuestInstallerWire.Progress) -> Void,
         inventoryStatus: @escaping (String?) -> Void = { _ in }
     ) {
@@ -99,6 +101,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         self.boot = boot
         self.queueSupported = queueSupported
         self.shutdown = shutdown
+        self.firstLaunch = firstLaunch
         self.current = current
         self.report = report
         self.inventoryStatus = inventoryStatus
@@ -164,6 +167,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         }
         guard !busy, worker == nil, queueSupported(), let queue, let boot else { return .accepted }
         let state = try queue.read()
+        firstLaunch(state.firstLaunchJob?.id)
         if state.next?.latestCompatible == true, state.next?.media == nil {
             let selection = await Task.detached(priority: .utility) { [storage] in
                 try? VMInstallerLibrary.latestCodex(in: storage.catalog.catalog())
@@ -180,6 +184,10 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         else { return .accepted }
         needsRecovery = false
         if job.state == .checking, let check = job.check {
+            if job.firstLaunchCheck {
+                return .checkXcode(
+                    job: job.id, attempt: attempt, check: check, launchForSetup: job.launchForSetup == true)
+            }
             return .check(job: job.id, attempt: attempt, check: check, target: job.target)
         }
         guard let item = job.media else { throw AgentVMError("This job has no installer.") }
@@ -260,6 +268,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 try queue.update {
                     try $0.checked(job: job, attempt: attempt, check: check, session: request.session, result: result)
                 }
+                firstLaunch(try queue.read().firstLaunchJob?.id)
                 return .accepted
             case .inventoryFailed:
                 inventoryStatus("Could not refresh Installed Software. Check Guest and try again.")
@@ -349,13 +358,14 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 self.active = active
                 publish(active.progress)
                 return .accepted
-            case .finish(let id, let version, let manual, let verified, let needsFirstLaunch):
+            case .finish(let id, let version, let manual, let verified, let needsFirstLaunch, let build):
                 guard var active, active.session == request.session, active.progress.request == id,
                     active.progress.phase == .verifying || active.progress.phase == .attention,
-                    version.map(GuestDetails.isVersionText) ?? true
+                    version.map(GuestDetails.isVersionText) ?? true, build.map(GuestDetails.isVersionText) ?? true
                 else { return .failed("The installer result does not match this request.") }
                 active.progress.phase = manual ? .manual : (version != nil || verified ? .complete : .failed)
                 active.progress.version = version
+                active.progress.build = build
                 active.progress.needsFirstLaunch = needsFirstLaunch
                 deadline = nil
                 self.active = active

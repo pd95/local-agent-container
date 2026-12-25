@@ -55,6 +55,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuildObservedAt: TimeInterval?
     var guestUpdateControl: String?
     var installer: GuestInstallerWire.Progress?
+    var xcodeFirstLaunch: UUID?
     var inventoryProblem: String?
     var guestUpdate: GuestUpdate.Phase?
     var guestUpdateFinishedAt: TimeInterval?
@@ -97,6 +98,12 @@ struct VMBoot: Codable, Equatable, Sendable {
                 .init(
                     id: .init(vm: vm, boot: id, workflow: installer.request, reason: .installation),
                     message: "Continue the installation in Guest.", actionable: true))
+        }
+        if let xcodeFirstLaunch {
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: xcodeFirstLaunch, reason: .installation),
+                    message: "Open Xcode in Guest to finish setup.", actionable: true))
         }
         if let shutdownID, let shutdownHint, shutdown == .waiting || shutdown == .forceAvailable {
             requests.append(
@@ -1041,6 +1048,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                                 consoleStatus.administratorEnrollment == nil
                             else { return }
                             requestStop()
+                        },
+                        firstLaunch: { [weak self] job in
+                            guard let self, !finishing, boot.xcodeFirstLaunch != job else { return }
+                            boot.xcodeFirstLaunch = job
+                            if job == nil { boot.installer?.needsFirstLaunch = nil }
+                            try? publish()
                         },
                         report: { [weak self] progress in
                             guard let self, !finishing else { return }

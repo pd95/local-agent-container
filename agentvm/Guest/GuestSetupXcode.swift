@@ -5,11 +5,16 @@ enum GuestSetupXcode {
     static let application = URL(filePath: "/Applications/Xcode.app", directoryHint: .isDirectory)
 
     static func isReady(_ step: GuestSetupPlan.Entry) async -> Bool {
+        guard case .xcode(let version, let build, true) = await checkFirstLaunch() else { return false }
+        return version == step.version && build == step.build
+    }
+
+    static func checkFirstLaunch() async -> GuestInstallationQueue.Observation {
         await Task.detached(priority: .utility) {
             var info = stat()
-            guard let expectedBuild = step.build, lstat(application.path, &info) == 0,
+            guard lstat(application.path, &info) == 0,
                 info.st_mode & S_IFMT == S_IFDIR
-            else { return false }
+            else { return GuestInstallationQueue.Observation.unknown }
             let work = FileManager.default.temporaryDirectory.appending(path: "avm-xcode-ready-\(UUID().uuidString)")
             do {
                 try FileManager.default.createDirectory(
@@ -17,13 +22,14 @@ enum GuestSetupXcode {
                 defer { try? FileManager.default.removeItem(at: work) }
                 let commands = GuestDeveloperToolsCommand(work: work)
                 let (version, build) = try GuestAppleToolInstallers(commands: commands).verifyXcode(application)
-                guard version == step.version, build == expectedBuild else { return false }
+                guard let build else { return .unknown }
                 let xcodebuild = application.appending(path: "Contents/Developer/usr/bin/xcodebuild")
                 let result = try commands.run(
                     xcodebuild.path, ["-checkFirstLaunchStatus"], timeout: .seconds(5), acceptFailure: true)
-                return result.status == 0
+                guard result.status == 0 || result.status == 69 else { return .unknown }
+                return .xcode(version: version, build: build, ready: result.status == 0)
             } catch {
-                return false
+                return .unknown
             }
         }.value
     }
