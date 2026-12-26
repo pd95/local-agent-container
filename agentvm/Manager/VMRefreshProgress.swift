@@ -14,6 +14,12 @@ struct VMRefreshProgress: Codable, Equatable, Sendable {
     var queueRevision: UUID?
     var softwarePending: Bool?
 
+    func requireSupportedInstallations() throws {
+        guard unresolvedTools.isEmpty, pendingXcode == nil else {
+            throw AgentVMError("This refresh has unfinished legacy installations. Create a new refresh draft.")
+        }
+    }
+
     mutating func observeQueue(_ queue: GuestInstallationQueue) {
         guard queue.vm == vmID, queue.revision != queueRevision else { return }
         if queueRevision == nil && queue.revision == vmID && queue.jobs.isEmpty { return }
@@ -58,9 +64,7 @@ extension VMRuntime {
         }
         guard var progress = try readRefreshProgress() else { return nil }
         progress.observeQueue(try installationQueue.read())
-        guard progress.unresolvedTools.isEmpty, progress.pendingXcode == nil else {
-            throw AgentVMError("This refresh has unfinished legacy installations. Create a new refresh draft.")
-        }
+        try progress.requireSupportedInstallations()
         if progress.finalizedBootID != nil || installers?.hasAdditionalFiles == true {
             progress.prepareForChanges()
         }

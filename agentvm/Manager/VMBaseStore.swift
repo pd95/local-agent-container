@@ -220,6 +220,7 @@ struct VMBaseStore: Sendable {
             let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
             defer { publish.release() }
             try rejectPublishedRefresh(source)
+            try runtime.readRefreshProgress()?.requireSupportedInstallations()
             let queue = try runtime.installationQueue.read()
             if queue.revision != source.id || !queue.jobs.isEmpty {
                 guard runtime.refreshIsReadyToSave() else {

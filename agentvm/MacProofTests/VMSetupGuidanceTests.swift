@@ -42,7 +42,8 @@ struct VMSetupGuidanceTests {
     @Test func queueGuidanceShowsTheCurrentJob() {
         let boot = VMBoot(id: UUID(), networkConnected: true)
         let plan = GuestSetupPlan(
-            id: UUID(), bootID: boot.id, steps: [.init(id: .software, status: .installing, detail: "Command Line Tools")])
+            id: UUID(), bootID: boot.id,
+            steps: [.init(id: .software, status: .installing, detail: "Command Line Tools")])
         let next = VMSetupGuidance.next(for: plan, boot: boot, record: record, canRetry: false)
         #expect(next?.step == .software && next?.detail == "Command Line Tools")
     }

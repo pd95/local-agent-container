@@ -309,9 +309,10 @@ struct VMDeveloperToolsProofTests {
                 if let failure = jobs.first(where: { $0.state == .failed || $0.state == .interrupted }) {
                     throw AgentVMError(failure.title)
                 }
-                if Set(jobs.compactMap(\.target.tool)) == tools,
-                    jobs.allSatisfy({ $0.state == .verified && $0.observedVersion != nil && $0.needsFirstLaunch != true })
-                {
+                let verified = jobs.allSatisfy {
+                    $0.state == .verified && $0.observedVersion != nil && $0.needsFirstLaunch != true
+                }
+                if Set(jobs.compactMap(\.target.tool)) == tools, verified {
                     return jobs
                 }
             }
