@@ -87,9 +87,11 @@ struct GuestInstallationQueueView: View {
                 .disabled(queue.waiting.first?.id == job.id)
             Button("Move Later", systemImage: "arrow.down") { edit(.move(job.id, earlier: false)) }
                 .disabled(queue.waiting.last?.id == job.id)
-            Button("Cancel") { edit(.cancel(job.id)) }
+            if queue.setupJobs?.contains(job.id) != true {
+                Button("Cancel") { edit(.cancel(job.id)) }
+            }
         case .downloading:
-            Button("Cancel Download") { edit(.cancel(job.id)) }
+            if queue.setupJobs?.contains(job.id) != true { Button("Cancel Download") { edit(.cancel(job.id)) } }
         case .running where job.package != nil:
             Button("Cancel") { edit(.cancel(job.id)) }
                 .disabled(job.cancelRequested == true || stopped)
@@ -99,19 +101,28 @@ struct GuestInstallationQueueView: View {
             if job.checkInconclusive == true, job.xcodeAgreement == nil {
                 Button("Retry…") { retryUnverified = job }
             }
-            Button("Dismiss") { edit(.discard(job.id)) }
+            if job.checkInconclusive == true, job.media != nil, job.offer == nil {
+                Text("Choose an installer in Install Software and select this job to retry.")
+                    .foregroundStyle(.secondary)
+            }
+            if queue.setupJobs?.contains(job.id) != true { Button("Dismiss") { edit(.discard(job.id)) } }
         case .failed:
             if let installed = job.expectedXcode, job.superseded != true, job.xcodeAgreement != nil {
+                Button("Check Installation") { edit(.check(job.id)) }
+                    .disabled(queue.running != nil || stopped)
                 Button(stopped ? "Finish Setup on Next Startup" : "Finish Setup") { edit(.finishXcode(job.id)) }
                     .help("Verify Xcode \(installed.version) (\(installed.build)) and finish setup in Guest.")
             } else if job.needsDownloadApproval != true && job.expectedXcode == nil {
                 Button("Retry") { edit(.retry(job.id)) }
             }
-            Button("Dismiss") { edit(.discard(job.id)) }
+            if queue.setupJobs?.contains(job.id) != true { Button("Dismiss") { edit(.discard(job.id)) } }
         case .manual:
-            Button("Dismiss") { edit(.discard(job.id)) }
+            if job.manualConfirmed != true {
+                Button("Mark Done") { edit(.confirmManual(job.id)) }
+            }
+            if queue.setupJobs?.contains(job.id) != true { Button("Dismiss") { edit(.discard(job.id)) } }
         case .verified:
-            if job.needsFirstLaunch == true || job.superseded == true {
+            if job.needsFirstLaunch == true || job.superseded == true, queue.setupJobs?.contains(job.id) != true {
                 Button("Dismiss") { edit(.discard(job.id)) }
             }
         default: EmptyView()

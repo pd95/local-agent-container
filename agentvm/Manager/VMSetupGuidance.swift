@@ -8,6 +8,10 @@ struct VMSetupGuidance: Equatable {
     ) -> Self? {
         guard !plan.isComplete else { return nil }
         let paused = plan.steps.first { $0.status == .paused }
+        if paused?.id == .software {
+            return .init(
+                title: "Review the Installation Queue", detail: paused?.detail, step: .software)
+        }
         let needsManualAdministrator = record.guestAccount == nil && plan[.administrator]?.status == .pending
         guard let boot else {
             if let paused {

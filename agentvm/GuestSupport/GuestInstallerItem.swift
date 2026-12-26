@@ -11,6 +11,8 @@ struct GuestInstallerPicker: View {
     @Binding var selection: String?
     @Binding var source: Source
     @Binding var latestCompatible: Bool
+    let queue: GuestInstallationQueue?
+    @Binding var replacement: UUID?
 
     static func selected(
         in items: [GuestInstallerItem], product: GuestDeveloperTool?, id: String?
@@ -29,6 +31,7 @@ struct GuestInstallerPicker: View {
                 product = value
                 source = .library
                 latestCompatible = false
+                replacement = nil
                 selection = items.first { $0.kind.tool == value }?.id
             })
         Picker("Product", selection: choice) {
@@ -37,6 +40,8 @@ struct GuestInstallerPicker: View {
             }
             Text("Apps, Packages & Files").tag(nil as GuestDeveloperTool?)
         }
+        .onChange(of: selection) { replacement = nil }
+        .onChange(of: source) { replacement = nil }
         if let product, product.supportsOnlineInstallation {
             Picker("Source", selection: $source) {
                 Text("Installer Library").tag(Source.library)
@@ -67,6 +72,14 @@ struct GuestInstallerPicker: View {
                 }
             }
             if let item = Self.selected(in: items, product: product, id: selection) {
+                if let queue, !queue.replacements(for: item).isEmpty {
+                    Picker("Installation", selection: $replacement) {
+                        Text("New job").tag(nil as UUID?)
+                        ForEach(queue.replacements(for: item)) { job in
+                            Text("Retry \(job.target.title) · \(job.id.uuidString.prefix(6))").tag(Optional(job.id))
+                        }
+                    }
+                }
                 switch item.kind {
                 case .xcode: XcodeAgreementNotice()
                 case .homebrew, .commandLineTools:

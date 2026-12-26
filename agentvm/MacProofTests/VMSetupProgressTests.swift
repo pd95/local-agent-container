@@ -26,6 +26,54 @@ struct VMSetupProgressTests {
         #expect(try VMRuntime(library: library, record: reopened).setupHistory()?[.restore]?.latest.status == .complete)
     }
 
+    @Test func publishesInitialQueueWithRequiredJobsAndIndependentSetupSteps() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let stage = root.appending(path: "fixture")
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        let vm = UUID()
+        var draft = GuestInstallationQueue(vm: UUID())
+        try draft.edit(.installOnline(.commandLineTools), revision: draft.revision)
+        let first = try #require(draft.waiting.first)
+        try draft.edit(.installOnline(.homebrew, after: first.id), revision: draft.revision)
+        let queue = try draft.initialQueue(for: vm)
+        let ids = Set(queue.jobs.map(\.id))
+        #expect(queue.vm == vm && queue.jobs.last?.prerequisite == queue.jobs.first?.id)
+        #expect(!ids.contains(first.id))
+        var plan = try VMSetupPlan(id: vm, installers: nil)
+        plan.softwareJobs = ids
+        let record = VMRecord(
+            id: vm, name: "Initial queue", release: "27.3", build: "26C62", diskGiB: 80, cpuCount: 4, memoryGiB: 8,
+            setupPlan: plan)
+        try library.write(queue, to: stage.appending(path: VMInstallationQueueStore.filename))
+        let published = try library.publish(record, from: stage)
+        let runtime = VMRuntime(library: library, record: published)
+        #expect(try runtime.installationQueue.read() == queue)
+        #expect(try runtime.setupSnapshot(boot: nil)[.software]?.status == .waitingForGuest)
+        #expect(!runtime.canStartGuestCommands())
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try runtime.installationQueue.update { try $0.edit(.cancel(queue.jobs[0].id), revision: $0.revision) }
+        }
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let boot = VMBoot(id: UUID(), networkConnected: true)
+        try runtime.recordSetupGuestContact(nil, restartEvidence: nil, boot: boot)
+        for tool in [GuestDeveloperTool.commandLineTools, .homebrew] {
+            try runtime.installationQueue.update { state in
+                let claimed = state.claim(boot: boot.id, session: session)
+                let job = try #require(claimed)
+                let attempt = try #require(job.attempt)
+                try state.finishOnline(
+                    job: job.id, attempt: attempt, session: session, result: .init(tool: tool, version: "1.2.3"))
+            }
+        }
+        try runtime.recordSetupGuestContact(nil, restartEvidence: nil, boot: boot)
+        let snapshot = try runtime.setupSnapshot(boot: boot)
+        #expect(snapshot[.software]?.status == .complete && snapshot[.guest]?.status == .complete)
+        #expect(!snapshot.isComplete)
+    }
+
     @Test func keepsTheLastFailureThroughRetryWithoutCopyingInstallerOutput() throws {
         let (plan, selection) = try fixture()
         var progress = VMSetupProgress(plan: plan, supportsGuest: true)

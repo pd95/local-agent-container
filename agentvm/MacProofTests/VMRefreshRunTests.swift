@@ -44,6 +44,41 @@ struct VMRefreshRunTests {
         #expect(!run.canFinalizeCleanStop())
     }
 
+    @Test func refreshQueueChangesInvalidatePriorRestartAndFinalization() throws {
+        let original = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        let restarted = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        var run = makeRun()
+        run.receive(original)
+        run.receive(restarted)
+        var queue = GuestInstallationQueue(vm: run.progress.vmID)
+        #expect(run.progress.matchesQueue(queue))
+        let stale = finalizeAction(for: run, guest: restarted)
+        try queue.edit(.installOnline(.codex), revision: queue.revision)
+        #expect(!run.progress.matchesQueue(queue))
+        run.progress.observeQueue(queue)
+        #expect(run.snapshot(shutdown: nil).refresh?.tools == .needsAttention)
+        #expect(run.progress.verifiedGuest == nil)
+        let premature = run.receive(restarted, action: stale)
+        #expect(!premature)
+        let session = GuestShutdown.Session(guestBoot: restarted.guestBoot, user: 501, app: UUID())
+        let claimed = queue.claim(boot: run.bootID, session: session)
+        let job = try #require(claimed)
+        let attempt = try #require(job.attempt)
+        try queue.finishOnline(
+            job: job.id, attempt: attempt, session: session, result: .init(tool: .codex, version: "1.2.3"))
+        run.progress.observeQueue(queue)
+        #expect(run.progress.matchesQueue(queue))
+        run.receive(restarted)
+        #expect(run.progress.verifiedGuest == nil)
+        let next = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        run.receive(next)
+        let finalize = finalizeAction(for: run, guest: next)
+        let accepted = run.receive(next, action: finalize)
+        #expect(accepted)
+        try queue.edit(.clearCompleted, revision: queue.revision)
+        #expect(!run.progress.matchesQueue(queue))
+    }
+
     @Test func aNewToolJobRequiresXcodeFirstLaunchAndAnotherRestart() throws {
         let jobID = UUID()
         let first = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)

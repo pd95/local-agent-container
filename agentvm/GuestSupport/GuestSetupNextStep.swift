@@ -54,7 +54,7 @@ struct GuestSetupNextStep: View {
                 Text("Setup Needs Attention").font(.headline)
                 Text("Open this VM in AgentVM Manager to review the issue and retry setup.")
             case .waitingForInstallation:
-                ProgressView("Waiting for Developer Tools installation…")
+                ProgressView("Waiting for the installation queue…")
             case .waitingForFiles:
                 ProgressView("Waiting for Additional Files…")
             case .finishingGuestSetup:

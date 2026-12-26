@@ -26,7 +26,7 @@ struct GuestDeveloperToolsSection: View {
                 VStack(alignment: .leading, spacing: 4) {
                     SetupStatusRow(
                         marker: marker(for: status), title: tool.title, value: status?.summary ?? "Checking…")
-                    if tool == .codex, offersManualInstall, session != nil {
+                    if tool == .codex, session != nil, installers.queue != nil {
                         Button("Install Software…") {
                             installers.showingPicker = true
                         }
@@ -45,7 +45,7 @@ struct GuestDeveloperToolsSection: View {
                     await installers.check(tool, session: session)
                 }
             }
-            if offersManualInstall, let session, let queue = installers.queue {
+            if let session, let queue = installers.queue {
                 Button("Install Package…") { installingPackage = true }
                     .disabled(installers.packages == nil || installers.editingQueue)
                     .sheet(isPresented: $installingPackage) {
@@ -110,6 +110,7 @@ struct GuestInstallerSheet: View {
     @State private var product: GuestDeveloperTool? = .codex
     @State private var source = GuestInstallerPicker.Source.library
     @State private var latestCompatible = false
+    @State private var replacement: UUID?
     @State private var prerequisite: UUID?
 
     var body: some View {
@@ -120,7 +121,7 @@ struct GuestInstallerSheet: View {
             }
             GuestInstallerPicker(
                 items: controller.items, product: $product, selection: $selection, source: $source,
-                latestCompatible: $latestCompatible
+                latestCompatible: $latestCompatible, queue: controller.queue, replacement: $replacement
             )
             .disabled(controller.editingQueue)
             if let queue = controller.queue {
@@ -138,13 +139,15 @@ struct GuestInstallerSheet: View {
                                 await controller.editQueue(edit, session: session)
                             }
                         })
-                } else if source == .library, product == .codex, selection != nil {
+                } else if source == .library, product == .codex, selection != nil, replacement == nil {
                     Picker("Version", selection: $latestCompatible) {
                         Text("Selected Version").tag(false)
                         Text("Latest Compatible in Library").tag(true)
                     }
                 }
-                GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
+                if replacement == nil {
+                    GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
+                }
                 ScrollView {
                     GuestInstallationQueueView(queue: queue) { edit in
                         Task { await controller.editQueue(edit, session: session) }
@@ -174,11 +177,12 @@ struct GuestInstallerSheet: View {
                 {
                     let queued = !queue.canStartNow || prerequisite != nil || controller.busy
                     let action = item.kind == .manual ? "Open in Finder" : "Install"
-                    Button(queued ? "Add to Queue" : action) {
+                    Button(replacement != nil ? "Retry with Selected Installer" : (queued ? "Add to Queue" : action)) {
                         Task {
                             let edit: GuestInstallationQueue.Edit =
-                                item.kind == .codex && latestCompatible
-                                ? .latestCodex(after: prerequisite) : .install(item, after: prerequisite)
+                                replacement.map { .replaceInstaller($0, item) }
+                                ?? (item.kind == .codex && latestCompatible
+                                    ? .latestCodex(after: prerequisite) : .install(item, after: prerequisite))
                             await controller.editQueue(edit, session: session)
                         }
                     }

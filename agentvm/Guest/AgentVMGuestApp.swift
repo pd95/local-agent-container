@@ -394,7 +394,7 @@ final class GuestAppState {
                 if let job = contact?.developerToolsID, developerTools.receive(job) {
                     presentSetupOnce(showJob)
                 }
-                if reachedHost, let shutdownSession, canUpdate || installers.runningPackage {
+                if reachedHost, let shutdownSession, canInstallSoftware || installers.runningPackage {
                     installers.poll(session: shutdownSession, show: showJob)
                 } else if !reachedHost {
                     installers.refreshInventory()
@@ -419,8 +419,12 @@ final class GuestAppState {
     }
 
     private var canUpdate: Bool {
+        canInstallSoftware && setupPlan?.isComplete != false
+    }
+
+    private var canInstallSoftware: Bool {
         !installing && !requestingRestart && shutdownRequest == nil && codexMigration == nil
-            && setupPlan?.isComplete != false && !developerTools.hasManagedJob && !administratorEnrollment.busy
+            && !developerTools.hasManagedJob && !administratorEnrollment.busy
             && !installers.busy
     }
 

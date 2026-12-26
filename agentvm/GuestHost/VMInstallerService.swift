@@ -234,6 +234,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         switch edit {
         case .installXcode, .finishXcode:
             guard xcodeSetupSupported() else { throw AgentVMError("Update Guest before installing Xcode.") }
+        case .replaceInstaller(_, let item) where item.kind == .xcode:
+            guard xcodeSetupSupported() else { throw AgentVMError("Update Guest before installing Xcode.") }
         default: break
         }
         guard !edit.addsPackage || packagesSupported() else {

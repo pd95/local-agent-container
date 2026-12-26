@@ -64,7 +64,7 @@ extension GuestSetupPlan {
         let toolWaiting = GuestDeveloperTool.installationOrder.map(Step.init).contains {
             self[$0]?.status == .waitingForGuest || self[$0]?.status == .pending
         }
-        if toolWaiting {
+        if toolWaiting || self[.software]?.status == .waitingForGuest {
             return .waitingForInstallation
         }
         return filesPending ? .waitingForFiles : .finishingGuestSetup

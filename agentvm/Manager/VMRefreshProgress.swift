@@ -13,6 +13,22 @@ struct VMRefreshProgress: Codable, Equatable, Sendable {
     var terminalToolJobID: UUID?
     var pendingXcode: GuestRefreshPlan.Xcode?
     var finalizedBootID: UUID?
+    var queueRevision: UUID?
+    var softwarePending: Bool?
+
+    mutating func observeQueue(_ queue: GuestInstallationQueue) {
+        guard queue.vm == vmID, queue.revision != queueRevision else { return }
+        if queueRevision == nil && queue.revision == vmID && queue.jobs.isEmpty { return }
+        prepareForChanges()
+        queueRevision = queue.revision
+        softwarePending = queue.hasUnfinishedWork
+    }
+
+    func matchesQueue(_ queue: GuestInstallationQueue) -> Bool {
+        guard queue.vm == vmID, !queue.hasUnfinishedWork else { return false }
+        if let queueRevision { return queueRevision == queue.revision && softwarePending != true }
+        return queue.revision == vmID && queue.jobs.isEmpty
+    }
 
     mutating func beginTools(_ jobID: UUID, selected: Set<GuestDeveloperTool>) {
         prepareForChanges()
@@ -69,6 +85,7 @@ extension VMRuntime {
             return nil
         }
         guard var progress = try readRefreshProgress() else { return nil }
+        progress.observeQueue(try installationQueue.read())
         let job = installers.flatMap { $0.selectedTools.isEmpty ? nil : $0 }
         if let job {
             // The new job's status exists before its runner publishes a boot, so a status read here would
@@ -105,7 +122,9 @@ extension VMRuntime {
     }
 
     func refreshIsReadyToSave() -> Bool {
-        guard let progress = try? readRefreshProgress(), let finalized = progress.finalizedBootID else { return false }
+        guard let progress = try? readRefreshProgress(), let finalized = progress.finalizedBootID,
+            let queue = try? installationQueue.read(), progress.matchesQueue(queue)
+        else { return false }
         return hasCleanShutdown(bootID: finalized)
     }
 }

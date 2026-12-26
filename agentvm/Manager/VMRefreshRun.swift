@@ -84,6 +84,7 @@ struct VMRefreshRun {
     }
 
     private var toolStatus: GuestRefreshPlan.ToolStatus? {
+        if progress.softwarePending == true { return .needsAttention }
         if let job = activeToolJobID, job == progress.toolJobID, job != progress.terminalToolJobID {
             return .working
         }

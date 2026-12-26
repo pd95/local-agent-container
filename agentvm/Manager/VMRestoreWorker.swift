@@ -43,13 +43,21 @@ enum VMRestoreWorker {
             supported: image.operatingSystemVersion.majorVersion >= VMSharedFolder.minimumGuestMajor)
         try attempt.options.installers?.validate(
             guestMajor: image.operatingSystemVersion.majorVersion, sharedFolders: shares ?? [])
-        let setupPlan =
+        var setupPlan =
             if attempt.options.savesSetupPlan == true {
                 try VMSetupPlan(id: id, installers: attempt.options.installers, reviewsUnattendedUse: true)
             } else { nil as VMSetupPlan? }
         guard !FileManager.default.fileExists(atPath: cancellation.path) else { throw CancellationError() }
         try FileManager.default.createDirectory(
             at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        if let draft = attempt.options.software, !draft.waiting.isEmpty {
+            guard setupPlan != nil, image.operatingSystemVersion.majorVersion >= 15 else {
+                throw AgentVMError("Software installation requires an AgentVM-Guest setup plan on macOS 15 or later.")
+            }
+            let queue = try draft.initialQueue(for: id)
+            setupPlan?.softwareJobs = Set(queue.jobs.map(\.id))
+            try library.write(queue, to: stage.appending(path: VMInstallationQueueStore.filename))
+        }
         let (vm, minimum) = try VMHardware.create(options: attempt.options, image: image, directory: stage)
         let installer = VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: imageURL)
         let progressFile = exchange.appending(path: "progress.json")

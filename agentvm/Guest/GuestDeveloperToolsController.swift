@@ -487,7 +487,8 @@ final class GuestInstallerController {
             self.queue = updated
             problem = nil
             switch edit {
-            case .add, .installXcode, .latestCodex, .downloadCodex, .installOnline: showingPicker = false
+            case .add, .installXcode, .latestCodex, .downloadCodex, .installOnline, .replaceInstaller:
+                showingPicker = false
             default: break
             }
             if case .addPackage = edit { showingPicker = false }

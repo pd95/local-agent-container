@@ -52,6 +52,9 @@ extension VMRuntime {
     func setupSnapshot(boot: VMBoot?) throws -> GuestSetupPlan {
         var progress = try readSetupProgress()
         reconcile(&progress, bootID: boot?.id)
+        if let required = record.setupPlan?.softwareJobs {
+            progress.observeSoftware(try installationQueue.read(), required: required)
+        }
         if let journal = try? readGuestSetupJournal(), journal.provesCompletion {
             progress.completeAccount(guest: true)
         } else if (try? recordedFirstStartup()) != nil {
@@ -155,8 +158,12 @@ extension VMRuntime {
         supportsUnattendedUse: Bool? = nil, boot: VMBoot
     ) throws {
         guard let plan = record.setupPlan else { return }
+        let queue = try plan.softwareJobs.map { _ in try installationQueue.read() }
         try updateSetupProgress { progress in
             progress.completeAccount(guest: true)
+            if let required = plan.softwareJobs, let queue {
+                progress.observeSoftware(queue, required: required)
+            }
             progress.observeUnattendedSupport(supportsUnattendedUse)
             if let action, action.planID == plan.id, action.bootID == boot.id {
                 switch action.kind {
@@ -178,6 +185,9 @@ extension VMRuntime {
                 }
             }
             if let restartEvidence { progress.observeRestart(restartEvidence) }
+        }
+        if let required = plan.softwareJobs, queue?.setupJobs == required, queue?.completed(required) == true {
+            try installationQueue.update { $0.releaseSetupJobs(required) }
         }
     }
 

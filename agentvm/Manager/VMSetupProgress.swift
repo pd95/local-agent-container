@@ -20,6 +20,7 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
         if supportsGuest, plan.reviewsUnattendedUse == true { unattendedUse = .pending }
         var entries: [GuestSetupPlan.Step] = [.restore, .administrator]
         if supportsGuest { entries.append(.guest) }
+        if plan.softwareJobs != nil { entries.append(.software) }
         for tool in GuestDeveloperTool.allCases where plan.installers?.selectedTools.contains(tool) == true {
             entries.append(.init(tool))
         }
@@ -57,6 +58,28 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
     mutating func completeAccount(guest: Bool) {
         steps[.administrator]?.status = .complete
         if guest { steps[.guest]?.status = .complete }
+    }
+
+    mutating func observeSoftware(_ queue: GuestInstallationQueue, required: Set<UUID>) {
+        guard let entry = steps[.software], entry.status != .complete else { return }
+        if queue.completed(required) {
+            steps[.software]?.status = .complete
+            steps[.software]?.detail = nil
+            return
+        }
+        let jobs = queue.jobs.filter { required.contains($0.id) }
+        if let problem = jobs.first(where: {
+            $0.state == .failed || $0.state == .interrupted || $0.state == .manual || $0.state == .canceled
+        }) {
+            steps[.software]?.status = .paused
+            steps[.software]?.detail = "\(problem.target.title) · \(problem.title)"
+        } else if jobs.count != required.count {
+            steps[.software]?.status = .paused
+            steps[.software]?.detail = "A required installation is missing. Review the installation queue."
+        } else {
+            steps[.software]?.status = queue.running == nil ? .waitingForGuest : .installing
+            steps[.software]?.detail = queue.running?.target.title ?? queue.waiting.first?.title
+        }
     }
 
     mutating func observeRestart(_ evidence: GuestSetupPlan.RestartEvidence) {

@@ -7,6 +7,7 @@ struct VMInstallerFields: View {
     @Binding var draft: VMInstallerDraft
     var limitListHeight = true
     var replacement: VMInstallerSelection?
+    var filesOnly = false
 
     @State private var choosing: GuestDeveloperTool?
     @State private var choosingItems = false
@@ -14,7 +15,7 @@ struct VMInstallerFields: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if guest.major >= 15 {
+            if guest.major >= 15 && !filesOnly {
                 ForEach(GuestDeveloperTool.allCases.filter { replacement?.selectedTools.contains($0) ?? true }) {
                     toolRow($0)
                 }

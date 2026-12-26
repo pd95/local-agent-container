@@ -355,6 +355,95 @@ struct VMInstallationQueueTests {
         #expect(queue.waiting.count == 1)
     }
 
+    @Test func requiredManualHandoffAndXcodeRecoveryKeepDependentJobIDs() throws {
+        var draft = GuestInstallationQueue(vm: UUID())
+        let package = GuestInstallerItem(
+            id: String(repeating: "c", count: 64), name: "Example.pkg", version: nil, bytes: 42, kind: .pkg)
+        let archive = GuestInstallerItem(
+            id: String(repeating: "d", count: 64), name: "Xcode.xip", version: nil, bytes: 42, kind: .xcode)
+        try draft.edit(.install(package), revision: draft.revision)
+        try draft.edit(.install(archive, after: draft.jobs.first?.id), revision: draft.revision)
+        try draft.edit(.installOnline(.codex, after: draft.jobs.last?.id), revision: draft.revision)
+        var queue = try draft.initialQueue(for: UUID())
+        let boot = UUID()
+        let manualClaim = queue.claim(boot: boot, session: session)
+        let manual = try #require(manualClaim)
+        let handoff = GuestInstallerWire.Progress(
+            request: try #require(manual.attempt), item: package.id, phase: .manual)
+        queue.record(handoff, session: session)
+        #expect(queue.next == nil)
+        try queue.edit(.confirmManual(manual.id), revision: queue.revision)
+        let archiveClaim = queue.claim(boot: boot, session: session)
+        let xcode = try #require(archiveClaim)
+        let attempt = try #require(xcode.attempt)
+        queue.record(.init(request: attempt, item: archive.id, phase: .failed), session: session)
+        try queue.edit(.check(xcode.id), revision: queue.revision)
+        let readback = queue.claim(boot: boot, session: session)
+        let check = try #require(readback?.check)
+        try queue.checked(job: xcode.id, attempt: attempt, check: check, session: session, result: .absent)
+        let replacement = GuestInstallerItem(
+            id: String(repeating: "e", count: 64), name: "Xcode-new.xip", version: nil, bytes: 52, kind: .xcode)
+        #expect(queue.replacements(for: replacement).map(\.id) == [xcode.id])
+        try queue.edit(.replaceInstaller(xcode.id, replacement), revision: queue.revision)
+        #expect(queue.next?.id == xcode.id && queue.next?.xcodeAgreement == replacement.id)
+        #expect(queue.jobs.last?.prerequisite == xcode.id && queue.setupJobs?.contains(xcode.id) == true)
+        #expect(queue.next?.attempt == nil && queue.next?.media == replacement)
+        let secondClaim = queue.claim(boot: boot, session: session)
+        let secondAttempt = try #require(secondClaim?.attempt)
+        let installed = GuestXcodeBuild(version: "27.3", build: "27C47", codeHash: String(repeating: "e", count: 40))
+        let failure = GuestInstallerWire.Progress(
+            request: secondAttempt, item: replacement.id, phase: .failed, xcodeBuild: installed)
+        queue.record(failure, session: session)
+        #expect(queue.replacements(for: archive).isEmpty)
+        try queue.edit(.finishXcode(xcode.id), revision: queue.revision)
+        let resumed = queue.claim(boot: boot, session: session)
+        let resumeAttempt = try #require(resumed?.attempt)
+        queue.record(.init(request: resumeAttempt, item: replacement.id, phase: .failed), session: session)
+        try queue.edit(.check(xcode.id), revision: queue.revision)
+        let missing = queue.claim(boot: boot, session: session)
+        let missingCheck = try #require(missing?.check)
+        try queue.checked(
+            job: xcode.id, attempt: resumeAttempt, check: missingCheck, session: session, result: .unknown)
+        try queue.edit(.replaceInstaller(xcode.id, archive), revision: queue.revision)
+        #expect(queue.next?.expectedXcode == nil && queue.next?.xcodeAgreement == archive.id)
+        #expect(queue.next?.id == xcode.id && queue.jobs.last?.prerequisite == xcode.id)
+    }
+
+    @Test(arguments: [false, true])
+    func dedicatedInstallShutdownRequiresExplicitApprovalInEitherNetworkState(connected: Bool) throws {
+        for requested in [false, true] {
+            let boot = UUID()
+            var queue = GuestInstallationQueue(vm: UUID())
+            let edit: GuestInstallationQueue.Edit = connected ? .installOnline(.codex) : .install(item)
+            let schedule = VMRuntime.ScheduledInstallation(
+                edit: edit, revision: queue.revision, shutDownWhenFinished: requested)
+            try schedule.validate(connected: connected, guestCommands: false)
+            if requested {
+                #expect(throws: AgentVMError.self) {
+                    try schedule.validate(connected: connected, guestCommands: true)
+                }
+            }
+            try queue.schedule(edit, revision: schedule.revision, shutdownBoot: requested ? boot : nil)
+            let claimed = queue.claim(boot: boot, session: session, connected: connected)
+            let job = try #require(claimed)
+            let attempt = try #require(job.attempt)
+            let beforeCompletion = queue.takeShutdown(boot: boot, session: session)
+            #expect(!beforeCompletion)
+            if connected {
+                try queue.finishOnline(
+                    job: job.id, attempt: attempt, session: session, result: .init(tool: .codex, version: "1.2.3"))
+            } else {
+                let progress = GuestInstallerWire.Progress(
+                    request: attempt, item: item.id, phase: .complete, version: item.version)
+                queue.record(progress, session: session)
+            }
+            let wrongBoot = queue.takeShutdown(boot: UUID(), session: session)
+            let shutdown = queue.takeShutdown(boot: boot, session: session)
+            let replay = queue.takeShutdown(boot: boot, session: session)
+            #expect(!wrongBoot && shutdown == requested && !replay)
+        }
+    }
+
     @Test func onlineToolsWaitForNetworkingAndOnlyBlockDependents() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()

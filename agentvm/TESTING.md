@@ -254,6 +254,15 @@ For the Codex path, place both full Apple silicon packages named
    proof Manager to choose 0.177.3. The test verifies the upgrade and inventory,
    stops the VM and removes the proof workspace.
 
+For connected shutdown and queue isolation, prepare a fresh pair and run
+`VMGuestCommandProofTests/verifiesConnectedShutdownAndOfflineQueueIsolation()`
+in **AgentVM Console-Free Proof**. It uses the full Codex package in
+`agentvm/inputs/installers/codex-package-aarch64-apple-darwin.tar.gz`.
+The offline VM must install that package while online CLT waits. The second
+VM uses the official online Codex installer and requests automatic shutdown.
+Check both boot identities, network states, verified versions and clean stops.
+The test removes the proof workspace on success.
+
 For an independent app check, prepare a fresh pair and run
 `VMGuestCommandProofTests/installsOfflineApplicationFormats()`. It creates
 synthetic applications and stages a standalone bundle, ZIP and disk image

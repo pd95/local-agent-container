@@ -220,6 +220,12 @@ struct VMBaseStore: Sendable {
             let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)
             defer { publish.release() }
             try rejectPublishedRefresh(source)
+            let queue = try runtime.installationQueue.read()
+            if queue.revision != source.id || !queue.jobs.isEmpty {
+                guard runtime.refreshIsReadyToSave() else {
+                    throw AgentVMError("Finish the queue, restart and finalize this refresh before saving.")
+                }
+            }
         }
         try runtime.requireGuestSetupComplete()
         guard source.baseRevisionID == nil, source.temporaryTest != true else {

@@ -3,7 +3,7 @@ import Foundation
 struct GuestSetupPlan: Codable, Equatable, Sendable {
     enum Step: String, Codable, CaseIterable, Sendable {
         case restore, administrator, guest, commandLineTools, xcode, homebrew, codex, additionalFiles, restart
-        case finalizeRefresh, unattendedUse
+        case finalizeRefresh, unattendedUse, software
 
         init(_ tool: GuestDeveloperTool) {
             switch tool {
@@ -19,6 +19,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
             case .restore: "Restore macOS"
             case .administrator: "Set up administrator"
             case .guest: "Connect AgentVM-Guest"
+            case .software: "Install Software"
             case .commandLineTools: "Install Command Line Tools"
             case .xcode: "Install Xcode"
             case .homebrew: "Install Homebrew"

@@ -74,6 +74,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         var cancelRequested: Bool?
         var onlineTool: GuestDeveloperTool?
         var onlineProblem: String?
+        var manualConfirmed: Bool?
 
         var firstLaunchCheck: Bool { target.tool == .xcode && media == nil }
 
@@ -127,7 +128,8 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                     onlineProblem ?? packageProblem?.message ?? downloadProblem
                         ?? (firstLaunchCheck ? "Couldn’t verify Xcode" : "Installation not verified")
                 }
-            case .manual: "Finish in Guest. Installation unverified."
+            case .manual:
+                manualConfirmed == true ? "Marked done · Unverified" : "Finish in Guest. Installation unverified."
             case .canceled: packageProblem?.message ?? "Canceled"
             }
         }
@@ -150,7 +152,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         case check(UUID)
         case retry(UUID)
         case retryUnverified(UUID)
+        case replaceInstaller(UUID, GuestInstallerItem)
         case discard(UUID)
+        case confirmManual(UUID)
         case clearCompleted
 
         static func install(_ item: GuestInstallerItem, after: UUID? = nil) -> Self {
@@ -181,6 +185,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     private(set) var jobs: [Job] = []
     private(set) var paused = false
     private(set) var shutdown: Shutdown?
+    private(set) var setupJobs: Set<UUID>?
 
     struct Shutdown: Codable, Equatable, Sendable {
         let boot: UUID
@@ -192,12 +197,54 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         revision = vm
     }
 
+    func initialQueue(for vmID: UUID) throws -> Self {
+        var queue = Self(vm: vmID)
+        var ids: [UUID: UUID] = [:]
+        for job in jobs where job.state != .canceled {
+            guard job.state == .waiting, ids[job.id] == nil else { throw unavailable }
+            let after = job.prerequisite.flatMap { ids[$0] }
+            guard job.prerequisite == nil || after != nil else { throw unavailable }
+            let edit: Edit
+            if let tool = job.onlineTool {
+                edit = .installOnline(tool, after: after)
+            } else if let offer = job.offer {
+                edit = .downloadCodex(offer, latest: job.downloadPinned != true, after: after)
+            } else if let item = job.media {
+                guard item.kind != .xcode || job.xcodeAgreement == item.id else { throw unavailable }
+                edit = .install(item, after: after)
+            } else if job.latestCompatible == true {
+                edit = .latestCodex(after: after)
+            } else {
+                throw unavailable
+            }
+            try queue.edit(edit, revision: queue.revision)
+            ids[job.id] = queue.jobs.last?.id
+        }
+        queue.setupJobs = Set(queue.jobs.map(\.id))
+        return queue
+    }
+
+    func completed(_ required: Set<UUID>) -> Bool {
+        let verified = jobs.filter {
+            ($0.state == .verified && $0.needsFirstLaunch != true && $0.superseded != true)
+                || ($0.state == .manual && $0.manualConfirmed == true)
+        }
+        return required.isSubset(of: Set(verified.map(\.id)))
+    }
+
+    mutating func releaseSetupJobs(_ required: Set<UUID>) {
+        guard setupJobs == required, completed(required) else { return }
+        setupJobs = nil
+        revision = UUID()
+    }
+
     var running: Job? { jobs.first { $0.state == .running || $0.state == .checking || $0.state == .downloading } }
     var waiting: [Job] { jobs.filter { $0.state == .waiting } }
     var canStartNow: Bool { !paused && running == nil && waiting.isEmpty }
     var hasUnfinishedWork: Bool {
         jobs.contains {
-            ($0.state != .verified && $0.state != .canceled) || $0.needsFirstLaunch == true || $0.superseded == true
+            ($0.state != .verified && $0.state != .canceled && $0.manualConfirmed != true)
+                || $0.needsFirstLaunch == true || $0.superseded == true
         }
     }
     var next: Job? { next(connected: true) }
@@ -211,7 +258,16 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     func blocker(for job: Job) -> Job? {
         guard let id = job.prerequisite else { return nil }
         return jobs.first {
-            $0.id == id && ($0.state != .verified || $0.needsFirstLaunch == true || $0.superseded == true)
+            let done = $0.state == .verified || $0.manualConfirmed == true
+            return $0.id == id && (!done || $0.needsFirstLaunch == true || $0.superseded == true)
+        }
+    }
+
+    func replacements(for item: GuestInstallerItem) -> [Job] {
+        jobs.filter {
+            $0.media?.kind == item.kind && $0.offer == nil
+                && ($0.state == .failed && $0.expectedXcode == nil
+                    || $0.state == .interrupted && $0.checkInconclusive == true)
         }
     }
 
@@ -299,6 +355,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             guard order.indices.contains(next) else { throw unavailable }
             jobs.swapAt(order[position], order[next])
         case .cancel(let id):
+            guard setupJobs?.contains(id) != true else {
+                throw GuestDeveloperToolsError("Pause the queue or retry this required setup installation.")
+            }
             if let index = jobs.firstIndex(where: { $0.id == id && $0.state == .running && $0.package != nil }) {
                 jobs[index].cancelRequested = true
                 break
@@ -309,8 +368,10 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             guard let index = match else { throw unavailable }
             jobs[index].state = .canceled
         case .check(let id):
-            guard running == nil, let index = jobs.firstIndex(where: { $0.id == id && $0.state == .interrupted })
-            else { throw unavailable }
+            let match = jobs.firstIndex {
+                $0.id == id && ($0.state == .interrupted || ($0.state == .failed && $0.expectedXcode != nil))
+            }
+            guard running == nil, let index = match else { throw unavailable }
             jobs[index].state = .checking
             jobs[index].session = nil
             jobs[index].checkInconclusive = nil
@@ -327,7 +388,24 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             }
             guard let index = match else { throw unavailable }
             reset(index)
+        case .replaceInstaller(let id, let item):
+            guard item.isValid, replacements(for: item).contains(where: { $0.id == id }),
+                let index = jobs.firstIndex(where: { $0.id == id })
+            else { throw unavailable }
+            reset(index)
+            jobs[index].target = .init(item)
+            jobs[index].media = item
+            jobs[index].latestCompatible = nil
+            jobs[index].resumeXcode = nil
+            jobs[index].superseded = nil
+            jobs[index].xcodeAgreement = item.kind == .xcode ? item.id : nil
+        case .confirmManual(let id):
+            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .manual }) else { throw unavailable }
+            jobs[index].manualConfirmed = true
         case .discard(let id):
+            guard setupJobs?.contains(id) != true else {
+                throw GuestDeveloperToolsError("Retry this required setup installation before completing setup.")
+            }
             let removable: [Job.State] = [.failed, .manual, .interrupted]
             let match = jobs.firstIndex {
                 $0.id == id && (removable.contains($0.state) || $0.needsFirstLaunch == true || $0.superseded == true)
@@ -340,7 +418,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             jobs[index].needsFirstLaunch = nil
             jobs[index].superseded = nil
         case .clearCompleted:
-            let required = Set(jobs.compactMap(\.prerequisite))
+            let required = Set(jobs.compactMap(\.prerequisite)).union(setupJobs ?? [])
             jobs.removeAll {
                 ($0.state == .verified || $0.state == .canceled) && $0.needsFirstLaunch != true
                     && $0.superseded != true
@@ -369,8 +447,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
     mutating func takeShutdown(boot: UUID, session: GuestShutdown.Session) -> Bool {
         guard let shutdown, shutdown.boot == boot, let job = jobs.first(where: { $0.id == shutdown.job }),
-            job.state == .verified, job.boot == boot, job.session == session, job.progress?.phase == .complete,
-            job.progress?.needsFirstLaunch != true, canStartNow
+            job.state == .verified, job.boot == boot, job.session == session,
+            job.progress?.phase == .complete || (job.onlineTool != nil && job.observedVersion != nil),
+            job.progress?.needsFirstLaunch != true, !hasUnfinishedWork, canStartNow
         else { return false }
         disarmShutdown(boot: boot)
         return true

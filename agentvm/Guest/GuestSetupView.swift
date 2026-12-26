@@ -281,11 +281,12 @@ struct GuestSetupView: View {
                 Divider()
             }
             if let plan { GuestSetupChecklist(plan: plan, presentation: .guided(nextAction)) }
-            if plan?.isComplete != false {
+            if plan?.isComplete != false || plan?[.software] != nil || plan?.refresh != nil {
                 if plan != nil { Divider() }
                 GuestDeveloperToolsSection(
                     report: report,
-                    offersManualInstall: !state.developerTools.hasManagedJob && !state.additionalFilesAvailable,
+                    offersManualInstall: plan?.isComplete != false && !state.developerTools.hasManagedJob
+                        && !state.additionalFilesAvailable,
                     installers: state.installers, session: state.connected ? state.shutdownSession : nil)
             }
             if state.additionalFilesAvailable, nextAction != .additionalFiles {

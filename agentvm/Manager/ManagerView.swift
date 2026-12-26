@@ -757,7 +757,7 @@ struct ManagerView: View {
                     state.requirement == .normal, !state.needsAutomaticSetup
                 {
                     Button("Install Software…") { sheet = .installSoftware(record, nil) }
-                        .disabled(!editable || !runtime.canStartGuestCommands())
+                        .disabled(!canEditSettings(record, state: state) || !runtime.canUseInstallationQueue())
                 }
             }
             if let migration = model.codexMigrations[record.id] {
@@ -968,7 +968,7 @@ struct ManagerView: View {
                 model.completeManualSetupStep(.additionalFiles, for: record, bootID: boot.id)
             }
         }
-        if canRetry, plan.steps.contains(where: { $0.status == .paused }) {
+        if canRetry, plan.steps.contains(where: { $0.status == .paused && $0.id != .software }) {
             Button("Retry Setup…") { retrySetup(for: record) }
         }
     }
@@ -1106,7 +1106,9 @@ struct ManagerView: View {
         if state.boot == nil, !state.setupActive, model.isRefreshPending(record),
             let base = refreshPredecessor(for: record)
         {
-            let enabled = state.canSave && !model.trashing.contains(record.id)
+            let enabled =
+                state.canSave && !model.trashing.contains(record.id)
+                && model.readyRefreshVMs.contains(record.id)
             if model.currentBase(inFamilyOf: base) == base {
                 Button("Save as New Revision…") { revisionToSave = record }
                     .disabled(!enabled)

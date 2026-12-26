@@ -6,6 +6,7 @@ struct VMSetupPlan: Codable, Equatable, Sendable {
     let installers: VMInstallerSelection?
     let sources: [URL: Source]
     var reviewsUnattendedUse: Bool?
+    var softwareJobs: Set<UUID>?
 
     init(id: UUID, installers: VMInstallerSelection?, reviewsUnattendedUse: Bool? = nil) throws {
         self.id = id

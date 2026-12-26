@@ -21,6 +21,57 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func verifiesConnectedShutdownAndOfflineQueueIsolation() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == bases.first?.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let offline = vms[0]
+        let connected = vms[1]
+        let catalog = VMInstallerLibrary(library: work.library)
+        let archive = checkout.appending(path: "agentvm/inputs/installers/codex-package-aarch64-apple-darwin.tar.gz")
+        let item = try await Task.detached { try catalog.importInstaller(archive, tool: .codex) }.value
+        do {
+            let revision = try offline.installationQueue.read().revision
+            try offline.editStoppedQueue(.installOnline(.commandLineTools), revision: revision)
+            try offline.editStoppedQueue(.install(item), revision: offline.installationQueue.read().revision)
+            let first = try await startOfflineQueue(offline)
+            let result = try await waitForQueue(offline, boot: first) { $0.jobs.last?.state == .verified }
+            try #require(result.jobs.map(\.state) == [.waiting, .verified])
+            try #require(result.jobs.first?.attempt == nil && result.jobs.last?.observedVersion == item.version)
+            try #require(try connected.installationQueue.read().jobs.isEmpty)
+            let schedule = VMRuntime.ScheduledInstallation(
+                edit: .installOnline(.codex), revision: try connected.installationQueue.read().revision,
+                shutDownWhenFinished: true)
+            let second = try await connected.start(
+                showConsole: false, offline: false, guestCommands: false, scheduled: schedule)
+            try #require(second.networkConnected && second.guestCommandSocket == nil)
+            try await connected.waitForCleanShutdown(bootID: second.id, timeout: .seconds(240))
+            let finished = try connected.installationQueue.read()
+            try #require(finished.jobs.count == 1 && finished.jobs.first?.state == .verified)
+            try #require(finished.jobs.first?.onlineTool == .codex && finished.jobs.first?.observedVersion != nil)
+            try #require(finished.shutdown == nil && connected.hasCleanShutdown(bootID: second.id))
+            try #require(offline.status()?.id == first.id && offline.status()?.networkConnected == false)
+            try #require(try offline.installationQueue.read().jobs.first?.state == .waiting)
+            try offline.request(.stop, boot: first)
+            try await offline.waitForCleanShutdown(bootID: first.id)
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+        } catch {
+            for vm in vms { try await retireUnavailableGuest(vm) }
+            throw error
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func checksOfflinePackageRequestsAcrossGuestRestart() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
