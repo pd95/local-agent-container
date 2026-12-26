@@ -728,8 +728,9 @@ remains available in the queue.
 Installing an Xcode archive through **Install Software…** or **Developer
 Tools…** includes accepting the [Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf)
 in this VM and installing required first-launch components. Review the
-agreement before submitting the installation. Approve the administrator prompt
-in Guest. AgentVM checks the signed build and verifies first-launch readiness
+agreement before submitting the installation. Xcode requires the native
+administrator prompt in Guest even when the VM has a verified saved
+administrator. AgentVM checks the signed build and verifies first-launch readiness
 from the guest account. Optional platforms, UI automation and Xcode MCP access
 remain separate.
 
