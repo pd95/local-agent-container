@@ -51,6 +51,11 @@ enum GuestCLTAuthorization {
         var isValid: Bool {
             GuestCLTAuthorization.supportsPassword(password) && GuestDeveloperToolsJob.isDigest(machineIdentifier)
         }
+
+        func authorizes(_ job: GuestDeveloperToolsJob, digest: String) -> Bool {
+            isValid && job.isValid && job.isLocalCLTOnly && job.usesSavedAdministrator == true
+                && job.id == request.job && request.manifestDigest == digest
+        }
     }
 
     private struct Reply: Codable {

@@ -56,6 +56,18 @@ struct VMDeveloperToolsRunTests {
         #expect(boot.shutdownFailure(ignoringAttempt: previous) == "Guest busy")
     }
 
+    @Test func xcodeApprovalAttentionIsScopedToItsBootAndClearsAfterApproval() throws {
+        let vm = UUID()
+        let job = UUID()
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        boot.xcodeApproval = job
+        let request = try #require(boot.attention(for: vm).first)
+        #expect(request.id.vm == vm && request.id.boot == boot.id && request.id.workflow == job)
+        #expect(request.actionable && request.id.reason == .installation)
+        boot.xcodeApproval = nil
+        #expect(boot.attention(for: vm).isEmpty)
+    }
+
     @Test func ignoresStaleAttentionActionsAndScopesStopWaitingToOneShutdown() throws {
         try withRuntime { runtime in
             let vm = runtime.record.id

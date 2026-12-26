@@ -56,6 +56,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestUpdateControl: String?
     var installer: GuestInstallerWire.Progress?
     var xcodeFirstLaunch: UUID?
+    var xcodeApproval: UUID?
     var inventoryProblem: String?
     var guestUpdate: GuestUpdate.Phase?
     var guestUpdateFinishedAt: TimeInterval?
@@ -98,6 +99,12 @@ struct VMBoot: Codable, Equatable, Sendable {
                 .init(
                     id: .init(vm: vm, boot: id, workflow: installer.request, reason: .installation),
                     message: "Continue the installation in Guest.", actionable: true))
+        }
+        if let xcodeApproval {
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: xcodeApproval, reason: .installation),
+                    message: "Approve Xcode installation in the VM.", actionable: true))
         }
         if let xcodeFirstLaunch {
             requests.append(
@@ -909,9 +916,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             developerToolsRun = run
             let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id)
             let job = manifest.job
-            if cltGrant?.request.manifestDigest != manifest.digest || !job.isLocalCLTOnly
-                || job.usesSavedAdministrator != true
-            {
+            if cltGrant?.authorizes(job, digest: manifest.digest) != true {
                 cltGrant = nil
             }
             let ordinary: VMStartRequirement = provisioning == nil ? .normal : .guestPassword
@@ -1660,6 +1665,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 NSLog("Could not save setup tool progress: %@", error.localizedDescription)
             }
             developerToolsReport = report
+            if job.xcodeAgreement != nil {
+                boot.xcodeApproval = report.phase == .approval ? job.id : nil
+            }
             recordRefreshTools(report)
             if report.phase.isFinished, report.phase != .interrupted, boot.additionalInstallerFiles != true {
                 GuestSetupShare.removeDeveloperTools(from: machine)

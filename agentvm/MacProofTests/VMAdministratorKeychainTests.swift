@@ -45,6 +45,31 @@ struct VMAdministratorKeychainTests {
         #expect(VMGuestAdministratorController.matchesSavedEntry(absent, nil))
     }
 
+    @Test func aMatchingXcodeRequestCannotArmTheSavedAdministratorListener() {
+        let digest = String(repeating: "a", count: 64)
+        let jobID = UUID()
+        let request = GuestCLTAuthorization.Request(
+            job: jobID, manifestDigest: digest, username: "proof", accountID: UUID())
+        let grant = GuestCLTAuthorization.Grant(
+            vm: UUID(), machineIdentifier: digest, request: request, password: "synthetic", generation: UUID())
+        let archive = GuestDeveloperToolsJob.Media(tool: .xcode, format: "xip", bytes: 10, digest: digest)
+        var job = GuestDeveloperToolsJob(id: jobID, media: [archive], xcodeAgreement: digest)
+        #expect(job.isValid)
+        #expect(!grant.authorizes(job, digest: digest))
+        job.usesSavedAdministrator = true
+        #expect(!job.isValid && !grant.authorizes(job, digest: digest))
+        job.xcodeAgreement = nil
+        #expect(!job.isValid && !grant.authorizes(job, digest: digest))
+        let clt = GuestDeveloperToolsJob.Media(tool: .commandLineTools, format: "dmg", bytes: 10, digest: digest)
+        job = .init(id: jobID, media: [clt, archive], usesSavedAdministrator: true)
+        #expect(!grant.authorizes(job, digest: digest))
+        job = .init(id: jobID, media: [clt], usesSavedAdministrator: true)
+        #expect(grant.authorizes(job, digest: digest))
+        #expect(!grant.authorizes(job, digest: String(repeating: "b", count: 64)))
+        job.usesSavedAdministrator = nil
+        #expect(!grant.authorizes(job, digest: digest))
+    }
+
     @Test func boundCredentialsRequireTheSameAccountEvenWhenNamesMatch() {
         let accountID = UUID()
         let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
