@@ -72,13 +72,13 @@ struct GuestAccountTests {
         let account = VMGuestAccount(fullName: "Proof User", username: "proofuser")
         try withRuntime(account: account) { runtime in
             #expect(throws: AgentVMError.self) {
-                try runtime.checkInstallerStartup(automated: true, requirement: .normal)
+                try runtime.checkInstallerStartup(requirement: .normal)
             }
-            try runtime.checkInstallerStartup(automated: true, requirement: .guestPassword)
+            try runtime.checkInstallerStartup(requirement: .guestPassword)
             try runtime.recordFirstStartup(bootID: UUID())
-            try runtime.checkInstallerStartup(automated: true, requirement: .normal)
+            try runtime.checkInstallerStartup(requirement: .normal)
             #expect(throws: AgentVMError.self) {
-                try runtime.checkInstallerStartup(automated: true, requirement: .guestPassword)
+                try runtime.checkInstallerStartup(requirement: .guestPassword)
             }
         }
     }

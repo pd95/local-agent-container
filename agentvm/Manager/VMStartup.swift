@@ -7,7 +7,7 @@ enum VMStartRequirement: Equatable {
 }
 
 struct VMStartup {
-    static let installerRetryHint = "On the stopped VM, open Developer Tools or Installer Files to try again."
+    static let installerRetryHint = "Shut down the VM and share Additional Files again."
 
     let boot: VMBoot
     var setupRunner: Process?

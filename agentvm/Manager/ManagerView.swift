@@ -36,7 +36,7 @@ struct ManagerView: View {
         case firstStartup(VMRecord)
         case renameVM(VMRecord)
         case renameBase(VMBaseRevision)
-        case developerTools(VMRecord)
+        case additionalFiles(VMRecord)
         case retrySetup(VMRecord, VMInstallerSelection)
         case setupDetails(VMRecord)
 
@@ -54,7 +54,7 @@ struct ManagerView: View {
             case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
             case .renameVM(let record): "rename-vm-\(record.id.uuidString)"
             case .renameBase(let base): "rename-base-\(base.id.uuidString)"
-            case .developerTools(let record): "developer-tools-\(record.id.uuidString)"
+            case .additionalFiles(let record): "additional-files-\(record.id.uuidString)"
             case .retrySetup(let record, _): "retry-setup-\(record.id.uuidString)"
             case .setupDetails(let record): "setup-details-\(record.id.uuidString)"
             }
@@ -232,17 +232,13 @@ struct ManagerView: View {
                     title: "Rename Base", name: base.name, message: "Applies to all revisions of this base.",
                     validate: VMBaseStore.validatedName
                 ) { try await model.rename(base, to: $0) }
-            case .developerTools(let record):
-                if let guest = VMRuntime(library: model.library, record: record).guestVersion {
-                    VMDeveloperToolsSheet(name: record.name, guest: guest) { installers in
-                        try await model.startDeveloperTools(record, installers: installers)
-                    }
+            case .additionalFiles(let record):
+                VMAdditionalFilesSheet(name: record.name) { files in
+                    try await model.startWithAdditionalFiles(record, installers: files)
                 }
             case .retrySetup(let record, let replacement):
-                if let guest = VMRuntime(library: model.library, record: record).guestVersion {
-                    VMDeveloperToolsSheet(name: record.name, guest: guest, replacement: replacement) { installers in
-                        try model.retrySavedSetup(record, replacing: installers)
-                    }
+                VMAdditionalFilesSheet(name: record.name, replacement: replacement) { files in
+                    try model.retrySavedSetup(record, replacing: files)
                 }
             case .setupDetails(let record):
                 if let plan = model.setupPlans[record.id] {
@@ -738,12 +734,18 @@ struct ManagerView: View {
                 }
             }
             upgradeVMRelationships(for: record)
-            if record.supportsAgentVMGuest && !state.setupActive {
+            if record.supportsAgentVMGuest {
                 let runtime = VMRuntime(library: model.library, record: record)
-                VMSoftwareInventoryView(
-                    inventory: GuestSoftwareInventory.read(from: runtime.directory),
-                    target: boot.map { (runtime, $0) })
+                if !state.setupActive {
+                    VMSoftwareInventoryView(
+                        inventory: GuestSoftwareInventory.read(from: runtime.directory),
+                        target: boot.map { (runtime, $0) })
+                }
                 VMInstallationQueueView(runtime: runtime, boot: boot)
+                    .disabled(state.setupActive || state.starting)
+                if state.setupActive {
+                    Text("Installation starts after Guest connects.").foregroundStyle(.secondary)
+                }
                 if boot == nil, record.temporaryClone != true, record.allowsInstallerMedia,
                     state.requirement == .normal, !state.needsAutomaticSetup
                 {
@@ -959,8 +961,8 @@ struct ManagerView: View {
                 model.completeManualSetupStep(.additionalFiles, for: record, bootID: boot.id)
             }
         }
-        if canRetry, plan.steps.contains(where: { $0.status == .paused && $0.id != .software }) {
-            Button("Retry Setup…") { retrySetup(for: record) }
+        if canRetry, plan[.additionalFiles]?.status == .paused {
+            Button("Retry Additional Files…") { retrySetup(for: record) }
         }
     }
 
@@ -1046,7 +1048,7 @@ struct ManagerView: View {
             let macOS = VMRuntime(library: model.library, record: record).guestVersion?.major ?? 0
             if macOS >= VMSharedFolder.minimumGuestMajor {
                 let canInstall = canEditSettings(record, state: state) && state.requirement == .normal
-                Button(macOS >= 15 ? "Developer Tools…" : "Installer Files…") { sheet = .developerTools(record) }
+                Button("Share Additional Files for Next Boot…") { sheet = .additionalFiles(record) }
                     .disabled(!canInstall || shareDrafts[record.id] != nil)
             }
         }

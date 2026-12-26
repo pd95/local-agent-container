@@ -599,15 +599,11 @@ struct VMRuntime {
         let networkConnected = !(offline ?? !record.connectsNetworkOnStart)
         let toolsRun: VMDeveloperToolsRun.Staged?
         if let installers {
-            guard !installers.needsNetwork || (networkConnected && !installers.needsOfflineBoot) else {
-                throw AgentVMError("Online tools need a connected boot. Install the local Homebrew package separately.")
-            }
             toolsRun = try await stageInstallers(
                 installers, bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
         } else if resumeSetupPlan {
             toolsRun = try await stageSavedSetup(
-                bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword,
-                networkConnected: networkConnected)
+                bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
         } else {
             toolsRun = nil
         }
@@ -663,13 +659,11 @@ struct VMRuntime {
     func stageInstallers(
         _ installers: VMInstallerSelection, bootID: UUID, requirement: VMStartRequirement
     ) async throws -> VMDeveloperToolsRun.Staged {
-        try checkInstallerStartup(automated: !installers.selectedTools.isEmpty, requirement: requirement)
+        try checkInstallerStartup(requirement: requirement)
+        try installers.validate(guestMajor: guestVersion?.major ?? 0, sharedFolders: record.sharedFolders ?? [])
         let run = VMDeveloperToolsRun(runtime: self, id: bootID)
         let preparation = Task.detached(priority: .userInitiated) {
-            try run.prepare(
-                installers.tools, additionalFiles: installers.additionalFiles,
-                onlineTools: installers.requestedOnlineTools,
-                xcodeAgreement: installers.xcodeAgreement)
+            try run.prepare(additionalFiles: installers.additionalFiles)
         }
         let identity = try await withTaskCancellationHandler {
             try await preparation.value
@@ -679,21 +673,13 @@ struct VMRuntime {
         return .init(run: run, identity: identity)
     }
 
-    func checkInstallerStartup(automated: Bool, requirement: VMStartRequirement) throws {
+    func checkInstallerStartup(requirement: VMStartRequirement) throws {
         guard record.allowsInstallerMedia, try startRequirement() == requirement else {
             throw AgentVMError("The VM’s guest setup state changed before the installer share could be prepared.")
         }
-        try VMInstallerSelection.checkGuestSupport(guestVersion?.major ?? 0, automated: automated)
-        if automated { try checkQueueBeforeDeveloperTools() }
+        try VMInstallerSelection.checkGuestSupport(guestVersion?.major ?? 0, automated: false)
         try VMSharedFolder.requireInstallerShareNameAvailable(in: record.sharedFolders ?? [])
         if requirement != .verifyGuestSetup { try requireGuestSetupComplete() }
-    }
-
-    func checkQueueBeforeDeveloperTools() throws {
-        guard try !installationQueue.read().hasUnfinishedWork else {
-            throw AgentVMError(
-                "Finish or cancel pending work in Installation Queue before starting Developer Tools.")
-        }
     }
 
     @MainActor
@@ -715,7 +701,7 @@ struct VMRuntime {
             showConsole ? "console" : "hidden", startsOffline ? "offline" : "online",
         ]
         if let privateNetworkProof { process.arguments?.append(privateNetworkProof.rawValue) }
-        if developerTools { process.arguments?.append("developer-tools") }
+        if developerTools { process.arguments?.append("additional-files") }
         if guestCommands { process.arguments?.append("guest-commands") }
         if skipGuestUpdate { process.arguments?.append("no-guest-update") }
         try Data().write(to: logFile, options: .atomic)
@@ -864,7 +850,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         self.startsGuestCommands = startsGuestCommands
         checkStartupUpdate =
             !skipGuestUpdate && runtime.record.automaticGuestUpdates != false
-            && provisioning == nil && privateNetworkProof == nil && !developerTools
+            && provisioning == nil && privateNetworkProof == nil
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -929,12 +915,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let job = manifest.job
             let ordinary: VMStartRequirement = provisioning == nil ? .normal : .guestPassword
             let requirement = privateNetworkProof == .verify ? .verifyGuestSetup : ordinary
-            try runtime.checkInstallerStartup(automated: !job.selectedTools.isEmpty, requirement: requirement)
-            guard !job.needsNetwork || (boot.networkConnected && privateNetworkProof == nil) else {
-                throw AgentVMError("Online installers need an ordinary connected VM boot.")
+            try runtime.checkInstallerStartup(requirement: requirement)
+            guard job.isAdditionalFilesOnly else {
+                throw AgentVMError("Use Install Software to queue installations.")
             }
             developerToolsJob = job
-            if job.includesHomebrew { boot.networkConnected = false }
         }
         loadRefreshRun()
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
@@ -1295,7 +1280,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
-    private var canChangeNetwork: Bool { isOrdinarySession && developerToolsJob?.includesHomebrew != true }
+    private var canChangeNetwork: Bool { isOrdinarySession }
 
     private func allowVerifiedNetworking() {
         guard privateNetworkProof == .verify, !verifiedNetworkAvailable,
@@ -1478,7 +1463,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             ? runtime.readGuestSetupJournal() : nil
         let result = privateNetworkProof == .install ? runtime.privateSetupResult(for: journal) : nil
         if runtime.record.supportsAgentVMGuest, runtime.record.temporaryTest != true,
-            privateNetworkProof != .install, developerToolsJob?.selectedTools.isEmpty != false,
+            privateNetworkProof != .install,
             runtime.record.refreshSourceRevisionID == nil || refreshRun != nil,
             runtime.record.copyCodexOnUpgrade != true || runtime.canUseInstallationQueue(),
             installerStorage == nil

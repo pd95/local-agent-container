@@ -1,8 +1,7 @@
 import SwiftUI
 
-struct VMDeveloperToolsSheet: View {
+struct VMAdditionalFilesSheet: View {
     let name: String
-    let guest: GuestMacOSVersion
     let replacement: VMInstallerSelection?
     let submit: (VMInstallerSelection) async throws -> Void
 
@@ -12,11 +11,10 @@ struct VMDeveloperToolsSheet: View {
     @State private var problem: String?
 
     init(
-        name: String, guest: GuestMacOSVersion, replacement: VMInstallerSelection? = nil,
+        name: String, replacement: VMInstallerSelection? = nil,
         submit: @escaping (VMInstallerSelection) async throws -> Void
     ) {
         self.name = name
-        self.guest = guest
         self.replacement = replacement
         self.submit = submit
         _draft = State(initialValue: VMInstallerDraft(replacement))
@@ -24,20 +22,11 @@ struct VMDeveloperToolsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(replacement != nil ? "Retry Setup" : (guest.major >= 15 ? "Developer Tools" : "Installer Files"))
+            Text(replacement != nil ? "Retry Additional Files" : "Share Additional Files")
                 .font(.title2.bold())
             Text(name).foregroundStyle(.secondary)
-            VMInstallerFields(guest: guest, draft: $draft, replacement: replacement)
-            if conflictingSources {
-                Text("Install online tools and the local Homebrew package in separate boots.")
-                    .foregroundStyle(.red)
-            }
-            if !draft.selection.tools.isEmpty {
-                Text("If macOS asks, approve the administrator prompt inside the VM.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if preparing { ProgressView("Preparing installers…") }
+            VMInstallerFields(draft: $draft, replacement: replacement)
+            if preparing { ProgressView("Preparing files…") }
             if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Spacer()
@@ -46,7 +35,7 @@ struct VMDeveloperToolsSheet: View {
                     Task { await submitSelection() }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isComplete || draft.selection.isEmpty || conflictingSources)
+                .disabled(draft.selection.isEmpty)
             }
         }
         .padding(24)
@@ -56,13 +45,7 @@ struct VMDeveloperToolsSheet: View {
     }
 
     private var submitTitle: String {
-        if replacement != nil { return "Retry on Next Start" }
-        if draft.selection.needsNetwork { return "Start Connected and Install" }
-        return draft.selectedTools.isEmpty ? "Start VM" : "Start VM and Install"
-    }
-
-    private var conflictingSources: Bool {
-        replacement == nil && draft.selection.needsOfflineBoot && draft.selection.needsNetwork
+        replacement != nil ? "Retry on Next Start" : "Start VM"
     }
 
     private func submitSelection() async {

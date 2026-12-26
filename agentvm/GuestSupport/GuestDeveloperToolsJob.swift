@@ -117,6 +117,10 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
             && usesSavedAdministrator != true
     }
 
+    var isAdditionalFilesOnly: Bool {
+        isValid && hasAdditionalFiles == true && selectedTools.isEmpty && resumeXcode == nil
+    }
+
     static func read(from directory: URL, id: UUID) throws -> (job: Self, digest: String) {
         let request = try readManifest(from: directory)
         guard request.job.id == id else {
@@ -138,7 +142,7 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     }
 
     static func additionalFilesDirectory(in share: URL) -> URL? {
-        guard (try? readManifest(from: share).job.hasAdditionalFiles) == true else { return nil }
+        guard (try? readManifest(from: share).job.isAdditionalFilesOnly) == true else { return nil }
         let directory = share.appending(path: additionalFilesName, directoryHint: .isDirectory)
         var info = stat()
         return lstat(directory.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR ? directory : nil

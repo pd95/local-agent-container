@@ -104,7 +104,7 @@ extension VMRuntime {
 
     @MainActor
     func stageSavedSetup(
-        bootID: UUID, requirement: VMStartRequirement, networkConnected: Bool = false
+        bootID: UUID, requirement: VMStartRequirement
     ) async throws -> VMDeveloperToolsRun.Staged? {
         guard let plan = record.setupPlan, plan.installers != nil else { return nil }
         let progress: VMSetupProgress
@@ -117,9 +117,11 @@ extension VMRuntime {
         }
         let media = progress.replacementMedia ?? plan
         guard let installers = media.installers else { return nil }
-        let selection = progress.installerBatch(from: installers, networkConnected: networkConnected)
+        let selection = progress.pendingMedia(from: installers)
         guard !selection.isEmpty else { return nil }
-        if !selection.selectedTools.isEmpty { try checkQueueBeforeDeveloperTools() }
+        guard selection.selectedTools.isEmpty else {
+            throw AgentVMError("This setup uses a retired installation plan. Recreate the VM using Install Software.")
+        }
         var staged: VMDeveloperToolsRun.Staged?
         do {
             try media.verifySources(for: selection)

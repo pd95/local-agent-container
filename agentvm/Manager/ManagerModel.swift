@@ -288,14 +288,14 @@ final class ManagerModel {
         }
     }
 
-    func startDeveloperTools(_ record: VMRecord, installers: VMInstallerSelection) async throws {
+    func startWithAdditionalFiles(_ record: VMRecord, installers: VMInstallerSelection) async throws {
         guard starting.insert(record.id).inserted else { throw AgentVMError("This VM is already starting.") }
         defer {
             starting.remove(record.id)
             reload()
         }
         _ = try await VMRuntime(library: library, record: record).start(
-            showConsole: true, offline: installers.needsNetwork ? false : nil, installers: installers)
+            showConsole: true, installers: installers)
         selection = record.id
     }
 

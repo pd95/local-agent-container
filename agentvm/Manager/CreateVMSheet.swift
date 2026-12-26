@@ -217,7 +217,7 @@ struct CreateVMSheet: View {
                 Button("Install Software…") { choosingSoftware = true }
             }
             if guest.major >= VMSharedFolder.minimumGuestMajor {
-                VMInstallerFields(guest: guest, draft: $installerDraft, limitListHeight: false, filesOnly: true)
+                VMInstallerFields(draft: $installerDraft, limitListHeight: false)
             }
             if let installerSupportProblem {
                 Text(installerSupportProblem).foregroundStyle(.red)
@@ -419,7 +419,7 @@ struct CreateVMSheet: View {
     }
 
     private var canCreate: Bool {
-        resourcesAreValid && foldersAreValid && (!configuresGuest || offersGuestAccount) && installerDraft.isComplete
+        resourcesAreValid && foldersAreValid && (!configuresGuest || offersGuestAccount)
             && installerSupportProblem == nil
     }
 
@@ -510,8 +510,7 @@ struct CreateVMSheet: View {
         guard let resourceBounds else { throw AgentVMError("Wait for the restore image check to finish.") }
         try resourceBounds.validate(cpu: settings.cpuCount, memory: settings.memoryGiB)
         settings.sharedFolders = try VMSharedFolder.validated(sharedFolders, supported: supportsSharedFolders == true)
-        let selection = VMInstallerSelection(
-            tools: [:], additionalFiles: installerDraft.selection.additionalFiles)
+        let selection = installerDraft.selection
         settings.installers = selection.isEmpty ? nil : selection
         settings.software = software.waiting.isEmpty ? nil : software
         settings.savesSetupPlan = true

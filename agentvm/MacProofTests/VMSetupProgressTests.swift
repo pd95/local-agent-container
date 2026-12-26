@@ -156,7 +156,7 @@ struct VMSetupProgressTests {
         #expect(try runtime.setupHistory()?[.xcode]?.latest == saved)
     }
 
-    @Test func retrySavesAnInterruptedAttemptBeforeResettingTheStep() throws {
+    @Test func rejectsLegacyToolRetryWithoutChangingSavedProgress() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let library = VMLibrary(root: root)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -174,10 +174,10 @@ struct VMSetupProgressTests {
         progress.claim(selection, bootID: UUID())
         try library.write(progress, to: runtime.directory.appending(path: VMSetupProgress.filename))
 
-        try runtime.retrySavedSetup(replacing: selection)
-        let history = try #require(try runtime.setupHistory()?[.commandLineTools])
-        #expect(history.latest.status == .pending && history.latest.reason == .retryRequested)
-        #expect(history.previousFailure?.reason == .installationInterrupted)
+        let saved = runtime.directory.appending(path: VMSetupProgress.filename)
+        let before = try Data(contentsOf: saved)
+        #expect(throws: AgentVMError.self) { try runtime.retrySavedSetup(replacing: selection) }
+        #expect(try Data(contentsOf: saved) == before)
     }
 
     @Test func preservesVerifiedToolsAndPausesOnlyUnfinishedWorkAfterRestart() throws {
