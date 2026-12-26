@@ -51,7 +51,6 @@ extension VMRuntime {
 
     func setupSnapshot(boot: VMBoot?) throws -> GuestSetupPlan {
         var progress = try readSetupProgress()
-        reconcile(&progress, bootID: boot?.id)
         if let required = record.setupPlan?.softwareJobs {
             progress.observeSoftware(try installationQueue.read(), required: required)
         }
@@ -60,56 +59,17 @@ extension VMRuntime {
         } else if (try? recordedFirstStartup()) != nil {
             progress.completeAccount(guest: false)
         }
-        var snapshot = progress.snapshot(
+        return progress.snapshot(
             bootID: boot?.id, additionalFilesMounted: boot?.additionalInstallerFiles == true)
-        if let installers = progress.replacementMedia?.installers ?? record.setupPlan?.installers {
-            snapshot.onlineTools = installers.onlineTools
-            snapshot.requiresXcodeSetup = installers.xcodeAgreement != nil ? true : nil
-            if progress.toolBootID == nil {
-                let pending = progress.pendingMedia(from: installers)
-                if pending.needsNetwork { snapshot.requiredNetworkOnNextStart = true }
-                let cltPaused = progress.pausedMedia(from: installers).requestedOnlineTools.contains(.commandLineTools)
-                if !pending.needsNetwork && pending.needsOfflineBoot && !cltPaused {
-                    snapshot.requiredNetworkOnNextStart = false
-                }
-            }
-        }
-        return snapshot
-    }
-
-    private func reconcile(_ progress: inout VMSetupProgress, bootID: UUID?, recordingAt time: Date? = nil) {
-        if let job = progress.toolBootID, let report = VMDeveloperToolsRun.readPersistedStatus(in: self),
-            report.jobID == job, report.phase.isFinished
-        {
-            let beforeReport = progress
-            progress.record(report)
-            if let time {
-                progress.recordHistory(since: beforeReport, at: time, reason: .init(report: report))
-            }
-        }
-        let beforeInterruption = progress
-        progress.interruptTools(currentBootID: bootID)
-        if let time {
-            progress.recordHistory(since: beforeInterruption, at: time, reason: .installationInterrupted)
-        }
-    }
-
-    func recordSetupBootEnded(_ bootID: UUID) throws {
-        guard record.setupPlan != nil else { return }
-        try updateSetupProgress { progress in
-            guard progress.toolBootID == bootID else { return }
-            reconcile(&progress, bootID: nil, recordingAt: .now)
-        }
     }
 
     @MainActor
     func stageSavedSetup(
         bootID: UUID, requirement: VMStartRequirement
     ) async throws -> VMDeveloperToolsRun.Staged? {
-        guard let plan = record.setupPlan, plan.installers != nil else { return nil }
+        guard let plan = record.setupPlan, let original = plan.installers else { return nil }
         let progress: VMSetupProgress
         do {
-            try updateSetupProgress { reconcile(&$0, bootID: nil, recordingAt: .now) }
             progress = try readSetupProgress()
         } catch {
             NSLog("Could not recover saved setup progress: %@", error.localizedDescription)
@@ -117,11 +77,11 @@ extension VMRuntime {
         }
         let media = progress.replacementMedia ?? plan
         guard let installers = media.installers else { return nil }
-        let selection = progress.pendingMedia(from: installers)
-        guard !selection.isEmpty else { return nil }
-        guard selection.selectedTools.isEmpty else {
+        guard original.selectedTools.allSatisfy({ progress.steps[.init($0)]?.status == .complete }) else {
             throw AgentVMError("This setup uses a retired installation plan. Recreate the VM using Install Software.")
         }
+        let selection = progress.pendingMedia(from: installers)
+        guard !selection.isEmpty else { return nil }
         var staged: VMDeveloperToolsRun.Staged?
         do {
             try media.verifySources(for: selection)
@@ -134,15 +94,10 @@ extension VMRuntime {
             throw CancellationError()
         } catch {
             try? staged?.remove()
-            try? updateSetupProgress(reason: .savedMediaUnavailable) { $0.pauseMedia(selection) }
+            try? updateSetupProgress(reason: .savedMediaUnavailable) { $0.pauseMedia() }
             NSLog("Could not stage saved setup media: %@", error.localizedDescription)
             return nil
         }
-    }
-
-    func saveSetupToolProgress(_ report: GuestDeveloperToolsReport) throws {
-        guard record.setupPlan != nil else { return }
-        try updateSetupProgress(reason: .init(report: report)) { $0.record(report) }
     }
 
     func saveSetupShareFailure(bootID: UUID) throws {
@@ -171,8 +126,6 @@ extension VMRuntime {
                 switch action.kind {
                 case .additionalFilesDone:
                     if boot.additionalInstallerFiles == true { progress.completeAdditionalFiles(bootID: boot.id) }
-                case .xcodeReady:
-                    if progress.steps[.xcode]?.status == .firstLaunch { progress.steps[.xcode]?.status = .complete }
                 case .keepCurrentUnattendedSettings:
                     guard supportsUnattendedUse == true, let restartEvidence, restartEvidence.consoleUser != 0 else {
                         break
@@ -212,11 +165,11 @@ extension VMRuntime {
     }
 
     func pausedSetupMedia() throws -> VMInstallerSelection? {
-        var progress = try readSetupProgress()
-        reconcile(&progress, bootID: status()?.id)
-        guard let media = progress.replacementMedia?.installers ?? record.setupPlan?.installers else { return nil }
-        let paused = progress.pausedMedia(from: media)
-        return paused.isEmpty ? nil : paused
+        let progress = try readSetupProgress()
+        guard progress.steps[.additionalFiles]?.status == .paused,
+            let media = progress.replacementMedia?.installers ?? record.setupPlan?.installers
+        else { return nil }
+        return .init(tools: [:], additionalFiles: media.additionalFiles)
     }
 
     func retrySavedSetup(replacing selected: VMInstallerSelection) throws {
@@ -225,28 +178,11 @@ extension VMRuntime {
         try selected.validate(
             guestMajor: guestVersion?.major ?? 0, sharedFolders: record.sharedFolders ?? [])
         try updateSetupProgress(reason: .retryRequested) { progress in
-            reconcile(&progress, bootID: nil, recordingAt: .now)
-            guard let media = progress.replacementMedia ?? record.setupPlan, let previous = media.installers else {
-                throw AgentVMError("Saved setup media is unavailable.")
+            guard progress.steps[.additionalFiles]?.status == .paused, let plan = record.setupPlan else {
+                throw AgentVMError("There are no paused Additional Files to replace.")
             }
-            let paused = progress.pausedMedia(from: previous)
-            guard selected.selectedTools == paused.selectedTools,
-                selected.additionalFiles.isEmpty == paused.additionalFiles.isEmpty
-            else { throw AgentVMError("Choose replacement media for all paused steps.") }
-
-            let replaced = paused.selectedTools
-            let retainedLocal = previous.tools.filter { !replaced.contains($0.key) }
-            let online = previous.requestedOnlineTools.subtracting(replaced).union(selected.requestedOnlineTools)
-            let updated = VMInstallerSelection(
-                tools: retainedLocal.merging(selected.tools) { _, replacement in replacement },
-                additionalFiles: paused.additionalFiles.isEmpty ? previous.additionalFiles : selected.additionalFiles,
-                onlineTools: online.isEmpty ? nil : online,
-                xcodeAgreement: replaced.contains(.xcode) ? selected.xcodeAgreement : previous.xcodeAgreement)
-            let selectedMedia = try VMSetupPlan(id: media.id, installers: selected)
-            let sources = media.sources.merging(selectedMedia.sources) { _, new in new }
-            progress.replacementMedia = VMSetupPlan(
-                id: media.id, installers: updated, sources: sources)
-            progress.retryPaused()
+            progress.replacementMedia = try VMSetupPlan(id: plan.id, installers: selected)
+            progress.retryPausedFiles()
         }
     }
 }

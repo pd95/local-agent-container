@@ -7,10 +7,8 @@ struct VMRefreshProgress: Codable, Equatable, Sendable {
     var generation = UUID()
     var restart = VMSetupRestart()
     var verifiedGuest: GuestSetupPlan.RestartEvidence?
-    var toolJobID: UUID?
-    var selectedTools: Set<GuestDeveloperTool> = []
+    // Retain only the blockers needed to reject unfinished pre-queue refresh drafts.
     var unresolvedTools: Set<GuestDeveloperTool> = []
-    var terminalToolJobID: UUID?
     var pendingXcode: GuestRefreshPlan.Xcode?
     var finalizedBootID: UUID?
     var queueRevision: UUID?
@@ -25,17 +23,11 @@ struct VMRefreshProgress: Codable, Equatable, Sendable {
     }
 
     func matchesQueue(_ queue: GuestInstallationQueue) -> Bool {
-        guard queue.vm == vmID, !queue.hasUnfinishedWork else { return false }
+        guard queue.vm == vmID, !queue.hasUnfinishedWork, unresolvedTools.isEmpty, pendingXcode == nil else {
+            return false
+        }
         if let queueRevision { return queueRevision == queue.revision && softwarePending != true }
         return queue.revision == vmID && queue.jobs.isEmpty
-    }
-
-    mutating func beginTools(_ jobID: UUID, selected: Set<GuestDeveloperTool>) {
-        prepareForChanges()
-        toolJobID = jobID
-        selectedTools = selected
-        unresolvedTools.formUnion(selected)
-        if selected.contains(.xcode) { pendingXcode = nil }
     }
 
     mutating func prepareForChanges() {
@@ -52,26 +44,6 @@ struct VMRefreshProgress: Codable, Equatable, Sendable {
         else { return }
         verifiedGuest = evidence
     }
-
-    mutating func recordTools(_ report: GuestDeveloperToolsReport) {
-        guard report.jobID == toolJobID, report.jobID != terminalToolJobID, report.phase.isFinished else { return }
-        terminalToolJobID = report.jobID
-        if selectedTools.contains(.xcode), let result = report.results.first(where: { $0.tool == .xcode }),
-            let installed = result.xcodeBuild, installed.isValid, result.failure != nil
-        {
-            pendingXcode = .init(version: installed.version, build: installed.build, signedXcode: installed)
-            unresolvedTools.remove(.xcode)
-        }
-        guard report.phase == .complete else { return }
-        for result in report.results where selectedTools.contains(result.tool) && result.failure == nil {
-            guard let version = result.version else { continue }
-            if result.needsFirstLaunch == true {
-                guard let build = result.build else { continue }
-                pendingXcode = .init(version: version, build: build)
-            }
-            unresolvedTools.remove(result.tool)
-        }
-    }
 }
 
 extension VMRuntime {
@@ -86,19 +58,14 @@ extension VMRuntime {
         }
         guard var progress = try readRefreshProgress() else { return nil }
         progress.observeQueue(try installationQueue.read())
-        let job = installers.flatMap { $0.selectedTools.isEmpty ? nil : $0 }
-        if let job {
-            // The new job's status exists before its runner publishes a boot, so a status read here would
-            // mistake its initial report for an interrupted job.
-            progress.beginTools(job.id, selected: job.selectedTools)
-        } else {
-            if progress.finalizedBootID != nil || installers?.hasAdditionalFiles == true {
-                progress.prepareForChanges()
-            }
-            if let report = VMDeveloperToolsRun.readStatus(in: self) { progress.recordTools(report) }
+        guard progress.unresolvedTools.isEmpty, progress.pendingXcode == nil else {
+            throw AgentVMError("This refresh has unfinished legacy installations. Create a new refresh draft.")
+        }
+        if progress.finalizedBootID != nil || installers?.hasAdditionalFiles == true {
+            progress.prepareForChanges()
         }
         try writeRefreshProgress(progress)
-        return .init(progress: progress, bootID: bootID, activeToolJobID: job?.id)
+        return .init(progress: progress, bootID: bootID)
     }
 
     func readRefreshProgress() throws -> VMRefreshProgress? {

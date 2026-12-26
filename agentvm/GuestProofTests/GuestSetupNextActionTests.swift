@@ -4,47 +4,13 @@ import Testing
 @testable import AgentVM
 
 struct GuestSetupNextActionTests {
-    @Test func keepsTheNativeInstallerAndNextBootInstructionsDistinct() {
-        let id = UUID()
-        let boot = UUID()
-        let installer = GuestSetupPlan(
-            id: id, bootID: boot, steps: [.init(id: .commandLineTools, status: .installing)],
-            onlineTools: [.commandLineTools])
-        #expect(nextAction(for: installer) == .finishOnlineCLT)
-        let deferred = GuestSetupPlan(
-            id: id, bootID: boot, steps: [.init(id: .codex, status: .pending)],
-            onlineTools: [.codex], requiredNetworkOnNextStart: true)
-        #expect(nextAction(for: deferred) == .startWithNetwork(true))
-    }
-
-    @Test func liveInstallationTakesPriorityOverPausedStepsAndMountedFiles() {
+    @Test func queueStatusAndMountedFilesKeepIndependentActions() {
         let plan = GuestSetupPlan(
-            id: UUID(), bootID: UUID(),
-            steps: [
-                .init(id: .commandLineTools, status: .paused), .init(id: .xcode, status: .approval),
-                .init(id: .additionalFiles, status: .pending),
-            ], additionalFilesMounted: true)
-        #expect(nextAction(for: plan) == .approveInstallation)
-        let installing = GuestSetupPlan(
-            id: plan.id, bootID: plan.bootID,
-            steps: [
-                .init(id: .commandLineTools, status: .paused), .init(id: .xcode, status: .installing),
-                .init(id: .additionalFiles, status: .pending),
-            ], additionalFilesMounted: true)
-        #expect(nextAction(for: installing) == .installing(.xcode))
-    }
-
-    @Test func firstLaunchAndAvailableFilesHaveActionsBeforeRetry() {
-        let plan = GuestSetupPlan(
-            id: UUID(), bootID: UUID(),
-            steps: [
-                .init(id: .commandLineTools, status: .paused), .init(id: .xcode, status: .firstLaunch),
-                .init(id: .additionalFiles, status: .pending),
-            ], additionalFilesMounted: true)
-        #expect(nextAction(for: plan) == .openXcode)
+            id: UUID(), bootID: UUID(), steps: [.init(id: .software, status: .waitingForGuest)])
+        #expect(nextAction(for: plan) == .waitingForInstallation)
         let files = GuestSetupPlan(
             id: plan.id, bootID: plan.bootID,
-            steps: [.init(id: .commandLineTools, status: .paused), .init(id: .additionalFiles, status: .pending)],
+            steps: [.init(id: .software, status: .paused), .init(id: .additionalFiles, status: .pending)],
             additionalFilesMounted: true)
         #expect(nextAction(for: files) == .additionalFiles)
         #expect(nextAction(for: files, filesVisible: false) == .retryInManager)

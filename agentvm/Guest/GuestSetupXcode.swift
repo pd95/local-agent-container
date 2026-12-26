@@ -4,12 +4,6 @@ import Foundation
 enum GuestSetupXcode {
     static let application = URL(filePath: "/Applications/Xcode.app", directoryHint: .isDirectory)
 
-    static func isReady(_ step: GuestSetupPlan.Entry) async -> Bool {
-        guard case .xcode(let version, let build, true) = await checkFirstLaunch(expected: step.signedXcode)
-        else { return false }
-        return version == step.version && build == step.build
-    }
-
     static func checkFirstLaunch(expected: GuestXcodeBuild? = nil) async -> GuestInstallationQueue.Observation {
         await Task.detached(priority: .utility) {
             var info = stat()

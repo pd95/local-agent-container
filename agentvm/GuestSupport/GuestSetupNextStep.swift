@@ -3,7 +3,6 @@ import SwiftUI
 struct GuestSetupNextStep: View {
     let action: GuestSetupPlan.NextAction
     let confirmingFiles: Bool
-    let openXcode: () -> Void
     let openFiles: () -> Void
     let markFilesDone: () -> Void
     let requestingRestart: Bool
@@ -21,27 +20,6 @@ struct GuestSetupNextStep: View {
             switch action {
             case .reconnect:
                 ProgressView("Waiting for AgentVM to reconnect…")
-            case .approveInstallation:
-                Text("Approve Developer Tools Installation").font(.headline)
-                Text("Approve the macOS administrator prompt when it appears.")
-            case .installing(let step):
-                ProgressView(step.installationProgress)
-            case .finishOnlineCLT:
-                Text("Finish Command Line Tools Installation").font(.headline)
-                Text("In the macOS installer, click Install and follow the prompts. Keep the VM running.")
-                ProgressView("Waiting for the macOS installer…")
-            case .finishOnlineHomebrew:
-                Text("Homebrew Setup").font(.headline)
-                Text("If Terminal asks for approval, follow its instructions inside the VM.")
-                ProgressView("Installing or updating Homebrew…")
-            case .startWithNetwork(let online):
-                Text("Continue on the Next Start").font(.headline)
-                let network = online ? "connected" : "disconnected"
-                Text("Shut down and start with networking \(network) in Manager.")
-            case .openXcode:
-                Text("Finish Xcode Setup").font(.headline)
-                Text("Open Xcode and follow its first-launch prompts.")
-                Button("Open Xcode", action: openXcode).buttonStyle(.borderedProminent)
             case .additionalFiles:
                 Text("Additional Files").font(.headline)
                 Text("Open the shared files in Finder. Mark this step done when you finish.")
@@ -52,7 +30,7 @@ struct GuestSetupNextStep: View {
                 }
             case .retryInManager:
                 Text("Setup Needs Attention").font(.headline)
-                Text("Open this VM in AgentVM Manager to review the issue and retry setup.")
+                Text("Review the Installation Queue or retry Additional Files in Manager.")
             case .waitingForInstallation:
                 ProgressView("Waiting for the installation queue…")
             case .waitingForFiles:

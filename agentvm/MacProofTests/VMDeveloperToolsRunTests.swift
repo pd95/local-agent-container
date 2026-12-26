@@ -60,11 +60,11 @@ struct VMDeveloperToolsRunTests {
         let vm = UUID()
         let job = UUID()
         var boot = VMBoot(id: UUID(), networkConnected: false)
-        boot.xcodeApproval = job
+        boot.installer = .init(request: job, item: String(repeating: "a", count: 64), phase: .attention)
         let request = try #require(boot.attention(for: vm).first)
         #expect(request.id.vm == vm && request.id.boot == boot.id && request.id.workflow == job)
         #expect(request.actionable && request.id.reason == .installation)
-        boot.xcodeApproval = nil
+        boot.installer?.phase = .installing
         #expect(boot.attention(for: vm).isEmpty)
     }
 
@@ -531,7 +531,6 @@ struct VMDeveloperToolsRunTests {
             let additional = run.directory.appending(path: "Additional Files")
             #expect(manifest.media.isEmpty && manifest.hasAdditionalFiles == true)
             #expect(GuestDeveloperToolsJob.additionalFilesDirectory(in: run.directory)?.path == additional.path)
-            #expect(!FileManager.default.fileExists(atPath: run.statusFile.path))
             #expect(try FileManager.default.contentsOfDirectory(atPath: additional.path) == ["Manual.pkg"])
             #expect(try Data(contentsOf: additional.appending(path: "Manual.pkg")) == data)
             try run.removeMedia(matching: identity)
@@ -715,25 +714,6 @@ struct VMDeveloperToolsRunTests {
         let differentIssuer = trusted.replacingOccurrences(of: "12 99 E9", with: "00 99 E9")
         #expect(!GuestApplePackageTrust.isSoftwareUpdateSignature(untrusted))
         #expect(!GuestApplePackageTrust.isSoftwareUpdateSignature(differentIssuer))
-    }
-
-    @Test func anOrdinaryRestartDoesNotResumeAnInterruptedInstallStatus() throws {
-        try withRuntime { runtime in
-            let previous = UUID()
-            try VMDeveloperToolsRun(runtime: runtime, id: previous).write(.init(jobID: previous, phase: .installing))
-            let ordinary = UUID()
-            let session = runtime.session(ordinary)
-            try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
-            let runner = try VMFileLock(at: runtime.lock)
-            let sessionLock = try VMFileLock(at: session.appending(path: "session.lock"))
-            defer {
-                sessionLock.release()
-                runner.release()
-            }
-            try runtime.library.write(VMBoot(id: ordinary, networkConnected: false), to: runtime.statusFile)
-            #expect(runtime.status()?.id == ordinary)
-            #expect(VMDeveloperToolsRun.readStatus(in: runtime)?.phase == .interrupted)
-        }
     }
 
     @Test func refusesToRemoveAReplacementMediaDirectory() throws {

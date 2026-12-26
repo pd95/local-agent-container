@@ -216,7 +216,7 @@ struct ManagerView: View {
                 ) { password, rememberAdministrator in
                     Task {
                         await model.start(
-                            record, password: password, offline: setupBootOverride(for: record),
+                            record, password: password,
                             rememberAdministrator: rememberAdministrator)
                     }
                 }
@@ -985,7 +985,7 @@ struct ManagerView: View {
                 if state.requirement.needsPassword {
                     sheet = .firstStartup(record)
                 } else {
-                    Task { await model.start(record, offline: setupBootOverride(for: record)) }
+                    Task { await model.start(record) }
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -1176,17 +1176,7 @@ struct ManagerView: View {
         if model.startRequirements[record.id] == .guestPassword {
             return model.startupFailures[record.id] == nil ? "Finish Guest Setup…" : "Retry Startup…"
         }
-        if let offline = setupBootOverride(for: record) {
-            return offline ? "Start Disconnected" : "Start Connected"
-        }
         return model.startupFailures[record.id] == nil ? "Start" : "Retry Startup"
-    }
-
-    private func setupBootOverride(for record: VMRecord) -> Bool? {
-        guard let online = model.setupPlans[record.id]?.requiredNetworkOnNextStart,
-            online != record.connectsNetworkOnStart
-        else { return nil }
-        return !online
     }
 
     private func baseDetail(_ base: VMBaseRevision) -> some View {

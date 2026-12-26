@@ -10,8 +10,6 @@ struct VMInstallerSelection: Codable, Equatable, Sendable {
     var requestedOnlineTools: Set<GuestDeveloperTool> { onlineTools ?? [] }
     var selectedTools: Set<GuestDeveloperTool> { Set(tools.keys).union(requestedOnlineTools) }
     var isEmpty: Bool { selectedTools.isEmpty && additionalFiles.isEmpty }
-    var needsNetwork: Bool { !requestedOnlineTools.isEmpty }
-    var needsOfflineBoot: Bool { tools[.homebrew] != nil }
     func validate(guestMajor: Int, sharedFolders: [VMSharedFolder]) throws {
         guard selectedTools.isEmpty else {
             throw AgentVMError("Use Install Software to queue installations.")
@@ -58,12 +56,10 @@ struct VMDeveloperToolsRun: Sendable {
         func remove() throws { try run.removeMedia(matching: identity) }
     }
     let directory: URL
-    let statusFile: URL
     let id: UUID
 
     init(runtime: VMRuntime, id: UUID) {
         directory = runtime.directory.appending(path: "developer-tools-\(id.uuidString)", directoryHint: .isDirectory)
-        statusFile = runtime.directory.appending(path: "developer-tools-status.json")
         self.id = id
     }
 
@@ -107,10 +103,6 @@ struct VMDeveloperToolsRun: Sendable {
         }
     }
 
-    func write(_ report: GuestDeveloperToolsReport) throws {
-        try JSONEncoder().encode(report).write(to: statusFile, options: .atomic)
-    }
-
     func mediaIdentity(at location: URL? = nil) throws -> MediaIdentity {
         let path = location?.path ?? directory.path
         var info = stat()
@@ -129,27 +121,5 @@ struct VMDeveloperToolsRun: Sendable {
             try mediaIdentity(at: retired) == expected
         else { throw AgentVMError("Could not retire the staged Additional Files.") }
         try FileManager.default.removeItem(at: retired)
-    }
-
-    static func readStatus(in runtime: VMRuntime) -> GuestDeveloperToolsReport? {
-        guard let report = readPersistedStatus(in: runtime) else { return nil }
-        if !report.phase.isFinished, runtime.status()?.id != report.jobID {
-            var interrupted = report
-            interrupted.phase = .interrupted
-            return interrupted
-        }
-        return report
-    }
-
-    static func readPersistedStatus(in runtime: VMRuntime) -> GuestDeveloperToolsReport? {
-        let location = runtime.directory.appending(path: "developer-tools-status.json")
-        guard let (file, size) = try? GuestDeveloperToolsJob.openFile(location) else { return nil }
-        defer { try? file.close() }
-        var info = stat()
-        guard fstat(file.fileDescriptor, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0,
-            size <= 4096, let data = try? file.read(upToCount: 4097), data.count <= 4096,
-            let report = try? JSONDecoder().decode(GuestDeveloperToolsReport.self, from: data), report.isValid
-        else { return nil }
-        return report
     }
 }

@@ -21,14 +21,6 @@ struct VMSetupPlan: Codable, Equatable, Sendable {
         self.sources = sources
     }
 
-    init(id: UUID, installers: VMInstallerSelection, sources: [URL: Source]) {
-        self.id = id
-        self.installers = installers
-        self.sources = sources.filter {
-            installers.tools.values.contains($0.key) || installers.additionalFiles.contains($0.key)
-        }
-    }
-
     func verifySources(for selection: VMInstallerSelection) throws {
         for url in Array(selection.tools.values) + selection.additionalFiles {
             guard let saved = sources[url], (try? Source(url)) == saved else {

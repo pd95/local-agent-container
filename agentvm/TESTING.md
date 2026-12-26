@@ -134,7 +134,8 @@ prepares a disposable copy of the saved seed and retires temporary SSH. The
 second boots that copy offline and removes it when the proof ends. For Command
 Line Tools, run `installsAndCompilesWithCLTThroughManagerInAnOfflineGuest()`.
 In the proof’s **AgentVM Installer Proof** window, start the installation from
-**Developer Tools…**. Use the installer path in the
+**Install Software…**. Import the installer into the proof library and select
+its product. Use the installer path in the
 `agentvm/.build/developer-tools-proof.json` cue. If the guest prompts for
 administrator approval, use the disposable account password in
 `agentvm/.build/developer-tools-proof.credential`. The test removes its cue

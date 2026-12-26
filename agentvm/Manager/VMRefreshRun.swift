@@ -3,17 +3,15 @@ import Foundation
 struct VMRefreshRun {
     var progress: VMRefreshProgress
     let bootID: UUID
-    let activeToolJobID: UUID?
 
     private var handledFinalizeIDs: Set<UUID> = []
     private(set) var handledFinalizeID: UUID?
     private var shutdownEvidence: GuestSetupPlan.RestartEvidence?
     private var shutdownDeadline: ContinuousClock.Instant?
 
-    init(progress: VMRefreshProgress, bootID: UUID, activeToolJobID: UUID?) {
+    init(progress: VMRefreshProgress, bootID: UUID) {
         self.progress = progress
         self.bootID = bootID
-        self.activeToolJobID = activeToolJobID
     }
 
     func snapshot(shutdown: VMBoot.Shutdown?) -> GuestSetupPlan {
@@ -22,7 +20,6 @@ struct VMRefreshRun {
             handledFinalizeID == nil ? nil : (requested ? .requested : .tryAgain)
         let refresh = GuestRefreshPlan(
             restart: progress.restart.snapshot, verifiedGuest: progress.verifiedGuest, tools: toolStatus,
-            xcode: progress.pendingXcode,
             shutdown: shutdownStatus, handledFinalizeID: handledFinalizeID)
         return .init(id: progress.generation, bootID: bootID, steps: [], refresh: refresh)
     }
@@ -36,7 +33,6 @@ struct VMRefreshRun {
             // Finalize must use the already advertised kernel identity. Its frame cannot establish a new one.
             return canRequestShutdown && consumeFinalize(action, evidence: evidence)
         }
-        if let action { acknowledgeXcode(action, evidence: evidence) }
         observe(evidence)
         return false
     }
@@ -48,13 +44,6 @@ struct VMRefreshRun {
         }
         guard toolStatus == nil, progress.pendingXcode == nil else { return }
         progress.observeRestart(evidence)
-    }
-
-    private mutating func acknowledgeXcode(
-        _ action: GuestRefreshPlan.Action, evidence: GuestSetupPlan.RestartEvidence
-    ) {
-        guard matches(action, kind: .xcodeReady), action.guest == evidence, evidence.consoleUser != 0 else { return }
-        progress.pendingXcode = nil
     }
 
     private mutating func consumeFinalize(
@@ -85,9 +74,6 @@ struct VMRefreshRun {
 
     private var toolStatus: GuestRefreshPlan.ToolStatus? {
         if progress.softwarePending == true { return .needsAttention }
-        if let job = activeToolJobID, job == progress.toolJobID, job != progress.terminalToolJobID {
-            return .working
-        }
         return progress.unresolvedTools.isEmpty ? nil : .needsAttention
     }
 }

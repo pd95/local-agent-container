@@ -57,7 +57,6 @@ struct VMBoot: Codable, Equatable, Sendable {
     var pendingInstallerJob: UUID?
     var installer: GuestInstallerWire.Progress?
     var xcodeFirstLaunch: UUID?
-    var xcodeApproval: UUID?
     var inventoryProblem: String?
     var packageAttention: [UUID: String]?
     var guestUpdate: GuestUpdate.Phase?
@@ -107,12 +106,6 @@ struct VMBoot: Codable, Equatable, Sendable {
                 .init(
                     id: .init(vm: vm, boot: id, workflow: installer.request, reason: .installation),
                     message: "Continue the installation in Guest.", actionable: true))
-        }
-        if let xcodeApproval {
-            requests.append(
-                .init(
-                    id: .init(vm: vm, boot: id, workflow: xcodeApproval, reason: .installation),
-                    message: "Approve Xcode installation in the VM.", actionable: true))
         }
         if let xcodeFirstLaunch {
             requests.append(
@@ -917,7 +910,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             }
             developerToolsJob = job
         }
-        loadRefreshRun()
+        refreshRun = try runtime.startRefreshRun(bootID: boot.id, installers: developerToolsJob)
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
         if let proof = privateNetworkProof { try preparePrivateNetworkProof(proof) }
@@ -1293,14 +1286,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             plan?.offersAdministratorEnrollment = true
         }
         return plan
-    }
-
-    private func loadRefreshRun() {
-        do {
-            refreshRun = try runtime.startRefreshRun(bootID: boot.id, installers: developerToolsJob)
-        } catch {
-            NSLog("Could not load refresh progress: %@", error.localizedDescription)
-        }
     }
 
     private func didAttachInstallers(_ job: GuestDeveloperToolsJob) {
@@ -2337,13 +2322,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let ownsDirectory = lock.map { ownsShutdownDirectory(holding: $0) } ?? (temporaryCloneToRetire == nil)
             if ownsDirectory { retireDeveloperToolsMedia() }
             if let lock, ownsDirectory {
-                if runtime.record.setupPlan != nil, lock.holds(runtime.lock) {
-                    do {
-                        try runtime.recordSetupBootEnded(boot.id)
-                    } catch {
-                        NSLog("Could not record the end of VM setup: %@", error.localizedDescription)
-                    }
-                }
                 if cleanShutdown, !forceStopAttempted {
                     do {
                         try runtime.recordCleanShutdown(

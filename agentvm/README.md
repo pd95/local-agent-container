@@ -170,7 +170,8 @@ Use **Refresh…** in **More Actions** on a current base revision to open a
 writable refresh VM.
 **Network on Startup** defaults to **Connected** so the VM can download updates.
 Choose **Disconnected** for an offline refresh. On a stopped draft, use
-**Developer Tools…** to start it with selected installers. In AgentVM-Guest,
+**Install Software…** to queue software. Finish the queue before restarting and
+finalizing the draft. In AgentVM-Guest,
 the **Refresh** checklist can open **Software Update** in the guest’s System
 Settings. When your changes are ready, restart and then choose
 **Shut Down and Finalize**. Confirm the native macOS prompt if shown. You can
@@ -515,9 +516,9 @@ For saved conversations, use the exact thread ID on the private socket
 shown above. The shared history can contain threads from every provider.
 
 Models that use Code Mode require the matching `codex-code-mode-host`.
-Install the full Codex package through Developer Tools to keep the CLI,
+Install the full Codex package through **Install Software…** to keep the CLI,
 helper and resources together. If you previously installed the CLI alone,
-choose the full package in **Local File** to upgrade the managed installation.
+choose the full package in **Installer Library** to upgrade the managed installation.
 If you added the helper using the earlier AgentVM instructions, leave its
 symlink in place. The upgrade switches both links to the new package and
 keeps the old helper file in `agentvm-offline`.
@@ -785,8 +786,7 @@ and job. Editing the queue, pausing, failure, interruption or an outstanding
 setup step cancels automatic shutdown. If startup fails, the saved job
 remains available in the queue.
 
-Installing an Xcode archive through **Install Software…** or **Developer
-Tools…** includes accepting the [Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf)
+Installing an Xcode archive through **Install Software…** includes accepting the [Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf)
 in this VM and installing required first-launch components. Review the
 agreement before submitting the installation. AgentVM uses the native
 administrator prompt in Guest for Xcode, even with a verified saved
@@ -795,8 +795,7 @@ from the guest account. Optional platforms, UI automation and Xcode MCP access
 remain separate.
 
 For an incomplete queue installation, **Finish Setup** checks the same build
-and can retry the required steps without copying the archive again. Existing
-requests submitted before the agreement notice use guided setup.
+and can retry the required steps without copying the archive again.
 **Check First Launch** checks the installed Xcode in Guest without staging
 an installer. If setup is required, choose **Open Xcode for Setup**, finish
 the native prompts and check again. Only a matching signed version and build
@@ -813,31 +812,23 @@ Choose **Library Options → Enable VM Notifications…** to receive background
 alerts for requests that need interaction. The console, sidebar and
 `vm status` continue to show requests when alerts are disabled.
 
-### Install at startup from Manager
+### Install during setup or refresh
 
-Initial setup and **Developer Tools…** use a separate startup job with their
-own approval and media checks. Finish or cancel unresolved queue work first,
-even for another tool. AgentVM preserves the queue when it refuses startup
-and keeps queue dispatch unavailable on a Developer Tools boot. You can
-still share Additional Files without starting a tool installation.
-
-On a stopped VM running macOS 15 or later, choose **Developer Tools…** from
-**More Actions**. Select local Apple installers for Xcode, Command Line Tools,
-or both, then choose **Start VM and Install**. AgentVM-Guest reads the archives
-directly from the read-only **AgentVM Installers** share. The VM can stay offline.
-Approve installation in the guest's macOS administrator prompt, then follow
-progress in Manager. For an unfinished Xcode setup, open Xcode in the guest
-and follow its prompts. To update AgentVM-Guest, open it from **My Shared Files →
-AgentVM Setup** in Finder.
+In **Create VM**, use **Install Software…** to choose products and sources.
+The setup plan tracks required jobs in the VM’s installation queue. Work
+starts after Guest connects and private setup finishes. Review the queue
+for native prompts and retries. Required work must finish before the setup
+restart. For a refresh draft, use the same queue. After changes, restart and
+finalize the draft before saving a revision or a new base. Clones start
+with an empty queue.
 
 For local Command Line Tools, approve the administrator prompt in Guest.
 Online Command Line Tools uses macOS’s normal installer prompt. The saved
 administrator option for installation has been removed. Saved credentials
 remain available for account verification and other authorized operations.
 
-Homebrew, Codex CLI, and Command Line Tools default to online installation from
-**Developer Tools & Files** in Create VM or **Developer Tools…** on a stopped
-VM. Use a connected startup. Apple’s Command Line Tools installer presents its
+For online installation, choose **Install Online in Guest** and use a
+connected start. Apple’s Command Line Tools installer presents its
 own approval. A fresh Homebrew setup may ask for administrator approval in guest
 Terminal. Guest verifies the tool versions and runs `brew update` for an
 existing Homebrew installation. Codex CLI sign-in happens after installation.
@@ -845,19 +836,18 @@ existing Homebrew installation. Codex CLI sign-in happens after installation.
 · [Homebrew installation](https://docs.brew.sh/Installation)
 · [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)
 
-For offline setup, select **Local File** for Command Line Tools or for an
-official Homebrew `.pkg` (7.0.4 or later). Guest installs
-it from **AgentVM Installers** after native administrator approval and verifies
-the package version. For offline setup, start with networking disconnected.
-If the saved plan also includes online tools, finish those first and then start
-the VM again to install the local Homebrew package.
+For local Command Line Tools or an official Homebrew `.pkg` (7.0.4 or later),
+choose **Installer Library**. Both work when connected or disconnected.
+Approve the native prompt in Guest. Homebrew requires developer tools.
+For Xcode and Command Line Tools, **Browse Apple Downloads…** opens Apple’s
+filtered download list.
 
-For offline Codex CLI setup, choose **Local File** and select
+For offline Codex CLI setup, select
 `codex-package-aarch64-apple-darwin.tar.gz` from the [official Codex releases](https://github.com/openai/codex/releases/latest).
 Guest checks the package layout and OpenAI signatures and installs it for
 the signed-in guest user. In guest Terminal, run `~/.local/bin/codex --version`
 even if `~/.local/bin` is missing from your PATH. Use the same picker with a
-newer archive to update. The older CLI-only archive remains supported.
+newer archive to update.
 To use the Mac’s ChatGPT plan in a disconnected guest, follow
 [Sign in with ChatGPT on the Mac](#sign-in-with-chatgpt-on-the-mac).
 
@@ -869,30 +859,12 @@ for manual use. Find them under
 down, or choose **Open Additional Files** in AgentVM-Guest. Choose **Start VM**
 when you only want to share files.
 
-In **Create VM**, use the **Developer Tools & Files** section to select the same installers
-and files ahead of time. AgentVM mounts them on the first ordinary boot. If you
-enable automatic Guest setup, the share becomes available after temporary SSH
-has been turned off and verified. Otherwise, sign in and open AgentVM-Guest
-from **My Shared Files → AgentVM Setup** to start the selected tool installation.
-Additional files are available in Finder as soon as the share is mounted.
-
-You can drop files and folders from Finder on the corresponding picker controls.
-Drop each installer on its tool row and put manual files in **Additional Files**.
-
-### Install manually in Guest
-
-In the installed **AgentVM-Guest** window, use **Developer Tools** to choose a
-local Xcode `.xip` or `.aea`, or a Command Line Tools `.dmg` or `.pkg`. macOS
-opens the selected file. Finish in Archive Utility or Installer as directed,
-then choose **Check Installation**. Copy Xcode archives from read-only shares
-to guest Downloads before expanding them.
-
-Manager’s **Browse Apple Downloads** opens the relevant Apple download search
-in your browser. AgentVM-Guest uses the [public release list](https://xcodereleases.com/api/1/released.json)
-to find releases that match the guest's macOS version and Apple's published
-support ranges. Xcode archive links go to Apple. For Command Line Tools, the
-sheet opens Apple's filtered download list, where you can check package requirements.
-[Apple's Xcode system requirements](https://developer.apple.com/xcode/system-requirements)
+On a stopped VM, choose **Share Additional Files for Next Boot…** under
+**More Actions**. In **Create VM**, select files separately from software.
+The read-only share becomes available after temporary SSH retirement when
+using automatic Guest setup. In guided setup, choose **Mark Files Done**.
+If a saved file changes or disappears, shut down and use **Retry Additional
+Files…**. The file share is independent of queued software.
 
 ## Developer testing
 

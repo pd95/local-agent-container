@@ -30,16 +30,6 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
             case .unattendedUse: "Unattended Use"
             }
         }
-
-        var installationProgress: String {
-            switch self {
-            case .commandLineTools: "Installing Command Line Tools…"
-            case .xcode: "Setting up Xcode…"
-            case .homebrew: "Installing and checking Homebrew…"
-            case .codex: "Installing and checking Codex CLI…"
-            default: "Installing…"
-            }
-        }
     }
 
     enum Status: String, Codable, Sendable {
@@ -71,11 +61,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
     let bootID: UUID?
     let steps: [Entry]
     var additionalFilesMounted = false
-    var toolJobID: UUID?
     var restart: Restart?
-    var onlineTools: Set<GuestDeveloperTool>?
-    var requiresXcodeSetup: Bool?
-    var requiredNetworkOnNextStart: Bool?
     var refresh: GuestRefreshPlan?
     var offersAdministratorEnrollment: Bool?
     var unattendedUse: UnattendedUse?
@@ -102,16 +88,6 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
         refresh == nil && setupStepsComplete && unattendedUse != .pending && restart?.verified != false
     }
 
-    var xcodeFirstLaunch: Entry? {
-        if let xcode = refresh?.xcode {
-            return .init(
-                id: .xcode, status: .firstLaunch, version: xcode.version, build: xcode.build,
-                signedXcode: xcode.signedXcode)
-        }
-        guard let step = self[.xcode], step.status == .firstLaunch else { return nil }
-        return step
-    }
-
     var checklist: [Entry] {
         if let refresh {
             return [
@@ -133,7 +109,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
     subscript(step: Step) -> Entry? { steps.first { $0.id == step } }
 
     struct Action: Codable, Equatable, Sendable {
-        enum Kind: String, Codable, Sendable { case additionalFilesDone, xcodeReady, keepCurrentUnattendedSettings }
+        enum Kind: String, Codable, Sendable { case additionalFilesDone, keepCurrentUnattendedSettings }
 
         let planID: UUID
         let bootID: UUID

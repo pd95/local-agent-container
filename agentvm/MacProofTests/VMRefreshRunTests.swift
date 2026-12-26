@@ -79,56 +79,16 @@ struct VMRefreshRunTests {
         #expect(!run.progress.matchesQueue(queue))
     }
 
-    @Test func aNewToolJobRequiresXcodeFirstLaunchAndAnotherRestart() throws {
-        let jobID = UUID()
-        let first = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
-        let second = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
-        var previous = makeRun()
-        previous.receive(first)
-        previous.receive(second)
-        var progress = previous.progress
-        progress.beginTools(jobID, selected: [.xcode])
-        #expect(progress.generation != previous.progress.generation)
-
-        var run = VMRefreshRun(progress: progress, bootID: jobID, activeToolJobID: jobID)
-        run.receive(second)
-        #expect(run.snapshot(shutdown: nil).refresh?.tools == .working)
-        #expect(run.progress.restart.baseline == nil)
-        let xcode = GuestDeveloperToolsReport.Result(
-            tool: .xcode, version: "27.3", build: "27C47", needsFirstLaunch: true)
-        run.progress.recordTools(.init(jobID: jobID, phase: .complete, results: [xcode]))
-        run.receive(second)
-        #expect(run.snapshot(shutdown: nil).refresh?.xcode?.build == "27C47")
-        #expect(run.progress.restart.baseline == nil)
-        let acknowledgement = GuestRefreshPlan.Action(
-            id: UUID(), planID: run.progress.generation, bootID: jobID, kind: .xcodeReady, guest: second)
-        run.receive(second, action: acknowledgement)
-        #expect(run.progress.restart.baseline == second)
-        #expect(run.progress.verifiedGuest == nil)
-        let persisted = try JSONEncoder().encode(run.progress)
-        let reopened = try JSONDecoder().decode(VMRefreshProgress.self, from: persisted)
-        #expect(reopened == run.progress)
-    }
-
-    @Test func unrelatedToolJobsKeepOutstandingRequirements() {
-        var progress = makeRun().progress
-        let failed = UUID()
-        progress.beginTools(failed, selected: [.commandLineTools])
-        progress.recordTools(.init(jobID: failed, phase: .failed))
-        let xcode = UUID()
-        progress.beginTools(xcode, selected: [.xcode])
-        progress.recordTools(
-            .init(
-                jobID: xcode, phase: .complete,
-                results: [.init(tool: .xcode, version: "27.3", build: "27C47", needsFirstLaunch: true)]))
-        let codex = UUID()
-        progress.beginTools(codex, selected: [.codex])
-        progress.recordTools(.init(jobID: codex, phase: .complete, results: [.init(tool: .codex, version: "0.179.0")]))
-        #expect(progress.unresolvedTools == [.commandLineTools])
-        #expect(progress.pendingXcode?.build == "27C47")
-        var run = VMRefreshRun(progress: progress, bootID: codex, activeToolJobID: codex)
-        run.receive(.init(guestBoot: UUID(), consoleUser: 501))
-        #expect(run.progress.restart.baseline == nil)
+    @Test func unfinishedLegacyRefreshCannotPublish() throws {
+        var run = makeRun()
+        let queue = GuestInstallationQueue(vm: run.progress.vmID)
+        run.progress.unresolvedTools = [.commandLineTools]
+        let encoded = try JSONEncoder().encode(run.progress)
+        let reopened = try JSONDecoder().decode(VMRefreshProgress.self, from: encoded)
+        #expect(!reopened.matchesQueue(queue))
+        run.progress.unresolvedTools = []
+        run.progress.pendingXcode = .init(version: "27.3", build: "27C47")
+        #expect(!run.progress.matchesQueue(queue))
     }
 
     @Test func manualCleanShutdownAndGuidedReadinessUseTheExistingReceipt() throws {
@@ -161,7 +121,7 @@ struct VMRefreshRunTests {
     }
 
     private func makeRun() -> VMRefreshRun {
-        .init(progress: .init(vmID: UUID(), predecessor: UUID()), bootID: UUID(), activeToolJobID: nil)
+        .init(progress: .init(vmID: UUID(), predecessor: UUID()), bootID: UUID())
     }
 
     private func finalizeAction(

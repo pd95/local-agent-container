@@ -220,8 +220,6 @@ final class GuestAppState {
     @ObservationIgnored private var sessionSettingsValid = false
     @ObservationIgnored private var nextSessionSettingsCheck = ContinuousClock.now
     @ObservationIgnored private var unknownSessionSettingsReads = 0
-    @ObservationIgnored private var nextXcodeCheck = ContinuousClock.now
-    @ObservationIgnored private var xcodeCheck: Task<Void, Never>?
     @ObservationIgnored private var mcpCheck: Task<Void, Never>?
     @ObservationIgnored private var nextMCPCheck = ContinuousClock.now
     @ObservationIgnored private var xcodeMCP: GuestXcodeMCP?
@@ -483,7 +481,7 @@ final class GuestAppState {
             let checkpoint = plan.refresh?.restart ?? plan.restart, !checkpoint.verified,
             let baseline = checkpoint.baselineGuestBoot, baseline == guestBoot,
             let expectedUser = checkpoint.baselineConsoleUser, expectedUser == consoleUser,
-            plan.refresh?.tools == nil, plan.refresh?.xcode == nil, !requestingRestart
+            plan.refresh?.tools == nil, !requestingRestart
         else { return }
         requestingRestart = true
         problem = nil
@@ -557,7 +555,6 @@ final class GuestAppState {
             let acknowledged: Bool
             switch action.kind {
             case .additionalFilesDone: acknowledged = plan[.additionalFiles]?.status == .complete
-            case .xcodeReady: acknowledged = plan[.xcode]?.status == .complete
             case .keepCurrentUnattendedSettings:
                 acknowledged = plan.unattendedUse != .pending && !needsUnattendedReviewAfterRestart
             }
@@ -567,28 +564,10 @@ final class GuestAppState {
         }
         if let action = refreshAction,
             action.planID != plan.id || action.bootID != plan.bootID
-                || action.kind == .xcodeReady && plan.refresh?.xcode == nil
                 || action.kind == .finalize && plan.refresh?.verifiedGuest != action.guest
                 || plan.refresh?.handledFinalizeID == action.id
         {
             refreshAction = nil
-        }
-        guard let step = plan.xcodeFirstLaunch, let bootID = plan.bootID,
-            setupAction == nil, refreshAction == nil, xcodeCheck == nil, ContinuousClock.now >= nextXcodeCheck
-        else { return }
-        nextXcodeCheck = .now + .seconds(15)
-        xcodeCheck = Task { [weak self] in
-            let ready = await GuestSetupXcode.isReady(step)
-            guard let self else { return }
-            xcodeCheck = nil
-            guard ready, setupAction == nil, refreshAction == nil, setupPlan?.id == plan.id,
-                setupPlan?.bootID == bootID, setupPlan?.xcodeFirstLaunch == step
-            else { return }
-            if plan.refresh == nil {
-                setupAction = .init(planID: plan.id, bootID: bootID, kind: .xcodeReady)
-            } else if let guest = GuestBoot.restartEvidence() {
-                refreshAction = .init(id: UUID(), planID: plan.id, bootID: bootID, kind: .xcodeReady, guest: guest)
-            }
         }
     }
 

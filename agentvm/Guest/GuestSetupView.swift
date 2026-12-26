@@ -254,7 +254,7 @@ struct GuestSetupView: View {
             if let nextAction, !reviewUnattendedUse {
                 GuestSetupNextStep(
                     action: nextAction, confirmingFiles: state.setupAction != nil,
-                    openXcode: openXcode, openFiles: state.openAdditionalFiles,
+                    openFiles: state.openAdditionalFiles,
                     markFilesDone: state.markAdditionalFilesDone, requestingRestart: state.requestingRestart,
                     opensAtLogin: state.loginStatus == .enabled,
                     signsInAutomatically: sessionSettings.automaticLogin == .thisUser, restart: requestRestart,
@@ -322,10 +322,6 @@ struct GuestSetupView: View {
         return GuestUnattendedUseView(
             settings: settings, openSystemSettings: openSystemSettings, keepCurrentSettings: keepCurrentSettings,
             saving: state.setupAction != nil)
-    }
-
-    private func openXcode() {
-        NSWorkspace.shared.open(GuestSetupXcode.application)
     }
 
     private func openSystemSettings(_ pane: GuestSessionSettings.SettingsPane?) {

@@ -18,9 +18,10 @@ struct GuestInstallationQueueView: View {
     var stopped = false
     let edit: (GuestInstallationQueue.Edit) -> Void
     @State private var retryUnverified: GuestInstallationQueue.Job?
+    @State private var expanded = false
 
     var body: some View {
-        DisclosureGroup("Installation Queue (\(queue.waiting.count))") {
+        DisclosureGroup("Installation Queue (\(queue.waiting.count))", isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 8) {
                 if queue.paused {
                     Text(queue.running == nil ? "Paused" : "Pausing after the current job")
@@ -31,6 +32,9 @@ struct GuestInstallationQueueView: View {
                     HStack(alignment: .firstTextBaseline) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(job.target.title)
+                            if queue.setupJobs?.contains(job.id) == true {
+                                Text("Required for setup").foregroundStyle(.secondary)
+                            }
                             Text(status(job)).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -55,6 +59,12 @@ struct GuestInstallationQueueView: View {
                 }
             }
             .padding(.top, 6)
+        }
+        .onChange(of: queue.vm, initial: true) {
+            expanded = queue.hasUnfinishedWork
+        }
+        .onChange(of: queue.hasUnfinishedWork) { _, pending in
+            if pending { expanded = true }
         }
         .alert(
             "Retry an unverified installation?",

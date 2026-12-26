@@ -11,7 +11,7 @@ struct GuestRefreshPlan: Codable, Equatable, Sendable {
     }
 
     struct Action: Codable, Equatable, Sendable {
-        enum Kind: String, Codable, Sendable { case xcodeReady, finalize }
+        enum Kind: String, Codable, Sendable { case finalize }
 
         let id: UUID
         let planID: UUID
@@ -23,7 +23,6 @@ struct GuestRefreshPlan: Codable, Equatable, Sendable {
     var restart: GuestSetupPlan.Restart
     var verifiedGuest: GuestSetupPlan.RestartEvidence?
     var tools: ToolStatus?
-    var xcode: Xcode?
     var shutdown: Shutdown?
     var handledFinalizeID: UUID?
 }
