@@ -731,6 +731,47 @@ struct VMInstallationQueueTests {
         #expect(try store.read().jobs.first?.state == .verified)
     }
 
+    @Test func dismissKeepsAConfirmedManualPrerequisiteSatisfied() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let package = GuestInstallerItem(
+            id: String(repeating: "c", count: 64), name: "Example.pkg", version: nil, bytes: 42, kind: .pkg)
+        try queue.edit(.install(package), revision: queue.revision)
+        let claim = queue.claim(boot: UUID(), session: session)
+        let manual = try #require(claim)
+        try queue.edit(.installOnline(.codex, after: manual.id), revision: queue.revision)
+        try queue.edit(.pause(true), revision: queue.revision)
+        queue.record(.init(request: try #require(manual.attempt), item: package.id, phase: .manual), session: session)
+        try queue.edit(.confirmManual(manual.id), revision: queue.revision)
+        try queue.edit(.discard(manual.id), revision: queue.revision)
+        #expect(!queue.visibleJobs.contains { $0.id == manual.id })
+        try queue.edit(.pause(false), revision: queue.revision)
+        #expect(queue.next?.onlineTool == .codex)
+    }
+
+    @Test func dismissHidesTheFailedPackageButKeepsItsPrerequisite() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "chatgpt")
+        try queue.edit(.addPackage(request), revision: queue.revision)
+        let claim = queue.claim(boot: UUID(), session: session)
+        let job = try #require(claim)
+        try queue.finishPackage(
+            job: job.id, attempt: try #require(job.attempt), check: nil, session: session, result: .problem(.failed))
+        let dependent = GuestPackageRequest(ecosystem: .homebrew, name: "jq")
+        try queue.edit(.addPackage(dependent, after: job.id), revision: queue.revision)
+        try queue.edit(.discard(job.id), revision: queue.revision)
+        let reopened = try JSONDecoder().decode(GuestInstallationQueue.self, from: JSONEncoder().encode(queue))
+        #expect(reopened.visibleJobs.map(\.package) == [dependent])
+        try queue.edit(.clearCompleted, revision: queue.revision)
+        let waiting = try #require(queue.waiting.first)
+        #expect(queue.blocker(for: waiting)?.id == job.id)
+        #expect(queue.next == nil)
+        try queue.edit(.cancel(waiting.id), revision: queue.revision)
+        #expect(queue.visibleJobs.first?.state == .canceled)
+        try queue.edit(.clearCompleted, revision: queue.revision)
+        try queue.edit(.clearCompleted, revision: queue.revision)
+        #expect(queue.jobs.isEmpty)
+    }
+
     @Test func packageCancellationWaitsForReceiptAndRecoveryRejectsStaleAttempts() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()

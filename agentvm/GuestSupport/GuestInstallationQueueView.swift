@@ -27,8 +27,8 @@ struct GuestInstallationQueueView: View {
                     Text(queue.running == nil ? "Paused" : "Pausing after the current job")
                         .foregroundStyle(.secondary)
                 }
-                if queue.jobs.isEmpty { Text("No installations queued.").foregroundStyle(.secondary) }
-                ForEach(queue.jobs) { job in
+                if queue.visibleJobs.isEmpty { Text("No installations queued.").foregroundStyle(.secondary) }
+                ForEach(queue.visibleJobs) { job in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -93,6 +93,7 @@ struct GuestInstallationQueueView: View {
 
     private func status(_ job: GuestInstallationQueue.Job) -> String {
         if job.state == .waiting, let blocker = queue.blocker(for: job) {
+            if blocker.dismissed == true { return "Requires \(blocker.target.title) · Dismissed" }
             return "Requires \(blocker.target.title) · \(blocker.title)"
         }
         return job.title

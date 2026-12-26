@@ -72,6 +72,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         var packageProblem: GuestPackageTools.Problem?
         var packageRetry: Bool?
         var cancelRequested: Bool?
+        var dismissed: Bool?
         var onlineTool: GuestDeveloperTool?
         var onlineProblem: String?
         var manualConfirmed: Bool?
@@ -243,6 +244,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
     var running: Job? { jobs.first { $0.state == .running || $0.state == .checking || $0.state == .downloading } }
     var waiting: [Job] { jobs.filter { $0.state == .waiting } }
+    var visibleJobs: [Job] { jobs.filter { $0.dismissed != true } }
     var canStartNow: Bool { !paused && running == nil && waiting.isEmpty }
     var hasUnfinishedWork: Bool {
         jobs.contains {
@@ -425,6 +427,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 throw unavailable
             }
             jobs[index].state = .canceled
+            jobs[index].dismissed = true
             jobs[index].needsDownloadApproval = nil
             jobs[index].needsFirstLaunch = nil
             jobs[index].superseded = nil
