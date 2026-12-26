@@ -13,7 +13,7 @@ struct VMSetupGuidance: Equatable {
                 title: "Review the Installation Queue", detail: paused?.detail, step: .software)
         }
         let needsManualAdministrator = record.guestAccount == nil && plan[.administrator]?.status == .pending
-        guard let boot else {
+        guard boot != nil else {
             if let paused {
                 return .init(title: canRetry ? "Retry Setup" : "Setup Needs Attention", step: paused.id)
             }

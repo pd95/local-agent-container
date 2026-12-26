@@ -253,7 +253,8 @@ For connected shutdown and queue isolation, run
 `VMGuestCommandProofTests/verifiesConnectedShutdownAndOfflineQueueIsolation()`
 in **AgentVM Console-Free Proof**. It uses the full Codex package in
 `agentvm/inputs/installers/codex-package-aarch64-apple-darwin.tar.gz`.
-The offline VM must install that package while online CLT waits. The second
+The offline VM shares a read-only proof file for that boot and installs the
+package while online CLT waits. The test checks staged bytes and cleanup. The second
 VM uses the official online Codex installer and requests automatic shutdown.
 Check both boot identities, network states, verified versions and clean stops.
 The test creates its own fresh pair and removes the proof workspace.
@@ -371,6 +372,12 @@ install with automatic replacement. Change Guest source, rebuild and run
 Both installs require a matching signed replacement, a new Guest session,
 verified Codex and clean automatic shutdown with Guest Commands disabled.
 The second test removes the workspace.
+
+For manual recovery, prepare a separate pair using `preparesOfflineGuestUpdateProof()`,
+rebuild without Guest source changes and run `approvesMatchingInstallerBuildInManager()`.
+The proof opts out of automatic updates, checks the waiting job and Manager’s
+update eligibility, then calls the same approval action as **Update Guest…**.
+It verifies the new signed session, the queued installation and clean shutdown.
 
 Run `VMGuestCommandProofTests/updatesOfflineBeforeGrantingCommands()` for
 automatic startup. It starts one clone with `--no-guest-update`, updates the

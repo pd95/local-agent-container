@@ -25,7 +25,12 @@ struct VMGuestCommandProofTests {
         try await verifyConnectedUpdate(changed: true)
     }
 
-    private func verifyConnectedUpdate(changed: Bool) async throws {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func approvesMatchingInstallerBuildInManager() async throws {
+        try await verifyConnectedUpdate(changed: false, manual: true)
+    }
+
+    private func verifyConnectedUpdate(changed: Bool, manual: Bool = false) async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
         let work = try seed.openOwnedWorkspace(.guestUpdate)
@@ -38,7 +43,7 @@ struct VMGuestCommandProofTests {
         try #require(record.baseRevisionID == bases.first?.id && record.automaticGuestUpdates != false)
         let vm = VMRuntime(library: work.library, record: record)
         do {
-            if !changed {
+            if !changed && !manual {
                 try await checkQuietConnectedStart(vm)
                 try await checkOptedOutInstallation(vm)
             }
@@ -46,9 +51,10 @@ struct VMGuestCommandProofTests {
                 edit: .installOnline(.codex), revision: try vm.installationQueue.read().revision,
                 shutDownWhenFinished: true)
             let boot = try await vm.start(
-                showConsole: false, offline: false, guestCommands: false, scheduled: schedule)
+                showConsole: false, offline: false, guestCommands: false, skipGuestUpdate: manual, scheduled: schedule)
             let deadline = ContinuousClock.now + .seconds(90)
             var original: GuestBuild.Report?
+            var approved = false
             while .now < deadline {
                 let current = try #require(vm.status())
                 try #require(current.id == boot.id && current.networkConnected && current.consoleVisible == false)
@@ -67,15 +73,23 @@ struct VMGuestCommandProofTests {
                         try #require((report.installed.fingerprint == offered.fingerprint) != changed)
                         original = report
                         try #require(try vm.installationQueue.read().jobs.last?.attempt == nil)
+                        if manual && !approved && current.canUpdateGuest {
+                            let job = try #require(try vm.installationQueue.read().jobs.last)
+                            try #require(current.pendingInstallerJob == job.id && job.state == .waiting)
+                            try #require(current.guestGuidance?.contains("Update Guest") == true)
+                            try await vm.approveGuestUpdate(current)
+                            approved = true
+                        }
                     }
                 }
                 try await Task.sleep(for: .milliseconds(100))
             }
             try #require(vm.status()?.guestUpdate == .updated)
+            try #require(approved == manual)
             let queue = try await waitForQueue(vm, boot: boot) { $0.jobs.last?.state == .verified }
             try #require(queue.jobs.last?.observedVersion != nil && queue.jobs.last?.boot == boot.id)
             try await vm.waitForCleanShutdown(bootID: boot.id)
-            if changed {
+            if changed || manual {
                 try work.removeCloneWorkspace(
                     matching: checkpoint, records: records, revisions: bases, workspace: .guestUpdate)
             }
@@ -158,7 +172,15 @@ struct VMGuestCommandProofTests {
             let revision = try offline.installationQueue.read().revision
             try offline.editStoppedQueue(.installOnline(.commandLineTools), revision: revision)
             try offline.editStoppedQueue(.install(item), revision: offline.installationQueue.read().revision)
-            let first = try await startOfflineQueue(offline)
+            let note = work.library.root.appending(path: "proof-note.txt")
+            try Data("Additional Files proof".utf8).write(to: note, options: .withoutOverwriting)
+            let files = VMInstallerSelection(tools: [:], additionalFiles: [note])
+            let first = try await offline.start(
+                showConsole: false, offline: true, installers: files, guestCommands: false)
+            try #require(first.installerShare == .attached && first.additionalInstallerFiles == true)
+            let run = VMDeveloperToolsRun(runtime: offline, id: first.id)
+            let folder = try #require(GuestDeveloperToolsJob.additionalFilesDirectory(in: run.directory))
+            try #require(try Data(contentsOf: folder.appending(path: note.lastPathComponent)) == Data(contentsOf: note))
             let result = try await waitForQueue(offline, boot: first) { $0.jobs.last?.state == .verified }
             try #require(result.jobs.map(\.state) == [.waiting, .verified])
             try #require(result.jobs.first?.attempt == nil && result.jobs.last?.observedVersion == item.version)
@@ -179,6 +201,7 @@ struct VMGuestCommandProofTests {
             try #require(try offline.installationQueue.read().jobs.first?.state == .waiting)
             try offline.request(.stop, boot: first)
             try await offline.waitForCleanShutdown(bootID: first.id)
+            try #require(!FileManager.default.fileExists(atPath: run.directory.path))
             try work.removeCloneWorkspace(
                 matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
         } catch {
