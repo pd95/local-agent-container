@@ -105,10 +105,18 @@ app to see its Git revision and signed ID. Use `agentctl vm status --name NAME -
 for these details in the CLI. Older Guests may show **Version unavailable**. A new build number
 alone never requires replacement.
 
-On ordinary offline starts, AgentVM automatically updates a compatible Guest
+On ordinary connected and disconnected starts, AgentVM automatically updates a compatible Guest
 when the signed copy in AgentVM Setup has different Guest code. Changes to
 Manager or the Git revision alone skip replacement. The guest must sign in
 and run AgentVM-Guest. The console can stay closed.
+
+Online tools and local Command Line Tools, Homebrew and Xcode installers
+require the running Guest to match the signed worker in AgentVM Setup.
+When one of these jobs is ready at startup, AgentVM can replace Guest once
+to match that worker, even when the source code is unchanged. It checks the
+new session before starting the job. If you skip automatic updates or the
+replacement cannot be confirmed, the job waits. Finish active work and
+choose **Update Guest…** in Manager. Other eligible jobs can continue.
 
 Guest Commands stay disabled unless enabled for this boot. With
 `agentctl vm start --name NAME --headless --no-network --allow-exec --wait-for-guest`,

@@ -54,6 +54,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuild: GuestBuild.Report?
     var guestBuildObservedAt: TimeInterval?
     var guestUpdateControl: String?
+    var pendingInstallerJob: UUID?
     var installer: GuestInstallerWire.Progress?
     var xcodeFirstLaunch: UUID?
     var xcodeApproval: UUID?
@@ -196,6 +197,12 @@ struct VMBoot: Codable, Equatable, Sendable {
         if guestUpdate == .reconnecting { return "Waiting for AgentVM-Guest to reconnect…" }
         if !guestIsConnected(at: uptime) { return "Open Console, sign in if needed and open AgentVM-Guest." }
         let report = liveGuestBuild(at: uptime)
+        if pendingInstallerJob != nil, report?.matchesInstallerBuild == false {
+            if canUpdateGuest(at: uptime) {
+                return "Installation is waiting for a matching signed build. Choose Update Guest… in Manager."
+            }
+            return "Installation is waiting for a matching signed build. Check AgentVM Setup in Console."
+        }
         if let finished = guestUpdateFinishedAt, (0...30).contains(uptime - finished),
             let report, report.session == guestUpdateSession
         {
@@ -230,10 +237,17 @@ struct VMBoot: Codable, Equatable, Sendable {
     }
 
     private func canUpdateGuest(at uptime: TimeInterval) -> Bool {
-        guard guestUpdateControl != nil, guestUpdate?.pending != true, let report = liveGuestBuild(at: uptime),
-            report.supportsUpdate, let offered = report.offered
+        guard guestUpdateControl != nil, guestUpdate?.pending != true, let report = liveGuestBuild(at: uptime)
         else { return false }
-        return report.installed.needsUpdate(from: offered)
+        return report.needsUpdate(installerJob: pendingInstallerJob)
+    }
+
+    func updateRequest(for report: GuestBuild.Report) -> GuestUpdate.Request? {
+        guard let offered = report.offered, report.needsUpdate(installerJob: pendingInstallerJob) else { return nil }
+        return .init(
+            id: UUID(), hostBoot: id, session: report.session, installed: report.installed.identity,
+            offered: offered.identity,
+            installerJob: report.installed.needsUpdate(from: offered) ? nil : pendingInstallerJob)
     }
 
     func hasVerifiedGuestSetup(_ journal: VMGuestSetupJournal?) -> Bool {
@@ -311,11 +325,8 @@ struct VMRuntime {
         guard let current = status(), current.id == boot.id, current.canUpdateGuest,
             let path = current.guestUpdateControl, let report = current.liveGuestBuild(),
             report == boot.guestBuild, current.guestCommandReadiness == boot.guestCommandReadiness,
-            let offered = report.offered
+            let request = current.updateRequest(for: report)
         else { throw AgentVMError("Check the current Guest build and try again.") }
-        let request = GuestUpdate.Request(
-            id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
-            offered: offered.identity)
         let approval = VMGuestUpdateController.Approval(vm: record.id, action: .update(request))
         try await sendGuestAction(approval, path: path)
     }
@@ -883,7 +894,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         self.startsGuestCommands = startsGuestCommands
         checkStartupUpdate =
             !skipGuestUpdate && runtime.record.automaticGuestUpdates != false
-            && !connected && provisioning == nil && privateNetworkProof == nil && !developerTools
+            && provisioning == nil && privateNetworkProof == nil && !developerTools
         self.cltGrant = cltGrant
     }
 
@@ -1094,13 +1105,20 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             self?.boot.liveGuestBuild()?.supportsOnlineTools == true
                         },
                         networkConnected: { [weak self] in self?.boot.networkConnected == true },
+                        workerAvailable: { [weak self] in self?.boot.liveGuestBuild()?.matchesInstallerBuild == true },
                         packageAttention: { [weak self] jobs in
                             guard let self, !finishing else { return }
+                            let previous = boot.pendingInstallerJob
+                            checkInstallerBuild()
                             let notices = jobs.map {
-                                ($0.id, "\($0.target.title) · \($0.title)")
+                                let status =
+                                    $0.id == boot.pendingInstallerJob ? "Matching Guest build required" : $0.title
+                                return ($0.id, "\($0.target.title) · \(status)")
                             }
                             let messages = Dictionary(uniqueKeysWithValues: notices)
-                            guard messages != boot.packageAttention else { return }
+                            guard messages != boot.packageAttention || previous != boot.pendingInstallerJob else {
+                                return
+                            }
                             boot.packageAttention = messages
                             try? publish()
                         },
@@ -1630,6 +1648,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.guestBuild = contact.guestBuild
             if boot.guestBuild?.offered != offeredGuest { boot.guestBuild?.offered = nil }
             boot.guestBuildObservedAt = boot.guestBuild == nil ? nil : uptime
+            checkInstallerBuild()
             if let report = boot.liveGuestBuild(), report.session != boot.guestUpdateSession {
                 boot.startupUpdateFailure = nil
             }
@@ -1741,14 +1760,18 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
+    private func checkInstallerBuild() {
+        guard installerService != nil, boot.liveGuestBuild()?.matchesInstallerBuild == false else {
+            boot.pendingInstallerJob = nil
+            return
+        }
+        boot.pendingInstallerJob = try? runtime.installationQueue.read().installerJob(connected: boot.networkConnected)
+    }
+
     private func startAutomaticUpdate() {
-        guard !boot.networkConnected, guestCommands?.pinnedGuest == nil, guestCommands?.readiness != .revoked,
-            let report = boot.liveGuestBuild(), report.supportsUpdate, let offered = report.offered,
-            report.installed.needsUpdate(from: offered)
+        guard guestCommands?.pinnedGuest == nil, guestCommands?.readiness != .revoked,
+            let report = boot.liveGuestBuild(), let request = boot.updateRequest(for: report)
         else { return }
-        let request = GuestUpdate.Request(
-            id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
-            offered: offered.identity)
         automaticUpdate = true
         if !approveUpdate(request) { finishUpdate(.unconfirmed) }
     }
@@ -1757,14 +1780,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard !finishing, machine?.state == .running, relayAvailable, refreshRun == nil, codexMigration == nil,
             boot.shutdown == nil,
             !automaticUpdate
-                || (!boot.networkConnected && guestCommands?.pinnedGuest == nil
-                    && guestCommands?.readiness != .revoked),
+                || (guestCommands?.pinnedGuest == nil && guestCommands?.readiness != .revoked),
             runtime.canStartGuestCommands(), guestCommands?.hasActiveWork != true, installerService?.busy != true,
             xcodeMCPController?.active != true, administratorController?.active != true,
             consoleStatus.administratorEnrollment == nil,
             consoleStatus.passwordRequest == nil, let report = boot.liveGuestBuild(), request.hostBoot == boot.id,
             request.matches(report)
         else { return false }
+        if let job = request.installerJob {
+            return (try? runtime.installationQueue.read().installerJob(connected: boot.networkConnected)) == job
+        }
         return true
     }
 

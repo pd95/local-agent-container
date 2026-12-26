@@ -675,7 +675,7 @@ struct ManagerView: View {
                         GridRow {
                             Text("Guest Updates on Startup").foregroundStyle(.secondary)
                             Toggle(
-                                "Update Guest automatically when offline",
+                                "Update Guest automatically",
                                 isOn: Binding(
                                     get: { record.automaticGuestUpdates != false },
                                     set: { model.setAutomaticGuestUpdates($0, for: record) })

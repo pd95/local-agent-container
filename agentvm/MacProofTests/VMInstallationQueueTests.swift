@@ -444,6 +444,28 @@ struct VMInstallationQueueTests {
         }
     }
 
+    @Test func missingMatchingWorkerOnlyBlocksJobsRequiringIt() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        try queue.edit(.installOnline(.commandLineTools), revision: queue.revision)
+        let worker = try #require(queue.jobs.first)
+        try queue.edit(.latestCodex(), revision: queue.revision)
+        #expect(queue.installerJob(connected: true) == worker.id)
+        #expect(queue.installerJob(connected: false) == nil)
+        try queue.resolveLatest(item, revision: queue.revision, workerAvailable: false)
+        let boot = UUID()
+        let allowed = queue.claim(boot: boot, session: session, workerAvailable: false)
+        #expect(allowed?.media == item)
+        let attempt = try #require(allowed?.attempt)
+        queue.record(.init(request: attempt, item: item.id, phase: .complete, version: item.version), session: session)
+        let blocked = queue.claim(boot: boot, session: session, workerAvailable: false)
+        #expect(blocked == nil && queue.jobs.first?.attempt == nil)
+        try queue.edit(.pause(true), revision: queue.revision)
+        #expect(queue.installerJob(connected: true) == nil)
+        try queue.edit(.pause(false), revision: queue.revision)
+        try queue.edit(.cancel(worker.id), revision: queue.revision)
+        #expect(queue.installerJob(connected: true) == nil)
+    }
+
     @Test func onlineToolsWaitForNetworkingAndOnlyBlockDependents() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()

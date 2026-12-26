@@ -354,7 +354,7 @@ final class GuestAppState {
                             session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild(),
                             supportsUpdate: canUpdate, execSession: session, supportsInstallers: true,
                             supportsQueue: true, supportsXcodeSetup: true, supportsPackages: true,
-                            supportsOnlineTools: true)
+                            supportsOnlineTools: true, supportsInstallerUpdate: true)
                     }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
@@ -431,7 +431,9 @@ final class GuestAppState {
     private func canUpdateNow(_ request: GuestUpdate.Request, offered: GuestBuild) -> Bool {
         guard canUpdate, let shutdownSession, let installed = builds.installed else { return false }
         return request.matches(
-            .init(session: shutdownSession, installed: installed, offered: offered, supportsUpdate: true))
+            .init(
+                session: shutdownSession, installed: installed, offered: offered, supportsUpdate: true,
+                supportsInstallerUpdate: true))
     }
 
     private func receiveShutdown(_ request: GuestShutdown.Request) async {

@@ -254,14 +254,14 @@ For the Codex path, place both full Apple silicon packages named
    proof Manager to choose 0.177.3. The test verifies the upgrade and inventory,
    stops the VM and removes the proof workspace.
 
-For connected shutdown and queue isolation, prepare a fresh pair and run
+For connected shutdown and queue isolation, run
 `VMGuestCommandProofTests/verifiesConnectedShutdownAndOfflineQueueIsolation()`
 in **AgentVM Console-Free Proof**. It uses the full Codex package in
 `agentvm/inputs/installers/codex-package-aarch64-apple-darwin.tar.gz`.
 The offline VM must install that package while online CLT waits. The second
 VM uses the official online Codex installer and requests automatic shutdown.
 Check both boot identities, network states, verified versions and clean stops.
-The test removes the proof workspace on success.
+The test creates its own fresh pair and removes the proof workspace.
 
 For an independent app check, prepare a fresh pair and run
 `VMGuestCommandProofTests/installsOfflineApplicationFormats()`. It creates
@@ -366,6 +366,16 @@ two disposable clones with the current update-capable Guest. Build a different
 Guest revision with the same signing configuration before running either
 proof below. A Manager-only edit leaves the Guest fingerprint unchanged.
 Each proof consumes its own pair of clones.
+
+For connected startup, prepare one pair with `preparesOfflineGuestUpdateProof()`
+and rebuild Guest without changing its sources. Run
+`VMGuestCommandProofTests/updatesConnectedGuestForInstaller()`. The first
+clone checks quiet startup, the one-boot opt-out and a queued online Codex
+install with automatic replacement. Change Guest source, rebuild and run
+`updatesConnectedGuestAfterSourceChange()` with the remaining clone.
+Both installs require a matching signed replacement, a new Guest session,
+verified Codex and clean automatic shutdown with Guest Commands disabled.
+The second test removes the workspace.
 
 Run `VMGuestCommandProofTests/updatesOfflineBeforeGrantingCommands()` for
 automatic startup. It starts one clone with `--no-guest-update`, updates the

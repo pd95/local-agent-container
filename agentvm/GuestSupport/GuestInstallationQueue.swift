@@ -77,6 +77,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         var manualConfirmed: Bool?
 
         var firstLaunchCheck: Bool { target.tool == .xcode && media == nil }
+        var needsInstallerBuild: Bool {
+            onlineTool != nil || (media?.kind.tool != nil && media?.kind != .codex)
+        }
 
         var title: String {
             switch state {
@@ -248,9 +251,17 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         }
     }
     var next: Job? { next(connected: true) }
-    func next(connected: Bool) -> Job? {
-        guard canDispatch else { return nil }
-        return waiting.first { blocker(for: $0) == nil && (connected || $0.onlineTool == nil) }
+    private func eligible(connected: Bool) -> [Job] {
+        guard canDispatch else { return [] }
+        return waiting.filter { blocker(for: $0) == nil && (connected || $0.onlineTool == nil) }
+    }
+
+    func installerJob(connected: Bool) -> UUID? {
+        eligible(connected: connected).first(where: \.needsInstallerBuild)?.id
+    }
+
+    func next(connected: Bool, workerAvailable: Bool = true) -> Job? {
+        eligible(connected: connected).first { workerAvailable || !$0.needsInstallerBuild }
     }
     var firstLaunchJob: Job? { jobs.first { $0.needsFirstLaunch == true && $0.superseded != true } }
     private var canDispatch: Bool { !paused && running == nil }
@@ -456,9 +467,10 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     }
 
     mutating func resolveLatest(
-        _ item: GuestInstallerItem?, revision expected: UUID, connected: Bool = true
+        _ item: GuestInstallerItem?, revision expected: UUID, connected: Bool = true, workerAvailable: Bool = true
     ) throws {
-        guard expected == revision, let job = next(connected: connected), job.latestCompatible == true,
+        guard expected == revision, let job = next(connected: connected, workerAvailable: workerAvailable),
+            job.latestCompatible == true,
             job.media == nil,
             let index = jobs.firstIndex(where: { $0.id == job.id })
         else { throw unavailable }
@@ -501,9 +513,10 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
     mutating func beginDownload(
         _ offer: GuestCodexOffer, revision expected: UUID, boot: UUID, session: GuestShutdown.Session,
-        connected: Bool = true
+        connected: Bool = true, workerAvailable: Bool = true
     ) throws -> Job {
-        guard revision == expected, let job = next(connected: connected), let approved = job.offer, job.media == nil,
+        guard revision == expected, let job = next(connected: connected, workerAvailable: workerAvailable),
+            let approved = job.offer, job.media == nil,
             let index = jobs.firstIndex(where: { $0.id == job.id }), offer.isValid
         else { throw unavailable }
         if job.downloadPinned == true {
@@ -553,7 +566,8 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     }
 
     mutating func claim(
-        boot: UUID, session: GuestShutdown.Session, recovering: Bool = false, connected: Bool = true
+        boot: UUID, session: GuestShutdown.Session, recovering: Bool = false, connected: Bool = true,
+        workerAvailable: Bool = true
     ) -> Job? {
         if let shutdown, shutdown.boot != boot { disarmShutdown(boot: shutdown.boot) }
         if let active = running {
@@ -575,7 +589,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             revision = UUID()
             return jobs[index]
         }
-        guard let next = next(connected: connected),
+        guard let next = next(connected: connected, workerAvailable: workerAvailable),
             next.media != nil || next.firstLaunchCheck || next.package != nil || next.onlineTool != nil,
             let index = jobs.firstIndex(where: { $0.id == next.id })
         else { return nil }

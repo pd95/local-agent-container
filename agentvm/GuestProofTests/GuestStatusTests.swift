@@ -239,6 +239,29 @@ struct GuestStatusTests {
         #expect(boot.guestGuidance(at: 132) == nil)
     }
 
+    @Test func equivalentRebuildNeedsAnExplicitInstallerJobAndGuestSupport() throws {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let fingerprint = String(repeating: "a", count: 64)
+        let installed = GuestBuild(identity: Data(repeating: 1, count: 20), fingerprint: fingerprint)
+        let offered = GuestBuild(identity: Data(repeating: 2, count: 20), fingerprint: fingerprint)
+        var report = GuestBuild.Report(session: session, installed: installed, offered: offered, supportsUpdate: true)
+        var boot = VMBoot(id: UUID(), networkConnected: true)
+        #expect(boot.updateRequest(for: report) == nil)
+        boot.pendingInstallerJob = UUID()
+        #expect(boot.updateRequest(for: report) == nil)
+        report.supportsInstallerUpdate = true
+        let request = try #require(boot.updateRequest(for: report))
+        #expect(request.installerJob == boot.pendingInstallerJob && request.matches(report))
+        report.offered = nil
+        #expect(!request.matches(report) && boot.updateRequest(for: report) == nil)
+        report.offered = installed
+        #expect(!request.matches(report) && boot.updateRequest(for: report) == nil)
+        report.offered = GuestBuild(identity: offered.identity, fingerprint: String(repeating: "b", count: 64))
+        boot.pendingInstallerJob = nil
+        let changed = try #require(boot.updateRequest(for: report))
+        #expect(changed.installerJob == nil && changed.matches(report))
+    }
+
     @Test func startupWaitsForTheSetupMountButAllowsLegacyGuests() {
         var check = GuestStartupCheck()
         let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())

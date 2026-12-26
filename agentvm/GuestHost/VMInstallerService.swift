@@ -96,6 +96,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let packagesSupported: () -> Bool
     private let onlineToolsSupported: () -> Bool
     private let networkConnected: () -> Bool
+    private let workerAvailable: () -> Bool
     private let packageAttention: ([GuestInstallationQueue.Job]) -> Void
     private var guestAttempt: (id: UUID, session: GuestShutdown.Session)?
     private var needsRecovery = false
@@ -140,6 +141,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         packagesSupported: @escaping () -> Bool = { false },
         onlineToolsSupported: @escaping () -> Bool = { false },
         networkConnected: @escaping () -> Bool = { false },
+        workerAvailable: @escaping () -> Bool = { true },
         packageAttention: @escaping ([GuestInstallationQueue.Job]) -> Void = { _ in },
         releases: @escaping (String?) async throws -> [GuestCodexOffer] = VMCodexReleases.fetch,
         download: VMCodexDownload? = nil,
@@ -181,6 +183,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         self.packagesSupported = packagesSupported
         self.onlineToolsSupported = onlineToolsSupported
         self.networkConnected = networkConnected
+        self.workerAvailable = workerAvailable
         self.packageAttention = packageAttention
         self.shutdown = shutdown
         self.firstLaunch = firstLaunch
@@ -254,8 +257,10 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     }
 
     private func updateAttention(_ state: GuestInstallationQueue) {
+        let blocked = workerAvailable() ? nil : state.installerJob(connected: networkConnected())
         let notices = state.jobs.filter {
-            ($0.package != nil || $0.onlineTool != nil) && ($0.state == .failed || $0.state == .interrupted)
+            $0.id == blocked
+                || ($0.package != nil || $0.onlineTool != nil) && ($0.state == .failed || $0.state == .interrupted)
                 || ($0.onlineTool != nil && $0.state == .running && $0.onlineTool != .codex)
         }
         packageAttention(notices)
@@ -293,7 +298,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         updateAttention(state)
 
         let connected = networkConnected()
-        let next = state.next(connected: connected)
+        let next = state.next(connected: connected, workerAvailable: workerAvailable())
         let candidate = state.running ?? next
         if candidate?.onlineTool != nil, !onlineToolsSupported() {
             return .failed("Update Guest to continue this online installation.")
@@ -322,7 +327,9 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             }.value
             guard !stopping, !busy, worker == nil, current() == session, queueSupported() else { return .accepted }
             try queue.update {
-                try $0.resolveLatest(selection, revision: state.revision, connected: networkConnected())
+                try $0.resolveLatest(
+                    selection, revision: state.revision, connected: networkConnected(),
+                    workerAvailable: workerAvailable())
             }
         }
         if try queue.update({ $0.takeShutdown(boot: boot, session: session) }) {
@@ -335,7 +342,9 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             || (state.running?.package != nil && state.running?.state == .running)
             || (state.running?.onlineTool != nil && state.running?.state == .running)
         let claimed = try queue.update {
-            $0.claim(boot: boot, session: session, recovering: recovering, connected: networkConnected())
+            $0.claim(
+                boot: boot, session: session, recovering: recovering, connected: networkConnected(),
+                workerAvailable: workerAvailable())
         }
         guard let job = claimed, let attempt = job.attempt else { return .accepted }
         needsRecovery = false
@@ -415,7 +424,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             }
             let request = try store.update {
                 try $0.beginDownload(
-                    offer, revision: revision, boot: boot, session: session, connected: networkConnected())
+                    offer, revision: revision, boot: boot, session: session, connected: networkConnected(),
+                    workerAvailable: workerAvailable())
             }
             claimed = request
             let item = try await download.fetch(offer) { _ in }

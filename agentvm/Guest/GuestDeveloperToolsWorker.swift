@@ -515,7 +515,7 @@ enum GuestDeveloperToolsWorker {
         guard identity.count == 20, SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
             let requirement, SecCodeCheckValidity(selfCode, [], requirement) == errSecSuccess
         else {
-            throw GuestDeveloperToolsError("Update AgentVM-Guest from the VM’s setup share before installing tools.")
+            throw GuestDeveloperToolsError("Choose Update Guest… in Manager to match the signed installer build.")
         }
         let url = mountedApp.appending(path: "Contents/MacOS/AgentVM-Guest")
         let (file, size) = try GuestDeveloperToolsJob.openFile(url)

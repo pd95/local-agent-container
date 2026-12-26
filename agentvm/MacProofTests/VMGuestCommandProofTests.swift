@@ -16,12 +16,127 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func updatesConnectedGuestForInstaller() async throws {
+        try await verifyConnectedUpdate(changed: false)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func updatesConnectedGuestAfterSourceChange() async throws {
+        try await verifyConnectedUpdate(changed: true)
+    }
+
+    private func verifyConnectedUpdate(changed: Bool) async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.guestUpdate)
+        let checkpoint = try #require(try work.reservation())
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        try #require(records.count == 3 && bases.count == 1)
+        let suffix = changed ? "Enabled" : "Disabled"
+        let record = try #require(records.first { $0.name == "AgentVM Proof — Guest Update " + suffix })
+        try #require(record.baseRevisionID == bases.first?.id && record.automaticGuestUpdates != false)
+        let vm = VMRuntime(library: work.library, record: record)
+        do {
+            if !changed {
+                try await checkQuietConnectedStart(vm)
+                try await checkOptedOutInstallation(vm)
+            }
+            let schedule = VMRuntime.ScheduledInstallation(
+                edit: .installOnline(.codex), revision: try vm.installationQueue.read().revision,
+                shutDownWhenFinished: true)
+            let boot = try await vm.start(
+                showConsole: false, offline: false, guestCommands: false, scheduled: schedule)
+            let deadline = ContinuousClock.now + .seconds(90)
+            var original: GuestBuild.Report?
+            while .now < deadline {
+                let current = try #require(vm.status())
+                try #require(current.id == boot.id && current.networkConnected && current.consoleVisible == false)
+                try #require(current.guestCommandSocket == nil && current.guestCommandReadiness == nil)
+                if let failure = current.startupUpdateFailure { throw AgentVMError(failure) }
+                if let report = current.liveGuestBuild(), let offered = report.offered {
+                    if current.guestUpdate == .updated {
+                        let prior = try #require(original)
+                        try #require(report.matchesInstallerBuild && report.session.app != prior.session.app)
+                        try #require(report.session.guestBoot == prior.session.guestBoot)
+                        try #require(report.session.user == prior.session.user && prior.offered == offered)
+                        break
+                    }
+                    if !report.matchesInstallerBuild {
+                        try #require(report.installed.needsUpdate(from: offered) == changed)
+                        try #require((report.installed.fingerprint == offered.fingerprint) != changed)
+                        original = report
+                        try #require(try vm.installationQueue.read().jobs.last?.attempt == nil)
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            try #require(vm.status()?.guestUpdate == .updated)
+            let queue = try await waitForQueue(vm, boot: boot) { $0.jobs.last?.state == .verified }
+            try #require(queue.jobs.last?.observedVersion != nil && queue.jobs.last?.boot == boot.id)
+            try await vm.waitForCleanShutdown(bootID: boot.id)
+            if changed {
+                try work.removeCloneWorkspace(
+                    matching: checkpoint, records: records, revisions: bases, workspace: .guestUpdate)
+            }
+        } catch {
+            try await retireUnavailableGuest(vm)
+            throw error
+        }
+    }
+
+    private func checkQuietConnectedStart(_ vm: VMRuntime) async throws {
+        let boot = try await vm.start(showConsole: false, offline: false, guestCommands: false)
+        let deadline = ContinuousClock.now + .seconds(90)
+        while .now < deadline {
+            let current = try #require(vm.status())
+            try #require(current.id == boot.id && current.networkConnected && current.guestUpdate == nil)
+            if let report = current.liveGuestBuild(), let offered = report.offered {
+                try #require(!report.matchesInstallerBuild && !report.installed.needsUpdate(from: offered))
+                try #require(!current.canUpdateGuest && current.guestCommandSocket == nil)
+                try vm.request(.stop, boot: boot)
+                try await vm.waitForCleanShutdown(bootID: boot.id)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw AgentVMError("No signed Guest comparison on connected startup.")
+    }
+
+    private func checkOptedOutInstallation(_ vm: VMRuntime) async throws {
+        let schedule = VMRuntime.ScheduledInstallation(
+            edit: .installOnline(.codex), revision: try vm.installationQueue.read().revision,
+            shutDownWhenFinished: true)
+        let boot = try await vm.start(
+            showConsole: false, offline: false, guestCommands: false, skipGuestUpdate: true, scheduled: schedule)
+        let deadline = ContinuousClock.now + .seconds(90)
+        while .now < deadline {
+            let current = try #require(vm.status())
+            try #require(current.id == boot.id && current.networkConnected && current.guestUpdate == nil)
+            let queue = try vm.installationQueue.read()
+            let job = try #require(queue.jobs.first)
+            try #require(job.state == .waiting && job.attempt == nil && current.guestCommandSocket == nil)
+            if current.canUpdateGuest, current.packageAttention?[job.id] != nil {
+                try #require(current.pendingInstallerJob == job.id)
+                try #require(current.guestGuidance?.contains("Update Guest") == true)
+                try vm.request(.stop, boot: boot)
+                try await vm.waitForCleanShutdown(bootID: boot.id)
+                try vm.editStoppedQueue(.cancel(job.id), revision: vm.installationQueue.read().revision)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw AgentVMError("The opted-out installation did not show a matching-build requirement.")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func preparesOfflineInstallerProof() async throws {
         try await prepareClones(workspace: .installerLibrary, title: "Installer Library")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func verifiesConnectedShutdownAndOfflineQueueIsolation() async throws {
+        try await preparesOfflineInstallerProof()
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
         let work = try seed.openOwnedWorkspace(.installerLibrary)
@@ -54,7 +169,8 @@ struct VMGuestCommandProofTests {
             let second = try await connected.start(
                 showConsole: false, offline: false, guestCommands: false, scheduled: schedule)
             try #require(second.networkConnected && second.guestCommandSocket == nil)
-            try await connected.waitForCleanShutdown(bootID: second.id, timeout: .seconds(240))
+            _ = try await waitForQueue(connected, boot: second) { $0.jobs.first?.state == .verified }
+            try await connected.waitForCleanShutdown(bootID: second.id)
             let finished = try connected.installationQueue.read()
             try #require(finished.jobs.count == 1 && finished.jobs.first?.state == .verified)
             try #require(finished.jobs.first?.onlineTool == .codex && finished.jobs.first?.observedVersion != nil)
@@ -67,6 +183,8 @@ struct VMGuestCommandProofTests {
                 matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
         } catch {
             for vm in vms { try await retireUnavailableGuest(vm) }
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
             throw error
         }
     }
@@ -484,7 +602,8 @@ struct VMGuestCommandProofTests {
         while .now < deadline {
             let current = try #require(vm.status())
             try #require(current.id == boot.id && current.consoleVisible == false)
-            try #require(current.guestCommandSocket == nil && !current.networkConnected)
+            try #require(current.guestCommandSocket == nil && current.networkConnected == boot.networkConnected)
+            if let failure = current.startupUpdateFailure { throw AgentVMError(failure) }
             let queue = try vm.installationQueue.read()
             if until(queue) { return queue }
             if !expectedFailure, queue.jobs.contains(where: { $0.state == .failed || $0.state == .interrupted }) {
