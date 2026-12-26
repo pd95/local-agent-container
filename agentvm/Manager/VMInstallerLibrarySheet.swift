@@ -14,7 +14,9 @@ struct VMSoftwareInventoryView: View {
                 if let inventory {
                     let date = inventory.observedAt.formatted(date: .abbreviated, time: .shortened)
                     Text("\(snapshot ? "Snapshot" : "Last checked") · \(date)").foregroundStyle(.secondary)
-                    if inventory.entries.isEmpty { Text("No additional software detected.") }
+                    if inventory.entries.isEmpty && inventory.packagesObservedAt == nil {
+                        Text("No additional software detected.")
+                    }
                     ForEach(inventory.entries) { item in
                         HStack {
                             Text(item.name).help(item.id)
@@ -22,6 +24,13 @@ struct VMSoftwareInventoryView: View {
                             Text(item.version ?? "Version unknown").foregroundStyle(.secondary)
                             if item.managed == true { Text("Installed by AgentVM").foregroundStyle(.secondary) }
                         }
+                    }
+                    if let packages = inventory.packages {
+                        if let observed = inventory.packagesObservedAt {
+                            let checked = observed.formatted(date: .abbreviated, time: .shortened)
+                            Text("Packages checked · \(checked)").foregroundStyle(.secondary)
+                        }
+                        GuestPackageInventoryView(snapshot: packages)
                     }
                 } else {
                     Text("Inventory unavailable").foregroundStyle(.secondary)
@@ -309,10 +318,23 @@ struct VMInstallationQueueView: View {
     @State private var queue: GuestInstallationQueue?
     @State private var problem: String?
     @State private var editing = false
+    @State private var installingPackage = false
 
     var body: some View {
         VStack(alignment: .leading) {
             if let queue {
+                if let boot, boot.liveGuestBuild()?.supportsPackages == true, boot.guestUpdateControl != nil {
+                    let packages = GuestSoftwareInventory.read(from: runtime.directory)?.packages
+                    Button("Install Package…") { installingPackage = true }
+                        .disabled(packages == nil || editing || boot.guestUpdate?.pending == true)
+                        .sheet(isPresented: $installingPackage) {
+                            if let packages {
+                                GuestPackageSheet(queue: queue, snapshot: packages, offline: !boot.networkConnected) {
+                                    try await runtime.editQueue($0, revision: queue.revision, boot: boot)
+                                }
+                            }
+                        }
+                }
                 GuestInstallationQueueView(queue: queue, stopped: boot == nil) { edit in
                     Task {
                         editing = true

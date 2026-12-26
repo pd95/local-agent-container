@@ -75,7 +75,12 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let queue: VMInstallationQueueStore?
     private let boot: UUID?
     private let queueSupported: () -> Bool
+
     private let xcodeSetupSupported: () -> Bool
+    private let packagesSupported: () -> Bool
+    private let networkConnected: () -> Bool
+    private let packageAttention: ([GuestInstallationQueue.Job]) -> Void
+    private var packageAttempt: (id: UUID, session: GuestShutdown.Session)?
     private var needsRecovery = false
     private var offers: [GuestCodexOffer] = []
     private var offerSession: GuestShutdown.Session?
@@ -86,7 +91,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let shutdown: () -> Void
     private let firstLaunch: (UUID?) -> Void
 
-    var busy: Bool { active?.progress.busy == true || downloadTask != nil }
+    var busy: Bool { active?.progress.busy == true || downloadTask != nil || packageAttempt != nil }
 
     func requestInventory(session: GuestShutdown.Session) -> Bool {
         guard !stopping, current() == session else { return false }
@@ -113,7 +118,11 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         storage: VMInstallerStorage, current: @escaping () -> GuestShutdown.Session?,
         queue: VMInstallationQueueStore? = nil, boot: UUID? = nil,
         queueSupported: @escaping () -> Bool = { true },
+
         xcodeSetupSupported: @escaping () -> Bool = { false },
+        packagesSupported: @escaping () -> Bool = { false },
+        networkConnected: @escaping () -> Bool = { false },
+        packageAttention: @escaping ([GuestInstallationQueue.Job]) -> Void = { _ in },
         releases: @escaping (String?) async throws -> [GuestCodexOffer] = VMCodexReleases.fetch,
         download: VMCodexDownload? = nil,
         shutdown: @escaping () -> Void = {},
@@ -149,7 +158,11 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         self.queue = queue
         self.boot = boot
         self.queueSupported = queueSupported
+
         self.xcodeSetupSupported = xcodeSetupSupported
+        self.packagesSupported = packagesSupported
+        self.networkConnected = networkConnected
+        self.packageAttention = packageAttention
         self.shutdown = shutdown
         self.firstLaunch = firstLaunch
         self.current = current
@@ -174,6 +187,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     }
 
     func observe(_ session: GuestShutdown.Session?, at now: ContinuousClock.Instant = .now) {
+        if let session, packageAttempt?.session != session { packageAttempt = nil }
         if let session, session != downloadingSession { downloadTask?.cancel() }
         if let session, session != offerSession {
             offers = []
@@ -193,16 +207,26 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         guard let queue, queueSupported(), !stopping, current() == session else {
             throw AgentVMError("Reconnect Guest to change the installation queue.")
         }
+
         switch edit {
         case .installXcode, .finishXcode:
             guard xcodeSetupSupported() else { throw AgentVMError("Update Guest before installing Xcode.") }
         default: break
         }
-        return try queue.update { state in
+        guard !edit.addsPackage || packagesSupported() else {
+            throw AgentVMError("Update Guest to install packages.")
+        }
+        let updated = try queue.update { state in
             try state.edit(edit, revision: revision)
             if state.running?.state != .downloading { downloadTask?.cancel() }
             return state
         }
+        updateAttention(updated)
+        return updated
+    }
+
+    private func updateAttention(_ state: GuestInstallationQueue) {
+        packageAttention(state.jobs.filter { $0.package != nil && ($0.state == .failed || $0.state == .interrupted) })
     }
 
     @discardableResult
@@ -229,11 +253,19 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         if let pending, let active, active.session == session, active.progress.phase == .waiting {
             return .install(request: active.progress.request, item: pending)
         }
-        guard !busy, worker == nil, queueSupported(), let queue, let boot else { return .accepted }
+        guard active?.progress.busy != true, downloadTask == nil, worker == nil, queueSupported(),
+            let queue, let boot
+        else { return .accepted }
         let state = try queue.read()
         firstLaunch(state.firstLaunchJob?.id)
-        if state.next?.xcodeAgreement != nil, !xcodeSetupSupported() {
+        updateAttention(state)
+
+        let candidate = state.running ?? state.next
+        if !xcodeSetupSupported(), candidate?.xcodeAgreement != nil || candidate?.expectedXcode != nil {
             return .failed("Update Guest to continue the queued Xcode installation.")
+        }
+        if state.running?.package != nil || state.next?.package != nil {
+            guard packagesSupported() else { return .accepted }
         }
         if let next = state.next, next.offer != nil, next.media == nil {
             downloadingSession = session
@@ -258,11 +290,21 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             shutdown()
             return .accepted
         }
-        let recovering = needsRecovery || state.running?.state == .downloading
+        // Guest only polls when idle. A second poll after dispatch means the receipt was lost.
+        let recovering =
+            needsRecovery || state.running?.state == .downloading
+            || (state.running?.package != nil && state.running?.state == .running)
         guard let job = try queue.update({ $0.claim(boot: boot, session: session, recovering: recovering) }),
             let attempt = job.attempt
         else { return .accepted }
         needsRecovery = false
+        if let package = job.package {
+            packageAttempt = (attempt, session)
+            return .package(
+                .init(
+                    job: job.id, attempt: attempt, check: job.check, request: package,
+                    network: networkConnected(), retry: job.packageRetry == true))
+        }
         if job.state == .checking, let check = job.check {
             if job.firstLaunchCheck || job.xcodeAgreement != nil {
                 return .checkXcode(
@@ -430,15 +472,29 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 }
                 firstLaunch(try queue.read().firstLaunchJob?.id)
                 return .accepted
+            case .packageResult(let job, let attempt, let check, let result):
+                guard let queue, queueSupported(), packagesSupported(), packageAttempt?.id == attempt else {
+                    return .failed("Reconnect Guest and check this package.")
+                }
+                let state = try queue.update {
+                    try $0.finishPackage(
+                        job: job, attempt: attempt, check: check, session: request.session, result: result)
+                    return $0
+                }
+                packageAttempt = nil
+                updateAttention(state)
+                return .accepted
             case .inventoryFailed:
                 inventoryStatus("Could not refresh Installed Software. Check Guest and try again.")
                 return .accepted
-            case .inventory(let entries):
-                let inventory = GuestSoftwareInventory(observedAt: Date(), entries: entries)
+            case .inventory(let entries, let packages):
+                let directory = storage.session.deletingLastPathComponent()
+                let inventory = GuestSoftwareInventory.updated(
+                    entries: entries, packages: packages, previous: GuestSoftwareInventory.read(from: directory),
+                    at: Date())
                 guard inventory.isValid else { return .failed("The software inventory is incomplete.") }
-                let path = storage.session.deletingLastPathComponent().appending(path: "software.json")
-                try storage.catalog.library.write(inventory, to: path)
-                inventoryStatus(nil)
+                try storage.catalog.library.write(inventory, to: directory.appending(path: "software.json"))
+                inventoryStatus(entries == nil ? "Could not refresh applications and tools. Check Guest." : nil)
                 return .accepted
             case .poll:
                 if refreshInventory {
