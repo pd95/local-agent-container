@@ -107,38 +107,43 @@ struct GuestInstallerSheet: View {
     let session: GuestShutdown.Session
     @Environment(\.dismiss) private var dismiss
     @State private var selection: String?
+    @State private var product: GuestDeveloperTool? = .codex
+    @State private var downloadOnMac = false
+    @State private var latestCompatible = false
     @State private var prerequisite: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Install Software").font(.title2.bold())
-            if controller.items.first(where: { $0.id == selection })?.kind == .codex,
-                let installed = controller.observations.status(for: .codex, session: session)
-            {
-                Text("Installed Codex CLI · \(installed.summary)")
+            if let product, let installed = controller.observations.status(for: product, session: session) {
+                Text("\(product.title) · \(installed.summary)")
             }
-            if !controller.items.isEmpty {
-                Picker("Installer", selection: $selection) {
-                    ForEach(controller.items) { item in
-                        Text("\(item.label) · \(item.id.prefix(6))").tag(Optional(item.id))
+            GuestInstallerPicker(
+                items: controller.items, product: $product, selection: $selection, download: $downloadOnMac,
+                latestCompatible: $latestCompatible
+            )
+            .disabled(controller.editingQueue)
+            if let queue = controller.queue {
+                if downloadOnMac {
+                    GuestCodexChoices(
+                        offers: controller.offers, installed: controller.items, queue: queue, offlineGuest: true,
+                        browse: { version in
+                            Task { await controller.browseCodex(version: version, session: session) }
+                        },
+                        select: { offer, latest, reapprove in
+                            Task {
+                                let edit: GuestInstallationQueue.Edit =
+                                    reapprove.map { .approveDownload($0, offer) }
+                                    ?? .downloadCodex(offer, latest: latest, after: prerequisite)
+                                await controller.editQueue(edit, session: session)
+                            }
+                        })
+                } else if product == .codex, selection != nil {
+                    Picker("Version", selection: $latestCompatible) {
+                        Text("Selected Version").tag(false)
+                        Text("Latest Compatible in Library").tag(true)
                     }
                 }
-                .disabled(controller.editingQueue)
-            } else if !controller.busy && controller.problem == nil {
-                Text("Add an installer to the Mac’s Installer Library, then refresh.")
-            }
-            if let queue = controller.queue {
-                GuestCodexChoices(
-                    offers: controller.offers, installed: controller.items, queue: queue, offlineGuest: true,
-                    browse: { version in Task { await controller.browseCodex(version: version, session: session) } },
-                    select: { offer, latest, reapprove in
-                        Task {
-                            let edit: GuestInstallationQueue.Edit =
-                                reapprove.map { .approveDownload($0, offer) }
-                                ?? .downloadCodex(offer, latest: latest, after: prerequisite)
-                            await controller.editQueue(edit, session: session)
-                        }
-                    })
                 GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
                 ScrollView {
                     GuestInstallationQueueView(queue: queue) { edit in
@@ -149,31 +154,27 @@ struct GuestInstallerSheet: View {
             }
             if let message = controller.message { Text(message) }
             if let problem = controller.problem { Text(problem).foregroundStyle(.red) }
-            if controller.items.first(where: { $0.id == selection })?.kind == .xcode {
-                if controller.queue == nil {
-                    Text("Update Manager before installing Xcode.").foregroundStyle(.secondary)
-                } else {
-                    XcodeAgreementNotice()
-                }
+            if controller.queue == nil {
+                Text("Reconnect or update Manager to use the installation queue.").foregroundStyle(.secondary)
             }
             HStack {
                 Button("Refresh") { Task { await refresh() } }
                     .disabled(controller.busy)
                 Spacer()
                 Button("Close") { dismiss() }
-                if let item = controller.items.first(where: { $0.id == selection }) {
-                    let queued = controller.queue?.canStartNow == false || prerequisite != nil || controller.busy
+                if let queue = controller.queue, !downloadOnMac,
+                    let item = GuestInstallerPicker.selected(in: controller.items, product: product, id: selection)
+                {
+                    let queued = !queue.canStartNow || prerequisite != nil || controller.busy
                     let action = item.kind == .manual ? "Open in Finder" : "Install"
                     Button(queued ? "Add to Queue" : action) {
                         Task {
-                            if controller.queue != nil {
-                                await controller.editQueue(.install(item, after: prerequisite), session: session)
-                            } else {
-                                await controller.install(item, session: session)
-                            }
+                            let edit: GuestInstallationQueue.Edit =
+                                item.kind == .codex && latestCompatible
+                                ? .latestCodex(after: prerequisite) : .install(item, after: prerequisite)
+                            await controller.editQueue(edit, session: session)
                         }
                     }
-                    .disabled(controller.queue == nil && (controller.busy || item.kind == .xcode))
                     .keyboardShortcut(.defaultAction)
                 }
             }
@@ -188,7 +189,7 @@ struct GuestInstallerSheet: View {
     private func refresh() async {
         await controller.refresh(session: session)
         if !controller.items.contains(where: { $0.id == selection }) {
-            selection = (controller.items.first(where: { $0.kind == .codex }) ?? controller.items.first)?.id
+            selection = controller.items.first(where: { $0.kind.tool == product })?.id
         }
     }
 }

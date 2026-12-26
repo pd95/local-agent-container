@@ -332,6 +332,39 @@ struct VMDeveloperToolsRunTests {
         await service.stop()
     }
 
+    @Test func typedImportsKeepTheirProductAcrossRescansAndRejectWrongFormats() throws {
+        try withRuntime { runtime in
+            let library = VMInstallerLibrary(library: runtime.library)
+            let source = runtime.library.root.appending(path: "Renamed.pkg")
+            try Data("invalid".utf8).write(to: source)
+            #expect(throws: AgentVMError.self) { try library.importInstaller(source, tool: .homebrew) }
+            try Data("xar!fixture".utf8).write(to: source)
+            #expect(throws: GuestDeveloperToolsError.self) { try library.importInstaller(source, tool: .xcode) }
+            let first = try library.importInstaller(source, tool: .homebrew)
+            let second = try library.importInstaller(source, tool: .homebrew)
+            let clt = try library.importInstaller(source, tool: .commandLineTools)
+            let generic = try library.importInstaller(source)
+            #expect(first.kind == .homebrew && second.kind == .homebrew && first.id != second.id)
+            #expect(clt.kind == .commandLineTools && generic.kind == .pkg)
+            #expect(try library.catalog().map(\.id).sorted() == [first, second, clt, generic].map(\.id).sorted())
+            let directory = runtime.library.root.appending(path: "stage")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            let id = UUID()
+            let media = try library.stage(first.id, at: directory, request: id)
+            let job = try GuestDeveloperToolsJob.read(from: directory, id: id).job
+            #expect(media.matches(job) && job.selectedTools == [.homebrew])
+            #expect(job.usesSavedAdministrator != true)
+
+            let archive = runtime.library.root.appending(path: "Xcode.xip")
+            try Data("xar!fixture".utf8).write(to: archive)
+            let xcode = try library.importInstaller(archive)
+            let items = try library.catalog()
+            #expect(xcode.kind == .xcode)
+            #expect(GuestInstallerPicker.selected(in: items, product: nil, id: xcode.id) == nil)
+            #expect(GuestInstallerPicker.selected(in: items, product: .xcode, id: xcode.id) == xcode)
+        }
+    }
+
     @Test func managedCodexSelectionSurvivesImportAndRejectsStaleFinderEntries() throws {
         try withRuntime { runtime in
             let files = FileManager.default

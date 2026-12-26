@@ -355,6 +355,40 @@ struct VMInstallationQueueTests {
         #expect(queue.waiting.count == 1)
     }
 
+    @Test(arguments: [false, true])
+    func localHomebrewDispatchPreservesNetworkChoice(connected: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        try storage.prepare()
+        let source = root.appending(path: "renamed.pkg")
+        try Data("xar!fixture".utf8).write(to: source)
+        let item = try storage.catalog.importInstaller(source, tool: .homebrew)
+        try store.update { try $0.schedule(.install(item), revision: $0.revision, shutdownBoot: nil) }
+        let service = VMInstallerService(
+            storage: storage, current: { session }, queue: store, boot: UUID(),
+            networkConnected: { connected }, report: { _ in })
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        guard case .install(let attempt, let selected) = await service.handle(poll), selected == item else {
+            Issue.record("Expected the same local installer with either network setting.")
+            return
+        }
+        let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: item.id, fromManager: true)
+        guard case .ready(let media) = await service.handle(.init(session: session, operation: prepare)) else {
+            Issue.record("Local Homebrew did not stage.")
+            return
+        }
+        let folder = storage.setup.appending(path: "installers/\(attempt.uuidString)")
+        let job = try GuestDeveloperToolsJob.read(from: folder, id: attempt).job
+        #expect(media.matches(job) && !job.needsNetwork && job.includesHomebrew)
+        #expect(try store.read().running?.attempt == attempt)
+        await service.stop()
+    }
+
     @Test func approvedXcodeWaitsForCompatibleGuestAndRetriesWithoutMedia() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

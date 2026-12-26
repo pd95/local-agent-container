@@ -86,9 +86,12 @@ struct VMInstallerLibrary: Sendable {
         return first
     }
 
-    func importInstaller(_ source: URL, download: GuestCodexOffer? = nil) throws -> GuestInstallerItem {
+    func importInstaller(
+        _ source: URL, tool: GuestDeveloperTool? = nil, download: GuestCodexOffer? = nil
+    ) throws -> GuestInstallerItem {
         try prepareManagedState()
-        let original = try entry(at: source)
+        let original = try entry(at: source, tool: tool)
+        let name = try libraryName(for: original, tool: tool)
         let product = directory.appending(path: original.item.product, directoryHint: .isDirectory)
         let folder = product.appending(path: original.item.version ?? "Unversioned", directoryHint: .isDirectory)
         for path in [product, folder] {
@@ -101,22 +104,43 @@ struct VMInstallerLibrary: Sendable {
         try copy(original, to: temporary)
         let lock = try VMFileLock(at: storageLock, wait: true)
         defer { lock.release() }
-        let destination = folder.appending(path: original.item.name)
+        let destination = folder.appending(path: name)
         if renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0 {
-            return try recordImport(destination, download: download)
+            return try recordImport(destination, kind: original.item.kind, download: download)
         }
         guard errno == EEXIST else { throw AgentVMError("Could not publish the installer.") }
         let unique = folder.appending(path: "\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: unique, withIntermediateDirectories: false)
-        let alternate = unique.appending(path: original.item.name)
+        let alternate = unique.appending(path: name)
         guard renamex_np(temporary.path, alternate.path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not publish the installer.")
         }
-        return try recordImport(alternate, download: download)
+        return try recordImport(alternate, kind: original.item.kind, download: download)
     }
 
-    private func recordImport(_ file: URL, download: GuestCodexOffer?) throws -> GuestInstallerItem {
+    // The library also supports Finder imports. Preserve the selected product across rescans.
+    private func libraryName(for original: Entry, tool: GuestDeveloperTool?) throws -> String {
+        let name = original.item.name
+        guard let tool, try Self.kind(of: original.url) != original.item.kind else { return name }
+        let prefix =
+            switch tool {
+            case .commandLineTools: "Command_Line_Tools"
+            case .homebrew: "Homebrew"
+            case .xcode: "Xcode"
+            case .codex: "codex"
+            }
+        let result = "\(prefix)-\(name)"
+        guard result.utf8.count <= 255 else { throw AgentVMError("Shorten the installer filename and try again.") }
+        return result
+    }
+
+    private func recordImport(
+        _ file: URL, kind: GuestInstallerItem.Kind, download: GuestCodexOffer?
+    ) throws -> GuestInstallerItem {
         let item = try entry(at: file).item
+        guard item.kind == kind else {
+            throw AgentVMError("The imported installer does not match the selected product.")
+        }
         if let download {
             try library.write(download, to: receiptFile(item.id))
         } else {
@@ -205,9 +229,16 @@ struct VMInstallerLibrary: Sendable {
         return results
     }
 
-    func entry(at url: URL) throws -> Entry {
+    func entry(at url: URL, tool: GuestDeveloperTool? = nil) throws -> Entry {
         let name = url.lastPathComponent
-        let kind = try Self.kind(of: url)
+        let kind: GuestInstallerItem.Kind
+        if let tool, let selected = GuestInstallerItem.Kind(rawValue: tool.rawValue) {
+            let installer = try tool.installer(at: url)
+            try Self.checkContainer(installer)
+            kind = selected
+        } else {
+            kind = try Self.kind(of: url)
+        }
         let identity = try Identity(url)
         guard identity.size > 0, kind != .codex || identity.size <= GuestCodexReleaseArchive.maximumBytes else {
             throw AgentVMError("The Codex archive has an invalid size.")
@@ -240,6 +271,26 @@ struct VMInstallerLibrary: Sendable {
             id: id, name: name, version: version, bytes: tree?.bytes ?? identity.size, kind: kind, bundleID: bundleID)
         guard item.isValid else { throw AgentVMError("The installer name or version is invalid.") }
         return Entry(item: item, url: url, identity: identity, tree: tree)
+    }
+
+    private static func checkContainer(_ installer: GuestDeveloperTool.Installer) throws {
+        // Check the container here. The Guest still verifies the product, signature and installed result.
+        let magic: String
+        switch installer.format {
+        case "pkg", "xip": magic = "xar!"
+        case "aea": magic = "AEA1"
+        case "dmg": magic = "koly"
+        default: return
+        }
+        let (file, bytes) = try GuestDeveloperToolsJob.openFile(installer.url)
+        defer { try? file.close() }
+        if installer.format == "dmg" {
+            guard bytes >= 512 else { throw AgentVMError("Choose a complete disk image.") }
+            try file.seek(toOffset: UInt64(bytes - 512))
+        }
+        guard try file.read(upToCount: 4) == Data(magic.utf8) else {
+            throw AgentVMError("The selected file is not a valid .\(installer.format) installer.")
+        }
     }
 
     private static func kind(of url: URL) throws -> GuestInstallerItem.Kind {

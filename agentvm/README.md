@@ -754,8 +754,10 @@ Compatible** to select the newest supported local Codex package when the
 job begins. Guest keeps that selection for retries. If a package disappears,
 refresh the library and choose again.
 
-**Start VM and Install Now** starts a dedicated offline boot with Guest
-Commands disabled. **Shut Down When Finished** applies only to that boot
+**Start VM and Install Now** shows networking and Guest Commands for this
+boot, initially using the VM’s saved settings. Local installers work with
+either network setting. **Shut Down When Finished** is available for a
+disconnected boot with Guest Commands disabled. It applies only to that boot
 and job. Editing the queue, pausing, failure, interruption or an outstanding
 setup step cancels automatic shutdown. If startup fails, the saved job
 remains available in the queue.

@@ -588,8 +588,11 @@ struct VMRuntime {
         var process: Process?
         if let scheduled {
             try checkScheduling()
-            guard !grantsCommands, !networkConnected, provisioning == nil, toolsRun == nil else {
-                throw AgentVMError("Start the installation on a dedicated offline boot.")
+            guard provisioning == nil, toolsRun == nil else {
+                throw AgentVMError("Finish initial setup before starting the queued installation.")
+            }
+            if scheduled.shutDownWhenFinished && (networkConnected || grantsCommands) {
+                throw AgentVMError("Automatic shutdown requires a disconnected VM with Guest Commands disabled.")
             }
             try installationQueue.update {
                 try $0.schedule(
