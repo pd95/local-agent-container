@@ -17,11 +17,12 @@ enum GuestUpdate {
         let session: GuestShutdown.Session
         let installed: Data
         let offered: Data
+        var installerJob: UUID?
 
         func matches(_ report: GuestBuild.Report) -> Bool {
-            report.supportsUpdate && report.session == session && report.installed.identity == installed
+            report.session == session && report.installed.identity == installed
                 && report.offered?.identity == offered
-                && report.offered.map { report.installed.needsUpdate(from: $0) } == true
+                && report.needsUpdate(installerJob: installerJob)
         }
 
         func confirms(_ report: GuestBuild.Report) -> Bool {

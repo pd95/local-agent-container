@@ -252,6 +252,19 @@ struct VMLibrary: Sendable {
         var published = record
         published.name = name
         if let plan = published.setupPlan {
+            if let ids = plan.softwareJobs {
+                let file = stage.appending(path: VMInstallationQueueStore.filename)
+                let queue = try read(GuestInstallationQueue.self, from: file)
+                guard queue.vm == published.id, !ids.isEmpty, ids == queue.setupJobs,
+                    ids == Set(queue.waiting.map(\.id))
+                else {
+                    throw AgentVMError("The initial installation queue changed. Review the software selections.")
+                }
+                let catalog = VMInstallerLibrary(library: self)
+                for job in queue.jobs {
+                    if let item = job.media { try catalog.checkSelection(item.id) }
+                }
+            }
             var progress = VMSetupProgress(plan: plan, supportsGuest: published.supportsAgentVMGuest)
             if published.supportsAgentVMGuest { progress.restart = VMSetupRestart() }
             progress.recordRestore(at: .now)

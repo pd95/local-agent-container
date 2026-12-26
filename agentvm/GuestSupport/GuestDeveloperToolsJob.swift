@@ -81,23 +81,25 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     var usesSavedAdministrator: Bool?
     var xcodeAgreement: String?
     var resumeXcode: GuestXcodeBuild?
+    var onlineJobID: UUID?
 
     var includesHomebrew: Bool { media.contains { $0.tool == .homebrew } }
-    var codexArchive: Media? { media.first { $0.tool == .codex } }
     var administratorMedia: [Media] { media.filter { $0.tool != .codex } }
     var requestedOnlineTools: Set<GuestDeveloperTool> { onlineTools ?? [] }
-    var userTools: Set<GuestDeveloperTool> {
-        codexArchive == nil ? requestedOnlineTools : requestedOnlineTools.union([.codex])
-    }
     var selectedTools: Set<GuestDeveloperTool> {
         let tools = Set(media.map(\.tool)).union(requestedOnlineTools)
         return resumeXcode == nil ? tools : tools.union([.xcode])
     }
     var needsAdministrator: Bool { !administratorMedia.isEmpty || resumeXcode != nil }
     var needsNetwork: Bool { !requestedOnlineTools.isEmpty }
-    var isLocalCLTOnly: Bool { media.map(\.tool) == [.commandLineTools] && !needsNetwork && hasAdditionalFiles != true }
 
     var isValid: Bool {
+        if onlineJobID != nil {
+            return media.isEmpty && requestedOnlineTools.count == 1
+                && requestedOnlineTools.allSatisfy(\.supportsOnlineInstallation)
+                && hasAdditionalFiles != true && usesSavedAdministrator != true
+                && xcodeAgreement == nil && resumeXcode == nil
+        }
         if let resumeXcode {
             return resumeXcode.isValid && xcodeAgreement == nil && media.isEmpty && requestedOnlineTools.isEmpty
                 && hasAdditionalFiles != true && usesSavedAdministrator != true
@@ -105,10 +107,13 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
         if let xcodeAgreement, !media.contains(where: { $0.tool == .xcode && $0.digest == xcodeAgreement }) {
             return false
         }
-        return (!selectedTools.isEmpty || hasAdditionalFiles == true) && Set(media.map(\.tool)).count == media.count
-            && media.allSatisfy(\.isValid) && requestedOnlineTools.allSatisfy(\.supportsOnlineInstallation)
-            && requestedOnlineTools.isDisjoint(with: media.map(\.tool)) && (!needsNetwork || !includesHomebrew)
-            && (usesSavedAdministrator != true || isLocalCLTOnly)
+        guard requestedOnlineTools.isEmpty, usesSavedAdministrator != true else { return false }
+        if hasAdditionalFiles == true { return media.isEmpty }
+        return media.count == 1 && media.allSatisfy(\.isValid) && media.first?.tool != .codex
+    }
+
+    var isAdditionalFilesOnly: Bool {
+        isValid && hasAdditionalFiles == true && selectedTools.isEmpty && resumeXcode == nil
     }
 
     static func read(from directory: URL, id: UUID) throws -> (job: Self, digest: String) {
@@ -119,16 +124,12 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
         return request
     }
 
-    static func mountedJob() throws -> Self? {
-        let request = guestShare.appending(path: filename)
-        var info = stat()
-        if lstat(request.path, &info) == -1, errno == ENOENT { return nil }
-        try verifyInstallerMount(at: guestShare)
-        return try readManifest(from: guestShare).job
+    func matchesOnline(job: UUID, tool: GuestDeveloperTool) -> Bool {
+        isValid && onlineJobID == job && requestedOnlineTools == [tool]
     }
 
     static func additionalFilesDirectory(in share: URL) -> URL? {
-        guard (try? readManifest(from: share).job.hasAdditionalFiles) == true else { return nil }
+        guard (try? readManifest(from: share).job.isAdditionalFilesOnly) == true else { return nil }
         let directory = share.appending(path: additionalFilesName, directoryHint: .isDirectory)
         var info = stat()
         return lstat(directory.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR ? directory : nil
@@ -218,11 +219,13 @@ struct GuestDeveloperToolsReport: Codable, Equatable, Sendable {
         var needsFirstLaunch: Bool?
         var failure: String?
         var xcodeBuild: GuestXcodeBuild?
+        var freshHomebrewPackage: String?
 
         var isValid: Bool {
             (version.map(GuestDetails.isVersionText) ?? (failure != nil))
                 && (build.map(GuestDetails.isVersionText) ?? true)
                 && (needsFirstLaunch != true || tool == .xcode)
+                && (freshHomebrewPackage == nil || (tool == .homebrew && freshHomebrewPackage == version))
                 && (xcodeBuild.map {
                     tool == .xcode && $0.isValid && $0.version == version && $0.build == build
                 } ?? true)
@@ -238,14 +241,10 @@ struct GuestDeveloperToolsReport: Codable, Equatable, Sendable {
     var results: [Result] = []
     var message: String?
     var hasVerifiedResults: Bool?
-    var usedSavedAdministrator: Bool?
-    var cltWasAbsent: Bool?
 
     var isValid: Bool {
         results.count <= GuestDeveloperTool.allCases.count && Set(results.map(\.tool)).count == results.count
             && results.allSatisfy(\.isValid) && (message.map(Self.validMessage) ?? true)
-            && (usedSavedAdministrator != true || (phase.isFinished && results.map(\.tool) == [.commandLineTools]))
-            && (cltWasAbsent == nil || usedSavedAdministrator == true)
     }
 
     private static func validMessage(_ text: String) -> Bool {

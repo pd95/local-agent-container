@@ -15,9 +15,10 @@ enum GuestInstallerWire {
         case edit(GuestInstallationQueue.Edit, revision: UUID)
         case checked(job: UUID, attempt: UUID, check: UUID, result: GuestInstallationQueue.Observation)
         case packageResult(job: UUID, attempt: UUID, check: UUID?, result: GuestPackageTools.Result)
+        case onlineResult(job: UUID, attempt: UUID, result: GuestDeveloperToolsReport.Result)
         case inventory([GuestSoftwareInventory.Entry]?, packages: GuestPackageTools.Snapshot? = nil)
         case inventoryFailed
-        case prepare(request: UUID, item: String, fromManager: Bool = false)
+        case prepare(request: UUID, item: String)
         case release(request: UUID)
         case finish(
             request: UUID, version: String?, manual: Bool = false, verified: Bool = false,
@@ -77,6 +78,7 @@ enum GuestInstallerWire {
         case check(job: UUID, attempt: UUID, check: UUID, target: GuestInstallationQueue.Target)
         case checkXcode(job: UUID, attempt: UUID, check: UUID, launchForSetup: Bool, expected: GuestXcodeBuild? = nil)
         case package(PackageWork)
+        case online(job: UUID, attempt: UUID, tool: GuestDeveloperTool)
         case refreshInventory
         case ready(Media)
         case accepted

@@ -218,6 +218,28 @@ struct BaseStoreTests {
         }
     }
 
+    @Test func rejectsUnfinishedLegacyRefreshWithEmptyQueueAndCleanShutdown() throws {
+        try withSource { original in
+            let library = original.library
+            let store = VMBaseStore(library: library)
+            try original.recordCleanShutdown(bootID: UUID())
+            let base = try store.save(source: original.record, name: "Reusable")
+            let refresh = try makeRefresh(of: base, in: library)
+            try refresh.recordCleanShutdown(bootID: UUID())
+            let queue = try refresh.installationQueue.read()
+            #expect(queue.jobs.isEmpty && queue.revision == refresh.record.id)
+            var progress = try #require(try refresh.readRefreshProgress())
+            progress.unresolvedTools = [.commandLineTools]
+            try refresh.writeRefreshProgress(progress)
+            #expect(throws: AgentVMError.self) { try store.saveRevision(source: refresh.record, replacing: base) }
+            progress.unresolvedTools = []
+            progress.pendingXcode = .init(version: "27.3", build: "27C47")
+            try refresh.writeRefreshProgress(progress)
+            #expect(throws: AgentVMError.self) { try store.save(source: refresh.record, name: "Fork") }
+            #expect(try store.currentRevisions() == [base])
+        }
+    }
+
     @Test func pendingRefreshProtectsItsPredecessorAndRequiresACleanShutdown() throws {
         try withSource { original in
             let library = original.library

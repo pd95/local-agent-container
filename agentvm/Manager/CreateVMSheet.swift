@@ -13,6 +13,8 @@ struct CreateVMSheet: View {
     @State private var pickerPresented = false
     @State private var restoreImagesPresented = false
     @State private var installerDraft: VMInstallerDraft
+    @State private var software: GuestInstallationQueue
+    @State private var choosingSoftware = false
     @State private var cachedImages: [VMRestoreImageCache.Entry] = []
     @State private var latestImage: VMRestoreImageOffer?
     @State private var versionCatalog = VMRestoreImageReleaseService.cached()
@@ -41,6 +43,7 @@ struct CreateVMSheet: View {
         _memory = State(initialValue: String(options.memoryGiB))
         _sharedFolders = State(initialValue: options.sharedFolders ?? [])
         _installerDraft = State(initialValue: VMInstallerDraft(options.installers))
+        _software = State(initialValue: options.software ?? GuestInstallationQueue(vm: UUID()))
         _configuresGuest = State(initialValue: options.guestAccount != nil)
         _fullName = State(initialValue: options.guestAccount?.fullName ?? "")
         _accountName = State(initialValue: options.guestAccount?.username ?? "")
@@ -87,13 +90,16 @@ struct CreateVMSheet: View {
                 cache: VMRestoreImageCache(library: library), images: cachedImages, catalogError: catalogError,
                 refreshCatalog: loadCatalog, latest: $latestImage, versionCatalog: $versionCatalog)
         }
+        .sheet(isPresented: $choosingSoftware) {
+            VMInstallerLibrarySheet(library: library, draft: $software)
+        }
         .fileImporter(
             isPresented: $pickerPresented, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data],
             onCompletion: chooseLocalImage)
     }
 
     private var createTitle: String {
-        installerDraft.selectedTools.isEmpty ? "Create VM" : "Create VM and Install"
+        software.waiting.isEmpty ? "Create VM" : "Create VM and Install"
     }
 
     private var configuration: some View {
@@ -134,7 +140,7 @@ struct CreateVMSheet: View {
             }
             if let guest = installerGuest,
                 guest.major >= VMSharedFolder.minimumGuestMajor || !installerDraft.selection.isEmpty
-                    || !installerDraft.selectedTools.isEmpty
+                    || !software.waiting.isEmpty
             {
                 Divider()
                 installerOptions(guest)
@@ -147,7 +153,7 @@ struct CreateVMSheet: View {
     }
 
     private func setupPlanSummary(_ guest: GuestMacOSVersion) -> some View {
-        let tools = GuestDeveloperTool.installationOrder.filter(installerDraft.selectedTools.contains)
+        let tools = software.waiting.map { $0.target.title }
         let createsAdministrator = configuresGuest && offersGuestAccount
         let installsGuest = createsAdministrator && installGuestAutomatically
         return VStack(alignment: .leading, spacing: 6) {
@@ -167,13 +173,13 @@ struct CreateVMSheet: View {
                     )
                 }
                 if !tools.isEmpty, installerSupportProblem == nil {
-                    let toolNames = ListFormatter.localizedString(byJoining: tools.map(\.title))
+                    let toolNames = ListFormatter.localizedString(byJoining: tools)
                     Text("AgentVM installs \(toolNames) after Guest connects. Follow any prompts in the VM.")
-                    if installerDraft.selection.needsOfflineBoot && !tools.contains(.commandLineTools) {
-                        Text("Include Command Line Tools to verify the installed Homebrew version offline.")
+                    if software.waiting.contains(where: { $0.media?.kind == .homebrew }) {
+                        Text(GuestInstallerItem.homebrewNotice)
                     }
-                    if installerDraft.selection.needsNetwork && installerDraft.selection.needsOfflineBoot {
-                        Text("After online setup, start disconnected to install the local Homebrew package.")
+                    if software.waiting.contains(where: { $0.onlineTool != nil }) && options.networkOnStart == false {
+                        Text("Online jobs wait for Guest networking. Local installations can continue.")
                     }
                 }
                 if !installerDraft.selection.additionalFiles.isEmpty, installerSupportProblem == nil {
@@ -194,14 +200,35 @@ struct CreateVMSheet: View {
 
     private func installerOptions(_ guest: GuestMacOSVersion) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Developer Tools & Files").font(.headline)
+            if guest.major >= 15 {
+                Text("Installation Queue").font(.headline)
+                ForEach(software.waiting) { job in
+                    HStack {
+                        Text(job.target.title)
+                        if let item = job.media, item.kind == .homebrew {
+                            Text(item.name).foregroundStyle(.secondary)
+                        }
+                        Text(job.title).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Remove", systemImage: "minus.circle") {
+                            do {
+                                try software.edit(.cancel(job.id), revision: software.revision)
+                                try software.edit(.clearCompleted, revision: software.revision)
+                            } catch { pickerError = error.localizedDescription }
+                        }
+                        .labelStyle(.iconOnly)
+                        .disabled(software.waiting.contains { $0.prerequisite == job.id })
+                    }
+                }
+                Button("Install Software…") { choosingSoftware = true }
+            }
             if guest.major >= VMSharedFolder.minimumGuestMajor {
-                VMInstallerFields(guest: guest, draft: $installerDraft, limitListHeight: false)
+                VMInstallerFields(draft: $installerDraft, limitListHeight: false)
             }
             if let installerSupportProblem {
                 Text(installerSupportProblem).foregroundStyle(.red)
                 if guest.major >= VMSharedFolder.minimumGuestMajor {
-                    Button("Clear Developer Tools Selections") { installerDraft.selectedTools = [] }
+                    Button("Clear Software Selections") { software = GuestInstallationQueue(vm: UUID()) }
                 } else {
                     Button("Clear Installer Selections") { installerDraft = VMInstallerDraft() }
                 }
@@ -387,13 +414,10 @@ struct CreateVMSheet: View {
 
     private var installerSupportProblem: String? {
         guard let guest = installerGuest,
-            !installerDraft.selection.isEmpty || !installerDraft.selectedTools.isEmpty
+            !installerDraft.selection.isEmpty || !software.waiting.isEmpty
         else { return nil }
         do {
-            try VMInstallerSelection.checkGuestSupport(guest.major, automated: !installerDraft.selectedTools.isEmpty)
-            if installerDraft.selection.needsNetwork, options.networkOnStart == false {
-                return "Online installation requires networking on startup. Choose Connected or a local installer."
-            }
+            try VMInstallerSelection.checkGuestSupport(guest.major, automated: !software.waiting.isEmpty)
             return nil
         } catch {
             return error.localizedDescription
@@ -401,7 +425,7 @@ struct CreateVMSheet: View {
     }
 
     private var canCreate: Bool {
-        resourcesAreValid && foldersAreValid && (!configuresGuest || offersGuestAccount) && installerDraft.isComplete
+        resourcesAreValid && foldersAreValid && (!configuresGuest || offersGuestAccount)
             && installerSupportProblem == nil
     }
 
@@ -494,12 +518,10 @@ struct CreateVMSheet: View {
         settings.sharedFolders = try VMSharedFolder.validated(sharedFolders, supported: supportsSharedFolders == true)
         let selection = installerDraft.selection
         settings.installers = selection.isEmpty ? nil : selection
+        settings.software = software.waiting.isEmpty ? nil : software
         settings.savesSetupPlan = true
         if let installers = settings.installers, let guest = installerGuest {
             try installers.validate(guestMajor: guest.major, sharedFolders: settings.sharedFolders ?? [])
-            guard !installers.needsNetwork || settings.networkOnStart != false else {
-                throw AgentVMError("Online installation requires networking on startup.")
-            }
         }
         settings.guestAccount = nil
         if configuresGuest {

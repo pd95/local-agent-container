@@ -1,6 +1,108 @@
 import Foundation
+import SwiftUI
+
+struct GuestInstallerPicker: View {
+    enum Source {
+        case library, download, online
+    }
+
+    let items: [GuestInstallerItem]
+    @Binding var product: GuestDeveloperTool?
+    @Binding var selection: String?
+    @Binding var source: Source
+    @Binding var latestCompatible: Bool
+    let queue: GuestInstallationQueue?
+    @Binding var replacement: UUID?
+
+    static func selected(
+        in items: [GuestInstallerItem], product: GuestDeveloperTool?, id: String?
+    ) -> GuestInstallerItem? {
+        items.first { $0.id == id && $0.kind.tool == product }
+    }
+
+    private var choices: [GuestInstallerItem] {
+        items.filter { $0.kind.tool == product }
+    }
+
+    var body: some View {
+        let choice = Binding(
+            get: { product },
+            set: { value in
+                product = value
+                source = .library
+                latestCompatible = false
+                replacement = nil
+                selection = items.first { $0.kind.tool == value }?.id
+            })
+        Picker("Product", selection: choice) {
+            ForEach(GuestDeveloperTool.installationOrder) { tool in
+                Text(tool.title).tag(Optional(tool))
+            }
+            Text("Apps, Packages & Files").tag(nil as GuestDeveloperTool?)
+        }
+        .onChange(of: selection) { replacement = nil }
+        .onChange(of: source) { replacement = nil }
+        if let product, product.supportsOnlineInstallation {
+            Picker("Source", selection: $source) {
+                Text("Installer Library").tag(Source.library)
+                if product == .codex { Text("Download on Mac").tag(Source.download) }
+                Text("Install Online in Guest").tag(Source.online)
+            }
+        }
+        if source == .online, let product {
+            Text("Requires Guest networking. The job waits while the VM is disconnected.")
+                .foregroundStyle(.secondary)
+            switch product {
+            case .commandLineTools: Text("Approve the macOS installer in Guest.")
+            case .homebrew: Text("Requires developer tools. Approve installation in Guest Terminal if prompted.")
+            case .codex: Text("Guest runs the official Codex CLI installer for the signed-in user.")
+            case .xcode: EmptyView()
+            }
+        }
+        if source == .library {
+            if let product, product == .commandLineTools || product == .xcode {
+                Link("Browse Apple Downloads…", destination: GuestXcodeReleases.appleSearch(for: product))
+            }
+            if choices.isEmpty {
+                Text("Add an installer to the Mac’s Installer Library, then refresh.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Picker("Installer Library", selection: $selection) {
+                    Text("Choose an installer").tag(nil as String?)
+                    ForEach(choices) { item in
+                        Text("\(item.label) · \(item.name) · \(item.id.prefix(6))").tag(Optional(item.id))
+                    }
+                }
+            }
+            if let item = Self.selected(in: items, product: product, id: selection) {
+                if let queue, !queue.replacements(for: item).isEmpty {
+                    Picker("Installation", selection: $replacement) {
+                        Text("New job").tag(nil as UUID?)
+                        ForEach(queue.replacements(for: item)) { job in
+                            Text("Retry \(job.target.title) · \(job.id.uuidString.prefix(6))").tag(Optional(job.id))
+                        }
+                    }
+                }
+                switch item.kind {
+                case .xcode: XcodeAgreementNotice()
+                case .homebrew:
+                    Text(GuestInstallerItem.homebrewNotice).foregroundStyle(.secondary)
+                    Text("Approve installation in Guest if macOS asks.").foregroundStyle(.secondary)
+                case .commandLineTools:
+                    Text("Approve installation in Guest if macOS asks.").foregroundStyle(.secondary)
+                case .pkg, .manual:
+                    Text("Finish in Guest and check the result manually.").foregroundStyle(.secondary)
+                default: EmptyView()
+                }
+            }
+        }
+    }
+}
 
 struct GuestInstallerItem: Codable, Equatable, Identifiable, Sendable {
+    static let homebrewNotice =
+        "When connected, the Homebrew package may download and install a newer stable version."
+
     enum Kind: String, Codable, Sendable {
         case codex, xcode, commandLineTools, homebrew, app, zip, dmg, pkg, manual
 

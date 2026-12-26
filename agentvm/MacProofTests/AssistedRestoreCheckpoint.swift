@@ -61,7 +61,6 @@ struct AssistedRestoreCheckpoint {
         case settings = "settings-work"
         case developerTools = "developer-tools-work"
         case developerToolsXcode = "developer-tools-xcode-work"
-        case developerToolsKeychain = "developer-tools-keychain-work"
         case passwordCopy = "guest-password-copy-work"
         case administratorEnrollment = "administrator-enrollment-work"
         case administratorVerification = "administrator-verification-work"

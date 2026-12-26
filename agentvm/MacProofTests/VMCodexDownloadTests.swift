@@ -257,7 +257,7 @@ struct VMCodexDownloadTests {
             let deadline = ContinuousClock.now + .seconds(10)
             while service.busy, .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
             guard case .install(let attempt, let item) = await send(.poll),
-                case .ready(let media) = await send(.prepare(request: attempt, item: item.id, fromManager: true))
+                case .ready(let media) = await send(.prepare(request: attempt, item: item.id))
             else {
                 Issue.record("The selected installer was not staged.")
                 return

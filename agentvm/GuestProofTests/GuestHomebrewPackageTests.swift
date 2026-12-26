@@ -55,4 +55,30 @@ struct GuestHomebrewPackageTests {
         #expect(GuestHomebrewPackage.version(from: "Homebrew 7.0.17 (shallow clone)\n") == nil)
         #expect(GuestHomebrewPackage.version(from: "Homebrew >=4.3.0 (shallow or no git repository)\n") == nil)
     }
+
+    @Test func verifiesANewerStableVersionOnlyAfterFreshInstallation() {
+        let package = "7.0.17"
+        let exact = "Homebrew 7.0.17\n"
+        let newer = "Homebrew 7.0.22\n"
+        let verify = GuestHomebrewPackage.installedVersion
+        #expect(verify(exact, package, package, true) == package)
+        #expect(verify(exact, package, package, false) == package)
+        #expect(verify(newer, package, package, true) == "7.0.22")
+        #expect(verify(newer, package, package, false) == nil)
+        #expect(verify(newer, package, "7.0.16", true) == nil)
+        #expect(verify(newer, package, nil, true) == nil)
+        for output in ["Homebrew 7.0.16", "Homebrew 7.0.22-rc.1", "Homebrew 7.0.x", ""] {
+            #expect(verify(output, package, package, true) == nil)
+        }
+    }
+
+    @Test func aReceiptAloneCannotVerifyTheRunningTool() throws {
+        let receipt = try PropertyListSerialization.data(
+            fromPropertyList: ["pkgid": GuestHomebrewPackage.receipt, "pkg-version": "7.0.17"],
+            format: .xml, options: 0)
+        let inventory = GuestToolInstallation.homebrewStatus(output: nil, receipt: receipt, requireRuntime: false)
+        #expect(inventory == .installed(version: "7.0.17", build: nil, supported: true))
+        let installed = GuestToolInstallation.homebrewStatus(output: nil, receipt: receipt, requireRuntime: true)
+        #expect(installed == .unavailable)
+    }
 }

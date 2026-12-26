@@ -6,6 +6,7 @@ struct VMSetupPlan: Codable, Equatable, Sendable {
     let installers: VMInstallerSelection?
     let sources: [URL: Source]
     var reviewsUnattendedUse: Bool?
+    var softwareJobs: Set<UUID>?
 
     init(id: UUID, installers: VMInstallerSelection?, reviewsUnattendedUse: Bool? = nil) throws {
         self.id = id
@@ -18,14 +19,6 @@ struct VMSetupPlan: Codable, Equatable, Sendable {
             }
         }
         self.sources = sources
-    }
-
-    init(id: UUID, installers: VMInstallerSelection, sources: [URL: Source]) {
-        self.id = id
-        self.installers = installers
-        self.sources = sources.filter {
-            installers.tools.values.contains($0.key) || installers.additionalFiles.contains($0.key)
-        }
     }
 
     func verifySources(for selection: VMInstallerSelection) throws {

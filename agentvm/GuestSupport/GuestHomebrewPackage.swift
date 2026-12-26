@@ -67,6 +67,17 @@ enum GuestHomebrewPackage {
         return isSupportedRelease(version) ? version : nil
     }
 
+    static func installedVersion(
+        output: String, package: String, receipt: String?, freshlyInstalled: Bool
+    ) -> String? {
+        guard receipt == package, isSupportedRelease(package),
+            let version = version(from: output), let actual = GuestMacOSVersion(version),
+            let expected = GuestMacOSVersion(package)
+        else { return nil }
+        // The official package can fetch the latest stable tag during a fresh installation.
+        return version == package || (freshlyInstalled && actual > expected) ? version : nil
+    }
+
     private static func isSupportedRelease(_ version: String) -> Bool {
         // Homebrew 7.0.4 fixes the upstream Developer ID package advisory GHSA-wh9r-xjmq-6v2h.
         guard version.split(separator: ".", omittingEmptySubsequences: false).count == 3,

@@ -124,6 +124,14 @@ to verify restore and automatic setup through the Manager startup path in a
 fresh disposable library. It uses the configured or cached installer and
 requires no guest interaction.
 
+Run `RestoreTests/createsVMWithRequiredSoftwareAndFinishesSetup()` in the
+same scheme for a fresh restore with the full Codex package from
+`agentvm/inputs/installers/codex-package-aarch64-apple-darwin.tar.gz`.
+Use Xcode directly if the restore takes longer than the test client's timeout.
+Confirm normal shutdown in the disposable VM if prompted. The test checks
+that the required job verifies after temporary SSH retirement, setup releases
+the queue, and a new Guest boot completes setup. It removes its proof library.
+
 ## Developer tools
 
 Run the named `VMDeveloperToolsProofTests` individually in **AgentVM Automatic
@@ -134,7 +142,8 @@ prepares a disposable copy of the saved seed and retires temporary SSH. The
 second boots that copy offline and removes it when the proof ends. For Command
 Line Tools, run `installsAndCompilesWithCLTThroughManagerInAnOfflineGuest()`.
 In the proof’s **AgentVM Installer Proof** window, start the installation from
-**Developer Tools…**. Use the installer path in the
+**Install Software…**. Import the installer into the proof library and select
+its product. Use the installer path in the
 `agentvm/.build/developer-tools-proof.json` cue. If the guest prompts for
 administrator approval, use the disposable account password in
 `agentvm/.build/developer-tools-proof.credential`. The test removes its cue
@@ -185,12 +194,6 @@ current AgentVM-Guest. Choose **Recheck** and decline in the console. Repeat
 with approval and check the reported result. Try **Update…** with a wrong
 password, then recheck the original. Approve a correct update and compare the
 result in Manager. Restart the VM and check that the new session starts unchecked.
-
-In the same scheme, run `VMDeveloperToolsProofTests/preparesGuestForSavedAdministratorCLT()`
-and then `installsAndCompilesCLTWithTheSavedAdministrator()`. The first test
-prepares a copy of the reusable restore seed. The second verifies offline
-installation and compiles and runs a program in the guest without typing the
-synthetic guest password. The cached Apple installer stays on the Mac.
 
 ## Guest accounts and offline reconnect
 
@@ -254,6 +257,29 @@ For the Codex path, place both full Apple silicon packages named
    proof Manager to choose 0.177.3. The test verifies the upgrade and inventory,
    stops the VM and removes the proof workspace.
 
+For connected shutdown and queue isolation, run
+`VMGuestCommandProofTests/verifiesConnectedShutdownAndOfflineQueueIsolation()`
+in **AgentVM Console-Free Proof**. It uses the full Codex package in
+`agentvm/inputs/installers/codex-package-aarch64-apple-darwin.tar.gz`.
+The offline VM shares a read-only proof file for that boot and installs the
+package while online CLT waits. The test checks staged bytes and cleanup. The second
+VM uses the official online Codex installer and requests automatic shutdown.
+Check both boot identities, network states, verified versions and clean stops.
+The test creates its own fresh pair and removes the proof workspace.
+
+To verify base publication, run
+`VMGuestCommandProofTests/preparesOfflineInstallerProof()` in **AgentVM
+Console-Free Proof**. With the same Codex archive, run
+`publishesQueuedRefreshAsRevision()` and then `publishesQueuedRefreshAsNewBase()`
+individually. The first test rejects both premature saves and starts the draft
+again. In the second, choose **Restart VM** in AgentVM-Guest. In both proof
+consoles, wait for **Refresh Restart Verified** and choose **Shut Down and
+Finalize**. Check that macOS proceeds without a second confirmation when
+there are no unsaved changes. Both tests verify the new base lineage and
+an empty queue in a new clone. The second test also clones a stopped VM
+with a pending job, verifies that only the source keeps the job, and removes
+the proof workspace.
+
 For an independent app check, prepare a fresh pair and run
 `VMGuestCommandProofTests/installsOfflineApplicationFormats()`. It creates
 synthetic applications and stages a standalone bundle, ZIP and disk image
@@ -271,7 +297,7 @@ For the offline workflow, prepare a fresh pair with
 Console-Free Proof**, then run
 `VMGuestCommandProofTests/downloadsFromOfflineGuestAndReusesThePackageInAnotherRunner()`.
 The proof uses the local 0.172.0 archive listed above as the transfer source.
-In the first Guest, open **Install Software… → Download Codex CLI**, choose
+In the first Guest, open **Install Software… → Codex CLI → Download on Mac**, choose
 **Check Releases**, verify the version and size and choose **Download & Install**.
 The proof checks one transfer, verified reuse by the second runner, offline
 operation with Guest Commands disabled, clean shutdowns and workspace cleanup.
@@ -284,7 +310,9 @@ Run `GuestPackageTests` and `VMInstallationQueueTests` in **AgentVM Mac
 Proofs** on My Mac. The package tests use synthetic tool output. They cover
 two Python environments, exact versions, retries, missing tools and ambiguous
 Homebrew versions. The queue tests exercise cancellation, stale sessions,
-recovery and persistence.
+recovery and persistence. The online tool tests simulate dispatch, network
+availability and lost results. The local Homebrew test stages a synthetic
+package in each network state. These tests do not run native installers.
 
 For an offline check, use a prepared restore seed and **AgentVM Console-Free
 Proof**. Run `VMGuestCommandProofTests/preparesOfflineInstallerProof()` and
@@ -355,6 +383,22 @@ two disposable clones with the current update-capable Guest. Build a different
 Guest revision with the same signing configuration before running either
 proof below. A Manager-only edit leaves the Guest fingerprint unchanged.
 Each proof consumes its own pair of clones.
+
+For connected startup, prepare one pair with `preparesOfflineGuestUpdateProof()`
+and rebuild Guest without changing its sources. Run
+`VMGuestCommandProofTests/updatesConnectedGuestForInstaller()`. The first
+clone checks quiet startup, the one-boot opt-out and a queued online Codex
+install with automatic replacement. Change Guest source, rebuild and run
+`updatesConnectedGuestAfterSourceChange()` with the remaining clone.
+Both installs require a matching signed replacement, a new Guest session,
+verified Codex and clean automatic shutdown with Guest Commands disabled.
+The second test removes the workspace.
+
+For manual recovery, prepare a separate pair using `preparesOfflineGuestUpdateProof()`,
+rebuild without Guest source changes and run `approvesMatchingInstallerBuildInManager()`.
+The proof opts out of automatic updates, checks the waiting job and Manager’s
+update eligibility, then calls the same approval action as **Update Guest…**.
+It verifies the new signed session, the queued installation and clean shutdown.
 
 Run `VMGuestCommandProofTests/updatesOfflineBeforeGrantingCommands()` for
 automatic startup. It starts one clone with `--no-guest-update`, updates the

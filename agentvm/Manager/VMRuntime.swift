@@ -54,9 +54,9 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuild: GuestBuild.Report?
     var guestBuildObservedAt: TimeInterval?
     var guestUpdateControl: String?
+    var pendingInstallerJob: UUID?
     var installer: GuestInstallerWire.Progress?
     var xcodeFirstLaunch: UUID?
-    var xcodeApproval: UUID?
     var inventoryProblem: String?
     var packageAttention: [UUID: String]?
     var guestUpdate: GuestUpdate.Phase?
@@ -106,12 +106,6 @@ struct VMBoot: Codable, Equatable, Sendable {
                 .init(
                     id: .init(vm: vm, boot: id, workflow: installer.request, reason: .installation),
                     message: "Continue the installation in Guest.", actionable: true))
-        }
-        if let xcodeApproval {
-            requests.append(
-                .init(
-                    id: .init(vm: vm, boot: id, workflow: xcodeApproval, reason: .installation),
-                    message: "Approve Xcode installation in the VM.", actionable: true))
         }
         if let xcodeFirstLaunch {
             requests.append(
@@ -196,6 +190,12 @@ struct VMBoot: Codable, Equatable, Sendable {
         if guestUpdate == .reconnecting { return "Waiting for AgentVM-Guest to reconnect…" }
         if !guestIsConnected(at: uptime) { return "Open Console, sign in if needed and open AgentVM-Guest." }
         let report = liveGuestBuild(at: uptime)
+        if pendingInstallerJob != nil, report?.matchesInstallerBuild == false {
+            if canUpdateGuest(at: uptime) {
+                return "Installation is waiting for a matching signed build. Choose Update Guest… in Manager."
+            }
+            return "Installation is waiting for a matching signed build. Check AgentVM Setup in Console."
+        }
         if let finished = guestUpdateFinishedAt, (0...30).contains(uptime - finished),
             let report, report.session == guestUpdateSession
         {
@@ -230,10 +230,17 @@ struct VMBoot: Codable, Equatable, Sendable {
     }
 
     private func canUpdateGuest(at uptime: TimeInterval) -> Bool {
-        guard guestUpdateControl != nil, guestUpdate?.pending != true, let report = liveGuestBuild(at: uptime),
-            report.supportsUpdate, let offered = report.offered
+        guard guestUpdateControl != nil, guestUpdate?.pending != true, let report = liveGuestBuild(at: uptime)
         else { return false }
-        return report.installed.needsUpdate(from: offered)
+        return report.needsUpdate(installerJob: pendingInstallerJob)
+    }
+
+    func updateRequest(for report: GuestBuild.Report) -> GuestUpdate.Request? {
+        guard let offered = report.offered, report.needsUpdate(installerJob: pendingInstallerJob) else { return nil }
+        return .init(
+            id: UUID(), hostBoot: id, session: report.session, installed: report.installed.identity,
+            offered: offered.identity,
+            installerJob: report.installed.needsUpdate(from: offered) ? nil : pendingInstallerJob)
     }
 
     func hasVerifiedGuestSetup(_ journal: VMGuestSetupJournal?) -> Bool {
@@ -311,11 +318,8 @@ struct VMRuntime {
         guard let current = status(), current.id == boot.id, current.canUpdateGuest,
             let path = current.guestUpdateControl, let report = current.liveGuestBuild(),
             report == boot.guestBuild, current.guestCommandReadiness == boot.guestCommandReadiness,
-            let offered = report.offered
+            let request = current.updateRequest(for: report)
         else { throw AgentVMError("Check the current Guest build and try again.") }
-        let request = GuestUpdate.Request(
-            id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
-            offered: offered.identity)
         let approval = VMGuestUpdateController.Approval(vm: record.id, action: .update(request))
         try await sendGuestAction(approval, path: path)
     }
@@ -326,12 +330,29 @@ struct VMRuntime {
         let edit: GuestInstallationQueue.Edit
         let revision: UUID
         let shutDownWhenFinished: Bool
+
+        func validate(connected: Bool, guestCommands: Bool) throws {
+            if edit.addsOnlineTool && !connected {
+                throw AgentVMError("Choose a connected start or queue the installation for later.")
+            }
+            if shutDownWhenFinished && guestCommands {
+                throw AgentVMError("Disable Guest Commands for this start to shut down automatically.")
+            }
+        }
     }
 
     private func checkScheduling() throws {
-        guard record.temporaryClone != true, record.allowsInstallerMedia, canStartGuestCommands() else {
+        guard canUseInstallationQueue() else {
             throw AgentVMError("Finish VM setup and maintenance before scheduling installations.")
         }
+    }
+
+    func canUseInstallationQueue() -> Bool {
+        guard record.temporaryClone != true, record.allowsInstallerMedia, record.supportsAgentVMGuest,
+            (try? startRequirement()) == .normal, (try? requireGuestSetupComplete()) != nil
+        else { return false }
+        return record.copyCodexOnUpgrade != true
+            || VMCodexMigration(library: library, replacement: record).allowsGuestCommands
     }
 
     func editStoppedQueue(_ edit: GuestInstallationQueue.Edit, revision: UUID) throws {
@@ -348,6 +369,9 @@ struct VMRuntime {
         guard !edit.addsPackage || report.supportsPackages == true else {
             throw AgentVMError("Update Guest to install packages.")
         }
+        guard !edit.addsOnlineTool || report.supportsOnlineTools == true else {
+            throw AgentVMError("Update Guest to install tools online.")
+        }
         let action = VMGuestUpdateController.Approval.Action.editQueue(
             boot: boot.id, session: report.session, edit: edit, revision: revision)
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
@@ -357,13 +381,10 @@ struct VMRuntime {
         guard let current = status(), let path = current.guestUpdateControl,
             let report = current.installerReport(matching: boot)
         else { throw AgentVMError("Reconnect the selected Guest and try again.") }
-        let action: VMGuestUpdateController.Approval.Action
-        if report.supportsQueue == true {
-            let revision = try installationQueue.read().revision
-            action = .editQueue(boot: boot.id, session: report.session, edit: .add(item), revision: revision)
-        } else {
-            action = .install(boot: boot.id, session: report.session, item: item)
-        }
+        guard report.supportsQueue == true else { throw AgentVMError("Update Guest to install software.") }
+        let revision = try installationQueue.read().revision
+        let action = VMGuestUpdateController.Approval.Action.editQueue(
+            boot: boot.id, session: report.session, edit: .install(item), revision: revision)
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
     }
 
@@ -529,7 +550,6 @@ struct VMRuntime {
     func start(
         showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
         installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false,
-        savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Entry)? = nil,
         guestCommands: Bool? = nil, requiresGuestCommands: Bool = false, skipGuestUpdate: Bool = false,
         scheduled: ScheduledInstallation? = nil
     ) async throws -> VMBoot {
@@ -565,32 +585,25 @@ struct VMRuntime {
         if !grantsCommands, guestCommands == true || requiresGuestCommands {
             throw AgentVMError("Finish guest setup or maintenance before starting with guest commands.")
         }
-        guard savedAdministrator == nil || (provisioning == nil && installers?.isLocalCLTOnly == true) else {
-            throw AgentVMError("Use the saved administrator for a standalone local Command Line Tools installation.")
-        }
         try checkGuestAccountInput(provisioning)
         let networkConnected = !(offline ?? !record.connectsNetworkOnStart)
         let toolsRun: VMDeveloperToolsRun.Staged?
         if let installers {
-            guard !installers.needsNetwork || (networkConnected && !installers.needsOfflineBoot) else {
-                throw AgentVMError("Online tools need a connected boot. Install the local Homebrew package separately.")
-            }
             toolsRun = try await stageInstallers(
-                installers, bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword,
-                usesSavedAdministrator: savedAdministrator != nil)
+                installers, bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
         } else if resumeSetupPlan {
             toolsRun = try await stageSavedSetup(
-                bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword,
-                networkConnected: networkConnected)
+                bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
         } else {
             toolsRun = nil
         }
         var process: Process?
         if let scheduled {
             try checkScheduling()
-            guard !grantsCommands, !networkConnected, provisioning == nil, toolsRun == nil else {
-                throw AgentVMError("Start the installation on a dedicated offline boot.")
+            guard provisioning == nil, toolsRun == nil else {
+                throw AgentVMError("Finish initial setup before starting the queued installation.")
             }
+            try scheduled.validate(connected: networkConnected, guestCommands: grantsCommands)
             try installationQueue.update {
                 try $0.schedule(
                     scheduled.edit, revision: scheduled.revision,
@@ -599,27 +612,9 @@ struct VMRuntime {
         }
         do {
             try Task.checkCancellation()
-            let grant: GuestCLTAuthorization.Grant?
-            if let (target, entry) = savedAdministrator, let toolsRun {
-                let subject = VMAdministratorKeychain.Subject(vm: record)
-                guard case .vm(record.id, let machineIdentifier) = target, try subject.target(in: library) == target,
-                    !entry.summary.inherited, try VMAdministratorKeychain(target: target).isCurrent(entry)
-                else {
-                    throw VMAdministratorKeychain.Failure.changed
-                }
-                let manifest = try GuestDeveloperToolsJob.read(from: toolsRun.run.directory, id: bootID)
-                grant = .init(
-                    vm: record.id, machineIdentifier: machineIdentifier,
-                    request: .init(
-                        job: bootID, manifestDigest: manifest.digest, username: entry.credential.username,
-                        accountID: entry.summary.accountID),
-                    password: entry.credential.password, generation: entry.generation)
-            } else {
-                grant = nil
-            }
             let runner = try spawn(
                 bootID: bootID, showConsole: showConsole, offline: offline, provisioning: provisioning,
-                developerTools: toolsRun != nil, cltAuthorization: grant,
+                developerTools: toolsRun != nil,
                 guestCommands: grantsCommands && toolsRun == nil, skipGuestUpdate: skipGuestUpdate)
             process = runner
             return try await waitForBoot(runner, id: bootID)
@@ -652,16 +647,13 @@ struct VMRuntime {
 
     @MainActor
     func stageInstallers(
-        _ installers: VMInstallerSelection, bootID: UUID, requirement: VMStartRequirement,
-        usesSavedAdministrator: Bool = false
+        _ installers: VMInstallerSelection, bootID: UUID, requirement: VMStartRequirement
     ) async throws -> VMDeveloperToolsRun.Staged {
-        try checkInstallerStartup(automated: !installers.selectedTools.isEmpty, requirement: requirement)
+        try checkInstallerStartup(requirement: requirement)
+        try installers.validate(guestMajor: guestVersion?.major ?? 0, sharedFolders: record.sharedFolders ?? [])
         let run = VMDeveloperToolsRun(runtime: self, id: bootID)
         let preparation = Task.detached(priority: .userInitiated) {
-            try run.prepare(
-                installers.tools, additionalFiles: installers.additionalFiles,
-                onlineTools: installers.requestedOnlineTools, usesSavedAdministrator: usesSavedAdministrator,
-                xcodeAgreement: installers.xcodeAgreement)
+            try run.prepare(additionalFiles: installers.additionalFiles)
         }
         let identity = try await withTaskCancellationHandler {
             try await preparation.value
@@ -671,29 +663,20 @@ struct VMRuntime {
         return .init(run: run, identity: identity)
     }
 
-    func checkInstallerStartup(automated: Bool, requirement: VMStartRequirement) throws {
+    func checkInstallerStartup(requirement: VMStartRequirement) throws {
         guard record.allowsInstallerMedia, try startRequirement() == requirement else {
             throw AgentVMError("The VM’s guest setup state changed before the installer share could be prepared.")
         }
-        try VMInstallerSelection.checkGuestSupport(guestVersion?.major ?? 0, automated: automated)
-        if automated { try checkQueueBeforeDeveloperTools() }
+        try VMInstallerSelection.checkGuestSupport(guestVersion?.major ?? 0, automated: false)
         try VMSharedFolder.requireInstallerShareNameAvailable(in: record.sharedFolders ?? [])
         if requirement != .verifyGuestSetup { try requireGuestSetupComplete() }
-    }
-
-    func checkQueueBeforeDeveloperTools() throws {
-        guard try !installationQueue.read().hasUnfinishedWork else {
-            throw AgentVMError(
-                "Finish or cancel pending work in Installation Queue before starting Developer Tools.")
-        }
     }
 
     @MainActor
     func spawn(
         bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil,
         privateNetworkProof: VMPrivateSetupProof? = nil, developerTools: Bool = false,
-        cltAuthorization: GuestCLTAuthorization.Grant? = nil, guestCommands: Bool = false,
-        skipGuestUpdate: Bool = false
+        guestCommands: Bool = false, skipGuestUpdate: Bool = false
     ) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw AgentVMError("Could not locate the AgentVM executable.")
@@ -708,7 +691,7 @@ struct VMRuntime {
             showConsole ? "console" : "hidden", startsOffline ? "offline" : "online",
         ]
         if let privateNetworkProof { process.arguments?.append(privateNetworkProof.rawValue) }
-        if developerTools { process.arguments?.append("developer-tools") }
+        if developerTools { process.arguments?.append("additional-files") }
         if guestCommands { process.arguments?.append("guest-commands") }
         if skipGuestUpdate { process.arguments?.append("no-guest-update") }
         try Data().write(to: logFile, options: .atomic)
@@ -718,15 +701,12 @@ struct VMRuntime {
         if let provisioning {
             process.arguments?.append("provision")
             payload = try JSONEncoder().encode(provisioning)
-        } else if let cltAuthorization {
-            process.arguments?.append("authorize-clt")
-            payload = try JSONEncoder().encode(cltAuthorization)
         } else {
             payload = nil
         }
         let input = payload.map { _ in Pipe() }
         if let input, let payload {
-            guard payload.count <= GuestCLTAuthorization.maximumBytes else {
+            guard payload.count <= VMGuestProvisioning.maximumInputBytes else {
                 throw AgentVMError("The guest account settings are too large.")
             }
             process.standardInput = input.fileHandleForReading
@@ -807,13 +787,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var administratorEnrollment: GuestAdministratorEnrollmentListener?
     private var administratorController: VMGuestAdministratorController?
     private var runningAdministratorTarget: VMAdministratorKeychain.Target?
-    private var cltGrant: GuestCLTAuthorization.Grant?
-    private var cltAuthorization: GuestCLTAuthorizationListener?
     private let startsDeveloperTools: Bool
     private var developerToolsRun: VMDeveloperToolsRun?
     private var developerToolsIdentity: VMDeveloperToolsRun.MediaIdentity?
     private var developerToolsJob: GuestDeveloperToolsJob?
-    private var developerToolsReport: GuestDeveloperToolsReport?
     private var codexMigration: VMCodexMigration.Job?
     private var codexMigrationConnectionDeadline: ContinuousClock.Instant?
     private var refreshRun: VMRefreshRun?
@@ -851,7 +828,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     init(
         runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?,
         privateNetworkProof: VMPrivateSetupProof?, developerTools: Bool = false,
-        cltGrant: GuestCLTAuthorization.Grant? = nil, startsGuestCommands: Bool = false, skipGuestUpdate: Bool = false
+        startsGuestCommands: Bool = false, skipGuestUpdate: Bool = false
     ) {
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
@@ -862,8 +839,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         self.startsGuestCommands = startsGuestCommands
         checkStartupUpdate =
             !skipGuestUpdate && runtime.record.automaticGuestUpdates != false
-            && !connected && provisioning == nil && privateNetworkProof == nil && !developerTools
-        self.cltGrant = cltGrant
+            && provisioning == nil && privateNetworkProof == nil
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -926,19 +902,15 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             developerToolsRun = run
             let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id)
             let job = manifest.job
-            if cltGrant?.authorizes(job, digest: manifest.digest) != true {
-                cltGrant = nil
-            }
             let ordinary: VMStartRequirement = provisioning == nil ? .normal : .guestPassword
             let requirement = privateNetworkProof == .verify ? .verifyGuestSetup : ordinary
-            try runtime.checkInstallerStartup(automated: !job.selectedTools.isEmpty, requirement: requirement)
-            guard !job.needsNetwork || (boot.networkConnected && privateNetworkProof == nil) else {
-                throw AgentVMError("Online installers need an ordinary connected VM boot.")
+            try runtime.checkInstallerStartup(requirement: requirement)
+            guard job.isAdditionalFilesOnly else {
+                throw AgentVMError("Use Install Software to queue installations.")
             }
             developerToolsJob = job
-            if job.includesHomebrew { boot.networkConnected = false }
         }
-        loadRefreshRun()
+        refreshRun = try runtime.startRefreshRun(bootID: boot.id, installers: developerToolsJob)
         try FileManager.default.createDirectory(at: runtime.session(boot.id), withIntermediateDirectories: false)
         sessionLock = try VMFileLock(at: runtime.session(boot.id).appending(path: "session.lock"))
         if let proof = privateNetworkProof { try preparePrivateNetworkProof(proof) }
@@ -999,25 +971,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             listenForPasswordRequests(on: device)
             listenForAdministratorVerification(on: device)
             listenForAdministratorEnrollment(on: device)
-            if let grant = cltGrant, isOrdinarySession, activeDeveloperToolsID == grant.request.job,
-                runningAdministratorTarget == .vm(runtime.record.id, machineIdentifier: grant.machineIdentifier)
-            {
-                let job = grant.request.job
-                let id = grant.machineIdentifier
-                let target = VMAdministratorKeychain.Target.vm(runtime.record.id, machineIdentifier: id)
-                let generation = grant.generation
-                let request = grant.request
-                cltAuthorization = GuestCLTAuthorizationListener(device: device, grant: grant) { [weak self] in
-                    guard let self else { return false }
-                    let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
-                    guard !finishing, boot.shutdown == nil, activeDeveloperToolsID == job,
-                        (try? subject.target(in: runtime.library)) == target,
-                        let summary = try? VMAdministratorKeychain(target: target).summary()
-                    else { return false }
-                    return summary.generation == generation && !summary.inherited
-                        && summary.matches(username: request.username, accountID: request.accountID)
-                }
-            }
             if relayAvailable, refreshRun == nil, codexMigration == nil {
                 xcodeMCPController = try? VMGuestXcodeMCPController(
                     runtime: runtime, device: device,
@@ -1037,28 +990,25 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             }
             guestStatus = GuestStatusListener(
                 device: device, requestsDetails: runtime.record.temporaryTest == true,
-                developerToolsID: activeDeveloperToolsID,
                 setupPlan: { [weak self] in self?.guestSetupSnapshot },
-                homebrewJob: developerToolsJob?.includesHomebrew == true,
-                onlineJob: developerToolsJob?.needsNetwork == true,
-                codexArchiveJob: developerToolsJob?.codexArchive != nil,
                 codexMigration: { [weak self] in self?.codexMigration?.request },
                 observesSystem: { [weak self] in
                     guard let self else { return false }
-                    return isOrdinarySession && (refreshRun == nil || passwordRequests != nil)
+                    return isOrdinarySession
                 },
                 requestsExec: { [weak self] in
                     guard let self, let commands = guestCommands else { return false }
                     return commands.readiness != .revoked && !checkStartupUpdate && boot.guestUpdate?.pending != true
                 },
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
-            if relayAvailable, refreshRun == nil, codexMigration == nil {
+            if relayAvailable && refreshRun == nil || installerStorage != nil, codexMigration == nil {
                 if let installerStorage {
                     installerService = VMInstallerService(
                         storage: installerStorage,
                         current: { [weak self] in
                             guard let self, !finishing, machine?.state == .running, boot.shutdown == nil,
-                                pendingUpdate == nil, codexMigration == nil, !checkStartupUpdate
+                                pendingUpdate == nil, codexMigration == nil, !checkStartupUpdate,
+                                isOrdinarySession, runtime.canUseInstallationQueue()
                             else { return nil }
                             return boot.liveGuestBuild()?.session
                         },
@@ -1068,20 +1018,30 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             self?.boot.liveGuestBuild()?.supportsXcodeSetup == true
                         },
                         packagesSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsPackages == true },
+                        onlineToolsSupported: { [weak self] in
+                            self?.boot.liveGuestBuild()?.supportsOnlineTools == true
+                        },
                         networkConnected: { [weak self] in self?.boot.networkConnected == true },
+                        workerAvailable: { [weak self] in self?.boot.liveGuestBuild()?.matchesInstallerBuild == true },
                         packageAttention: { [weak self] jobs in
                             guard let self, !finishing else { return }
+                            let previous = boot.pendingInstallerJob
+                            checkInstallerBuild()
                             let notices = jobs.map {
-                                ($0.id, "\($0.target.title) · \($0.title)")
+                                let status =
+                                    $0.id == boot.pendingInstallerJob ? "Matching Guest build required" : $0.title
+                                return ($0.id, "\($0.target.title) · \(status)")
                             }
                             let messages = Dictionary(uniqueKeysWithValues: notices)
-                            guard messages != boot.packageAttention else { return }
+                            guard messages != boot.packageAttention || previous != boot.pendingInstallerJob else {
+                                return
+                            }
                             boot.packageAttention = messages
                             try? publish()
                         },
                         shutdown: { [weak self] in
                             guard let self, !finishing, boot.shutdown == nil, machine?.state == .running,
-                                boot.liveGuestBuild()?.supportsQueue == true, !boot.networkConnected,
+                                boot.liveGuestBuild()?.supportsQueue == true,
                                 guestCommands == nil, administratorController?.active != true,
                                 xcodeMCPController?.active != true, consoleStatus.passwordRequest == nil,
                                 consoleStatus.administratorEnrollment == nil
@@ -1118,7 +1078,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             checkStartupUpdate = checkStartupUpdate && guestUpdateController != nil && runtime.canStartGuestCommands()
             guestStatus?.checkingUpdate = checkStartupUpdate
         }
-        cltGrant = nil
         var statusWarning: String?
         do {
             try publish()
@@ -1306,7 +1265,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
-    private var canChangeNetwork: Bool { isOrdinarySession && developerToolsJob?.includesHomebrew != true }
+    private var canChangeNetwork: Bool { isOrdinarySession }
 
     private func allowVerifiedNetworking() {
         guard privateNetworkProof == .verify, !verifiedNetworkAvailable,
@@ -1316,14 +1275,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         verifiedNetworkAvailable = true
         activateInstallersAfterGuestSetup()
         if canChangeNetwork, let window { consoleToolbar?.allowNetworkChanges(on: window) }
-    }
-
-    private var activeDeveloperToolsID: UUID? {
-        guard boot.installerShare == .attached, let job = developerToolsJob, !job.selectedTools.isEmpty else {
-            return nil
-        }
-        if job.xcodeAgreement != nil, boot.liveGuestBuild()?.supportsXcodeSetup != true { return nil }
-        return job.id
     }
 
     private var guestSetupSnapshot: GuestSetupPlan? {
@@ -1337,14 +1288,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         return plan
     }
 
-    private func loadRefreshRun() {
-        do {
-            refreshRun = try runtime.startRefreshRun(bootID: boot.id, installers: developerToolsJob)
-        } catch {
-            NSLog("Could not load refresh progress: %@", error.localizedDescription)
-        }
-    }
-
     private func didAttachInstallers(_ job: GuestDeveloperToolsJob) {
         boot.installerShare = .attached
         boot.additionalInstallerFiles = job.hasAdditionalFiles
@@ -1353,24 +1296,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func activateInstallersAfterGuestSetup() {
         guard let job = developerToolsJob, let run = developerToolsRun, let machine else { return }
         do {
-            guard job.selectedTools.isEmpty || guestStatus != nil else {
-                throw AgentVMError("The AgentVM-Guest connection is unavailable.")
-            }
             try GuestSetupShare.addInstallers(run.directory, to: machine)
             didAttachInstallers(job)
             try publish()
-            guestStatus?.developerToolsID = activeDeveloperToolsID
         } catch {
             boot.installerShare = .unavailable
             boot.additionalInstallerFiles = nil
             boot.startupWarning = "\(error.localizedDescription) \(VMStartup.installerRetryHint)"
             if job.hasAdditionalFiles == true { try? runtime.saveSetupShareFailure(bootID: boot.id) }
-            if !job.selectedTools.isEmpty {
-                let report = GuestDeveloperToolsReport(
-                    jobID: job.id, phase: .failed, message: "Could not attach AgentVM Installers.")
-                try? runtime.saveSetupToolProgress(report)
-                try? run.write(report)
-            }
             try? publish()
         }
     }
@@ -1488,7 +1421,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             try runtime.automaticSetupAccount != nil && privateNetworkProof == .install
             ? runtime.readGuestSetupJournal() : nil
         let result = privateNetworkProof == .install ? runtime.privateSetupResult(for: journal) : nil
-        if relayAvailable, provisioning == nil, refreshRun == nil, runtime.canStartGuestCommands(),
+        if runtime.record.supportsAgentVMGuest, runtime.record.temporaryTest != true,
+            privateNetworkProof != .install,
+            runtime.record.refreshSourceRevisionID == nil || refreshRun != nil,
+            runtime.record.copyCodexOnUpgrade != true || runtime.canUseInstallationQueue(),
             installerStorage == nil
         {
             let storage = VMInstallerStorage(
@@ -1602,6 +1538,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.guestBuild = contact.guestBuild
             if boot.guestBuild?.offered != offeredGuest { boot.guestBuild?.offered = nil }
             boot.guestBuildObservedAt = boot.guestBuild == nil ? nil : uptime
+            checkInstallerBuild()
             if let report = boot.liveGuestBuild(), report.session != boot.guestUpdateSession {
                 boot.startupUpdateFailure = nil
             }
@@ -1640,8 +1577,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if let details = contact.details { boot.guestDetails = details }
         if let system = contact.guestSystem { boot.guestSystem = system }
-        if developerToolsJob?.xcodeAgreement != nil { guestStatus?.developerToolsID = activeDeveloperToolsID }
-        if let report = contact.developerTools { recordDeveloperTools(report) }
         if isOrdinarySession, runtime.record.setupPlan != nil {
             do {
                 try runtime.recordSetupGuestContact(
@@ -1667,60 +1602,18 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
-    private func recordDeveloperTools(_ report: GuestDeveloperToolsReport) {
-        guard let job = developerToolsJob, let run = developerToolsRun, let machine,
-            report.jobID == activeDeveloperToolsID, developerToolsReport?.phase.isFinished != true,
-            report.usedSavedAdministrator != true || job.usesSavedAdministrator == true,
-            report != developerToolsReport
-        else { return }
-        let selected = job.selectedTools
-        let reported = Set(report.results.map(\.tool))
-        guard reported.isSubset(of: selected), report.phase != .complete || reported == selected,
-            report.currentTool.map(selected.contains) ?? true,
-            report.currentToolIsOnline != true || report.currentTool.map(job.requestedOnlineTools.contains) == true
-        else { return }
-        do {
-            try run.write(report)
-            do {
-                try runtime.saveSetupToolProgress(report)
-            } catch {
-                NSLog("Could not save setup tool progress: %@", error.localizedDescription)
-            }
-            developerToolsReport = report
-            if job.xcodeAgreement != nil {
-                boot.xcodeApproval = report.phase == .approval ? job.id : nil
-            }
-            recordRefreshTools(report)
-            if report.phase.isFinished, report.phase != .interrupted, boot.additionalInstallerFiles != true {
-                GuestSetupShare.removeDeveloperTools(from: machine)
-                retireDeveloperToolsMedia()
-            }
-        } catch {
-            NSLog("Could not save Developer Tools status: %@", error.localizedDescription)
+    private func checkInstallerBuild() {
+        guard installerService != nil, boot.liveGuestBuild()?.matchesInstallerBuild == false else {
+            boot.pendingInstallerJob = nil
+            return
         }
-    }
-
-    private func recordRefreshTools(_ report: GuestDeveloperToolsReport) {
-        guard var refresh = refreshRun else { return }
-        let previous = refresh.progress
-        refresh.progress.recordTools(report)
-        guard refresh.progress != previous else { return }
-        do {
-            try runtime.writeRefreshProgress(refresh.progress)
-            refreshRun = refresh
-        } catch {
-            NSLog("Could not save refresh Developer Tools progress: %@", error.localizedDescription)
-        }
+        boot.pendingInstallerJob = try? runtime.installationQueue.read().installerJob(connected: boot.networkConnected)
     }
 
     private func startAutomaticUpdate() {
-        guard !boot.networkConnected, guestCommands?.pinnedGuest == nil, guestCommands?.readiness != .revoked,
-            let report = boot.liveGuestBuild(), report.supportsUpdate, let offered = report.offered,
-            report.installed.needsUpdate(from: offered)
+        guard guestCommands?.pinnedGuest == nil, guestCommands?.readiness != .revoked,
+            let report = boot.liveGuestBuild(), let request = boot.updateRequest(for: report)
         else { return }
-        let request = GuestUpdate.Request(
-            id: UUID(), hostBoot: boot.id, session: report.session, installed: report.installed.identity,
-            offered: offered.identity)
         automaticUpdate = true
         if !approveUpdate(request) { finishUpdate(.unconfirmed) }
     }
@@ -1729,14 +1622,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard !finishing, machine?.state == .running, relayAvailable, refreshRun == nil, codexMigration == nil,
             boot.shutdown == nil,
             !automaticUpdate
-                || (!boot.networkConnected && guestCommands?.pinnedGuest == nil
-                    && guestCommands?.readiness != .revoked),
+                || (guestCommands?.pinnedGuest == nil && guestCommands?.readiness != .revoked),
             runtime.canStartGuestCommands(), guestCommands?.hasActiveWork != true, installerService?.busy != true,
             xcodeMCPController?.active != true, administratorController?.active != true,
             consoleStatus.administratorEnrollment == nil,
             consoleStatus.passwordRequest == nil, let report = boot.liveGuestBuild(), request.hostBoot == boot.id,
             request.matches(report)
         else { return false }
+        if let job = request.installerJob {
+            return (try? runtime.installationQueue.read().installerJob(connected: boot.networkConnected)) == job
+        }
         return true
     }
 
@@ -1747,9 +1642,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         case .inventory(let id, let session):
             guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
             return installerService?.requestInventory(session: session) == true
-        case .install(let id, let session, let item):
-            guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
-            return installerService?.request(item, session: session) == true
         case .editQueue(let id, let session, let edit, let revision):
             guard id == boot.id, boot.liveGuestBuild()?.supportsQueue == true, let installerService else {
                 return false
@@ -1804,6 +1696,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.guestSystem = system
         }
         let previous = refresh.progress
+        guard let queue = try? runtime.installationQueue.read() else { return }
+        refresh.progress.observeQueue(queue)
         let retryingRefresh = boot.shutdown == .forceAvailable && refresh.handledFinalizeID != nil
         let shouldFinalize = refresh.receive(
             evidence, action: contact.refreshAction, canRequestShutdown: boot.shutdown == nil || retryingRefresh)
@@ -1815,10 +1709,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 NSLog("Could not save refresh progress: %@", error.localizedDescription)
             }
         }
-        if shouldFinalize, requestStop(finalizingRefresh: true, retryingRefresh: retryingRefresh) {
-            refresh.trackShutdown(evidence, until: .now + .seconds(90))
-        }
         refreshRun = refresh
+        if shouldFinalize {
+            _ = requestStop(finalizingRefresh: true, retryingRefresh: retryingRefresh)
+        }
     }
 
     private func retireDeveloperToolsMedia() {
@@ -1847,12 +1741,15 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             return false
         }
         boot.shutdownID = UUID()
-        let ordinary = relayAvailable && refreshRun == nil && runtime.canStartGuestCommands()
+        let ordinary =
+            isOrdinarySession && privateNetworkProof == nil && refreshRun == nil
+            && runtime.canStartGuestCommands()
         let draft =
             refreshRun != nil && refreshRun?.handledFinalizeID == nil && isOrdinarySession
-            && privateNetworkProof == nil && developerToolsJob == nil && runtime.canVerifyAdministrator()
-        if !finalizingRefresh, machine?.state == .running, boot.guestIsConnected(), let guestStatus,
-            codexMigration == nil, ordinary || draft
+            && privateNetworkProof == nil && runtime.canVerifyAdministrator()
+        let desktopFinalize = finalizingRefresh && refreshRun?.finalizingSession != nil
+        if machine?.state == .running, boot.guestIsConnected(), let guestStatus,
+            codexMigration == nil, ordinary || draft || desktopFinalize
         {
             guestStatus.checkingShutdown = true
             shutdownProbeDeadline = .now + .seconds(5)
@@ -1864,6 +1761,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func observeDesktopShutdown(_ contact: GuestStatusWire.Contact) {
+        if let refreshRun, refreshRun.finalizingSession != nil, let current = contact.shutdownSession,
+            !refreshRun.matchesFinalizingSession(current)
+        {
+            shutdownFailed("Guest session changed. Open Console and finalize again from the same account.")
+            return
+        }
         guard let guestStatus, guestStatus.checkingShutdown, boot.shutdown == .waiting else { return }
         if let deadline = shutdownProbeDeadline {
             shutdownProbeDeadline = nil
@@ -1875,7 +1778,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let request = GuestShutdown.Request(id: boot.shutdownID ?? UUID(), hostBoot: boot.id, session: session)
             desktopShutdown = request
             guestStatus.shutdown = request
-            forceStopDeadline = .now + .seconds(15)
+            trackShutdownRequest()
             updateShutdown(.waiting, hint: "Shutting down…")
             return
         }
@@ -1894,6 +1797,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         case .failed:
             shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
         case .busy:
+            refreshRun?.cancelFinalization()
             boot.shutdown = nil
             boot.shutdownFailure = "Finish the installation in Guest, then request shutdown again."
             boot.shutdownHint = boot.installer?.busy == true ? boot.shutdownFailure : nil
@@ -1906,6 +1810,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
+    private func trackShutdownRequest() {
+        if refreshRun?.finalizing == true {
+            let deadline = ContinuousClock.now + .seconds(90)
+            refreshRun?.trackShutdown(until: deadline)
+            forceStopDeadline = deadline
+        } else if isOrdinarySession {
+            forceStopDeadline = .now + .seconds(15)
+        }
+    }
+
     private func requestNativeStop() -> Bool {
         guard let machine, machine.canRequestStop else {
             shutdownRequestFailed(AgentVMError("macOS did not accept the shutdown request."))
@@ -1915,7 +1829,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             try machine.requestStop()
             guestCommands?.revoke()
             if isOrdinarySession {
-                forceStopDeadline = .now + .seconds(15)
+                trackShutdownRequest()
                 let hint =
                     boot.guestIsConnected()
                     ? "Open Console to confirm Shut Down if prompted."
@@ -1967,6 +1881,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func stopWaiting(_ id: VMAttention.ID) {
         guard boot.attention(for: runtime.record.id).contains(where: { $0.id == id }) else { return }
+        refreshRun?.cancelFinalization()
         shutdownProbeDeadline = nil
         forceStopDeadline = nil
         guestStatus?.shutdown = nil
@@ -1986,6 +1901,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.shutdown = state
         boot.shutdownHint = hint
         if state != .waiting {
+            refreshRun?.cancelFinalization()
             shutdownProbeDeadline = nil
             guestStatus?.shutdown = nil
             guestStatus?.checkingShutdown = false
@@ -2398,9 +2314,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         administratorEnrollment?.stop()
         administratorEnrollment = nil
         administratorController = nil
-        cltAuthorization?.invalidate()
-        cltAuthorization = nil
-        cltGrant = nil
         self.exitCode = exitCode
         work?.cancel()
         networkChange?.cancel()
@@ -2431,13 +2344,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let ownsDirectory = lock.map { ownsShutdownDirectory(holding: $0) } ?? (temporaryCloneToRetire == nil)
             if ownsDirectory { retireDeveloperToolsMedia() }
             if let lock, ownsDirectory {
-                if runtime.record.setupPlan != nil, lock.holds(runtime.lock) {
-                    do {
-                        try runtime.recordSetupBootEnded(boot.id)
-                    } catch {
-                        NSLog("Could not record the end of VM setup: %@", error.localizedDescription)
-                    }
-                }
                 if cleanShutdown, !forceStopAttempted {
                     do {
                         try runtime.recordCleanShutdown(
@@ -2446,7 +2352,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     } catch {
                         NSLog("Could not record the clean VM shutdown: %@", error.localizedDescription)
                     }
-                    if let refreshRun, refreshRun.canFinalizeCleanStop(), runtime.hasCleanShutdown(bootID: boot.id) {
+                    if let refreshRun, refreshRun.canFinalizeCleanStop(), runtime.hasCleanShutdown(bootID: boot.id),
+                        let queue = try? runtime.installationQueue.read(), refreshRun.progress.matchesQueue(queue)
+                    {
                         var progress = refreshRun.progress
                         progress.finalizedBootID = boot.id
                         do {

@@ -66,6 +66,7 @@ struct VMCreation: Codable, Equatable, Sendable {
     var networkOnStart: Bool?
     var sharedFolders: [VMSharedFolder]?
     var installers: VMInstallerSelection?
+    var software: GuestInstallationQueue?
     var savesSetupPlan: Bool?
 
     func validatedImage() throws -> URL {

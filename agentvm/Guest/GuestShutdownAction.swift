@@ -2,15 +2,20 @@ import Foundation
 
 @MainActor
 enum GuestShutdownAction {
-    static func submit(_ request: GuestShutdown.Request) -> GuestShutdown.Outcome {
+    enum Action: String {
+        case shutdown = "shut down"
+        case restart
+    }
+
+    static func submit(_ action: Action, session: GuestShutdown.Session) -> GuestShutdown.Outcome {
         // System Events can be launched on demand. A permission preflight can report it as absent.
         let source = #"""
             with timeout of 5 seconds
-                tell application "System Events" to shut down
+                tell application "System Events" to \#(action.rawValue)
             end timeout
             """#
         guard let script = NSAppleScript(source: source) else { return .failed }
-        guard GuestBoot.id == request.session.guestBoot, GuestBoot.consoleUser == request.session.user else {
+        guard GuestBoot.id == session.guestBoot, GuestBoot.consoleUser == session.user else {
             return .failed
         }
         var error: NSDictionary?

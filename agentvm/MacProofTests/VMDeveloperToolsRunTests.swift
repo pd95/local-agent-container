@@ -60,11 +60,11 @@ struct VMDeveloperToolsRunTests {
         let vm = UUID()
         let job = UUID()
         var boot = VMBoot(id: UUID(), networkConnected: false)
-        boot.xcodeApproval = job
+        boot.installer = .init(request: job, item: String(repeating: "a", count: 64), phase: .attention)
         let request = try #require(boot.attention(for: vm).first)
         #expect(request.id.vm == vm && request.id.boot == boot.id && request.id.workflow == job)
         #expect(request.actionable && request.id.reason == .installation)
-        boot.xcodeApproval = nil
+        boot.installer?.phase = .installing
         #expect(boot.attention(for: vm).isEmpty)
     }
 
@@ -265,10 +265,17 @@ struct VMDeveloperToolsRunTests {
         try storage.prepare()
         let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
         var current: GuestShutdown.Session? = session
-        let service = VMInstallerService(storage: storage, current: { current }, report: { _ in })
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let service = VMInstallerService(
+            storage: storage, current: { current }, queue: store, boot: UUID(), report: { _ in })
         let stage = storage.setup.appending(path: "installers")
-        try #require(service.request(item, session: session))
-        #expect(!service.request(item, session: session))
+        let direct = GuestInstallerWire.Operation.prepare(request: UUID(), item: item.id)
+        guard case .failed = await service.handle(.init(session: session, operation: direct)) else {
+            Issue.record("A request without a queue attempt was accepted.")
+            return
+        }
+        try store.update { try $0.edit(.install(item), revision: $0.revision) }
         let poll = GuestInstallerWire.Request(session: session, operation: .poll)
         guard case .install(let request, let offered) = await service.handle(poll) else {
             Issue.record("The Manager request did not reach Guest.")
@@ -276,29 +283,36 @@ struct VMDeveloperToolsRunTests {
         }
         #expect(offered == item)
         let wrong = GuestInstallerWire.Operation.prepare(
-            request: request, item: String(repeating: "a", count: 64), fromManager: true)
+            request: request, item: String(repeating: "a", count: 64))
         guard case .failed = await service.handle(.init(session: session, operation: wrong)) else {
             Issue.record("The runner accepted a different selection.")
             return
         }
         service.observe(session, at: .now + .seconds(31))
         #expect(!service.busy)
-        let late = GuestInstallerWire.Operation.prepare(request: request, item: item.id, fromManager: true)
+        let late = GuestInstallerWire.Operation.prepare(request: request, item: item.id)
         guard case .failed = await service.handle(.init(session: session, operation: late)) else {
             Issue.record("The runner accepted an expired Manager request.")
             return
         }
-        let first = UUID()
-        let pending = Task {
-            await service.handle(.init(session: session, operation: .prepare(request: first, item: item.id)))
-        }
-        while !service.busy { await Task.yield() }
-        _ = await service.handle(.init(session: session, operation: .release(request: first)))
-        _ = await pending.value
-        #expect(!service.busy)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path).isEmpty)
+        let jobID = try #require(try store.read().jobs.first?.id)
         for index in 0..<3 {
-            let id = UUID()
+            try store.update { try $0.edit(.check(jobID), revision: $0.revision) }
+            guard case .check(let job, let attempt, let check, _) = await service.handle(poll) else {
+                Issue.record("Expected readback before retry.")
+                return
+            }
+            let observation = GuestInstallerWire.Operation.checked(
+                job: job, attempt: attempt, check: check, result: .absent)
+            guard case .accepted = await service.handle(.init(session: session, operation: observation)) else {
+                Issue.record("The recovery check was rejected.")
+                return
+            }
+            try store.update { try $0.edit(.retry(jobID), revision: $0.revision) }
+            guard case .install(let id, let selected) = await service.handle(poll), selected == item else {
+                Issue.record("No queued retry was offered.")
+                return
+            }
             let reply = await service.handle(.init(session: session, operation: .prepare(request: id, item: item.id)))
             guard case .ready = reply else {
                 Issue.record("The retry did not stage the installer.")
@@ -330,6 +344,39 @@ struct VMDeveloperToolsRunTests {
             return
         }
         await service.stop()
+    }
+
+    @Test func typedImportsKeepTheirProductAcrossRescansAndRejectWrongFormats() throws {
+        try withRuntime { runtime in
+            let library = VMInstallerLibrary(library: runtime.library)
+            let source = runtime.library.root.appending(path: "Renamed.pkg")
+            try Data("invalid".utf8).write(to: source)
+            #expect(throws: AgentVMError.self) { try library.importInstaller(source, tool: .homebrew) }
+            try Data("xar!fixture".utf8).write(to: source)
+            #expect(throws: GuestDeveloperToolsError.self) { try library.importInstaller(source, tool: .xcode) }
+            let first = try library.importInstaller(source, tool: .homebrew)
+            let second = try library.importInstaller(source, tool: .homebrew)
+            let clt = try library.importInstaller(source, tool: .commandLineTools)
+            let generic = try library.importInstaller(source)
+            #expect(first.kind == .homebrew && second.kind == .homebrew && first.id != second.id)
+            #expect(clt.kind == .commandLineTools && generic.kind == .pkg)
+            #expect(try library.catalog().map(\.id).sorted() == [first, second, clt, generic].map(\.id).sorted())
+            let directory = runtime.library.root.appending(path: "stage")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            let id = UUID()
+            let media = try library.stage(first.id, at: directory, request: id)
+            let job = try GuestDeveloperToolsJob.read(from: directory, id: id).job
+            #expect(media.matches(job) && job.selectedTools == [.homebrew])
+            #expect(job.usesSavedAdministrator != true)
+
+            let archive = runtime.library.root.appending(path: "Xcode.xip")
+            try Data("xar!fixture".utf8).write(to: archive)
+            let xcode = try library.importInstaller(archive)
+            let items = try library.catalog()
+            #expect(xcode.kind == .xcode)
+            #expect(GuestInstallerPicker.selected(in: items, product: nil, id: xcode.id) == nil)
+            #expect(GuestInstallerPicker.selected(in: items, product: .xcode, id: xcode.id) == xcode)
+        }
     }
 
     @Test func managedCodexSelectionSurvivesImportAndRejectsStaleFinderEntries() throws {
@@ -390,25 +437,6 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
-    @Test func newlyStagedRefreshToolsAreNotInterruptedBeforeTheRunnerPublishesItsBoot() throws {
-        try withRuntime { runtime in
-            var record = runtime.record
-            record.refreshSourceRevisionID = UUID()
-            let refresh = VMRuntime(library: runtime.library, record: record)
-            let boot = UUID()
-            let tools = VMDeveloperToolsRun(runtime: refresh, id: boot)
-            let media = try tools.prepare([:], onlineTools: [.codex])
-            defer { try? tools.removeMedia(matching: media) }
-            #expect(VMDeveloperToolsRun.readStatus(in: refresh)?.phase == .interrupted)
-            let job = try GuestDeveloperToolsJob.read(from: tools.directory, id: boot).job
-            var run = try #require(try refresh.startRefreshRun(bootID: boot, installers: job))
-            #expect(run.snapshot(shutdown: nil).refresh?.tools == .working)
-            let result = GuestDeveloperToolsReport.Result(tool: .codex, version: "0.179")
-            run.progress.recordTools(.init(jobID: boot, phase: .complete, results: [result]))
-            #expect(run.snapshot(shutdown: nil).refresh?.tools == nil)
-        }
-    }
-
     @Test func validatesRefreshInstallerStartupAndRejectsTemporaryTestRuns() throws {
         try withRuntime { runtime in
             var draft = runtime.record
@@ -416,207 +444,33 @@ struct VMDeveloperToolsRunTests {
             draft.refreshSourceRevisionID = revision
             let refresh = VMRuntime(library: runtime.library, record: draft)
             #expect(!draft.isCloneSource)
-            try refresh.checkInstallerStartup(automated: true, requirement: .normal)
+            try refresh.checkInstallerStartup(requirement: .normal)
 
             var testRecord = runtime.record
             testRecord.temporaryTest = true
             testRecord.baseRevisionID = revision
             let temporaryTest = VMRuntime(library: runtime.library, record: testRecord)
             #expect(throws: AgentVMError.self) {
-                try temporaryTest.checkInstallerStartup(automated: true, requirement: .normal)
+                try temporaryTest.checkInstallerStartup(requirement: .normal)
             }
         }
     }
 
-    @Test func keepsPausedQueueIntactWhenStartingDeveloperTools() throws {
+    @Test func additionalFilesDoNotBlockQueuedSoftware() throws {
         try withRuntime { runtime in
-            let item = GuestInstallerItem(
-                id: String(repeating: "a", count: 64), name: "Codex.tar.gz", version: "0.172.0", bytes: 42)
-            let store = runtime.installationQueue
-            try store.update {
-                try $0.edit(.add(item), revision: $0.revision)
-                try $0.edit(.pause(true), revision: $0.revision)
-            }
-            let before = try store.read()
-            let job = try #require(before.jobs.first)
-            #expect(throws: AgentVMError.self) {
-                try runtime.checkInstallerStartup(automated: true, requirement: .normal)
-            }
-            try runtime.checkInstallerStartup(automated: false, requirement: .normal)
-            #expect(try store.read() == before)
-            try store.update { try $0.edit(.cancel(job.id), revision: $0.revision) }
-            try runtime.checkInstallerStartup(automated: true, requirement: .normal)
-            #expect(try store.read().paused)
-        }
-    }
-
-    @Test(arguments: [GuestDeveloperTool.codex, .xcode])
-    func savedSetupPreservesQueuedWorkInsteadOfReportingMissingMedia(_ tool: GuestDeveloperTool) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let library = VMLibrary(root: root)
-        try library.prepare()
-        let media = root.appending(path: tool == .codex ? "codex-0.177.3.tar.gz" : "Xcode.xip")
-        try Data([1, 2]).write(to: media)
-        let selection = VMInstallerSelection(tools: [tool: media], additionalFiles: [])
-        let plan = try VMSetupPlan(id: UUID(), installers: selection)
-        var record = VMRecord(
-            id: UUID(), name: "Setup Fixture", release: "27.3", build: "proof", diskGiB: 4, cpuCount: 4, memoryGiB: 8)
-        record.setupPlan = plan
-        let runtime = VMRuntime(library: library, record: record)
-        try FileManager.default.createDirectory(at: runtime.directory, withIntermediateDirectories: false)
-        let progress = VMSetupProgress(plan: plan, supportsGuest: record.supportsAgentVMGuest)
-        try library.write(progress, to: runtime.directory.appending(path: VMSetupProgress.filename))
-        let item = GuestInstallerItem(
-            id: String(repeating: "a", count: 64), name: "Codex.tar.gz", version: "0.172.0", bytes: 42)
-        let store = runtime.installationQueue
-        try store.update {
-            try $0.edit(.add(item), revision: $0.revision)
-            try $0.edit(.pause(true), revision: $0.revision)
-        }
-        let before = try store.read()
-        do {
-            _ = try await runtime.stageSavedSetup(bootID: UUID(), requirement: .normal)
-            Issue.record("Startup proceeded despite the pending installation.")
-        } catch {
-            #expect(error.localizedDescription.contains("Installation Queue"))
-        }
-        #expect(try store.read() == before)
-        #expect(try runtime.setupHistory()?[.init(tool)]?.latest.reason != .savedMediaUnavailable)
-        let claimed = try store.update {
-            try $0.edit(.pause(false), revision: $0.revision)
-            return $0.claim(boot: UUID(), session: .init(guestBoot: UUID(), user: 501, app: UUID()))
-        }
-        let job = try #require(claimed)
-        let session = try #require(job.session)
-        let attempt = try #require(job.attempt)
-        try store.update {
-            $0.record(.init(request: attempt, item: item.id, phase: .complete, version: item.version), session: session)
-        }
-        try runtime.checkInstallerStartup(automated: true, requirement: .normal)
-    }
-
-    @Test func defaultsNewOnlineToolsToTheOfficialSourceAndKeepsSavedLocalInstallers() {
-        let pkg = URL(filePath: "/tmp/CLT.pkg")
-        var draft = VMInstallerDraft(.init(tools: [.commandLineTools: pkg], additionalFiles: []))
-        draft.selectedTools.formUnion([.homebrew, .codex])
-        #expect(draft.isComplete)
-        #expect(draft.selection.tools == [.commandLineTools: pkg])
-        #expect(draft.selection.requestedOnlineTools == [.homebrew, .codex])
-        draft.localTools.insert(.homebrew)
-        #expect(!draft.isComplete)
-
-        var fresh = VMInstallerDraft()
-        fresh.selectedTools = [.commandLineTools]
-        #expect(fresh.isComplete && fresh.selection.requestedOnlineTools == [.commandLineTools])
-    }
-
-    @Test func stagesOnlinePrerequisitesBeforeTheOfflineHomebrewPackage() throws {
-        try withRuntime { runtime in
-            let pkg = runtime.library.root.appending(path: "Homebrew.pkg")
-            try Data([1]).write(to: pkg)
-            let selection = VMInstallerSelection(
-                tools: [.homebrew: pkg], additionalFiles: [], onlineTools: [.commandLineTools, .codex])
-            let options = try VMSetupPlan(id: UUID(), installers: selection)
-            var progress = VMSetupProgress(plan: options, supportsGuest: true)
-            #expect(progress.installerBatch(from: selection, networkConnected: false).isEmpty)
-            let first = progress.installerBatch(from: selection, networkConnected: true)
-            #expect(first.tools.isEmpty && first.requestedOnlineTools == [.commandLineTools, .codex])
-            let boot = UUID()
-            let run = VMDeveloperToolsRun(runtime: runtime, id: boot)
-            let identity = try run.prepare(first.tools, onlineTools: first.requestedOnlineTools)
-            defer { try? run.removeMedia(matching: identity) }
-            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: boot).job
-            #expect(job.needsNetwork && job.media.isEmpty && job.selectedTools == [.commandLineTools, .codex])
-            progress.claim(first, bootID: boot)
-            let results: [GuestDeveloperToolsReport.Result] = [
-                .init(tool: .commandLineTools, version: "27.3"), .init(tool: .codex, version: "0.172.0"),
-            ]
-            progress.record(.init(jobID: boot, phase: .complete, results: results))
-            let remaining = progress.installerBatch(from: selection, networkConnected: false)
-            #expect(remaining.needsOfflineBoot && remaining.tools == [.homebrew: pkg] && !remaining.needsNetwork)
-        }
-    }
-
-    @Test func stagesHomebrewAfterSelectedDeveloperToolsAndRetainsItsSetupStep() throws {
-        try withRuntime { runtime in
-            let folder = runtime.library.root
-            let brew = folder.appending(path: "Homebrew.pkg")
-            let clt = folder.appending(path: "CLT.dmg")
-            let xcode = folder.appending(path: "Xcode.xip")
-            for file in [brew, clt, xcode] { try Data([1]).write(to: file) }
-            let input = VMInstallerSelection(
-                tools: [.homebrew: brew, .xcode: xcode, .commandLineTools: clt], additionalFiles: [])
-            #expect(throws: GuestDeveloperToolsError.self) { try GuestDeveloperTool.homebrew.installer(at: clt) }
-            try input.validate(guestMajor: 27, sharedFolders: [])
-            let id = UUID()
-            let run = VMDeveloperToolsRun(runtime: runtime, id: id)
-            let identity = try run.prepare(input.tools)
-            let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: id).job
-            #expect(manifest.includesHomebrew)
-            #expect(manifest.media.map(\.fileName) == ["commandLineTools.dmg", "xcode.xip", "homebrew.pkg"])
-            let plan = try VMSetupPlan(id: UUID(), installers: input)
-            var progress = VMSetupProgress(plan: plan, supportsGuest: true)
-            progress.claim(input, bootID: id)
-            progress.record(.init(jobID: id, phase: .installing, currentTool: .homebrew))
-            #expect(progress.steps[.homebrew]?.status == .installing)
-            progress.record(.init(jobID: id, phase: .complete, results: [.init(tool: .homebrew, version: "7.0.17")]))
-            #expect(progress.steps[.homebrew]?.status == .complete)
-            #expect(progress.steps[.homebrew]?.version == "7.0.17")
-            try run.removeMedia(matching: identity)
-        }
-    }
-
-    @Test func stagesOnlyTheExplicitInstallerAndAttachesItReadOnly() throws {
-        try withRuntime { runtime in
-            let location = runtime.library.root.appending(path: "Example CLT.dmg")
-            let contents = Data("owned installer fixture".utf8)
-            try contents.write(to: location)
-            let jobID = UUID()
-            let run = VMDeveloperToolsRun(runtime: runtime, id: jobID)
-            let identity = try run.prepare([.commandLineTools: location])
-            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: jobID).job
-            let media = try #require(job.media.first)
-            #expect(job.media.count == 1 && media.tool == .commandLineTools && media.bytes == contents.count)
-            #expect(try Data(contentsOf: run.directory.appending(path: media.fileName)) == contents)
-            let files = try Set(FileManager.default.contentsOfDirectory(atPath: run.directory.path))
-            #expect(files == [GuestDeveloperToolsJob.filename, media.fileName])
-            #expect(throws: GuestDeveloperToolsError.self) {
-                _ = try GuestDeveloperToolsJob.read(from: run.directory, id: UUID())
-            }
-
-            let configuration = VZVirtualMachineConfiguration()
-            try GuestSetupShare.attach(to: configuration, developerTools: run.directory)
-            let first = configuration.directorySharingDevices.first
-            let device = try #require(first as? VZVirtioFileSystemDeviceConfiguration)
-            let share = try #require(device.share as? VZMultipleDirectoryShare)
-            let installer = try #require(share.directories["AgentVM Installers"])
-            #expect(installer.isReadOnly && installer.url == run.directory)
-            try run.removeMedia(matching: identity)
-            #expect(!FileManager.default.fileExists(atPath: run.directory.path))
-            #expect(try Data(contentsOf: location) == contents)
-        }
-    }
-
-    @Test func localCodexArchiveDoesNotNeedNetworkingOrAdministratorMedia() throws {
-        try withRuntime { runtime in
-            let folder = runtime.library.root
-            let archive = folder.appending(path: GuestCodexReleaseArchive.filename)
-            let wrongFormat = folder.appending(path: "codex.gz")
-            for file in [archive, wrongFormat] { try Data([1]).write(to: file) }
-            #expect(throws: GuestDeveloperToolsError.self) { try GuestDeveloperTool.codex.installer(at: wrongFormat) }
-            let selection = VMInstallerSelection(tools: [.codex: archive], additionalFiles: [])
-            try selection.validate(guestMajor: 27, sharedFolders: [])
-            #expect(selection.needsNetwork == false)
-            #expect(selection.needsOfflineBoot == false)
-
+            let source = runtime.library.root.appending(path: "notes.txt")
+            try Data([1]).write(to: source)
+            let queue = runtime.installationQueue
+            try queue.update { try $0.edit(.installOnline(.codex), revision: $0.revision) }
+            let before = try queue.read()
+            try runtime.checkInstallerStartup(requirement: .normal)
             let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
-            let identity = try run.prepare(selection.tools)
+            let identity = try run.prepare(additionalFiles: [source])
             defer { try? run.removeMedia(matching: identity) }
-            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
-            #expect(job.codexArchive?.fileName == "codex.tar.gz")
-            #expect(job.administratorMedia.isEmpty)
-            #expect(job.userTools == [.codex])
+            let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
+            #expect(manifest.isAdditionalFilesOnly && manifest.selectedTools.isEmpty)
+            #expect(try queue.read() == before)
+            #expect(before.next(connected: true)?.onlineTool == .codex)
         }
     }
 
@@ -672,12 +526,11 @@ struct VMDeveloperToolsRunTests {
             let data = Data("manual file fixture".utf8)
             try data.write(to: source)
             let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
-            let identity = try run.prepare([:], additionalFiles: [source])
+            let identity = try run.prepare(additionalFiles: [source])
             let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
             let additional = run.directory.appending(path: "Additional Files")
             #expect(manifest.media.isEmpty && manifest.hasAdditionalFiles == true)
             #expect(GuestDeveloperToolsJob.additionalFilesDirectory(in: run.directory)?.path == additional.path)
-            #expect(!FileManager.default.fileExists(atPath: run.statusFile.path))
             #expect(try FileManager.default.contentsOfDirectory(atPath: additional.path) == ["Manual.pkg"])
             #expect(try Data(contentsOf: additional.appending(path: "Manual.pkg")) == data)
             try run.removeMedia(matching: identity)
@@ -703,7 +556,7 @@ struct VMDeveloperToolsRunTests {
                 _ = chmod(nested.path, 0o700)
             }
             let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
-            let identity = try run.prepare([:], additionalFiles: [source])
+            let identity = try run.prepare(additionalFiles: [source])
             let staged = run.directory.appending(path: "Additional Files/Resources", directoryHint: .isDirectory)
             #expect(try Data(contentsOf: staged.appending(path: "Nested/setup.txt")) == bytes)
             let link = staged.appending(path: "Read Me")
@@ -727,7 +580,7 @@ struct VMDeveloperToolsRunTests {
             try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
             try #require(mkfifo(source.appending(path: "pipe").path, 0o600) == 0)
             let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
-            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [source]) }
+            #expect(throws: AgentVMError.self) { try run.prepare(additionalFiles: [source]) }
             #expect(!FileManager.default.fileExists(atPath: run.directory.path))
         }
     }
@@ -739,8 +592,6 @@ struct VMDeveloperToolsRunTests {
         #expect(draft.additionalFiles == [extra] && draft.selection.isEmpty)
         draft.includesAdditionalFiles = true
         #expect(draft.selection.additionalFiles == [extra])
-        draft.selectedTools.insert(.xcode)
-        #expect(!draft.isComplete)
     }
 
     @Test func additionalFilesShortcutRequiresTheManifestAndAnActualFolder() throws {
@@ -758,21 +609,11 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
-    @Test func doesNotTreatAdditionalFilesAsAutomatedMedia() throws {
-        try withRuntime { runtime in
-            let automatic = runtime.library.root.appending(path: "CLT.dmg")
-            let manual = runtime.library.root.appending(path: "commandLineTools.dmg")
-            try Data("automatic fixture".utf8).write(to: automatic)
-            try Data("manual fixture".utf8).write(to: manual)
-            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
-            _ = try run.prepare([.commandLineTools: automatic], additionalFiles: [manual])
-            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
-            #expect(job.media.map(\.tool) == [.commandLineTools] && job.hasAdditionalFiles == true)
-            #expect(VMDeveloperToolsRun.readStatus(in: runtime)?.jobID == run.id)
-            let staged = try #require(job.media.first)
-            let source = try GuestInstallerFile(staged, in: run.directory)
-            #expect(try Data(contentsOf: source.checkedURL()) == Data("automatic fixture".utf8))
-        }
+    @Test func rejectsMixedStartupMedia() throws {
+        let media = GuestDeveloperToolsJob.Media(
+            tool: .commandLineTools, format: "dmg", bytes: 42, digest: String(repeating: "a", count: 64))
+        let job = GuestDeveloperToolsJob(id: UUID(), media: [media], hasAdditionalFiles: true)
+        #expect(!job.isAdditionalFilesOnly)
     }
 
     @Test func preservesInstallerChoicesInRestoreOptionsAndChecksGuestSupport() throws {
@@ -788,7 +629,7 @@ struct VMDeveloperToolsRunTests {
             options.installers = selection
             let saved = try JSONEncoder().encode(options)
             #expect(try JSONDecoder().decode(VMCreation.self, from: saved).installers == selection)
-            try selection.validate(guestMajor: 15, sharedFolders: [])
+            #expect(throws: AgentVMError.self) { try selection.validate(guestMajor: 15, sharedFolders: []) }
             #expect(throws: AgentVMError.self) { try selection.validate(guestMajor: 14, sharedFolders: []) }
             let filesOnly = VMInstallerSelection(tools: [:], additionalFiles: [extra])
             try filesOnly.validate(guestMajor: 13, sharedFolders: [])
@@ -799,13 +640,17 @@ struct VMDeveloperToolsRunTests {
     @Test func rejectsAReplacedInstallerPathAfterDigestVerification() throws {
         try withRuntime { runtime in
             let original = runtime.library.root.appending(path: "CLT.dmg")
-            let bytes = Data("original installer".utf8)
+            let bytes = Data("koly".utf8) + Data(repeating: 0, count: 508)
             try bytes.write(to: original)
-            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
-            _ = try run.prepare([.commandLineTools: original])
-            let job = try GuestDeveloperToolsJob.read(from: run.directory, id: run.id).job
+            let catalog = VMInstallerLibrary(library: runtime.library)
+            let item = try catalog.importInstaller(original, tool: .commandLineTools)
+            let folder = runtime.directory.appending(path: "media")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let request = UUID()
+            _ = try catalog.stage(item.id, at: folder, request: request)
+            let job = try GuestDeveloperToolsJob.read(from: folder, id: request).job
             let media = try #require(job.media.first)
-            let verified = try GuestInstallerFile(media, in: run.directory)
+            let verified = try GuestInstallerFile(media, in: folder)
             let staged = try verified.checkedURL()
             try bytes.write(to: staged, options: .atomic)
             #expect(throws: GuestDeveloperToolsError.self) { try verified.checkedURL() }
@@ -826,10 +671,10 @@ struct VMDeveloperToolsRunTests {
                 at: aliasFolder, withDestinationURL: secondFolder.deletingLastPathComponent())
             let aliasedAncestor = aliasFolder.appending(path: secondFolder.lastPathComponent)
             let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
-            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [first, second]) }
-            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [alias]) }
-            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [secondFolder]) }
-            #expect(throws: AgentVMError.self) { try run.prepare([:], additionalFiles: [aliasedAncestor]) }
+            #expect(throws: AgentVMError.self) { try run.prepare(additionalFiles: [first, second]) }
+            #expect(throws: AgentVMError.self) { try run.prepare(additionalFiles: [alias]) }
+            #expect(throws: AgentVMError.self) { try run.prepare(additionalFiles: [secondFolder]) }
+            #expect(throws: AgentVMError.self) { try run.prepare(additionalFiles: [aliasedAncestor]) }
             #expect(!FileManager.default.fileExists(atPath: run.directory.path))
         }
     }
@@ -847,17 +692,6 @@ struct VMDeveloperToolsRunTests {
                 try GuestSetupShare.attach(
                     to: configuration, sharedFolders: [userShare], developerTools: runtime.directory)
             }
-        }
-    }
-
-    @Test func rejectsWrongInstallerFormatsAndCleansPartialStaging() throws {
-        try withRuntime { runtime in
-            let package = runtime.library.root.appending(path: "Example.pkg")
-            try Data("fixture".utf8).write(to: package)
-            let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
-            #expect(throws: GuestDeveloperToolsError.self) { try run.prepare([.xcode: package]) }
-            #expect(!FileManager.default.fileExists(atPath: run.directory.path))
-            #expect(FileManager.default.fileExists(atPath: package.path))
         }
     }
 
@@ -882,31 +716,12 @@ struct VMDeveloperToolsRunTests {
         #expect(!GuestApplePackageTrust.isSoftwareUpdateSignature(differentIssuer))
     }
 
-    @Test func anOrdinaryRestartDoesNotResumeAnInterruptedInstallStatus() throws {
-        try withRuntime { runtime in
-            let previous = UUID()
-            try VMDeveloperToolsRun(runtime: runtime, id: previous).write(.init(jobID: previous, phase: .installing))
-            let ordinary = UUID()
-            let session = runtime.session(ordinary)
-            try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
-            let runner = try VMFileLock(at: runtime.lock)
-            let sessionLock = try VMFileLock(at: session.appending(path: "session.lock"))
-            defer {
-                sessionLock.release()
-                runner.release()
-            }
-            try runtime.library.write(VMBoot(id: ordinary, networkConnected: false), to: runtime.statusFile)
-            #expect(runtime.status()?.id == ordinary)
-            #expect(VMDeveloperToolsRun.readStatus(in: runtime)?.phase == .interrupted)
-        }
-    }
-
     @Test func refusesToRemoveAReplacementMediaDirectory() throws {
         try withRuntime { runtime in
             let image = runtime.library.root.appending(path: "Example.dmg")
             try Data("fixture".utf8).write(to: image)
             let run = VMDeveloperToolsRun(runtime: runtime, id: UUID())
-            let identity = try run.prepare([.commandLineTools: image])
+            let identity = try run.prepare(additionalFiles: [image])
             let moved = runtime.directory.appending(path: "moved-media")
             try FileManager.default.moveItem(at: run.directory, to: moved)
             try FileManager.default.createDirectory(

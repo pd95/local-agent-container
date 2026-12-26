@@ -1,11 +1,12 @@
 import Foundation
 
 struct VMInstallationQueueStore: Sendable {
+    static let filename = "installation-queue.json"
     let library: VMLibrary
     let vm: UUID
 
     private var directory: URL { library.instance(vm) }
-    private var file: URL { directory.appending(path: "installation-queue.json") }
+    private var file: URL { directory.appending(path: Self.filename) }
 
     func read() throws -> GuestInstallationQueue {
         do {

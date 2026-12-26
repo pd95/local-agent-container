@@ -9,24 +9,24 @@ struct VMSetupGuidanceTests {
 
     @Test func stoppedPlanShowsHowToStartOrRetry() {
         let pending = GuestSetupPlan(
-            id: UUID(), bootID: nil, steps: [.init(id: .homebrew, status: .pending)], requiredNetworkOnNextStart: true)
+            id: UUID(), bootID: nil, steps: [.init(id: .software, status: .waitingForGuest)])
         let next = VMSetupGuidance.next(for: pending, boot: nil, record: record, canRetry: true)
-        #expect(next?.detail == "Start with networking connected.")
+        #expect(next?.title == "Start the VM to Continue Setup")
 
         let paused = GuestSetupPlan(
-            id: UUID(), bootID: nil, steps: [.init(id: .homebrew, status: .paused)], requiredNetworkOnNextStart: true)
+            id: UUID(), bootID: nil, steps: [.init(id: .additionalFiles, status: .paused)])
         let retry = VMSetupGuidance.next(for: paused, boot: nil, record: record, canRetry: true)
         #expect(retry?.title == "Retry Setup")
-        #expect(retry?.step == .homebrew)
+        #expect(retry?.step == .additionalFiles)
     }
 
     @Test func mountedFilesCanBeCompletedBeforeARequiredShutdown() {
         let boot = VMBoot(id: UUID(), networkConnected: false)
         let steps: [GuestSetupPlan.Entry] = [
-            .init(id: .homebrew, status: .paused), .init(id: .additionalFiles, status: .pending),
+            .init(id: .software, status: .waitingForGuest), .init(id: .additionalFiles, status: .pending),
         ]
         let plan = GuestSetupPlan(
-            id: UUID(), bootID: boot.id, steps: steps, additionalFilesMounted: true, requiredNetworkOnNextStart: true)
+            id: UUID(), bootID: boot.id, steps: steps, additionalFilesMounted: true)
         #expect(VMSetupGuidance.next(for: plan, boot: boot, record: record, canRetry: false)?.step == .additionalFiles)
     }
 
@@ -39,16 +39,13 @@ struct VMSetupGuidanceTests {
         #expect(next?.title == "Confirm Administrator Setup")
     }
 
-    @Test func activeOnlineInstallerTakesPrecedenceOverOtherPendingWork() {
+    @Test func queueGuidanceShowsTheCurrentJob() {
         let boot = VMBoot(id: UUID(), networkConnected: true)
-        let steps: [GuestSetupPlan.Entry] = [
-            .init(id: .commandLineTools, status: .installing), .init(id: .additionalFiles, status: .pending),
-        ]
         let plan = GuestSetupPlan(
-            id: UUID(), bootID: boot.id, steps: steps, additionalFilesMounted: true, onlineTools: [.commandLineTools])
+            id: UUID(), bootID: boot.id,
+            steps: [.init(id: .software, status: .installing, detail: "Command Line Tools")])
         let next = VMSetupGuidance.next(for: plan, boot: boot, record: record, canRetry: false)
-        #expect(next?.step == .commandLineTools)
-        #expect(next?.detail == "Follow the macOS installer in the VM.")
+        #expect(next?.step == .software && next?.detail == "Command Line Tools")
     }
 
     @Test func runningPlanShowsUnattendedUseBeforeRestart() {

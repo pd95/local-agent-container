@@ -65,7 +65,7 @@ enum GuestAdministratorEnrollmentWire {
         let password: String
 
         func matches(_ expected: UUID) -> Bool {
-            challenge == expected && GuestCLTAuthorization.supportsPassword(password)
+            challenge == expected && GuestAdministratorValidation.supportsPassword(password)
         }
     }
 }

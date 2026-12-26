@@ -130,7 +130,7 @@ final class VMGuestAdministratorController {
         guard Self.matchesSavedEntry(request.status, previous),
             let credential = request.candidate ?? previous?.credential,
             credential.username == request.status.account.username,
-            GuestCLTAuthorization.supportsPassword(credential.password)
+            GuestAdministratorValidation.supportsPassword(credential.password)
         else { throw Store.Failure.changed }
         let exchange = Wire.Request(id: UUID(), boot: request.status.boot, account: request.status.account)
         let connection = try await GuestVirtioConnection.connect(device, port: Wire.port, until: .now + .seconds(2))

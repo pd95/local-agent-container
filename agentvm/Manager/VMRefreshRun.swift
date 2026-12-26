@@ -3,26 +3,25 @@ import Foundation
 struct VMRefreshRun {
     var progress: VMRefreshProgress
     let bootID: UUID
-    let activeToolJobID: UUID?
 
     private var handledFinalizeIDs: Set<UUID> = []
     private(set) var handledFinalizeID: UUID?
+    private(set) var finalizingSession: GuestShutdown.Session?
     private var shutdownEvidence: GuestSetupPlan.RestartEvidence?
     private var shutdownDeadline: ContinuousClock.Instant?
+    var finalizing: Bool { shutdownEvidence != nil }
 
-    init(progress: VMRefreshProgress, bootID: UUID, activeToolJobID: UUID?) {
+    init(progress: VMRefreshProgress, bootID: UUID) {
         self.progress = progress
         self.bootID = bootID
-        self.activeToolJobID = activeToolJobID
     }
 
     func snapshot(shutdown: VMBoot.Shutdown?) -> GuestSetupPlan {
-        let requested = shutdownDeadline.map { ContinuousClock.now < $0 } == true && shutdown == .waiting
+        let requested = finalizing && shutdown == .waiting
         let shutdownStatus: GuestRefreshPlan.Shutdown? =
             handledFinalizeID == nil ? nil : (requested ? .requested : .tryAgain)
         let refresh = GuestRefreshPlan(
             restart: progress.restart.snapshot, verifiedGuest: progress.verifiedGuest, tools: toolStatus,
-            xcode: progress.pendingXcode,
             shutdown: shutdownStatus, handledFinalizeID: handledFinalizeID)
         return .init(id: progress.generation, bootID: bootID, steps: [], refresh: refresh)
     }
@@ -36,41 +35,50 @@ struct VMRefreshRun {
             // Finalize must use the already advertised kernel identity. Its frame cannot establish a new one.
             return canRequestShutdown && consumeFinalize(action, evidence: evidence)
         }
-        if let action { acknowledgeXcode(action, evidence: evidence) }
         observe(evidence)
         return false
     }
 
     private mutating func observe(_ evidence: GuestSetupPlan.RestartEvidence) {
         if let shutdownEvidence, shutdownEvidence != evidence {
-            self.shutdownEvidence = nil
-            shutdownDeadline = nil
+            cancelFinalization()
         }
         guard toolStatus == nil, progress.pendingXcode == nil else { return }
         progress.observeRestart(evidence)
-    }
-
-    private mutating func acknowledgeXcode(
-        _ action: GuestRefreshPlan.Action, evidence: GuestSetupPlan.RestartEvidence
-    ) {
-        guard matches(action, kind: .xcodeReady), action.guest == evidence, evidence.consoleUser != 0 else { return }
-        progress.pendingXcode = nil
     }
 
     private mutating func consumeFinalize(
         _ action: GuestRefreshPlan.Action, evidence: GuestSetupPlan.RestartEvidence
     ) -> Bool {
         guard matches(action, kind: .finalize), toolStatus == nil, progress.pendingXcode == nil,
-            action.guest == evidence, progress.verifiedGuest == evidence, handledFinalizeIDs.insert(action.id).inserted
+            action.guest == evidence, progress.verifiedGuest == evidence,
+            action.session.map({ matches($0, evidence: evidence) }) ?? true,
+            handledFinalizeIDs.insert(action.id).inserted
         else { return false }
         handledFinalizeID = action.id
-        shutdownEvidence = nil
+        // Older Guests can finalize through the native request, but cannot authorize a desktop action.
+        finalizingSession = action.session
+        shutdownEvidence = evidence
         shutdownDeadline = nil
         return true
     }
 
-    mutating func trackShutdown(_ evidence: GuestSetupPlan.RestartEvidence, until deadline: ContinuousClock.Instant) {
-        shutdownEvidence = evidence
+    private func matches(_ session: GuestShutdown.Session, evidence: GuestSetupPlan.RestartEvidence) -> Bool {
+        session.guestBoot == evidence.guestBoot && session.user == evidence.consoleUser
+    }
+
+    func matchesFinalizingSession(_ session: GuestShutdown.Session) -> Bool {
+        finalizingSession == session
+    }
+
+    mutating func cancelFinalization() {
+        finalizingSession = nil
+        shutdownEvidence = nil
+        shutdownDeadline = nil
+    }
+
+    mutating func trackShutdown(until deadline: ContinuousClock.Instant) {
+        guard finalizing else { return }
         shutdownDeadline = deadline
     }
 
@@ -84,9 +92,7 @@ struct VMRefreshRun {
     }
 
     private var toolStatus: GuestRefreshPlan.ToolStatus? {
-        if let job = activeToolJobID, job == progress.toolJobID, job != progress.terminalToolJobID {
-            return .working
-        }
+        if progress.softwarePending == true { return .needsAttention }
         return progress.unresolvedTools.isEmpty ? nil : .needsAttention
     }
 }

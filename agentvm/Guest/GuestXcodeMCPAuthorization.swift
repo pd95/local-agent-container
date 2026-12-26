@@ -36,7 +36,7 @@ enum GuestXcodeMCPAuthorization {
     static func run() -> Int32 {
         guard GuestInstall.isInstalled, let data = try? FileHandle.standardInput.read(upToCount: 2049),
             data.count <= 2048, let input = try? JSONDecoder().decode(Input.self, from: data),
-            GuestCLTAuthorization.supportsPassword(input.password),
+            GuestAdministratorValidation.supportsPassword(input.password),
             input.change.expected.canChange, input.change.policy.permission != input.change.expected.permission
         else { return Failure.invalidInput.rawValue }
         guard input.change.administrator == NSUserName(),

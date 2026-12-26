@@ -27,11 +27,6 @@ struct VMDeveloperToolsProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
-    func preparesGuestForSavedAdministratorCLT() async throws {
-        try await prepareSavedAdministratorGuest(in: .developerToolsKeychain)
-    }
-
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
     func preparesSourceForGuestPasswordCopy() async throws {
         try await prepareSavedAdministratorGuest(in: .passwordCopy)
     }
@@ -57,85 +52,10 @@ struct VMDeveloperToolsProofTests {
         do {
             try await prepareGuest(runtime, password: password)
             try requireCleanRetirement(runtime)
-            if workspace == .developerToolsKeychain {
-                let target = try VMAdministratorKeychain.Subject(vm: source).target(in: work.library)
-                try VMAdministratorKeychain(target: target).save(.init(username: account.username, password: password))
-            }
         } catch {
             try work.removeVerifiedLibrary(matching: checkpoint)
             throw error
         }
-    }
-
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
-    func installsAndCompilesCLTWithTheSavedAdministrator() async throws {
-        try await runSavedAdministratorCLT(usesWrongPassword: false)
-    }
-
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "keychain"))
-    func rejectsTheWrongSavedAdministratorBeforeInstallingCLT() async throws {
-        try await runSavedAdministratorCLT(usesWrongPassword: true)
-    }
-
-    private func runSavedAdministratorCLT(usesWrongPassword: Bool) async throws {
-        let seed = try AssistedRestoreCheckpoint()
-        defer { seed.operationLock.release() }
-        let (work, leases) = try await seed.workingCopy(
-            for: .developerToolsKeychain, guestAccount: account, requireExisting: true)
-        defer { for lease in leases.reversed() { lease.release() } }
-        let checkpoint = try #require(try work.reservation())
-        let source = try #require(try work.preparedVM(matching: checkpoint))
-        let record = try ordinaryRecord(.init(library: work.library, record: source))
-        let runtime = VMRuntime(library: work.library, record: record)
-        let target = try VMAdministratorKeychain.Subject(vm: record).target(in: work.library)
-        let store = VMAdministratorKeychain(target: target)
-        let root = (0..<5).reduce(URL(filePath: #filePath)) { directory, _ in directory.deletingLastPathComponent() }
-        let installer = root.appending(path: "agentvm/.agentvm/installers/Command_Line_Tools_for_Xcode_27.3.dmg")
-        do {
-            if usesWrongPassword {
-                try store.save(.init(username: account.username, password: "Wrong-AgentVM-proof-password!"))
-            }
-            let model = ManagerModel(library: work.library)
-            try await model.startDeveloperTools(
-                record, installers: .init(tools: [.commandLineTools: installer], additionalFiles: []),
-                savedAdministrator: target, expectedUsername: account.username)
-            if usesWrongPassword {
-                try await waitForSavedPasswordRejection(in: runtime)
-            } else {
-                let result = try await waitForInstallation(
-                    runtime, tool: .commandLineTools, deadline: .now + .seconds(160), requiresSavedAdministrator: true)
-                #expect(result.version == "27.3.0.0.1796019205")
-            }
-        } catch {
-            try await stop(runtime)
-            try store.forget()
-            try work.removeVerifiedLibrary(matching: checkpoint)
-            throw error
-        }
-        try await stop(runtime)
-        try store.forget()
-        try work.removeVerifiedLibrary(matching: checkpoint)
-    }
-
-    private func waitForSavedPasswordRejection(in runtime: VMRuntime) async throws {
-        let deadline = ContinuousClock.now + .seconds(50)
-        while .now < deadline {
-            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
-                report.jobID == boot.id
-            {
-                try #require(!boot.networkConnected)
-                try #require(report.results.isEmpty, "The wrong password reached the CLT installer.")
-                let rejected = report.message?.hasPrefix("The guest rejected the saved password.") == true
-                if report.phase == .approval, rejected {
-                    return
-                }
-                if report.phase.isFinished {
-                    throw AgentVMError(report.message ?? "The wrong-password check did not reach the native prompt.")
-                }
-            }
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        throw AgentVMError("macOS did not report what happened to the wrong saved password.")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
@@ -198,87 +118,31 @@ struct VMDeveloperToolsProofTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
     func verifiesOnlineToolsInTheSavedDemo() async throws {
-        let library = VMLibrary.configured(environment: [:])
-        let matches = try library.records().filter { $0.name == "AgentVM Demo — Setup Checklist" }
-        try #require(matches.count == 1)
-        let runtime = VMRuntime(library: library, record: try #require(matches.first))
-        let expected: Set<GuestDeveloperTool> = [.commandLineTools, .codex, .homebrew]
-        let deadline = ContinuousClock.now + .seconds(100)
-        while ContinuousClock.now < deadline {
-            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
-                report.jobID == boot.id
-            {
-                try #require(boot.networkConnected && boot.privateSetupEndpoint == nil)
-                if report.phase.isFinished {
-                    let failures = report.results.compactMap(\.failure).joined(separator: " ")
-                    guard report.phase == .complete else {
-                        throw AgentVMError(report.message ?? "Online setup ended in \(report.phase). \(failures)")
-                    }
-                    #expect(Set(report.results.map(\.tool)) == expected)
-                    #expect(report.results.allSatisfy { $0.version != nil && $0.failure == nil })
-                    return
-                }
-            }
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        throw AgentVMError("The saved demo did not report a completed online installation in the proof window.")
+        let runtime = try demoRuntime()
+        let tools: Set<GuestDeveloperTool> = [.commandLineTools, .codex, .homebrew]
+        let jobs = try await waitForJobs(runtime, tools: tools, connected: true, deadline: .now + .seconds(100))
+        #expect(jobs.allSatisfy { $0.onlineTool != nil })
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
     func verifiesHomebrewInTheSavedOfflineDemo() async throws {
-        let library = VMLibrary.configured(environment: [:])
-        let matches = try library.records().filter { $0.name == "AgentVM Demo — Setup Checklist" }
-        try #require(matches.count == 1)
-        let runtime = VMRuntime(library: library, record: try #require(matches.first))
-        let deadline = ContinuousClock.now + .seconds(100)
-        while ContinuousClock.now < deadline {
-            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
-                report.jobID == boot.id
-            {
-                try #require(!boot.networkConnected)
-                if report.phase.isFinished {
-                    let result = report.results.first { $0.tool == .homebrew }
-                    guard report.phase == .complete else {
-                        let message = result?.failure ?? report.message ?? "Homebrew setup ended in \(report.phase)."
-                        throw AgentVMError(message)
-                    }
-                    let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
-                    if !FileManager.default.fileExists(atPath: run.directory.path) {
-                        #expect(result?.version == "7.0.17")
-                        #expect(boot.installerShare == .attached)
-                        return
-                    }
-                }
-            }
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        throw AgentVMError("The saved demo did not report a verified Homebrew version within the proof window.")
+        let jobs = try await waitForJobs(
+            demoRuntime(), tools: [.homebrew], connected: false, deadline: .now + .seconds(100))
+        #expect(jobs.first?.observedVersion == "7.0.17" && jobs.first?.media?.kind == .homebrew)
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
     func verifiesCodexArchiveInTheSavedOfflineDemo() async throws {
+        let jobs = try await waitForJobs(
+            demoRuntime(), tools: [.codex], connected: false, deadline: .now + .seconds(100))
+        #expect(jobs.first?.media?.kind == .codex && jobs.first?.offer == nil)
+    }
+
+    private func demoRuntime() throws -> VMRuntime {
         let library = VMLibrary.configured(environment: [:])
         let matches = try library.records().filter { $0.name == "AgentVM Demo — Setup Checklist" }
         try #require(matches.count == 1)
-        let runtime = VMRuntime(library: library, record: try #require(matches.first))
-        let deadline = ContinuousClock.now + .seconds(100)
-        while ContinuousClock.now < deadline {
-            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
-                report.jobID == boot.id, report.phase.isFinished
-            {
-                try #require(boot.networkConnected == false && boot.privateSetupEndpoint == nil)
-                try #require(boot.installerShare == .attached)
-                let result = try #require(report.results.first { $0.tool == .codex })
-                guard report.phase == .complete else {
-                    throw AgentVMError(result.failure ?? report.message ?? "The local Codex install did not complete.")
-                }
-                #expect(result.version != nil && result.failure == nil)
-                let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
-                if !FileManager.default.fileExists(atPath: run.directory.path) { return }
-            }
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        throw AgentVMError("The saved demo did not verify and retire the local Codex archive within the proof window.")
+        return VMRuntime(library: library, record: try #require(matches.first))
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))
@@ -289,28 +153,17 @@ struct VMDeveloperToolsProofTests {
         }
         try #require(matches.count == 1)
         let runtime = VMRuntime(library: library, record: try #require(matches.first))
-        let deadline = ContinuousClock.now + .seconds(210)
-        while ContinuousClock.now < deadline {
-            if let boot = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime),
-                boot.id == report.jobID, report.phase.isFinished
-            {
-                guard report.phase == .complete else {
-                    let failure = report.results.compactMap(\.failure).joined(separator: " ")
-                    throw AgentVMError(report.message ?? "Installer ended in \(report.phase). \(failure)")
-                }
-                #expect(!boot.networkConnected && boot.additionalInstallerFiles == true)
-                let clt = report.results.first { $0.tool == .commandLineTools }
-                let xcode = report.results.first { $0.tool == .xcode }
-                #expect(clt?.version == "27.3.0.0.1796019205")
-                #expect(xcode?.version == "27.3" && xcode?.build == "27C47")
-                let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
-                let files = run.directory.appending(path: GuestDeveloperToolsJob.additionalFilesName)
-                #expect(try FileManager.default.contentsOfDirectory(atPath: files.path) == ["README.md"])
-                return
-            }
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        throw AgentVMError("The regular-library VM did not report a completed installation within this proof window.")
+        let jobs = try await waitForJobs(
+            runtime, tools: [.commandLineTools, .xcode], connected: false, deadline: .now + .seconds(210))
+        let boot = try #require(runtime.status())
+        try #require(boot.additionalInstallerFiles == true && jobs.allSatisfy { $0.boot == boot.id })
+        let clt = jobs.first { $0.target.tool == .commandLineTools }
+        let xcode = jobs.first { $0.target.tool == .xcode }
+        #expect(clt?.observedVersion == "27.3.0.0.1796019205")
+        #expect(xcode?.observedVersion == "27.3" && xcode?.observedBuild == "27C47")
+        let run = VMDeveloperToolsRun(runtime: runtime, id: boot.id)
+        let files = run.directory.appending(path: GuestDeveloperToolsJob.additionalFilesName)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: files.path) == ["README.md"])
     }
 
     private func run(_ tool: GuestDeveloperTool, installer: String) async throws -> GuestDeveloperToolsReport.Result {
@@ -437,28 +290,35 @@ struct VMDeveloperToolsProofTests {
     }
 
     private func waitForInstallation(
-        _ runtime: VMRuntime, tool: GuestDeveloperTool, deadline: ContinuousClock.Instant,
-        requiresSavedAdministrator: Bool = false
+        _ runtime: VMRuntime, tool: GuestDeveloperTool, deadline: ContinuousClock.Instant
     ) async throws -> GuestDeveloperToolsReport.Result {
+        let jobs = try await waitForJobs(runtime, tools: [tool], connected: false, deadline: deadline)
+        let job = try #require(jobs.first)
+        return .init(
+            tool: tool, version: job.observedVersion, build: job.observedBuild, xcodeBuild: job.expectedXcode)
+    }
+
+    private func waitForJobs(
+        _ runtime: VMRuntime, tools: Set<GuestDeveloperTool>, connected: Bool, deadline: ContinuousClock.Instant
+    ) async throws -> [GuestInstallationQueue.Job] {
         while ContinuousClock.now < deadline {
-            if let status = runtime.status(), let report = VMDeveloperToolsRun.readStatus(in: runtime) {
-                try #require(!status.networkConnected)
-                if report.phase.isFinished {
-                    let result = report.results.first { $0.tool == tool }
-                    guard report.phase == .complete else {
-                        throw AgentVMError(result?.failure ?? report.message ?? "Installer ended in \(report.phase).")
-                    }
-                    if requiresSavedAdministrator {
-                        try #require(report.usedSavedAdministrator == true)
-                        try #require(report.cltWasAbsent == true)
-                    }
-                    let media = VMDeveloperToolsRun(runtime: runtime, id: report.jobID).directory
-                    if !FileManager.default.fileExists(atPath: media.path) { return try #require(result) }
+            if let boot = runtime.status() {
+                try #require(boot.networkConnected == connected && boot.privateSetupEndpoint == nil)
+                let queue = try runtime.installationQueue.read()
+                let jobs = queue.jobs.filter { $0.boot == boot.id && $0.target.tool.map(tools.contains) == true }
+                if let failure = jobs.first(where: { $0.state == .failed || $0.state == .interrupted }) {
+                    throw AgentVMError(failure.title)
+                }
+                let verified = jobs.allSatisfy {
+                    $0.state == .verified && $0.observedVersion != nil && $0.needsFirstLaunch != true
+                }
+                if Set(jobs.compactMap(\.target.tool)) == tools, verified {
+                    return jobs
                 }
             }
             try await Task.sleep(for: .milliseconds(250))
         }
-        throw AgentVMError("The native installer has not reported a verified result within this proof window.")
+        throw AgentVMError("The installation queue did not report verified results within this proof window.")
     }
 
     private func stop(_ runtime: VMRuntime) async throws {

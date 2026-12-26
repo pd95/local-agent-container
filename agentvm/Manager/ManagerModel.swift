@@ -25,7 +25,6 @@ final class ManagerModel {
     private(set) var starting: Set<UUID> = []
     private(set) var trashing: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
-    private(set) var developerToolsReports: [UUID: GuestDeveloperToolsReport] = [:]
     private(set) var codexMigrations: [UUID: VMCodexMigration.Phase] = [:]
     private(set) var readyRefreshVMs: Set<UUID> = []
     private(set) var setupPlans: [UUID: GuestSetupPlan] = [:]
@@ -100,11 +99,6 @@ final class ManagerModel {
                     guard record.setupPlan != nil else { return nil }
                     let runtime = VMRuntime(library: library, record: record)
                     return (try? runtime.setupSnapshot(boot: boots[record.id])).map { (record.id, $0) }
-                })
-            developerToolsReports = Dictionary(
-                uniqueKeysWithValues: records.compactMap { record in
-                    let runtime = VMRuntime(library: library, record: record)
-                    return VMDeveloperToolsRun.readStatus(in: runtime).map { (record.id, $0) }
                 })
             codexMigrations = Dictionary(
                 uniqueKeysWithValues: records.filter { $0.copyCodexOnUpgrade == true }.map { record in
@@ -288,36 +282,14 @@ final class ManagerModel {
         }
     }
 
-    func startDeveloperTools(
-        _ record: VMRecord, installers: VMInstallerSelection, savedAdministrator: VMAdministratorKeychain.Target? = nil,
-        expectedUsername: String? = nil
-    ) async throws {
+    func startWithAdditionalFiles(_ record: VMRecord, installers: VMInstallerSelection) async throws {
         guard starting.insert(record.id).inserted else { throw AgentVMError("This VM is already starting.") }
         defer {
             starting.remove(record.id)
             reload()
         }
-        let authorization: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Entry)?
-        if let savedAdministrator {
-            let subject = VMAdministratorKeychain.Subject(vm: record)
-            guard installers.isLocalCLTOnly, try subject.target(in: library) == savedAdministrator else {
-                throw VMAdministratorKeychain.Failure.changed
-            }
-            do {
-                guard let entry = try VMAdministratorKeychain(target: savedAdministrator).entry(),
-                    entry.credential.username == expectedUsername, !entry.summary.inherited
-                else { throw VMAdministratorKeychain.Failure.changed }
-                authorization = (savedAdministrator, entry)
-            } catch {
-                throw AgentVMError(
-                    "The saved administrator couldn’t be used. Clear the option to approve in the guest.")
-            }
-        } else {
-            authorization = nil
-        }
         _ = try await VMRuntime(library: library, record: record).start(
-            showConsole: true, offline: installers.needsNetwork ? false : nil, installers: installers,
-            savedAdministrator: authorization)
+            showConsole: true, installers: installers)
         selection = record.id
     }
 

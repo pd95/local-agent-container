@@ -54,17 +54,15 @@ enum AgentVMEntry {
             let proofs = options.compactMap(VMPrivateSetupProof.init(rawValue:))
             let privateNetworkProof = proofs.first
             let provisionsGuest = options.contains("provision")
-            let developerTools = options.contains("developer-tools")
-            let authorizesCLT = options.contains("authorize-clt")
+            let developerTools = options.contains("additional-files")
             let guestCommands = options.contains("guest-commands")
             let skipGuestUpdate = options.contains("no-guest-update")
             guard arguments.count >= 6, proofs.count <= 1, Set(options).count == options.count,
-                proofs.count + (provisionsGuest ? 1 : 0) + (developerTools ? 1 : 0) + (authorizesCLT ? 1 : 0)
+                proofs.count + (provisionsGuest ? 1 : 0) + (developerTools ? 1 : 0)
                     + (guestCommands ? 1 : 0) + (skipGuestUpdate ? 1 : 0)
                     == options.count,
                 !guestCommands || (!provisionsGuest && !developerTools && privateNetworkProof == nil),
                 !developerTools || privateNetworkProof == nil || privateNetworkProof == .verify,
-                !authorizesCLT || (developerTools && !provisionsGuest && privateNetworkProof == nil),
                 privateNetworkProof == nil || provisionsGuest == (privateNetworkProof == .install),
                 let id = UUID(uuidString: arguments[2]), let boot = UUID(uuidString: arguments[3])
             else {
@@ -82,13 +80,11 @@ enum AgentVMEntry {
             } else {
                 provisioning = nil
             }
-            let cltGrant =
-                authorizesCLT ? readCLTGrant(vm: id, boot: boot, temporary: record.temporaryTest == true) : nil
             let runner = VMRunner(
                 runtime: VMRuntime(library: library, record: record), bootID: boot,
                 showOnStart: arguments[4] == "console", connected: arguments[5] == "online",
                 provisioning: provisioning, privateNetworkProof: privateNetworkProof, developerTools: developerTools,
-                cltGrant: cltGrant, startsGuestCommands: guestCommands, skipGuestUpdate: skipGuestUpdate)
+                startsGuestCommands: guestCommands, skipGuestUpdate: skipGuestUpdate)
             let application = NSApplication.shared
             application.setActivationPolicy(.accessory)
             VMAttentionNotifications.shared.register(in: library)
@@ -99,19 +95,6 @@ enum AgentVMEntry {
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
             exit(EXIT_FAILURE)
         }
-    }
-
-    private static func readCLTGrant(vm: UUID, boot: UUID, temporary: Bool) -> GuestCLTAuthorization.Grant? {
-        let input = FileHandle.standardInput
-        defer { try? input.close() }
-        var stdin = stat()
-        guard !temporary, fstat(input.fileDescriptor, &stdin) == 0, stdin.st_mode & S_IFMT == S_IFIFO,
-            let bytes = try? input.read(upToCount: GuestCLTAuthorization.maximumBytes + 1),
-            bytes.count <= GuestCLTAuthorization.maximumBytes,
-            let grant = try? JSONDecoder().decode(GuestCLTAuthorization.Grant.self, from: bytes),
-            grant.vm == vm, grant.request.job == boot, grant.isValid
-        else { return nil }
-        return grant
     }
 
     private static func initialGuestAccount(

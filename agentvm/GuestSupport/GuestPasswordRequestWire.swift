@@ -28,7 +28,7 @@ enum GuestPasswordRequestWire {
         var password: String?
 
         var isValid: Bool {
-            status == .copied ? password.map(GuestCLTAuthorization.supportsPassword) == true : password == nil
+            status == .copied ? password.map(GuestAdministratorValidation.supportsPassword) == true : password == nil
         }
     }
 

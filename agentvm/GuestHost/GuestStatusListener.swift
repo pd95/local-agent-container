@@ -27,11 +27,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private let codexMigration: () -> GuestCodexMigration.Request?
     private let observesSystem: () -> Bool
     private let requestsExec: () -> Bool
-    private let homebrewJob: Bool
-    private let onlineJob: Bool
-    private let codexArchiveJob: Bool
     private var requestsDetails: Bool
-    private var prefersSetupPlan = true
     private var prefersExec = true
     private var systemPolling = GuestSystemPolling()
     var shutdown: GuestShutdown.Request?
@@ -42,13 +38,11 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         didSet { if administrator != oldValue { refreshAdministrator = true } }
     }
     private var refreshAdministrator = false
-    var developerToolsID: UUID?
     private var activeConnection: VZVirtioSocketConnection?
 
     init(
-        device: VZVirtioSocketDevice, requestsDetails: Bool, developerToolsID: UUID? = nil,
-        setupPlan: @escaping () -> GuestSetupPlan? = { nil }, homebrewJob: Bool = false, onlineJob: Bool = false,
-        codexArchiveJob: Bool = false,
+        device: VZVirtioSocketDevice, requestsDetails: Bool,
+        setupPlan: @escaping () -> GuestSetupPlan? = { nil },
         codexMigration: @escaping () -> GuestCodexMigration.Request? = { nil },
         observesSystem: @escaping () -> Bool = { false },
         requestsExec: @escaping () -> Bool = { false },
@@ -56,14 +50,10 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     ) {
         self.onContact = onContact
         self.requestsDetails = requestsDetails
-        self.developerToolsID = developerToolsID
         self.setupPlan = setupPlan
         self.codexMigration = codexMigration
         self.observesSystem = observesSystem
         self.requestsExec = requestsExec
-        self.homebrewJob = homebrewJob
-        self.onlineJob = onlineJob
-        self.codexArchiveJob = codexArchiveJob
         super.init()
         listener.delegate = self
         device.setSocketListener(listener, forPort: GuestStatusWire.port)
@@ -79,12 +69,8 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         guard descriptor >= 0 else { return false }
         activeConnection = connection
         let request = requestsDetails
-        let jobID = developerToolsID
-        let homebrewJob = self.homebrewJob
-        let onlineJob = self.onlineJob
-        let codexArchiveJob = self.codexArchiveJob
         let migration = codexMigration()
-        let plan = jobID == nil || prefersSetupPlan ? setupPlan() : nil
+        let plan = setupPlan()
         let pending = shutdown
         let administrator = self.administrator
         let update = self.update
@@ -94,12 +80,11 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
             checkingShutdown || checkingUpdate || update != nil || refreshAdministrator
             || systemPolling.requestsSample(
                 at: .now, available: !request && migration == nil && observesSystem(),
-                hasFeatureFrame: plan != nil || jobID != nil)
+                hasFeatureFrame: plan != nil)
         refreshAdministrator = false
-        let canRequestExec = !request && !sample && migration == nil && jobID == nil && requestsExec()
+        let canRequestExec = !request && !sample && migration == nil && requestsExec()
         let exec = canRequestExec && (plan == nil || prefersExec)
         if canRequestExec, plan != nil { prefersExec.toggle() }
-        if jobID != nil, !request, !sample { prefersSetupPlan.toggle() }
         Task {
             defer {
                 activeConnection?.close()
@@ -108,8 +93,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
             let verified = await GuestSocketIO.perform {
                 defer { close(descriptor) }
                 return GuestStatusWire.checkGuest(
-                    on: descriptor, requestDetails: request, developerToolsID: jobID, setupPlan: plan,
-                    homebrewJob: homebrewJob, onlineJob: onlineJob, codexArchiveJob: codexArchiveJob,
+                    on: descriptor, requestDetails: request, setupPlan: plan,
                     codexMigration: migration, requestSystem: sample, requestExec: exec, shutdown: pending,
                     administrator: administrator, update: update)
             }

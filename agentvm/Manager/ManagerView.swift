@@ -36,7 +36,7 @@ struct ManagerView: View {
         case firstStartup(VMRecord)
         case renameVM(VMRecord)
         case renameBase(VMBaseRevision)
-        case developerTools(VMRecord)
+        case additionalFiles(VMRecord)
         case retrySetup(VMRecord, VMInstallerSelection)
         case setupDetails(VMRecord)
 
@@ -54,7 +54,7 @@ struct ManagerView: View {
             case .firstStartup(let record): "first-startup-\(record.id.uuidString)"
             case .renameVM(let record): "rename-vm-\(record.id.uuidString)"
             case .renameBase(let base): "rename-base-\(base.id.uuidString)"
-            case .developerTools(let record): "developer-tools-\(record.id.uuidString)"
+            case .additionalFiles(let record): "additional-files-\(record.id.uuidString)"
             case .retrySetup(let record, _): "retry-setup-\(record.id.uuidString)"
             case .setupDetails(let record): "setup-details-\(record.id.uuidString)"
             }
@@ -75,7 +75,6 @@ struct ManagerView: View {
     @State private var guestUpdateTarget: (record: VMRecord, boot: VMBoot)?
     @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
     @State private var expandedSetupPlans: [UUID: UUID] = [:]
-    @State private var collapsedToolResults: [UUID: UUID] = [:]
     @State private var codexExportToConfirm: VMRecord?
     private let onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)?
 
@@ -217,7 +216,7 @@ struct ManagerView: View {
                 ) { password, rememberAdministrator in
                     Task {
                         await model.start(
-                            record, password: password, offline: setupBootOverride(for: record),
+                            record, password: password,
                             rememberAdministrator: rememberAdministrator)
                     }
                 }
@@ -232,26 +231,13 @@ struct ManagerView: View {
                     title: "Rename Base", name: base.name, message: "Applies to all revisions of this base.",
                     validate: VMBaseStore.validatedName
                 ) { try await model.rename(base, to: $0) }
-            case .developerTools(let record):
-                if let guest = VMRuntime(library: model.library, record: record).guestVersion {
-                    let target = try? VMAdministratorKeychain.Subject(vm: record).target(in: model.library)
-                    let summary = target.flatMap { try? VMAdministratorKeychain(target: $0).summary() }
-                    let username = summary?.inherited == true ? nil : summary?.username
-                    VMDeveloperToolsSheet(
-                        name: record.name, guest: guest, savedAdministrator: username,
-                        needsAdministratorRecheck: summary?.inherited == true
-                    ) {
-                        installers, usesSavedAdministrator in
-                        try await model.startDeveloperTools(
-                            record, installers: installers, savedAdministrator: usesSavedAdministrator ? target : nil,
-                            expectedUsername: username)
-                    }
+            case .additionalFiles(let record):
+                VMAdditionalFilesSheet(name: record.name) { files in
+                    try await model.startWithAdditionalFiles(record, installers: files)
                 }
             case .retrySetup(let record, let replacement):
-                if let guest = VMRuntime(library: model.library, record: record).guestVersion {
-                    VMDeveloperToolsSheet(name: record.name, guest: guest, replacement: replacement) { installers, _ in
-                        try model.retrySavedSetup(record, replacing: installers)
-                    }
+                VMAdditionalFilesSheet(name: record.name, replacement: replacement) { files in
+                    try model.retrySavedSetup(record, replacing: files)
                 }
             case .setupDetails(let record):
                 if let plan = model.setupPlans[record.id] {
@@ -675,7 +661,7 @@ struct ManagerView: View {
                         GridRow {
                             Text("Guest Updates on Startup").foregroundStyle(.secondary)
                             Toggle(
-                                "Update Guest automatically when offline",
+                                "Update Guest automatically",
                                 isOn: Binding(
                                     get: { record.automaticGuestUpdates != false },
                                     set: { model.setAutomaticGuestUpdates($0, for: record) })
@@ -747,17 +733,23 @@ struct ManagerView: View {
                 }
             }
             upgradeVMRelationships(for: record)
-            if record.supportsAgentVMGuest && !state.setupActive {
+            if record.supportsAgentVMGuest {
                 let runtime = VMRuntime(library: model.library, record: record)
-                VMSoftwareInventoryView(
-                    inventory: GuestSoftwareInventory.read(from: runtime.directory),
-                    target: boot.map { (runtime, $0) })
+                if !state.setupActive {
+                    VMSoftwareInventoryView(
+                        inventory: GuestSoftwareInventory.read(from: runtime.directory),
+                        target: boot.map { (runtime, $0) })
+                }
                 VMInstallationQueueView(runtime: runtime, boot: boot)
+                    .disabled(state.setupActive || state.starting)
+                if state.setupActive {
+                    Text("Installation starts after Guest connects.").foregroundStyle(.secondary)
+                }
                 if boot == nil, record.temporaryClone != true, record.allowsInstallerMedia,
                     state.requirement == .normal, !state.needsAutomaticSetup
                 {
                     Button("Install Software…") { sheet = .installSoftware(record, nil) }
-                        .disabled(!editable || !runtime.canStartGuestCommands())
+                        .disabled(!canEditSettings(record, state: state) || !runtime.canUseInstallationQueue())
                 }
             }
             if let migration = model.codexMigrations[record.id] {
@@ -778,7 +770,6 @@ struct ManagerView: View {
             if let plan, plan.isComplete {
                 setupPlanDetail(for: record, plan: plan, state: state, canRetry: editable)
             }
-            developerToolsDetail(for: record, plan: plan, boot: boot)
             if boot?.additionalInstallerFiles == true,
                 model.setupPlans[record.id]?[.additionalFiles]?.status != .pending
             {
@@ -881,30 +872,6 @@ struct ManagerView: View {
         }
     }
 
-    private func toolResultsExpansion(for record: VMRecord, resultID: UUID) -> Binding<Bool> {
-        Binding(
-            get: { collapsedToolResults[record.id] != resultID },
-            set: { collapsedToolResults[record.id] = $0 ? nil : resultID })
-    }
-
-    @ViewBuilder
-    private func developerToolsDetail(for record: VMRecord, plan: GuestSetupPlan?, boot: VMBoot?) -> some View {
-        Group {
-            if let report = model.developerToolsReports[record.id],
-                plan?.toolJobID != report.jobID,
-                boot?.additionalInstallerFiles != true || report.jobID == boot?.id
-            {
-                VMDeveloperToolsStatus(
-                    report: report, hasGuestConnection: boot?.guestIsConnected() == true,
-                    isCurrent: boot?.id == report.jobID, audience: .manager,
-                    isExpanded: toolResultsExpansion(for: record, resultID: report.jobID))
-            } else if let plan, plan.isComplete {
-                VMSetupToolResults(plan: plan, isExpanded: toolResultsExpansion(for: record, resultID: plan.id))
-            }
-        }
-        .frame(maxWidth: 420, alignment: .leading)
-    }
-
     @ViewBuilder
     private func setupPlanDetail(
         for record: VMRecord, plan: GuestSetupPlan?, state: VMActionState, canRetry: Bool
@@ -912,14 +879,10 @@ struct ManagerView: View {
         if let plan {
             let boot = state.boot
             let showsGuidance = !state.starting && !state.setupActive && !state.needsAutomaticSetup
-            let job = model.developerToolsReports[record.id]
-            let needsGuestUpdate =
-                job?.phase == .waitingForGuest && job?.jobID == plan.toolJobID
-                && boot?.id == job?.jobID && boot?.guestIsConnected() == true
             let guidance =
                 showsGuidance
                 ? VMSetupGuidance.next(
-                    for: plan, boot: boot, record: record, canRetry: canRetry, needsGuestUpdate: needsGuestUpdate)
+                    for: plan, boot: boot, record: record, canRetry: canRetry)
                 : nil
             let isExpanded = Binding(
                 get: { expandedSetupPlans[record.id] == plan.id },
@@ -968,8 +931,8 @@ struct ManagerView: View {
                 model.completeManualSetupStep(.additionalFiles, for: record, bootID: boot.id)
             }
         }
-        if canRetry, plan.steps.contains(where: { $0.status == .paused }) {
-            Button("Retry Setup…") { retrySetup(for: record) }
+        if canRetry, plan[.additionalFiles]?.status == .paused {
+            Button("Retry Additional Files…") { retrySetup(for: record) }
         }
     }
 
@@ -1022,7 +985,7 @@ struct ManagerView: View {
                 if state.requirement.needsPassword {
                     sheet = .firstStartup(record)
                 } else {
-                    Task { await model.start(record, offline: setupBootOverride(for: record)) }
+                    Task { await model.start(record) }
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -1055,7 +1018,7 @@ struct ManagerView: View {
             let macOS = VMRuntime(library: model.library, record: record).guestVersion?.major ?? 0
             if macOS >= VMSharedFolder.minimumGuestMajor {
                 let canInstall = canEditSettings(record, state: state) && state.requirement == .normal
-                Button(macOS >= 15 ? "Developer Tools…" : "Installer Files…") { sheet = .developerTools(record) }
+                Button("Share Additional Files for Next Boot…") { sheet = .additionalFiles(record) }
                     .disabled(!canInstall || shareDrafts[record.id] != nil)
             }
         }
@@ -1106,7 +1069,9 @@ struct ManagerView: View {
         if state.boot == nil, !state.setupActive, model.isRefreshPending(record),
             let base = refreshPredecessor(for: record)
         {
-            let enabled = state.canSave && !model.trashing.contains(record.id)
+            let enabled =
+                state.canSave && !model.trashing.contains(record.id)
+                && model.readyRefreshVMs.contains(record.id)
             if model.currentBase(inFamilyOf: base) == base {
                 Button("Save as New Revision…") { revisionToSave = record }
                     .disabled(!enabled)
@@ -1211,17 +1176,7 @@ struct ManagerView: View {
         if model.startRequirements[record.id] == .guestPassword {
             return model.startupFailures[record.id] == nil ? "Finish Guest Setup…" : "Retry Startup…"
         }
-        if let offline = setupBootOverride(for: record) {
-            return offline ? "Start Disconnected" : "Start Connected"
-        }
         return model.startupFailures[record.id] == nil ? "Start" : "Retry Startup"
-    }
-
-    private func setupBootOverride(for record: VMRecord) -> Bool? {
-        guard let online = model.setupPlans[record.id]?.requiredNetworkOnNextStart,
-            online != record.connectsNetworkOnStart
-        else { return nil }
-        return !online
     }
 
     private func baseDetail(_ base: VMBaseRevision) -> some View {

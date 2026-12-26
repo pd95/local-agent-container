@@ -30,10 +30,6 @@ struct GuestSetupChecklist: View {
 
     private var nextStep: GuestSetupPlan.Step? {
         switch presentation {
-        case .guided(.approveInstallation): plan.steps.first { $0.status == .approval }?.id
-        case .guided(.openXcode): .xcode
-        case .guided(.finishOnlineCLT): .commandLineTools
-        case .guided(.finishOnlineHomebrew): .homebrew
         case .guided(.additionalFiles): .additionalFiles
         case .guided(.unattendedUse): .unattendedUse
         case .guided(.restart): .restart

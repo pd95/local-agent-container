@@ -56,7 +56,9 @@ enum GuestInstall {
     }
 
     static func performApprovedUpdate(_ id: UUID) async throws {
-        guard isFromSetupShare, let installed = builds.installed, let offered = builds.replacement,
+        // Only a runner-approved claim can replace an otherwise equivalent signed build for an installer.
+        guard isFromSetupShare, let installed = builds.installed, let offered = builds.opened,
+            installed.identity != offered.identity,
             let boot = GuestBoot.id, let user = GuestBoot.consoleUser
         else { throw GuestInstallError("Check the installed Guest and the copy in AgentVM Setup.") }
         let claim = GuestUpdate.Claim(

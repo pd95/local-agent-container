@@ -26,7 +26,7 @@ struct VMRefreshRunTests {
         #expect(accepted)
         #expect(!run.canFinalizeCleanStop())
         let deadline = ContinuousClock.now + .seconds(20)
-        run.trackShutdown(restarted, until: deadline)
+        run.trackShutdown(until: deadline)
         #expect(run.canFinalizeCleanStop())
         #expect(!run.canFinalizeCleanStop(at: deadline))
         let duplicate = run.receive(restarted, action: action)
@@ -44,56 +44,102 @@ struct VMRefreshRunTests {
         #expect(!run.canFinalizeCleanStop())
     }
 
-    @Test func aNewToolJobRequiresXcodeFirstLaunchAndAnotherRestart() throws {
-        let jobID = UUID()
-        let first = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
-        let second = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
-        var previous = makeRun()
-        previous.receive(first)
-        previous.receive(second)
-        var progress = previous.progress
-        progress.beginTools(jobID, selected: [.xcode])
-        #expect(progress.generation != previous.progress.generation)
-
-        var run = VMRefreshRun(progress: progress, bootID: jobID, activeToolJobID: jobID)
-        run.receive(second)
-        #expect(run.snapshot(shutdown: nil).refresh?.tools == .working)
-        #expect(run.progress.restart.baseline == nil)
-        let xcode = GuestDeveloperToolsReport.Result(
-            tool: .xcode, version: "27.3", build: "27C47", needsFirstLaunch: true)
-        run.progress.recordTools(.init(jobID: jobID, phase: .complete, results: [xcode]))
-        run.receive(second)
-        #expect(run.snapshot(shutdown: nil).refresh?.xcode?.build == "27C47")
-        #expect(run.progress.restart.baseline == nil)
-        let acknowledgement = GuestRefreshPlan.Action(
-            id: UUID(), planID: run.progress.generation, bootID: jobID, kind: .xcodeReady, guest: second)
-        run.receive(second, action: acknowledgement)
-        #expect(run.progress.restart.baseline == second)
-        #expect(run.progress.verifiedGuest == nil)
-        let persisted = try JSONEncoder().encode(run.progress)
-        let reopened = try JSONDecoder().decode(VMRefreshProgress.self, from: persisted)
-        #expect(reopened == run.progress)
+    @Test func legacyFinalizeIsAcknowledgedWithoutAuthorizingDesktopShutdown() throws {
+        let original = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        let restarted = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        var run = makeRun()
+        run.receive(original)
+        run.receive(restarted)
+        var originalAction = finalizeAction(for: run, guest: restarted)
+        originalAction.session = nil
+        let encoded = try JSONEncoder().encode(originalAction)
+        let action = try JSONDecoder().decode(GuestRefreshPlan.Action.self, from: encoded)
+        let accepted = run.receive(restarted, action: action)
+        #expect(accepted && run.finalizing && run.finalizingSession == nil)
+        let snapshot = run.snapshot(shutdown: .waiting)
+        #expect(snapshot.refresh?.handledFinalizeID == action.id && snapshot.refresh?.shutdown == .requested)
+        run.trackShutdown(until: .now + .seconds(90))
+        #expect(run.canFinalizeCleanStop())
+        run.cancelFinalization()
+        #expect(!run.canFinalizeCleanStop())
+        let replay = run.receive(restarted, action: action)
+        #expect(!replay)
+        let retry = run.receive(restarted, action: finalizeAction(for: run, guest: restarted))
+        #expect(retry && run.finalizingSession != nil)
     }
 
-    @Test func unrelatedToolJobsKeepOutstandingRequirements() {
-        var progress = makeRun().progress
-        let failed = UUID()
-        progress.beginTools(failed, selected: [.commandLineTools])
-        progress.recordTools(.init(jobID: failed, phase: .failed))
-        let xcode = UUID()
-        progress.beginTools(xcode, selected: [.xcode])
-        progress.recordTools(
-            .init(
-                jobID: xcode, phase: .complete,
-                results: [.init(tool: .xcode, version: "27.3", build: "27C47", needsFirstLaunch: true)]))
-        let codex = UUID()
-        progress.beginTools(codex, selected: [.codex])
-        progress.recordTools(.init(jobID: codex, phase: .complete, results: [.init(tool: .codex, version: "0.179.0")]))
-        #expect(progress.unresolvedTools == [.commandLineTools])
-        #expect(progress.pendingXcode?.build == "27C47")
-        var run = VMRefreshRun(progress: progress, bootID: codex, activeToolJobID: codex)
-        run.receive(.init(guestBoot: UUID(), consoleUser: 501))
-        #expect(run.progress.restart.baseline == nil)
+    @Test func canceledFinalizationCannotAuthorizeAnotherCleanStop() throws {
+        let original = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        let restarted = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        var run = makeRun()
+        run.receive(original)
+        run.receive(restarted)
+        let action = finalizeAction(for: run, guest: restarted)
+        let accepted = run.receive(restarted, action: action)
+        #expect(accepted)
+        let initiating = try #require(action.session)
+        let replacement = GuestShutdown.Session(guestBoot: restarted.guestBoot, user: 501, app: UUID())
+        #expect(run.finalizingSession == initiating)
+        #expect(!run.matchesFinalizingSession(replacement))
+        #expect(run.matchesFinalizingSession(initiating))
+        #expect(!run.canFinalizeCleanStop())
+        run.trackShutdown(until: .now + .seconds(90))
+        #expect(run.canFinalizeCleanStop())
+        run.cancelFinalization()
+        #expect(!run.canFinalizeCleanStop())
+        #expect(run.snapshot(shutdown: .forceAvailable).refresh?.shutdown == .tryAgain)
+        let replay = run.receive(restarted, action: action)
+        #expect(!replay)
+        let retry = run.receive(restarted, action: finalizeAction(for: run, guest: restarted))
+        #expect(retry)
+        #expect(!run.canFinalizeCleanStop())
+    }
+
+    @Test func refreshQueueChangesInvalidatePriorRestartAndFinalization() throws {
+        let original = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        let restarted = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        var run = makeRun()
+        run.receive(original)
+        run.receive(restarted)
+        var queue = GuestInstallationQueue(vm: run.progress.vmID)
+        #expect(run.progress.matchesQueue(queue))
+        let stale = finalizeAction(for: run, guest: restarted)
+        try queue.edit(.installOnline(.codex), revision: queue.revision)
+        #expect(!run.progress.matchesQueue(queue))
+        run.progress.observeQueue(queue)
+        #expect(run.snapshot(shutdown: nil).refresh?.tools == .needsAttention)
+        #expect(run.progress.verifiedGuest == nil)
+        let premature = run.receive(restarted, action: stale)
+        #expect(!premature)
+        let session = GuestShutdown.Session(guestBoot: restarted.guestBoot, user: 501, app: UUID())
+        let claimed = queue.claim(boot: run.bootID, session: session)
+        let job = try #require(claimed)
+        let attempt = try #require(job.attempt)
+        try queue.finishOnline(
+            job: job.id, attempt: attempt, session: session, result: .init(tool: .codex, version: "1.2.3"))
+        run.progress.observeQueue(queue)
+        #expect(run.progress.matchesQueue(queue))
+        run.receive(restarted)
+        #expect(run.progress.verifiedGuest == nil)
+        let next = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        run.receive(next)
+        let finalize = finalizeAction(for: run, guest: next)
+        let accepted = run.receive(next, action: finalize)
+        #expect(accepted)
+        try queue.edit(.clearCompleted, revision: queue.revision)
+        #expect(!run.progress.matchesQueue(queue))
+    }
+
+    @Test func unfinishedLegacyRefreshCannotPublish() throws {
+        var run = makeRun()
+        let queue = GuestInstallationQueue(vm: run.progress.vmID)
+        run.progress.unresolvedTools = [.commandLineTools]
+        let encoded = try JSONEncoder().encode(run.progress)
+        let reopened = try JSONDecoder().decode(VMRefreshProgress.self, from: encoded)
+        #expect(!reopened.matchesQueue(queue))
+        run.progress.unresolvedTools = []
+        run.progress.pendingXcode = .init(version: "27.3", build: "27C47")
+        #expect(!run.progress.matchesQueue(queue))
     }
 
     @Test func manualCleanShutdownAndGuidedReadinessUseTheExistingReceipt() throws {
@@ -126,12 +172,15 @@ struct VMRefreshRunTests {
     }
 
     private func makeRun() -> VMRefreshRun {
-        .init(progress: .init(vmID: UUID(), predecessor: UUID()), bootID: UUID(), activeToolJobID: nil)
+        .init(progress: .init(vmID: UUID(), predecessor: UUID()), bootID: UUID())
     }
 
     private func finalizeAction(
         for run: VMRefreshRun, guest: GuestSetupPlan.RestartEvidence
     ) -> GuestRefreshPlan.Action {
-        .init(id: UUID(), planID: run.progress.generation, bootID: run.bootID, kind: .finalize, guest: guest)
+        let session = GuestShutdown.Session(guestBoot: guest.guestBoot, user: guest.consoleUser, app: UUID())
+        return .init(
+            id: UUID(), planID: run.progress.generation, bootID: run.bootID, kind: .finalize, guest: guest,
+            session: session)
     }
 }

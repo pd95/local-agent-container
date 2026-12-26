@@ -160,7 +160,8 @@ final class GuestExecService: NSObject {
             else { return nil as String? }
             return GuestSocketIO.readMessage(String.self, on: descriptor, deadline: deadline)
         }
-        guard let password, GuestCLTAuthorization.supportsPassword(password), self.session == session else { return }
+        guard let password, GuestAdministratorValidation.supportsPassword(password), self.session == session
+        else { return }
         xcodeMCPChanged?(nil)
         let executable = self.executable
         let error = await GuestSocketIO.perform {

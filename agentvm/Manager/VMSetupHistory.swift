@@ -11,18 +11,9 @@ struct VMSetupHistory: Codable, Equatable, Sendable {
             case .installerShareUnavailable: "AgentVM Installers could not be attached. Retry setup."
             case .installationInterrupted: "The VM stopped before installation was verified."
             case .installationCancelled: "Installation was cancelled. Retry setup when you’re ready."
-            case .installationFailed: "Installation failed. Review the Developer Tools result before retrying."
+            case .installationFailed: "Installation failed. Review the installation queue before retrying."
             case .installationUnverified: "AgentVM could not verify the installation. Review it in the guest."
             case .retryRequested: "Ready to retry on the next start."
-            }
-        }
-
-        init?(report: GuestDeveloperToolsReport) {
-            switch report.phase {
-            case .waitingForGuest, .approval, .installing: return nil
-            case .complete, .interrupted: self = .installationUnverified
-            case .cancelled: self = .installationCancelled
-            case .failed: self = .installationFailed
             }
         }
     }
