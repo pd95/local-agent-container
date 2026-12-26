@@ -229,7 +229,13 @@ struct GuestPackageTools: Sendable {
                 guard let brew else { return .problem(.homebrewMissing) }
                 executable = brew
             }
-            let before = try observed(id)
+            let before: String?
+            do {
+                before = try observed(id)
+            } catch Problem.failed where install && !network && id.ecosystem == .homebrew {
+                // A fresh Homebrew installation may need to fetch its runtime before it can list packages.
+                return .problem(.network)
+            }
             if let before, request.accepts(before) { return .installed(before) }
             guard install else { return .absent }
             guard network else { return .problem(.network) }

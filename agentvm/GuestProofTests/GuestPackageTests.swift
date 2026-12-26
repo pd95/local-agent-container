@@ -47,6 +47,20 @@ struct GuestPackageTests {
         #expect(inventory.installed[cask.identity] == "2.0,41")
     }
 
+    @Test func offlineHomebrewListingFailureWaitsForNetworkingWithoutInstalling() {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let commands = Mutex<[[String]]>([])
+        let tools = GuestPackageTools(root: root, python: nil, brew: URL(filePath: "/brew")) { _, args in
+            commands.withLock { $0.append(args) }
+            throw GuestPackageTools.Problem.failed
+        }
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "chatgpt", kind: .cask)
+        #expect(tools.perform(request, install: true, network: false) == .problem(.network))
+        #expect(commands.withLock { $0 } == [["list", "--cask", "--versions"]])
+        #expect(tools.perform(request, install: true, network: true) == .problem(.failed))
+        #expect(tools.perform(request, install: false, network: false) == .problem(.failed))
+    }
+
     @Test func keepsTwoEnvironmentsSeparateAndChecksBeforeRetrying() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
