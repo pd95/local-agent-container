@@ -6,6 +6,64 @@ struct VMInstallerLibrary: Sendable {
     let library: VMLibrary
 
     var directory: URL { library.root.appending(path: "Software", directoryHint: .isDirectory) }
+    var managedState: URL { library.root.appending(path: ".installer-state", directoryHint: .isDirectory) }
+    var storageLock: URL { library.root.appending(path: ".installer-storage.lock") }
+
+    func prepareManagedState() throws {
+        try prepare()
+        try FileManager.default.createDirectory(
+            at: managedState, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try library.requireOwnedDirectory(managedState)
+    }
+
+    func receiptFile(_ id: String) -> URL { managedState.appending(path: "\(id).json") }
+
+    func existing(_ offer: GuestCodexOffer) throws -> GuestInstallerItem? {
+        let candidates = try entries().filter {
+            $0.item.kind == .codex && $0.item.version == offer.version && $0.item.bytes == offer.bytes
+        }
+        for entry in candidates {
+            if try Self.matches(entry.url, offer: offer) { return entry.item }
+        }
+        return nil
+    }
+
+    private static func matches(_ file: URL, offer: GuestCodexOffer) throws -> Bool {
+        let (handle, bytes) = try GuestDeveloperToolsJob.openFile(file)
+        defer { try? handle.close() }
+        guard bytes == offer.bytes else { return false }
+        return try GuestDeveloperToolsJob.digest(of: handle, bytes: bytes) == offer.digest
+    }
+
+    func importDownload(_ file: URL, offer: GuestCodexOffer) throws -> GuestInstallerItem {
+        guard offer.isValid, file.lastPathComponent == GuestCodexReleaseArchive.filename,
+            try Self.matches(file, offer: offer), try entry(at: file).item.version == offer.version
+        else { throw AgentVMError("The downloaded Codex package did not match the selected release.") }
+        try Task.checkCancellation()
+        if let existing = try existing(offer) { return existing }
+        let item = try importInstaller(file, download: offer)
+        do {
+            try applyAutomaticRetention(for: item)
+        } catch {
+            NSLog("Could not apply installer retention: %@", error.localizedDescription)
+        }
+        return item
+    }
+
+    func managedOffer(for item: GuestInstallerItem) -> GuestCodexOffer? {
+        guard let entry = try? entries().first(where: { $0.item == item }) else { return nil }
+        return managedOffer(for: entry)
+    }
+
+    func managedOffer(for entry: Entry) -> GuestCodexOffer? {
+        let item = entry.item
+        guard item.isValid, item.kind == .codex,
+            let offer = try? library.read(GuestCodexOffer.self, from: receiptFile(item.id)),
+            offer.isValid, offer.version == item.version, offer.bytes == item.bytes,
+            (try? Self.matches(entry.url, offer: offer)) == true
+        else { return nil }
+        return offer
+    }
 
     func prepare() throws {
         try library.prepareRoot()
@@ -28,8 +86,8 @@ struct VMInstallerLibrary: Sendable {
         return first
     }
 
-    func importInstaller(_ source: URL) throws -> GuestInstallerItem {
-        try prepare()
+    func importInstaller(_ source: URL, download: GuestCodexOffer? = nil) throws -> GuestInstallerItem {
+        try prepareManagedState()
         let original = try entry(at: source)
         let product = directory.appending(path: original.item.product, directoryHint: .isDirectory)
         let folder = product.appending(path: original.item.version ?? "Unversioned", directoryHint: .isDirectory)
@@ -41,9 +99,11 @@ struct VMInstallerLibrary: Sendable {
         let temporary = folder.appending(path: ".import-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: temporary) }
         try copy(original, to: temporary)
+        let lock = try VMFileLock(at: storageLock, wait: true)
+        defer { lock.release() }
         let destination = folder.appending(path: original.item.name)
         if renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0 {
-            return try entry(at: destination).item
+            return try recordImport(destination, download: download)
         }
         guard errno == EEXIST else { throw AgentVMError("Could not publish the installer.") }
         let unique = folder.appending(path: "\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -52,7 +112,17 @@ struct VMInstallerLibrary: Sendable {
         guard renamex_np(temporary.path, alternate.path, UInt32(RENAME_EXCL)) == 0 else {
             throw AgentVMError("Could not publish the installer.")
         }
-        return try entry(at: alternate).item
+        return try recordImport(alternate, download: download)
+    }
+
+    private func recordImport(_ file: URL, download: GuestCodexOffer?) throws -> GuestInstallerItem {
+        let item = try entry(at: file).item
+        if let download {
+            try library.write(download, to: receiptFile(item.id))
+        } else {
+            try library.write(item, to: manualReceiptFile(item.id))
+        }
+        return item
     }
 
     func stage(_ id: String, at destination: URL, request: UUID? = nil) throws -> GuestInstallerWire.Media {
@@ -80,14 +150,14 @@ struct VMInstallerLibrary: Sendable {
         return .init(item: item, digest: digest, fileName: name)
     }
 
-    private struct Entry {
+    struct Entry {
         let item: GuestInstallerItem
         let url: URL
         let identity: Identity
         let tree: GuestInstallerTree?
     }
 
-    private struct Identity: Encodable, Equatable {
+    struct Identity: Encodable, Equatable, Sendable {
         let device: dev_t
         let inode: ino_t
         let size: Int64
@@ -108,7 +178,7 @@ struct VMInstallerLibrary: Sendable {
         }
     }
 
-    private func entries() throws -> [Entry] {
+    func entries() throws -> [Entry] {
         try prepare()
         var results: [Entry] = []
         var folders = [directory]
@@ -129,7 +199,7 @@ struct VMInstallerLibrary: Sendable {
         return results
     }
 
-    private func entry(at url: URL) throws -> Entry {
+    func entry(at url: URL) throws -> Entry {
         let name = url.lastPathComponent
         let kind = try Self.kind(of: url)
         let identity = try Identity(url)

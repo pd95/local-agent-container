@@ -350,13 +350,24 @@ struct VMLibrary: Sendable {
 
 final class VMFileLock {
     private var descriptor: Int32
+    private enum Contention: Error { case busy }
 
-    init(at file: URL, wait: Bool = false) throws {
+    static func tryAcquire(at file: URL) throws -> VMFileLock? {
+        do {
+            return try VMFileLock(at: file, distinguishContention: true)
+        } catch Contention.busy {
+            return nil
+        }
+    }
+
+    init(at file: URL, wait: Bool = false, distinguishContention: Bool = false) throws {
         let fd = open(file.path, O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0o600)
         guard fd >= 0 else { throw AgentVMError("Could not open the VM lock: \(String(cString: strerror(errno)))") }
         guard flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) == 0 else {
+            let blocked = errno == EWOULDBLOCK
             let reason = String(cString: strerror(errno))
             close(fd)
+            if distinguishContention, blocked { throw Contention.busy }
             throw AgentVMError("Another operation owns the VM lock: \(reason)")
         }
         var held = stat()

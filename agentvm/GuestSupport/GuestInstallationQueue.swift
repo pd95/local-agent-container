@@ -21,18 +21,29 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             bundleID = nil
         }
 
+        init(_ offer: GuestCodexOffer) {
+            product = GuestDeveloperTool.codex.title
+            version = offer.version
+            tool = .codex
+            bundleID = nil
+        }
+
         var title: String { [product, version].compactMap { $0 }.joined(separator: " ") }
     }
 
     struct Job: Codable, Equatable, Identifiable, Sendable {
         enum State: String, Codable, Sendable {
-            case waiting, running, interrupted, checking, verified, failed, manual, canceled
+            case waiting, downloading, running, interrupted, checking, verified, failed, manual, canceled
         }
 
         let id: UUID
         var target: Target
         var media: GuestInstallerItem?
         var latestCompatible: Bool?
+        var offer: GuestCodexOffer?
+        var downloadPinned: Bool?
+        var downloadProblem: String?
+        var needsDownloadApproval: Bool?
         let prerequisite: UUID?
         var state: State = .waiting
         var attempt: UUID?
@@ -51,7 +62,13 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
         var title: String {
             switch state {
-            case .waiting: latestCompatible == true && media == nil ? "Latest Compatible · On startup" : "Queued"
+            case .waiting:
+                if let offer, media == nil {
+                    downloadPinned == true ? "Queued for download · \(offer.label)" : "Latest Compatible · Download"
+                } else {
+                    latestCompatible == true && media == nil ? "Latest Compatible · On startup" : "Queued"
+                }
+            case .downloading: "Downloading on the Mac…"
             case .running: progress?.title ?? "Starting…"
             case .checking: firstLaunchCheck ? "Checking first launch…" : "Checking installation…"
             case .interrupted:
@@ -68,7 +85,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 } else {
                     observedVersion.map { "Verified \($0)" } ?? "Verified"
                 }
-            case .failed: firstLaunchCheck ? "Couldn’t verify Xcode" : "Installation not verified"
+            case .failed: downloadProblem ?? (firstLaunchCheck ? "Couldn’t verify Xcode" : "Installation not verified")
             case .manual: "Finish in Guest. Installation unverified."
             case .canceled: "Canceled"
             }
@@ -78,6 +95,8 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     enum Edit: Codable, Sendable {
         case add(GuestInstallerItem, after: UUID? = nil)
         case latestCodex(after: UUID? = nil)
+        case downloadCodex(GuestCodexOffer, latest: Bool, after: UUID? = nil)
+        case approveDownload(UUID, GuestCodexOffer)
         case checkXcode
         case openXcodeForSetup
         case pause(Bool)
@@ -113,7 +132,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         revision = vm
     }
 
-    var running: Job? { jobs.first { $0.state == .running || $0.state == .checking } }
+    var running: Job? { jobs.first { $0.state == .running || $0.state == .checking || $0.state == .downloading } }
     var waiting: [Job] { jobs.filter { $0.state == .waiting } }
     var canStartNow: Bool { !paused && running == nil && waiting.isEmpty }
     var hasUnfinishedWork: Bool {
@@ -148,6 +167,24 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             jobs.append(
                 .init(
                     id: UUID(), target: .init(latest: .codex), media: nil, latestCompatible: true, prerequisite: after))
+        case .downloadCodex(let offer, let latest, let after):
+            guard offer.isValid, jobs.count < 40, after == nil || jobs.contains(where: { $0.id == after }),
+                !jobs.contains(where: { $0.offer == offer && $0.state != .verified && $0.state != .canceled })
+            else { throw unavailable }
+            jobs.append(
+                .init(
+                    id: UUID(), target: .init(offer), media: nil, latestCompatible: latest, offer: offer,
+                    downloadPinned: !latest, prerequisite: after))
+        case .approveDownload(let id, let offer):
+            let match = jobs.firstIndex { $0.id == id && $0.needsDownloadApproval == true }
+            guard offer.isValid, let index = match, let previous = jobs[index].offer,
+                offer.version.compare(previous.version, options: .numeric) != .orderedAscending
+            else { throw unavailable }
+            reset(index)
+            jobs[index].offer = offer
+            jobs[index].target = .init(offer)
+            jobs[index].downloadPinned = true
+            jobs[index].needsDownloadApproval = nil
         case .checkXcode, .openXcodeForSetup:
             let pending = jobs.contains { $0.firstLaunchCheck && ($0.state == .waiting || $0.state == .checking) }
             guard jobs.count < 40, !pending else { throw unavailable }
@@ -163,9 +200,10 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             guard order.indices.contains(next) else { throw unavailable }
             jobs.swapAt(order[position], order[next])
         case .cancel(let id):
-            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .waiting }) else {
-                throw unavailable
+            let match = jobs.firstIndex {
+                $0.id == id && ($0.state == .waiting || $0.state == .downloading)
             }
+            guard let index = match else { throw unavailable }
             jobs[index].state = .canceled
         case .check(let id):
             guard running == nil, let index = jobs.firstIndex(where: { $0.id == id && $0.state == .interrupted })
@@ -174,7 +212,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             jobs[index].session = nil
             jobs[index].checkInconclusive = nil
         case .retry(let id):
-            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .failed }) else {
+            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .failed }),
+                jobs[index].needsDownloadApproval != true
+            else {
                 throw unavailable
             }
             reset(index)
@@ -191,6 +231,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 throw unavailable
             }
             jobs[index].state = .canceled
+            jobs[index].needsDownloadApproval = nil
             jobs[index].needsFirstLaunch = nil
             jobs[index].superseded = nil
         case .clearCompleted:
@@ -258,14 +299,73 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         jobs[index].boot = nil
         jobs[index].session = nil
         jobs[index].progress = nil
+        jobs[index].downloadProblem = nil
         jobs[index].observedVersion = nil
         jobs[index].observedBuild = nil
         jobs[index].needsFirstLaunch = nil
     }
 
+    mutating func beginDownload(
+        _ offer: GuestCodexOffer, revision expected: UUID, boot: UUID, session: GuestShutdown.Session
+    ) throws -> Job {
+        guard revision == expected, let job = next, let approved = job.offer, job.media == nil,
+            let index = jobs.firstIndex(where: { $0.id == job.id }), offer.isValid
+        else { throw unavailable }
+        if job.downloadPinned == true {
+            guard offer == approved else { throw unavailable }
+        } else {
+            guard offer.bytes <= approved.bytes else {
+                throw GuestDeveloperToolsError("The latest package is larger. Confirm the new size before downloading.")
+            }
+            guard offer.version.compare(approved.version, options: .numeric) != .orderedAscending else {
+                throw GuestDeveloperToolsError("The selected Codex release is unavailable. Choose another version.")
+            }
+        }
+        jobs[index].offer = offer
+        jobs[index].target = .init(offer)
+        jobs[index].downloadPinned = true
+        jobs[index].attempt = UUID()
+        jobs[index].boot = boot
+        jobs[index].session = session
+        jobs[index].state = .downloading
+        revision = UUID()
+        return jobs[index]
+    }
+
+    mutating func finishDownload(_ job: Job, item: GuestInstallerItem?, error: String?) {
+        let match = jobs.firstIndex {
+            $0.id == job.id && $0.attempt == job.attempt && $0.state == .downloading
+        }
+        guard let index = match else { return }
+        if let item, item.kind == .codex, item.version == job.offer?.version, item.bytes == job.offer?.bytes {
+            jobs[index].media = item
+            jobs[index].state = .waiting
+        } else {
+            jobs[index].state = .failed
+            jobs[index].downloadProblem = error ?? "Download failed. Retry or choose another version."
+            shutdown = nil
+        }
+        revision = UUID()
+    }
+
+    mutating func failSelection(_ job: Job, message: String, needsApproval: Bool = false) {
+        guard let index = jobs.firstIndex(where: { $0.id == job.id && $0.state == .waiting }) else { return }
+        jobs[index].downloadProblem = message
+        jobs[index].needsDownloadApproval = needsApproval
+        jobs[index].state = .failed
+        shutdown = nil
+        revision = UUID()
+    }
+
     mutating func claim(boot: UUID, session: GuestShutdown.Session, recovering: Bool = false) -> Job? {
         if let shutdown, shutdown.boot != boot { disarmShutdown(boot: shutdown.boot) }
         if let active = running {
+            if active.state == .downloading {
+                if recovering || active.boot != boot || active.session != session {
+                    finishDownload(active, item: nil, error: "Download interrupted. Retry the selected version.")
+                }
+                return nil
+            }
             if active.boot == boot, active.session == session, !recovering {
                 return active.state == .checking ? active : nil
             }
@@ -281,6 +381,10 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         guard let next, next.media != nil || next.firstLaunchCheck,
             let index = jobs.firstIndex(where: { $0.id == next.id })
         else { return nil }
+        if next.offer != nil, let owner = next.session, owner != session || next.boot != boot {
+            failSelection(next, message: "Guest changed after the download. Retry the selected version.")
+            return nil
+        }
         jobs[index].state = next.firstLaunchCheck ? .checking : .running
         if next.firstLaunchCheck { jobs[index].check = UUID() }
         jobs[index].boot = boot

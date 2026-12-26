@@ -253,6 +253,25 @@ For an independent app check, prepare a fresh pair and run
 synthetic applications and stages a standalone bundle, ZIP and disk image
 on one offline boot. The test checks inventory and removes the workspace.
 
+### Software distribution
+
+Run `VMCodexDownloadTests` in **AgentVM Mac Proofs** on My Mac. The tests
+use temporary libraries and synthetic packages. They exercise release
+selection, failed transfers, cancellation and reuse, session changes,
+storage preview and cleanup. Deletion is confined to those fixtures.
+
+For the offline workflow, prepare a fresh pair with
+`VMGuestCommandProofTests/preparesOfflineInstallerProof()` in **AgentVM
+Console-Free Proof**, then run
+`VMGuestCommandProofTests/downloadsFromOfflineGuestAndReusesThePackageInAnotherRunner()`.
+The proof uses the local 0.172.0 archive listed above as the transfer source.
+In the first Guest, open **Install Software… → Download Codex CLI**, choose
+**Check Releases**, verify the version and size and choose **Download & Install**.
+The proof checks one transfer, verified reuse by the second runner, offline
+operation with Guest Commands disabled, clean shutdowns and workspace cleanup.
+This exercise uses a local proof provider. A live upstream package download
+requires a separate explicit selection in Manager or Guest.
+
 ### Installation queue and VM attention
 
 Use the prepared restore seed and **AgentVM Console-Free Proof** on My Mac.

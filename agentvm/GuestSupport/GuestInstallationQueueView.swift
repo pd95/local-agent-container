@@ -75,6 +75,8 @@ struct GuestInstallationQueueView: View {
             Button("Move Later", systemImage: "arrow.down") { edit(.move(job.id, earlier: false)) }
                 .disabled(queue.waiting.last?.id == job.id)
             Button("Cancel") { edit(.cancel(job.id)) }
+        case .downloading:
+            Button("Cancel Download") { edit(.cancel(job.id)) }
         case .interrupted:
             Button("Check Installation") { edit(.check(job.id)) }
                 .disabled(queue.running != nil || stopped)
@@ -83,7 +85,9 @@ struct GuestInstallationQueueView: View {
             }
             Button("Dismiss") { edit(.discard(job.id)) }
         case .failed:
-            Button("Retry") { edit(.retry(job.id)) }
+            if job.needsDownloadApproval != true {
+                Button("Retry") { edit(.retry(job.id)) }
+            }
             Button("Dismiss") { edit(.discard(job.id)) }
         case .manual:
             Button("Dismiss") { edit(.discard(job.id)) }

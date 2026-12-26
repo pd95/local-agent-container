@@ -8,6 +8,8 @@ enum GuestInstallerWire {
 
     enum Operation: Codable, Sendable {
         case catalog
+        case codexReleases(version: String?)
+        case downloadCodex(id: String, latest: Bool, after: UUID?, revision: UUID, reapprove: UUID? = nil)
         case poll
         case queue
         case edit(GuestInstallationQueue.Edit, revision: UUID)
@@ -48,6 +50,7 @@ enum GuestInstallerWire {
 
     enum Reply: Codable, Sendable {
         case catalog([GuestInstallerItem])
+        case codexReleases([GuestCodexOffer])
         case install(request: UUID, item: GuestInstallerItem)
         case queue(GuestInstallationQueue)
         case check(job: UUID, attempt: UUID, check: UUID, target: GuestInstallationQueue.Target)

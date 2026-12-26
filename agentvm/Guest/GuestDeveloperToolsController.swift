@@ -148,6 +148,7 @@ final class GuestInstallerController {
     private(set) var message: String?
     private(set) var problem: String?
     private(set) var queue: GuestInstallationQueue?
+    private(set) var offers: [GuestCodexOffer] = []
     private(set) var editingQueue = false
     @ObservationIgnored private var polling = false
     @ObservationIgnored private var lastSession: GuestShutdown.Session?
@@ -215,7 +216,7 @@ final class GuestInstallerController {
         polling = true
         Task {
             defer { polling = false }
-            if showingPicker {
+            if showingPicker || queue?.running?.state == .downloading {
                 await refreshQueue(session)
                 if queue == nil { return }
             }
@@ -228,6 +229,7 @@ final class GuestInstallerController {
                 inventoryDue = true
             }
             if case .refreshInventory = result { inventoryDue = true }
+            if queue != nil, !showingPicker { await refreshQueue(session) }
             if case .checkXcode(let job, let attempt, let check, let launchForSetup) = result {
                 var observed = await GuestSetupXcode.checkFirstLaunch()
                 if launchForSetup, case .xcode(_, _, false) = observed {
@@ -290,7 +292,15 @@ final class GuestInstallerController {
         editingQueue = true
         defer { editingQueue = false }
         do {
-            let operation = GuestInstallerWire.Operation.edit(edit, revision: queue.revision)
+            let operation: GuestInstallerWire.Operation
+            if case .downloadCodex(let offer, let latest, let after) = edit {
+                operation = .downloadCodex(id: offer.id, latest: latest, after: after, revision: queue.revision)
+            } else if case .approveDownload(let job, let offer) = edit {
+                operation = .downloadCodex(
+                    id: offer.id, latest: false, after: nil, revision: queue.revision, reapprove: job)
+            } else {
+                operation = .edit(edit, revision: queue.revision)
+            }
             guard case .queue(let updated) = try await GuestInstallerWire.send(operation, session: session) else {
                 throw GuestDeveloperToolsError("Could not update the installation queue.")
             }
@@ -300,6 +310,23 @@ final class GuestInstallerController {
                 showingPicker = false
             }
         } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    func browseCodex(version: String?, session: GuestShutdown.Session) async {
+        guard !editingQueue else { return }
+        editingQueue = true
+        defer { editingQueue = false }
+        do {
+            let response = try await GuestInstallerWire.send(.codexReleases(version: version), session: session)
+            guard case .codexReleases(let releases) = response, releases.allSatisfy(\.isValid) else {
+                throw GuestDeveloperToolsError("The Mac could not provide a matching Codex release.")
+            }
+            offers = releases
+            problem = nil
+        } catch {
+            offers = []
             problem = error.localizedDescription
         }
     }
@@ -318,6 +345,7 @@ final class GuestInstallerController {
                 entries.allSatisfy(\.isValid)
             else { throw GuestDeveloperToolsError("Could not read the Mac installer library.") }
             items = entries
+            offers = []
             await refreshQueue(session)
         } catch {
             items = []

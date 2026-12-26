@@ -21,6 +21,66 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func downloadsFromOfflineGuestAndReusesThePackageInAnotherRunner() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == bases.first?.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let library = work.library
+        let store = VMInstallerLibrary(library: library)
+        try #require(try store.catalog().isEmpty)
+        let installers = checkout.appending(path: "agentvm/.agentvm/installers")
+        let archive = installers.appending(path: "codex-package-aarch64-apple-darwin-0.172.0.tar.gz")
+        let file = library.root.appending(path: GuestCodexReleaseArchive.filename)
+        try FileManager.default.copyItem(at: archive, to: file)
+        let (handle, bytes) = try GuestDeveloperToolsJob.openFile(file)
+        defer { try? handle.close() }
+        let digest = try GuestDeveloperToolsJob.digest(of: handle, bytes: bytes)
+        let offer = GuestCodexOffer(version: "0.172.0", bytes: bytes, digest: digest)
+        try library.write(offer, to: library.root.appending(path: ".codex-download-proof"))
+        do {
+            let first = try await startOfflineQueue(vms[0])
+            let second = try await startOfflineQueue(vms[1])
+            try vms[0].request(.console, boot: first)
+            let deadline = ContinuousClock.now + .seconds(210)
+            while .now < deadline, try vms[0].installationQueue.read().jobs.first?.state != .verified {
+                try #require(vms[1].status()?.installer == nil && vms[1].status()?.consoleVisible == false)
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let firstJob = try #require(try vms[0].installationQueue.read().jobs.first)
+            try #require(firstJob.state == .verified && firstJob.offer == offer)
+            try #require(firstJob.observedVersion == offer.version)
+            let item = try #require(try store.catalog().first)
+            try #require(store.managedOffer(for: item) == offer && firstJob.media == item)
+            let current = try await readyForQueue(vms[1], boot: second)
+            let edit = GuestInstallationQueue.Edit.downloadCodex(offer, latest: false)
+            try await vms[1].editQueue(edit, revision: vms[1].installationQueue.read().revision, boot: current)
+            let reused = try await waitForQueue(vms[1], boot: second) { $0.jobs.first?.state == .verified }
+            try #require(reused.jobs.first?.media == item && reused.jobs.first?.observedVersion == offer.version)
+            let markers = try FileManager.default.contentsOfDirectory(atPath: library.root.path)
+            try #require(markers.filter { $0.hasPrefix("download-") }.count == 1)
+            for (vm, boot) in zip(vms, [first, second]) {
+                try #require(vm.status()?.guestCommandSocket == nil && vm.status()?.networkConnected == false)
+                try vm.request(.stop, boot: boot)
+                try await vm.waitForCleanShutdown(bootID: boot.id)
+            }
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+        } catch {
+            for vm in vms { try await retireUnavailableGuest(vm) }
+            throw error
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func routesClosedConsoleInstallationApproval() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }

@@ -18,12 +18,20 @@ struct VMInstallationQueueStore: Sendable {
     }
 
     func update<Result>(_ change: (inout GuestInstallationQueue) throws -> Result) throws -> Result {
+        let catalog = VMInstallerLibrary(library: library)
+        let storageLock = try VMFileLock(at: catalog.storageLock, wait: true)
+        defer { storageLock.release() }
         let lock = try VMFileLock(at: directory.appending(path: "installation-queue.lock"), wait: true)
         defer { lock.release() }
         var queue = try read()
         let revision = queue.revision
         let result = try change(&queue)
-        if queue.revision != revision { try library.write(queue, to: file) }
+        if queue.revision != revision {
+            for job in queue.jobs where job.state == .waiting || job.state == .running {
+                if let item = job.media { try catalog.checkSelection(item.id) }
+            }
+            try library.write(queue, to: file)
+        }
         return result
     }
 }

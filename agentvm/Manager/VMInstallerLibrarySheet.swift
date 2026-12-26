@@ -50,6 +50,9 @@ struct VMInstallerLibrarySheet: View {
     var target: (VMRecord, VMBoot?)?
     @Environment(\.dismiss) private var dismiss
     @State private var items: [GuestInstallerItem] = []
+    @State private var offers: [GuestCodexOffer] = []
+    @State private var download: Task<Void, Never>?
+    @State private var downloadProgress: VMRestoreImageDownload.Progress?
     @State private var selected: String?
     @State private var queue: GuestInstallationQueue?
     @State private var prerequisite: UUID?
@@ -57,6 +60,7 @@ struct VMInstallerLibrarySheet: View {
     @State private var shutDownWhenFinished = false
     @State private var latestCompatible = true
     @State private var choosing = false
+    @State private var managingStorage = false
     @State private var busy = false
     @State private var problem: String?
 
@@ -82,14 +86,28 @@ struct VMInstallerLibrarySheet: View {
                 .tag(item.id)
             }
             .frame(height: 210)
+            if target == nil || queue != nil {
+                GuestCodexChoices(
+                    offers: offers, installed: items, queue: queue, offlineGuest: target != nil,
+                    browse: { version in Task { await browseCodex(version) } },
+                    select: { offer, latest, reapprove in
+                        download = Task { await downloadCodex(offer, latest: latest, reapprove: reapprove) }
+                    })
+            }
             if let queue { GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite) }
             if let (_, boot) = target, boot == nil, let queue {
                 schedulingOptions(queue)
             }
             if let problem { Text(problem).foregroundStyle(.red) }
+            if let downloadProgress, let expected = downloadProgress.expected {
+                ProgressView(value: Double(downloadProgress.received), total: Double(expected))
+            }
             HStack {
                 Button("Import…") { choosing = true }
                 Button("Show in Finder") { reveal() }
+                if target == nil {
+                    Button("Manage Storage…") { managingStorage = true }
+                }
                 Button("Refresh") { Task { await refresh() } }
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
@@ -105,7 +123,16 @@ struct VMInstallerLibrarySheet: View {
         .padding(24)
         .frame(width: 600)
         .disabled(busy)
+        .overlay(alignment: .bottomTrailing) {
+            if let download {
+                Button("Cancel Download") { download.cancel() }
+                    .padding(16)
+            }
+        }
         .interactiveDismissDisabled(busy)
+        .sheet(isPresented: $managingStorage, onDismiss: { Task { await refresh() } }) {
+            VMInstallerStorageSheet(catalog: VMInstallerLibrary(library: library))
+        }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.item]) { result in
             do {
                 let url = try result.get()
@@ -115,6 +142,58 @@ struct VMInstallerLibrarySheet: View {
             }
         }
         .task { await refresh() }
+    }
+
+    private func browseCodex(_ version: String?) async {
+        busy = true
+        defer { busy = false }
+        do {
+            offers = try await VMCodexReleases.fetch(exact: version)
+            problem = nil
+        } catch {
+            offers = []
+            problem = error.localizedDescription
+        }
+    }
+
+    private func downloadCodex(_ offer: GuestCodexOffer, latest: Bool, reapprove: UUID?) async {
+        busy = true
+        defer {
+            busy = false
+            download = nil
+            downloadProgress = nil
+        }
+        do {
+            if let (record, boot) = target, let queue {
+                let runtime = VMRuntime(library: library, record: record)
+                let edit: GuestInstallationQueue.Edit =
+                    reapprove.map { .approveDownload($0, offer) }
+                    ?? .downloadCodex(offer, latest: latest, after: prerequisite)
+                if let boot {
+                    try await runtime.editQueue(edit, revision: queue.revision, boot: boot)
+                } else if startNow && reapprove == nil {
+                    let scheduled = VMRuntime.ScheduledInstallation(
+                        edit: edit, revision: queue.revision, shutDownWhenFinished: shutDownWhenFinished)
+                    try await runtime.start(
+                        showConsole: false, offline: true, guestCommands: false, scheduled: scheduled)
+                } else {
+                    try runtime.editStoppedQueue(edit, revision: queue.revision)
+                }
+                dismiss()
+            } else {
+                let store = VMInstallerLibrary(library: library)
+                let item = try await VMCodexDownload(catalog: store).fetch(offer) { progress in
+                    downloadProgress = progress
+                }
+                items = try await Task.detached(priority: .utility) { try store.catalog() }.value
+                selected = item.id
+            }
+            problem = nil
+        } catch is CancellationError {
+            problem = "Download canceled."
+        } catch {
+            problem = error.localizedDescription
+        }
     }
 
     @ViewBuilder private func schedulingOptions(_ queue: GuestInstallationQueue) -> some View {
@@ -164,7 +243,11 @@ struct VMInstallerLibrarySheet: View {
                 return (try store.catalog(), imported?.id)
             }.value
             items = result.0
-            selected = result.1 ?? items.first?.id
+            if let imported = result.1 {
+                selected = imported
+            } else if !items.contains(where: { $0.id == selected }) {
+                selected = items.first?.id
+            }
         } catch {
             problem = error.localizedDescription
         }

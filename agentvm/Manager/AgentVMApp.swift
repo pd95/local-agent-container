@@ -192,6 +192,10 @@ enum AgentVMEntry {
             permitsProof("automatic-guest", in: library)
         }
 
+        static func permitsInstallerDownloadProof(in library: VMLibrary) -> Bool {
+            permitsProof("installer-library", in: library, assistedProof: "console-free")
+        }
+
         static func permitsOpenAIRouteProof(in library: VMLibrary) -> Bool {
             permitsProof("openai-route", in: library)
         }
