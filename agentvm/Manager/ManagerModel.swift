@@ -25,7 +25,6 @@ final class ManagerModel {
     private(set) var starting: Set<UUID> = []
     private(set) var trashing: Set<UUID> = []
     private(set) var startupFailures: [UUID: String] = [:]
-    private(set) var developerToolsReports: [UUID: GuestDeveloperToolsReport] = [:]
     private(set) var codexMigrations: [UUID: VMCodexMigration.Phase] = [:]
     private(set) var readyRefreshVMs: Set<UUID> = []
     private(set) var setupPlans: [UUID: GuestSetupPlan] = [:]
@@ -100,11 +99,6 @@ final class ManagerModel {
                     guard record.setupPlan != nil else { return nil }
                     let runtime = VMRuntime(library: library, record: record)
                     return (try? runtime.setupSnapshot(boot: boots[record.id])).map { (record.id, $0) }
-                })
-            developerToolsReports = Dictionary(
-                uniqueKeysWithValues: records.compactMap { record in
-                    let runtime = VMRuntime(library: library, record: record)
-                    return VMDeveloperToolsRun.readStatus(in: runtime).map { (record.id, $0) }
                 })
             codexMigrations = Dictionary(
                 uniqueKeysWithValues: records.filter { $0.copyCodexOnUpgrade == true }.map { record in

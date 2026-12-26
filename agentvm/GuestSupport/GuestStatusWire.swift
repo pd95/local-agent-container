@@ -4,7 +4,6 @@ import Foundation
 enum GuestStatusWire {
     struct Contact: Equatable, Sendable {
         let details: GuestDetails?
-        var developerTools: GuestDeveloperToolsReport?
         var setupAction: GuestSetupPlan.Action?
         var restartEvidence: GuestSetupPlan.RestartEvidence?
         var refreshAction: GuestRefreshPlan.Action?
@@ -72,7 +71,6 @@ enum GuestStatusWire {
 
     struct HostContact: Sendable {
         var update: GuestUpdate.Request?
-        var developerToolsID: UUID?
         var setupPlan: GuestSetupPlan?
         var codexMigration: GuestCodexMigration.Request?
         var shutdown: GuestShutdown.Request?
@@ -93,7 +91,6 @@ enum GuestStatusWire {
         return guest - (start + end) / 2
     }
     private static let detailsMaximumBytes = 1024
-    private static let jobReportMaximumBytes = 2048
     private static let setupMaximumBytes = 4096
 
     private enum Message: UInt8 {
@@ -103,17 +100,9 @@ enum GuestStatusWire {
         case detailsRequest
         case detailsResponse
         // Guests using the previous media name can still complete the normal heartbeat.
-        case developerToolsRequest = 8
-        case developerToolsResponse
-        case setupRequest
+        case setupRequest = 10
         case setupResponse
-        // An older Guest still replies to the heartbeat, but will ignore plans and jobs it cannot decode.
-        case homebrewSetupRequest
-        case homebrewDeveloperToolsRequest
-        case onlineSetupRequest
-        case onlineDeveloperToolsRequest
-        case codexArchiveDeveloperToolsRequest
-        case refreshRequest
+        case refreshRequest = 17
         case codexMigrationRequest  // Legacy scoped transfer. Whole-home consent uses a separate opcode.
         case codexFullHomeRequest
         case recoverableCodexRequest
@@ -131,7 +120,7 @@ enum GuestStatusWire {
     }
 
     static func probeHost(
-        details: @escaping () -> GuestDetails, developerTools: GuestDeveloperToolsReport?,
+        details: @escaping () -> GuestDetails,
         setupAction: GuestSetupPlan.Action? = nil, restartEvidence: GuestSetupPlan.RestartEvidence? = nil,
         refreshAction: GuestRefreshPlan.Action? = nil, execSession: GuestExecWire.Session? = nil,
         xcodeMCP: GuestXcodeMCP? = nil, shutdownSession: GuestShutdown.Session? = nil,
@@ -146,16 +135,15 @@ enum GuestStatusWire {
         else { return nil }
         return respondToHost(
             on: descriptor, deadline: deadline, details: details,
-            developerTools: developerTools, setupAction: setupAction, restartEvidence: restartEvidence,
+            setupAction: setupAction, restartEvidence: restartEvidence,
             refreshAction: refreshAction, execSession: execSession, xcodeMCP: xcodeMCP,
             shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator,
             guestBuild: guestBuild)
     }
 
     static func checkGuest(
-        on descriptor: Int32, requestDetails: Bool = false, developerToolsID: UUID? = nil,
-        setupPlan: GuestSetupPlan? = nil, homebrewJob: Bool = false, onlineJob: Bool = false,
-        codexArchiveJob: Bool = false, codexMigration: GuestCodexMigration.Request? = nil,
+        on descriptor: Int32, requestDetails: Bool = false, setupPlan: GuestSetupPlan? = nil,
+        codexMigration: GuestCodexMigration.Request? = nil,
         requestSystem: Bool = false, requestExec: Bool = false, shutdown: GuestShutdown.Request? = nil,
         administrator: GuestAdministratorVerification.Status? = nil, update: GuestUpdate.Request? = nil,
         nonce: UUID = UUID()
@@ -229,14 +217,7 @@ enum GuestStatusWire {
                 deadline: ContinuousClock.now + .seconds(1))
         } else if let setupPlan, let bootID = setupPlan.bootID {
             let deadline = ContinuousClock.now + .seconds(1)
-            let kind: Message
-            if setupPlan.refresh != nil {
-                kind = .refreshRequest
-            } else if setupPlan.onlineTools?.isEmpty == false || setupPlan[.codex] != nil {
-                kind = .onlineSetupRequest
-            } else {
-                kind = setupPlan[.homebrew] == nil ? .setupRequest : .homebrewSetupRequest
-            }
+            let kind: Message = setupPlan.refresh == nil ? .setupRequest : .refreshRequest
             if sendSetup(setupPlan, kind: kind, on: descriptor, nonce: bytes, deadline: deadline),
                 GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.setupResponse, bytes),
                 let response = readSetup(SetupResponse.self, on: descriptor, deadline: deadline),
@@ -252,16 +233,6 @@ enum GuestStatusWire {
                     contact.setupAction = response.kind.map { .init(planID: response.planID, bootID: bootID, kind: $0) }
                 }
             }
-        } else if let developerToolsID {
-            let kind: Message
-            if codexArchiveJob {
-                kind = .codexArchiveDeveloperToolsRequest
-            } else if onlineJob {
-                kind = .onlineDeveloperToolsRequest
-            } else {
-                kind = homebrewJob ? .homebrewDeveloperToolsRequest : .developerToolsRequest
-            }
-            contact.developerTools = readDeveloperTools(on: descriptor, nonce: bytes, id: developerToolsID, kind: kind)
         }
         return contact
     }
@@ -281,7 +252,7 @@ enum GuestStatusWire {
 
     static func respondToHost(
         on descriptor: Int32, deadline: ContinuousClock.Instant, details: () -> GuestDetails,
-        developerTools: GuestDeveloperToolsReport?, setupAction: GuestSetupPlan.Action? = nil,
+        setupAction: GuestSetupPlan.Action? = nil,
         restartEvidence: GuestSetupPlan.RestartEvidence? = nil, refreshAction: GuestRefreshPlan.Action? = nil,
         execSession: GuestExecWire.Session? = nil, xcodeMCP: GuestXcodeMCP? = nil,
         shutdownSession: GuestShutdown.Session? = nil, shutdownResult: GuestShutdown.Result? = nil,
@@ -290,7 +261,7 @@ enum GuestStatusWire {
         guard let nonce = handshake(on: descriptor, deadline: deadline) else { return nil }
         let responseDeadline = ContinuousClock.now + .seconds(1)
         let next = GuestSocketIO.read(count: 20, on: descriptor, deadline: responseDeadline)
-        let setupRequests: [Message] = [.setupRequest, .homebrewSetupRequest, .onlineSetupRequest, .refreshRequest]
+        let setupRequests: [Message] = [.setupRequest, .refreshRequest]
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
         } else if next == message(.execRequest, nonce) {
@@ -367,23 +338,6 @@ enum GuestStatusWire {
             }
             _ = sendSetup(response, kind: .setupResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
             return HostContact(setupPlan: setup)
-        } else if [
-            .developerToolsRequest, .homebrewDeveloperToolsRequest, .onlineDeveloperToolsRequest,
-            .codexArchiveDeveloperToolsRequest,
-        ].contains(where: { next == message($0, nonce) }),
-            let encodedID = GuestSocketIO.read(count: 36, on: descriptor, deadline: responseDeadline),
-            let id = UUID(uuidString: String(decoding: encodedID, as: UTF8.self))
-        {
-            let body = developerTools.flatMap { report in
-                report.jobID == id && report.isValid ? try? JSONEncoder().encode(report) : nil
-            }
-            let payload = (body?.count ?? 0) <= jobReportMaximumBytes ? body ?? Data() : Data()
-            let length = [UInt8(payload.count >> 8), UInt8(truncatingIfNeeded: payload.count)]
-            let response = message(.developerToolsResponse, nonce) + length + Array(payload)
-            guard GuestSocketIO.write(response, on: descriptor, deadline: responseDeadline) else {
-                return HostContact()
-            }
-            return HostContact(developerToolsID: id)
         }
         return HostContact()
     }
@@ -418,24 +372,6 @@ enum GuestStatusWire {
             GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.acknowledgement, nonce)
         else { return nil }
         return nonce
-    }
-
-    private static func readDeveloperTools(
-        on descriptor: Int32, nonce: [UInt8], id: UUID, kind: Message
-    ) -> GuestDeveloperToolsReport? {
-        let deadline = ContinuousClock.now + .seconds(1)
-        let request = message(kind, nonce) + Array(id.uuidString.utf8)
-        guard GuestSocketIO.write(request, on: descriptor, deadline: deadline),
-            let header = GuestSocketIO.read(count: 22, on: descriptor, deadline: deadline),
-            Array(header.prefix(20)) == message(.developerToolsResponse, nonce)
-        else { return nil }
-        let length = Int(header[20]) << 8 | Int(header[21])
-        guard (1...jobReportMaximumBytes).contains(length),
-            let body = GuestSocketIO.read(count: length, on: descriptor, deadline: deadline),
-            let report = try? JSONDecoder().decode(GuestDeveloperToolsReport.self, from: Data(body)),
-            report.jobID == id, report.isValid
-        else { return nil }
-        return report
     }
 
     private static func readDetails(on descriptor: Int32, nonce: [UInt8]) -> GuestDetails? {

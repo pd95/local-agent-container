@@ -18,7 +18,7 @@ enum GuestInstallerWire {
         case onlineResult(job: UUID, attempt: UUID, result: GuestDeveloperToolsReport.Result)
         case inventory([GuestSoftwareInventory.Entry]?, packages: GuestPackageTools.Snapshot? = nil)
         case inventoryFailed
-        case prepare(request: UUID, item: String, fromManager: Bool = false)
+        case prepare(request: UUID, item: String)
         case release(request: UUID)
         case finish(
             request: UUID, version: String?, manual: Bool = false, verified: Bool = false,

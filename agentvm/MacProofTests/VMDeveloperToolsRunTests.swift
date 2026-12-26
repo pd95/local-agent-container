@@ -265,10 +265,17 @@ struct VMDeveloperToolsRunTests {
         try storage.prepare()
         let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
         var current: GuestShutdown.Session? = session
-        let service = VMInstallerService(storage: storage, current: { current }, report: { _ in })
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let service = VMInstallerService(
+            storage: storage, current: { current }, queue: store, boot: UUID(), report: { _ in })
         let stage = storage.setup.appending(path: "installers")
-        try #require(service.request(item, session: session))
-        #expect(!service.request(item, session: session))
+        let direct = GuestInstallerWire.Operation.prepare(request: UUID(), item: item.id)
+        guard case .failed = await service.handle(.init(session: session, operation: direct)) else {
+            Issue.record("A request without a queue attempt was accepted.")
+            return
+        }
+        try store.update { try $0.edit(.install(item), revision: $0.revision) }
         let poll = GuestInstallerWire.Request(session: session, operation: .poll)
         guard case .install(let request, let offered) = await service.handle(poll) else {
             Issue.record("The Manager request did not reach Guest.")
@@ -276,29 +283,36 @@ struct VMDeveloperToolsRunTests {
         }
         #expect(offered == item)
         let wrong = GuestInstallerWire.Operation.prepare(
-            request: request, item: String(repeating: "a", count: 64), fromManager: true)
+            request: request, item: String(repeating: "a", count: 64))
         guard case .failed = await service.handle(.init(session: session, operation: wrong)) else {
             Issue.record("The runner accepted a different selection.")
             return
         }
         service.observe(session, at: .now + .seconds(31))
         #expect(!service.busy)
-        let late = GuestInstallerWire.Operation.prepare(request: request, item: item.id, fromManager: true)
+        let late = GuestInstallerWire.Operation.prepare(request: request, item: item.id)
         guard case .failed = await service.handle(.init(session: session, operation: late)) else {
             Issue.record("The runner accepted an expired Manager request.")
             return
         }
-        let first = UUID()
-        let pending = Task {
-            await service.handle(.init(session: session, operation: .prepare(request: first, item: item.id)))
-        }
-        while !service.busy { await Task.yield() }
-        _ = await service.handle(.init(session: session, operation: .release(request: first)))
-        _ = await pending.value
-        #expect(!service.busy)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path).isEmpty)
+        let jobID = try #require(try store.read().jobs.first?.id)
         for index in 0..<3 {
-            let id = UUID()
+            try store.update { try $0.edit(.check(jobID), revision: $0.revision) }
+            guard case .check(let job, let attempt, let check, _) = await service.handle(poll) else {
+                Issue.record("Expected readback before retry.")
+                return
+            }
+            let observation = GuestInstallerWire.Operation.checked(
+                job: job, attempt: attempt, check: check, result: .absent)
+            guard case .accepted = await service.handle(.init(session: session, operation: observation)) else {
+                Issue.record("The recovery check was rejected.")
+                return
+            }
+            try store.update { try $0.edit(.retry(jobID), revision: $0.revision) }
+            guard case .install(let id, let selected) = await service.handle(poll), selected == item else {
+                Issue.record("No queued retry was offered.")
+                return
+            }
             let reply = await service.handle(.init(session: session, operation: .prepare(request: id, item: item.id)))
             guard case .ready = reply else {
                 Issue.record("The retry did not stage the installer.")

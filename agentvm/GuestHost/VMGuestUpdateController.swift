@@ -8,7 +8,6 @@ final class VMGuestUpdateController: NSObject, @preconcurrency VZVirtioSocketLis
     struct Approval: Codable, Sendable {
         enum Action: Codable, Sendable {
             case update(GuestUpdate.Request)
-            case install(boot: UUID, session: GuestShutdown.Session, item: GuestInstallerItem)
             case editQueue(
                 boot: UUID, session: GuestShutdown.Session, edit: GuestInstallationQueue.Edit, revision: UUID)
             case inventory(boot: UUID, session: GuestShutdown.Session)

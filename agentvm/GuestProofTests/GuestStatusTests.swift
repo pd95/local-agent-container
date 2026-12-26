@@ -22,7 +22,7 @@ struct GuestStatusTests {
                         macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
                         commandLineTools: .unavailable, homebrew: .unavailable)
                 },
-                developerTools: nil, shutdownSession: current)
+                shutdownSession: current)
         }
         let (contact, response) = await (host, guest)
         #expect(contact != nil)
@@ -131,7 +131,7 @@ struct GuestStatusTests {
                         macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
                         commandLineTools: .unavailable, homebrew: .unavailable)
                 },
-                developerTools: nil, restartEvidence: evidence, administrator: signedIn)
+                restartEvidence: evidence, administrator: signedIn)
         }
         let (contact, response) = await (host, guest)
         #expect(contact?.administrator == signedIn)
@@ -160,7 +160,7 @@ struct GuestStatusTests {
                             macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil,
                             xcode: .detected, commandLineTools: .unavailable, homebrew: .unavailable)
                     },
-                    developerTools: nil, restartEvidence: evidence, execSession: active ? session : nil,
+                    restartEvidence: evidence, execSession: active ? session : nil,
                     xcodeMCP: sample)
             }
             let (contact, _) = await (host, guest)
@@ -310,7 +310,7 @@ struct GuestStatusTests {
                         macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
                         commandLineTools: .unavailable, homebrew: .unavailable)
                 },
-                developerTools: nil, restartEvidence: evidence, shutdownSession: session, guestBuild: { report })
+                restartEvidence: evidence, shutdownSession: session, guestBuild: { report })
         }
         let (contact, _) = await (host, guest)
         #expect(contact?.guestBuild == (matching ? report : nil))
@@ -423,7 +423,7 @@ struct GuestStatusTests {
                         macOSVersion: release, macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
                         commandLineTools: .unavailable, homebrew: .unavailable)
                 },
-                developerTools: nil, restartEvidence: release.isEmpty ? nil : evidence)
+                restartEvidence: release.isEmpty ? nil : evidence)
         }
         let (contact, _) = await (host, guest)
         #expect(contact != nil)
@@ -477,8 +477,7 @@ struct GuestStatusTests {
                     .init(
                         macOSVersion: "27.3.0", macOSBuild: "26C62", availableBytes: 1,
                         xcode: .notDetected, commandLineTools: .notDetected, homebrew: .notDetected)
-                },
-                developerTools: nil)
+                })
         }
         let (connected, contact) = await (host, guest)
         #expect(connected != nil)
@@ -533,111 +532,6 @@ struct GuestStatusTests {
         #expect(result.1)
     }
 
-    @Test func handsOffOnlyTheJobRequestedOnTheCurrentConnection() async throws {
-        let sockets = try makeSocketPair()
-        defer { for socket in sockets { close(socket) } }
-        let requested = UUID()
-        let otherReport = GuestDeveloperToolsReport(jobID: UUID(), phase: .complete)
-        async let host = GuestSocketIO.perform {
-            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: requested)
-        }
-        let unexpectedDetails: @Sendable () -> GuestDetails = {
-            Issue.record("A Developer Tools request must not collect Guest Details.")
-            return GuestDetails(
-                macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
-                xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
-        }
-        async let guest = GuestSocketIO.perform {
-            GuestStatusWire.respondToHost(
-                on: sockets[1], deadline: .now + .seconds(1), details: unexpectedDetails, developerTools: otherReport)
-        }
-        let result = await (host, guest)
-        #expect(result.0 == GuestStatusWire.Contact(details: nil))
-        #expect(result.1?.developerToolsID == requested)
-    }
-
-    @Test(arguments: [false, true])
-    func returnsTheMatchingDeveloperToolsReport(_ homebrew: Bool) async throws {
-        let sockets = try makeSocketPair()
-        defer { for socket in sockets { close(socket) } }
-        let result = GuestDeveloperToolsReport.Result(
-            tool: homebrew ? .homebrew : .commandLineTools, version: homebrew ? "7.0.17" : "27.3.0.0.1796019205")
-        let report = GuestDeveloperToolsReport(jobID: UUID(), phase: .complete, results: [result])
-        async let host = GuestSocketIO.perform {
-            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: report.jobID, homebrewJob: homebrew)
-        }
-        let details = GuestDetails(
-            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
-            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
-        async let guest = GuestSocketIO.perform {
-            GuestStatusWire.respondToHost(
-                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: report)
-        }
-        let exchange = await (host, guest)
-        #expect(exchange.0?.developerTools == report)
-        #expect(exchange.1?.developerToolsID == report.jobID)
-    }
-
-    @Test(arguments: [false, true])
-    func preservesTheHeartbeatForAGuestWithoutTheInstallerRequest(_ homebrew: Bool) async throws {
-        let sockets = try makeSocketPair()
-        defer { for socket in sockets { close(socket) } }
-        async let host = GuestSocketIO.perform {
-            GuestStatusWire.checkGuest(on: sockets[0], developerToolsID: UUID(), homebrewJob: homebrew)
-        }
-        async let legacyGuest = GuestStatusWire.withSocketIO {
-            defer { _ = shutdown(sockets[1], SHUT_RDWR) }
-            let deadline = ContinuousClock.now + .seconds(1)
-            guard GuestStatusWire.respond(on: sockets[1], deadline: deadline),
-                let request = GuestSocketIO.read(count: 20, on: sockets[1], deadline: deadline)
-            else { return false }
-            return request[3] == (homebrew ? 13 : 8)
-        }
-        let result = await (host, legacyGuest)
-        #expect(result.0 == GuestStatusWire.Contact(details: nil))
-        #expect(result.1)
-    }
-
-    @Test func sendsTheHomebrewSetupStepToTheCurrentGuest() async throws {
-        let sockets = try makeSocketPair()
-        defer { for socket in sockets { close(socket) } }
-        let plan = GuestSetupPlan(id: UUID(), bootID: UUID(), steps: [.init(id: .homebrew, status: .waitingForGuest)])
-        let details = GuestDetails(
-            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
-            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
-        async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
-        async let guest = GuestSocketIO.perform {
-            GuestStatusWire.respondToHost(
-                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil)
-        }
-        let (contact, received) = await (host, guest)
-        #expect(contact != nil)
-        #expect(received?.setupPlan == plan)
-    }
-
-    @Test(arguments: [false, true])
-    func carriesCodexReportsForBothInstallerSources(_ localArchive: Bool) async throws {
-        let sockets = try makeSocketPair()
-        defer { for socket in sockets { close(socket) } }
-        let job = UUID()
-        let report = GuestDeveloperToolsReport(
-            jobID: job, phase: .complete, results: [.init(tool: .codex, version: "0.172.0")])
-        let details = GuestDetails(
-            macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
-            xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)
-        async let host = GuestSocketIO.perform {
-            GuestStatusWire.checkGuest(
-                on: sockets[0], developerToolsID: job, onlineJob: !localArchive, codexArchiveJob: localArchive)
-        }
-        async let guest = GuestSocketIO.perform {
-            GuestStatusWire.respondToHost(
-                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: report)
-        }
-        let (contact, received) = await (host, guest)
-        #expect(contact?.developerTools == report)
-        #expect(received?.developerToolsID == job)
-    }
-
     @Test(arguments: [false, true])
     func setupAcknowledgementRequiresTheCurrentBoot(_ stale: Bool) async throws {
         let sockets = try makeSocketPair()
@@ -654,7 +548,7 @@ struct GuestStatusTests {
         async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
         async let guest = GuestSocketIO.perform {
             GuestStatusWire.respondToHost(
-                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil,
+                on: sockets[1], deadline: .now + .seconds(1), details: { details },
                 setupAction: action)
         }
         let result = await (host, guest)
@@ -697,7 +591,7 @@ struct GuestStatusTests {
         async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
         async let guest = GuestSocketIO.perform {
             GuestStatusWire.respondToHost(
-                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil,
+                on: sockets[1], deadline: .now + .seconds(1), details: { details },
                 restartEvidence: evidenceWithSessionSettings, refreshAction: action)
         }
         let result = await (host, guest)
@@ -722,7 +616,7 @@ struct GuestStatusTests {
         async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
         async let guest = GuestSocketIO.perform {
             GuestStatusWire.respondToHost(
-                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil,
+                on: sockets[1], deadline: .now + .seconds(1), details: { details },
                 setupAction: action, restartEvidence: evidence)
         }
         let result = await (host, guest)
@@ -748,7 +642,7 @@ struct GuestStatusTests {
         async let host = GuestSocketIO.perform { GuestStatusWire.checkGuest(on: sockets[0], setupPlan: plan) }
         async let guest = GuestSocketIO.perform {
             GuestStatusWire.respondToHost(
-                on: sockets[1], deadline: .now + .seconds(1), details: { details }, developerTools: nil,
+                on: sockets[1], deadline: .now + .seconds(1), details: { details },
                 setupAction: action, restartEvidence: evidence)
         }
         let result = await (host, guest)

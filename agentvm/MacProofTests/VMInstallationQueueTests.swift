@@ -604,7 +604,7 @@ struct VMInstallationQueueTests {
             Issue.record("Expected the same local installer with either network setting.")
             return
         }
-        let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: item.id, fromManager: true)
+        let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: item.id)
         guard case .ready(let media) = await service.handle(.init(session: session, operation: prepare)) else {
             Issue.record("Local Homebrew did not stage.")
             return
@@ -648,7 +648,7 @@ struct VMInstallationQueueTests {
             Issue.record("The current Guest did not receive the selected archive.")
             return
         }
-        let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: xcode.id, fromManager: true)
+        let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: xcode.id)
         guard case .ready(let media) = await service.handle(.init(session: session, operation: prepare)) else {
             Issue.record("The approved archive did not stage.")
             return
@@ -668,7 +668,7 @@ struct VMInstallationQueueTests {
             Issue.record("The setup retry was not dispatched.")
             return
         }
-        let action = GuestInstallerWire.Operation.prepare(request: retry, item: xcode.id, fromManager: true)
+        let action = GuestInstallerWire.Operation.prepare(request: retry, item: xcode.id)
         guard case .ready(let resumed) = await service.handle(.init(session: session, operation: action)) else {
             Issue.record("The setup retry required the original archive.")
             return

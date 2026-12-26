@@ -35,7 +35,7 @@ enum AgentVMGuestEntry {
         }
         if let mode = arguments.first,
             [
-                GuestDeveloperToolsWorker.authorizeArgument, GuestDeveloperToolsWorker.managedArgument,
+                GuestDeveloperToolsWorker.managedArgument,
                 GuestDeveloperToolsWorker.installArgument,
             ].contains(mode)
         {
@@ -206,7 +206,6 @@ final class GuestAppState {
     private(set) var requestingRestart = false
     private(set) var sessionSettings: GuestSessionSettings?
     var passwordRequestPresentation = 0
-    let developerTools = GuestDeveloperToolsController()
     let installers = GuestInstallerController()
     let passwordRequest = GuestPasswordRequestController()
     let administratorEnrollment = GuestAdministratorEnrollment()
@@ -290,7 +289,7 @@ final class GuestAppState {
                 guard let self, !presentedSetup, !installing, shutdownRequest == nil else { return }
                 guard connected, let mounted = await GuestInstall.mountedBuild() else { continue }
                 guard !presentedSetup, connected, !installing, shutdownRequest == nil, codexMigration == nil,
-                    setupPlan?.isComplete != false, !developerTools.hasManagedJob
+                    setupPlan?.isComplete != false, !installers.busy
                 else { return }
                 let comparison = GuestBuildComparison(
                     opened: mounted, installed: installed, hasInstallation: true, isFromSetupShare: true)
@@ -326,7 +325,6 @@ final class GuestAppState {
         administratorService = GuestAdministratorVerificationService()
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
-                let report = self?.developerTools.report
                 let action = self?.setupAction
                 let refresh = self?.refreshAction
                 let unattendedReadiness =
@@ -344,7 +342,7 @@ final class GuestAppState {
                     var restartEvidence = GuestBoot.restartEvidence()
                     restartEvidence?.unattendedSettingsReady = unattendedReadiness
                     let contact = GuestStatusWire.probeHost(
-                        details: GuestDetailsReporter.collect, developerTools: report, setupAction: action,
+                        details: GuestDetailsReporter.collect, setupAction: action,
                         restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp,
                         shutdownSession: shutdownSession, shutdownResult: shutdownResult,
                         administrator: administrator
@@ -391,9 +389,6 @@ final class GuestAppState {
                         presentSetupOnce(showJob)
                     }
                 }
-                if let job = contact?.developerToolsID, developerTools.receive(job) {
-                    presentSetupOnce(showJob)
-                }
                 if reachedHost, let shutdownSession, canInstallSoftware || installers.runningPackage {
                     installers.poll(session: shutdownSession, show: showJob)
                 } else if !reachedHost {
@@ -424,7 +419,7 @@ final class GuestAppState {
 
     private var canInstallSoftware: Bool {
         !installing && !requestingRestart && shutdownRequest == nil && codexMigration == nil
-            && !developerTools.hasManagedJob && !administratorEnrollment.busy
+            && !administratorEnrollment.busy
             && !installers.busy
     }
 
@@ -516,7 +511,7 @@ final class GuestAppState {
             let guest = GuestBoot.restartEvidence(), refreshAction == nil,
             plan.nextAction(
                 connected: connected, additionalFilesAvailable: additionalFilesAvailable,
-                adHocInstallInProgress: developerTools.report?.phase.isFinished == false,
+                adHocInstallInProgress: installers.busy,
                 guestBoot: guestBoot, consoleUser: consoleUser) == .finalizeRefresh
         else { return }
         problem = nil
@@ -644,7 +639,7 @@ final class GuestAppState {
             problem = "Could not verify the running installation. Reopen AgentVM-Guest and try again."
             return false
         }
-        guard !requestingRestart, codexMigration == nil, refreshAction == nil, developerTools.canUninstall() else {
+        guard !requestingRestart, codexMigration == nil, refreshAction == nil, !installers.busy else {
             problem = "Wait for the current setup operation to finish before uninstalling AgentVM-Guest."
             return false
         }

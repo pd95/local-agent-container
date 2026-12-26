@@ -52,7 +52,7 @@ struct VMAdministratorKeychainTests {
         var jobs = [
             GuestDeveloperToolsJob(id: UUID(), media: [clt]),
             GuestDeveloperToolsJob(id: UUID(), media: [xcode], xcodeAgreement: digest),
-            GuestDeveloperToolsJob(id: UUID(), media: [], onlineTools: [.commandLineTools]),
+            GuestDeveloperToolsJob(id: UUID(), media: [], onlineTools: [.commandLineTools], onlineJobID: UUID()),
         ]
         for index in jobs.indices {
             #expect(jobs[index].isValid)

@@ -10,7 +10,6 @@ struct GuestSetupView: View {
     @State private var settingsRefresh = 0
     @State private var contentHeight: CGFloat = 440
     @State private var headerHeight: CGFloat = 64
-    @State private var collapsedToolJob: UUID?
     @State private var showsAdministratorEnrollment = false
     @State private var updatingAdministrator: GuestAdministratorVerification.Status?
     @State private var confirmingUninstall = false
@@ -227,11 +226,9 @@ struct GuestSetupView: View {
     private var installedSetup: some View {
         let plan = state.setupPlan
         let sessionSettings = state.sessionSettings ?? GuestSessionSettings()
-        let report = state.developerTools.report
-        let adHocJob = report.flatMap { plan?.toolJobID == $0.jobID ? nil : $0 }
         let nextAction = plan?.nextAction(
             connected: state.connected, additionalFilesAvailable: state.additionalFilesAvailable,
-            adHocInstallInProgress: adHocJob?.phase.isFinished == false,
+            adHocInstallInProgress: state.installers.busy,
             guestBoot: state.guestBoot, consoleUser: state.consoleUser)
         let showEnrollment = plan?.offersAdministratorEnrollment == true && state.connected
         let showOptionalStep =
@@ -267,26 +264,10 @@ struct GuestSetupView: View {
                     finalize: state.finalizeRefresh)
                 Divider()
             }
-            if let adHocJob {
-                VMDeveloperToolsStatus(
-                    report: adHocJob, hasGuestConnection: state.connected, isCurrent: true, audience: .guest,
-                    isExpanded: Binding(
-                        get: { collapsedToolJob != adHocJob.jobID },
-                        set: { collapsedToolJob = $0 ? nil : adHocJob.jobID }))
-                if nextAction != .openXcode,
-                    adHocJob.results.contains(where: { $0.tool == .xcode && $0.needsFirstLaunch == true })
-                {
-                    Button("Open Xcode", action: openXcode)
-                }
-                Divider()
-            }
             if let plan { GuestSetupChecklist(plan: plan, presentation: .guided(nextAction)) }
             if plan?.isComplete != false || plan?[.software] != nil || plan?.refresh != nil {
                 if plan != nil { Divider() }
                 GuestDeveloperToolsSection(
-                    report: report,
-                    offersManualInstall: plan?.isComplete != false && !state.developerTools.hasManagedJob
-                        && !state.additionalFilesAvailable,
                     installers: state.installers, session: state.connected ? state.shutdownSession : nil)
             }
             if state.additionalFilesAvailable, nextAction != .additionalFiles {

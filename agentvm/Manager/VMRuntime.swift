@@ -388,13 +388,10 @@ struct VMRuntime {
         guard let current = status(), let path = current.guestUpdateControl,
             let report = current.installerReport(matching: boot)
         else { throw AgentVMError("Reconnect the selected Guest and try again.") }
-        let action: VMGuestUpdateController.Approval.Action
-        if report.supportsQueue == true {
-            let revision = try installationQueue.read().revision
-            action = .editQueue(boot: boot.id, session: report.session, edit: .add(item), revision: revision)
-        } else {
-            action = .install(boot: boot.id, session: report.session, item: item)
-        }
+        guard report.supportsQueue == true else { throw AgentVMError("Update Guest to install software.") }
+        let revision = try installationQueue.read().revision
+        let action = VMGuestUpdateController.Approval.Action.editQueue(
+            boot: boot.id, session: report.session, edit: .install(item), revision: revision)
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
     }
 
@@ -801,7 +798,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var developerToolsRun: VMDeveloperToolsRun?
     private var developerToolsIdentity: VMDeveloperToolsRun.MediaIdentity?
     private var developerToolsJob: GuestDeveloperToolsJob?
-    private var developerToolsReport: GuestDeveloperToolsReport?
     private var codexMigration: VMCodexMigration.Job?
     private var codexMigrationConnectionDeadline: ContinuousClock.Instant?
     private var refreshRun: VMRefreshRun?
@@ -1001,11 +997,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             }
             guestStatus = GuestStatusListener(
                 device: device, requestsDetails: runtime.record.temporaryTest == true,
-                developerToolsID: activeDeveloperToolsID,
                 setupPlan: { [weak self] in self?.guestSetupSnapshot },
-                homebrewJob: developerToolsJob?.includesHomebrew == true,
-                onlineJob: developerToolsJob?.needsNetwork == true,
-                codexArchiveJob: developerToolsJob?.codexArchive != nil,
                 codexMigration: { [weak self] in self?.codexMigration?.request },
                 observesSystem: { [weak self] in
                     guard let self else { return false }
@@ -1292,14 +1284,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if canChangeNetwork, let window { consoleToolbar?.allowNetworkChanges(on: window) }
     }
 
-    private var activeDeveloperToolsID: UUID? {
-        guard boot.installerShare == .attached, let job = developerToolsJob, !job.selectedTools.isEmpty else {
-            return nil
-        }
-        if job.xcodeAgreement != nil, boot.liveGuestBuild()?.supportsXcodeSetup != true { return nil }
-        return job.id
-    }
-
     private var guestSetupSnapshot: GuestSetupPlan? {
         guard isOrdinarySession else { return nil }
         if let refreshRun { return refreshRun.snapshot(shutdown: boot.shutdown) }
@@ -1327,24 +1311,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func activateInstallersAfterGuestSetup() {
         guard let job = developerToolsJob, let run = developerToolsRun, let machine else { return }
         do {
-            guard job.selectedTools.isEmpty || guestStatus != nil else {
-                throw AgentVMError("The AgentVM-Guest connection is unavailable.")
-            }
             try GuestSetupShare.addInstallers(run.directory, to: machine)
             didAttachInstallers(job)
             try publish()
-            guestStatus?.developerToolsID = activeDeveloperToolsID
         } catch {
             boot.installerShare = .unavailable
             boot.additionalInstallerFiles = nil
             boot.startupWarning = "\(error.localizedDescription) \(VMStartup.installerRetryHint)"
             if job.hasAdditionalFiles == true { try? runtime.saveSetupShareFailure(bootID: boot.id) }
-            if !job.selectedTools.isEmpty {
-                let report = GuestDeveloperToolsReport(
-                    jobID: job.id, phase: .failed, message: "Could not attach AgentVM Installers.")
-                try? runtime.saveSetupToolProgress(report)
-                try? run.write(report)
-            }
             try? publish()
         }
     }
@@ -1618,8 +1592,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if let details = contact.details { boot.guestDetails = details }
         if let system = contact.guestSystem { boot.guestSystem = system }
-        if developerToolsJob?.xcodeAgreement != nil { guestStatus?.developerToolsID = activeDeveloperToolsID }
-        if let report = contact.developerTools { recordDeveloperTools(report) }
         if isOrdinarySession, runtime.record.setupPlan != nil {
             do {
                 try runtime.recordSetupGuestContact(
@@ -1642,51 +1614,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             try publish()
         } catch {
             NSLog("Could not publish AgentVM-Guest status: %@", error.localizedDescription)
-        }
-    }
-
-    private func recordDeveloperTools(_ report: GuestDeveloperToolsReport) {
-        guard let job = developerToolsJob, let run = developerToolsRun, let machine,
-            report.jobID == activeDeveloperToolsID, developerToolsReport?.phase.isFinished != true,
-            report != developerToolsReport
-        else { return }
-        let selected = job.selectedTools
-        let reported = Set(report.results.map(\.tool))
-        guard reported.isSubset(of: selected), report.phase != .complete || reported == selected,
-            report.currentTool.map(selected.contains) ?? true,
-            report.currentToolIsOnline != true || report.currentTool.map(job.requestedOnlineTools.contains) == true
-        else { return }
-        do {
-            try run.write(report)
-            do {
-                try runtime.saveSetupToolProgress(report)
-            } catch {
-                NSLog("Could not save setup tool progress: %@", error.localizedDescription)
-            }
-            developerToolsReport = report
-            if job.xcodeAgreement != nil {
-                boot.xcodeApproval = report.phase == .approval ? job.id : nil
-            }
-            recordRefreshTools(report)
-            if report.phase.isFinished, report.phase != .interrupted, boot.additionalInstallerFiles != true {
-                GuestSetupShare.removeDeveloperTools(from: machine)
-                retireDeveloperToolsMedia()
-            }
-        } catch {
-            NSLog("Could not save Developer Tools status: %@", error.localizedDescription)
-        }
-    }
-
-    private func recordRefreshTools(_ report: GuestDeveloperToolsReport) {
-        guard var refresh = refreshRun else { return }
-        let previous = refresh.progress
-        refresh.progress.recordTools(report)
-        guard refresh.progress != previous else { return }
-        do {
-            try runtime.writeRefreshProgress(refresh.progress)
-            refreshRun = refresh
-        } catch {
-            NSLog("Could not save refresh Developer Tools progress: %@", error.localizedDescription)
         }
     }
 
@@ -1730,9 +1657,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         case .inventory(let id, let session):
             guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
             return installerService?.requestInventory(session: session) == true
-        case .install(let id, let session, let item):
-            guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
-            return installerService?.request(item, session: session) == true
         case .editQueue(let id, let session, let edit, let revision):
             guard id == boot.id, boot.liveGuestBuild()?.supportsQueue == true, let installerService else {
                 return false

@@ -378,7 +378,7 @@ final class GuestInstallerController {
             if case .install(let id, let item) = result,
                 item.isValid, !busy, !showingPicker || queue != nil
             {
-                await install(item, session: session, managerRequest: id)
+                await install(item, session: session, request: id)
                 if problem != nil { show() }
             }
             if inventoryDue, !busy { await publishInventory(session: session) }
@@ -395,7 +395,7 @@ final class GuestInstallerController {
             inventoryDue = true
         }
         let controller = GuestDeveloperToolsController()
-        guard controller.receive(attempt, managed: true, online: (job, tool)) else { return }
+        guard controller.receive(attempt, online: (job, tool)) else { return }
         while controller.report?.phase.isFinished != true {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
         }
@@ -536,19 +536,18 @@ final class GuestInstallerController {
         }
     }
 
-    func install(_ item: GuestInstallerItem, session: GuestShutdown.Session, managerRequest: UUID? = nil) async {
+    private func install(_ item: GuestInstallerItem, session: GuestShutdown.Session, request: UUID) async {
         guard !busy else { return }
         busy = true
         defer {
             busy = false
             refreshInventory()
         }
-        let request = managerRequest ?? UUID()
         message = "Preparing installer…"
         problem = nil
         do {
             let operation = GuestInstallerWire.Operation.prepare(
-                request: request, item: item.id, fromManager: managerRequest != nil)
+                request: request, item: item.id)
             guard case .ready(let media) = try await GuestInstallerWire.send(operation, session: session),
                 media.isValid, media.item == item
             else { throw GuestDeveloperToolsError("The selected installer changed. Refresh and choose again.") }
@@ -609,7 +608,7 @@ final class GuestInstallerController {
             if awaitingApproval {
                 _ = try await GuestInstallerWire.send(.attention(request: request), session: session)
             }
-            guard controller.receive(request, managed: true) else {
+            guard controller.receive(request) else {
                 throw GuestDeveloperToolsError("The installer is unavailable.")
             }
             var reportedBuild = false
@@ -721,24 +720,11 @@ final class GuestInstallerController {
 @Observable
 final class GuestDeveloperToolsController {
     private(set) var report: GuestDeveloperToolsReport?
-    private(set) var hasManagedJob = false
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var waitingForManifest: (id: UUID, deadline: ContinuousClock.Instant)?
 
-    func canUninstall() -> Bool {
-        guard work == nil, waitingForManifest == nil else { return false }
-        do {
-            guard let job = try GuestDeveloperToolsJob.mountedJob(), !job.selectedTools.isEmpty else { return true }
-            let saved = Self.readReport(GuestDeveloperToolsWorker.resultFile(job.id), id: job.id, owner: geteuid())
-            return saved?.phase.isFinished == true && saved?.phase != .interrupted
-        } catch {
-            return false
-        }
-    }
-
-    func receive(_ id: UUID, managed: Bool = false, online: (UUID, GuestDeveloperTool)? = nil) -> Bool {
+    func receive(_ id: UUID, online: (UUID, GuestDeveloperTool)? = nil) -> Bool {
         guard report?.jobID != id, work == nil, GuestInstall.isInstalled else { return false }
-        hasManagedJob = true
         let result = GuestDeveloperToolsWorker.resultFile(id)
         if let saved = Self.readReport(result, id: id, owner: geteuid()) {
             report = saved
@@ -746,7 +732,7 @@ final class GuestDeveloperToolsController {
             startMonitor(id: id, process: nil, timeout: .seconds(6700))
             return true
         }
-        let share = GuestDeveloperToolsWorker.installerShare(for: id, managed: managed)
+        let share = GuestDeveloperToolsWorker.installerShare(for: id)
         if !FileManager.default.fileExists(atPath: share.appending(path: GuestDeveloperToolsJob.filename).path) {
             if waitingForManifest?.id != id {
                 waitingForManifest = (id, ContinuousClock.now + .seconds(6))
@@ -771,7 +757,7 @@ final class GuestDeveloperToolsController {
             }
             if job.needsNetwork { timeout = .seconds(6700) }
             let needsApproval = job.needsAdministrator
-            let firstUserTool = GuestDeveloperTool.installationOrder.first(where: job.userTools.contains)
+            let firstUserTool = job.requestedOnlineTools.first
             let initial = GuestDeveloperToolsReport(
                 jobID: id, phase: needsApproval ? .approval : .installing,
                 currentTool: needsApproval ? nil : firstUserTool,
@@ -779,7 +765,7 @@ final class GuestDeveloperToolsController {
                     ? true : nil)
             try JSONEncoder().encode(initial).write(to: result, options: .withoutOverwriting)
             report = initial
-            process = try launchAuthorization(id, managed: managed)
+            process = try launchAuthorization(id)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
             // Another Guest process created the result. Attach to its worker.
         } catch {
@@ -799,14 +785,13 @@ final class GuestDeveloperToolsController {
         }
     }
 
-    private func launchAuthorization(_ id: UUID, managed: Bool) throws -> Process {
+    private func launchAuthorization(_ id: UUID) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw GuestDeveloperToolsError("Could not locate AgentVM-Guest.")
         }
         let process = Process()
         process.executableURL = executable
-        let argument = managed ? GuestDeveloperToolsWorker.managedArgument : GuestDeveloperToolsWorker.authorizeArgument
-        process.arguments = [argument, id.uuidString]
+        process.arguments = [GuestDeveloperToolsWorker.managedArgument, id.uuidString]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

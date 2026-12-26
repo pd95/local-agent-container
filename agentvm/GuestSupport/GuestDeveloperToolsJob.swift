@@ -84,12 +84,8 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     var onlineJobID: UUID?
 
     var includesHomebrew: Bool { media.contains { $0.tool == .homebrew } }
-    var codexArchive: Media? { media.first { $0.tool == .codex } }
     var administratorMedia: [Media] { media.filter { $0.tool != .codex } }
     var requestedOnlineTools: Set<GuestDeveloperTool> { onlineTools ?? [] }
-    var userTools: Set<GuestDeveloperTool> {
-        codexArchive == nil ? requestedOnlineTools : requestedOnlineTools.union([.codex])
-    }
     var selectedTools: Set<GuestDeveloperTool> {
         let tools = Set(media.map(\.tool)).union(requestedOnlineTools)
         return resumeXcode == nil ? tools : tools.union([.xcode])
@@ -111,10 +107,9 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
         if let xcodeAgreement, !media.contains(where: { $0.tool == .xcode && $0.digest == xcodeAgreement }) {
             return false
         }
-        return (!selectedTools.isEmpty || hasAdditionalFiles == true) && Set(media.map(\.tool)).count == media.count
-            && media.allSatisfy(\.isValid) && requestedOnlineTools.allSatisfy(\.supportsOnlineInstallation)
-            && requestedOnlineTools.isDisjoint(with: media.map(\.tool)) && (!needsNetwork || !includesHomebrew)
-            && usesSavedAdministrator != true
+        guard requestedOnlineTools.isEmpty, usesSavedAdministrator != true else { return false }
+        if hasAdditionalFiles == true { return media.isEmpty }
+        return media.count == 1 && media.allSatisfy(\.isValid) && media.first?.tool != .codex
     }
 
     var isAdditionalFilesOnly: Bool {
@@ -131,14 +126,6 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
 
     func matchesOnline(job: UUID, tool: GuestDeveloperTool) -> Bool {
         isValid && onlineJobID == job && requestedOnlineTools == [tool]
-    }
-
-    static func mountedJob() throws -> Self? {
-        let request = guestShare.appending(path: filename)
-        var info = stat()
-        if lstat(request.path, &info) == -1, errno == ENOENT { return nil }
-        try verifyInstallerMount(at: guestShare)
-        return try readManifest(from: guestShare).job
     }
 
     static func additionalFilesDirectory(in share: URL) -> URL? {

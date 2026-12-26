@@ -91,8 +91,8 @@ struct GuestSetupNextStep: View {
                     .font(.headline)
                 Text("Sign in to the same macOS account, then open AgentVM-Guest if needed.")
             case .refreshToolsNeedAttention:
-                Text("Developer Tools Need Attention").font(.headline)
-                Text("Shut down and open Developer Tools in AgentVM Manager to try again.")
+                Text("Software Installation Needs Attention").font(.headline)
+                Text("Review the Installation Queue in AgentVM Manager or Guest.")
             case .finalizeRefresh:
                 Text("Refresh Restart Verified").font(.headline)
                 Text("Shut down the refresh VM, then choose Save as New Revision in AgentVM Manager.")

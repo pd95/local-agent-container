@@ -60,6 +60,9 @@ struct GuestInstallerPicker: View {
             }
         }
         if source == .library {
+            if let product, product == .commandLineTools || product == .xcode {
+                Link("Browse Apple Downloads…", destination: GuestXcodeReleases.appleSearch(for: product))
+            }
             if choices.isEmpty {
                 Text("Add an installer to the Mac’s Installer Library, then refresh.")
                     .foregroundStyle(.secondary)

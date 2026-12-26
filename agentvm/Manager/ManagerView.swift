@@ -75,7 +75,6 @@ struct ManagerView: View {
     @State private var guestUpdateTarget: (record: VMRecord, boot: VMBoot)?
     @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
     @State private var expandedSetupPlans: [UUID: UUID] = [:]
-    @State private var collapsedToolResults: [UUID: UUID] = [:]
     @State private var codexExportToConfirm: VMRecord?
     private let onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)?
 
@@ -771,7 +770,6 @@ struct ManagerView: View {
             if let plan, plan.isComplete {
                 setupPlanDetail(for: record, plan: plan, state: state, canRetry: editable)
             }
-            developerToolsDetail(for: record, plan: plan, boot: boot)
             if boot?.additionalInstallerFiles == true,
                 model.setupPlans[record.id]?[.additionalFiles]?.status != .pending
             {
@@ -874,30 +872,6 @@ struct ManagerView: View {
         }
     }
 
-    private func toolResultsExpansion(for record: VMRecord, resultID: UUID) -> Binding<Bool> {
-        Binding(
-            get: { collapsedToolResults[record.id] != resultID },
-            set: { collapsedToolResults[record.id] = $0 ? nil : resultID })
-    }
-
-    @ViewBuilder
-    private func developerToolsDetail(for record: VMRecord, plan: GuestSetupPlan?, boot: VMBoot?) -> some View {
-        Group {
-            if let report = model.developerToolsReports[record.id],
-                plan?.toolJobID != report.jobID,
-                boot?.additionalInstallerFiles != true || report.jobID == boot?.id
-            {
-                VMDeveloperToolsStatus(
-                    report: report, hasGuestConnection: boot?.guestIsConnected() == true,
-                    isCurrent: boot?.id == report.jobID, audience: .manager,
-                    isExpanded: toolResultsExpansion(for: record, resultID: report.jobID))
-            } else if let plan, plan.isComplete {
-                VMSetupToolResults(plan: plan, isExpanded: toolResultsExpansion(for: record, resultID: plan.id))
-            }
-        }
-        .frame(maxWidth: 420, alignment: .leading)
-    }
-
     @ViewBuilder
     private func setupPlanDetail(
         for record: VMRecord, plan: GuestSetupPlan?, state: VMActionState, canRetry: Bool
@@ -905,14 +879,10 @@ struct ManagerView: View {
         if let plan {
             let boot = state.boot
             let showsGuidance = !state.starting && !state.setupActive && !state.needsAutomaticSetup
-            let job = model.developerToolsReports[record.id]
-            let needsGuestUpdate =
-                job?.phase == .waitingForGuest && job?.jobID == plan.toolJobID
-                && boot?.id == job?.jobID && boot?.guestIsConnected() == true
             let guidance =
                 showsGuidance
                 ? VMSetupGuidance.next(
-                    for: plan, boot: boot, record: record, canRetry: canRetry, needsGuestUpdate: needsGuestUpdate)
+                    for: plan, boot: boot, record: record, canRetry: canRetry)
                 : nil
             let isExpanded = Binding(
                 get: { expandedSetupPlans[record.id] == plan.id },
