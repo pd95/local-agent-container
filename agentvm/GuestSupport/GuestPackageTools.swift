@@ -1,0 +1,220 @@
+import Darwin
+import Foundation
+
+struct GuestPackageTools: Sendable {
+    struct Environment: Codable, Equatable, Sendable {
+        let name: String
+        let python: String
+    }
+
+    struct Snapshot: Sendable {
+        var installed: [GuestPackageRequest.Identity: String] = [:]
+        var ambiguous: Set<GuestPackageRequest.Identity> = []
+        var environments: [Environment] = []
+        var homebrew = false
+        var python = false
+
+        mutating func record(_ id: GuestPackageRequest.Identity, versions: [String]) {
+            guard id.isValid else { return }
+            guard !ambiguous.contains(id), installed[id] == nil, versions.count == 1,
+                let version = versions.first, id.isVersion(version)
+            else {
+                installed[id] = nil
+                ambiguous.insert(id)
+                return
+            }
+            installed[id] = version
+        }
+    }
+
+    enum Problem: String, Codable, Sendable, Error {
+        case homebrewMissing, pythonMissing, environmentMissing, environmentExists, environmentInvalid
+        case network, failed, unverified, canceled
+
+        var message: String {
+            switch self {
+            case .homebrewMissing: "Install Homebrew in Guest and check Command Line Tools, then retry."
+            case .pythonMissing: "Install Python 3 in Guest, then check again."
+            case .environmentMissing: "This environment is missing. Choose an existing environment or create a new one."
+            case .environmentExists: "This environment already exists. Choose it or use a different name."
+            case .environmentInvalid: "Check this environment’s Python and pip installation in Guest."
+            case .network: "Connect the VM to the network, then retry."
+            case .failed: "Installation failed. Check the package, version and Guest network, then retry."
+            case .unverified: "Couldn’t verify this package in its destination. Check in Guest before retrying."
+            case .canceled: "Canceled. Check the destination before retrying."
+            }
+        }
+    }
+
+    enum Result: Codable, Equatable, Sendable {
+        case installed(String)
+        case absent
+        case problem(Problem)
+    }
+
+    typealias Command = @Sendable (URL, [String]) throws -> Data
+    let root: URL
+    let python: URL?
+    let brew: URL?
+    let run: Command
+
+    private struct PythonInfo: Decodable {
+        let executable: String
+        let prefix: String
+        let base: String
+        let pip: String
+        let version: String
+    }
+
+    private struct Distribution: Decodable {
+        let name: String
+        let version: String
+    }
+
+    private static let probe = """
+        import json, sys, pip
+        print(json.dumps(dict(executable=sys.executable, prefix=sys.prefix, base=sys.base_prefix,
+                              pip=pip.__file__, version=sys.version.split()[0])))
+        """
+
+    private func directory(_ path: URL) -> Bool {
+        var info = stat()
+        return lstat(path.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == geteuid()
+    }
+
+    private func environment(_ name: String) throws -> (URL, Environment) {
+        let path = root.appending(path: name, directoryHint: .isDirectory)
+        guard directory(root), directory(path), directory(path.appending(path: "bin")) else {
+            throw Problem.environmentInvalid
+        }
+        let config = path.appending(path: "pyvenv.cfg")
+        let (file, _) = try GuestDeveloperToolsJob.openFile(config)
+        try file.close()
+        let executable = path.appending(path: "bin/python3")
+        let result = try run(executable, ["-I", "-c", Self.probe])
+        let info = try JSONDecoder().decode(PythonInfo.self, from: result)
+        guard info.prefix == path.path, info.base != info.prefix, info.executable == executable.path,
+            info.pip.hasPrefix(path.path + "/lib/"),
+            URL(filePath: info.pip).resolvingSymlinksInPath().path.hasPrefix(
+                path.resolvingSymlinksInPath().path + "/lib/"),
+            GuestDetails.isVersionText(info.version)
+        else { throw Problem.environmentInvalid }
+        return (executable, .init(name: name, python: info.version))
+    }
+
+    private func create(_ name: String, job: UUID) throws {
+        guard let python else { throw Problem.pythonMissing }
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard directory(root) else { throw Problem.environmentInvalid }
+        let path = root.appending(path: name, directoryHint: .isDirectory)
+        guard mkdir(path.path, 0o700) == 0 else {
+            throw errno == EEXIST ? Problem.environmentExists : Problem.environmentInvalid
+        }
+        try Data(job.uuidString.utf8).write(to: path.appending(path: ".agentvm-creation"), options: .withoutOverwriting)
+        _ = try run(python, ["-I", "-m", "venv", path.path])
+    }
+
+    private func createdBy(_ job: UUID, at path: URL) -> Bool {
+        guard directory(path),
+            let (file, size) = try? GuestDeveloperToolsJob.openFile(path.appending(path: ".agentvm-creation"))
+        else { return false }
+        defer { try? file.close() }
+        let expected = Data(job.uuidString.utf8)
+        return size == expected.count && (try? file.read(upToCount: expected.count)) == expected
+    }
+
+    private func packages(in name: String, snapshot: inout Snapshot) throws {
+        let (executable, _) = try environment(name)
+        let arguments = [
+            "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "list", "--format=json", "--local",
+        ]
+        let data = try run(executable, arguments)
+        let list = try JSONDecoder().decode([Distribution].self, from: data)
+        for package in list {
+            let id = GuestPackageRequest(ecosystem: .python, name: package.name, environment: name).identity
+            snapshot.record(id, versions: [package.version])
+        }
+    }
+
+    private func formulae(snapshot: inout Snapshot) throws {
+        guard let brew else { throw Problem.homebrewMissing }
+        let data = try run(brew, ["list", "--formula", "--versions"])
+        for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            guard !fields.isEmpty else { continue }
+            let id = GuestPackageRequest(ecosystem: .homebrew, name: String(fields[0])).identity
+            snapshot.record(id, versions: fields.dropFirst().map(String.init))
+        }
+    }
+
+    func snapshot() throws -> Snapshot {
+        var result = Snapshot()
+        result.homebrew = brew != nil
+        result.python = python != nil
+        if brew != nil { try formulae(snapshot: &result) }
+        guard directory(root) else { return result }
+        let children = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        for child in children {
+            let name = child.lastPathComponent
+            let id = GuestPackageRequest(ecosystem: .python, name: "pip", environment: name).identity
+            guard id.isValid, let (_, info) = try? environment(name) else { continue }
+            result.environments.append(info)
+            try packages(in: name, snapshot: &result)
+        }
+        result.environments.sort { $0.name < $1.name }
+        return result
+    }
+
+    func perform(
+        _ request: GuestPackageRequest, install: Bool, network: Bool, job: UUID = UUID(), retry: Bool = false
+    ) -> Result {
+        guard request.isValid else { return .problem(.unverified) }
+        let id = request.identity
+        do {
+            let executable: URL
+            if let name = id.environment {
+                let path = root.appending(path: name)
+                var info = stat()
+                if lstat(path.path, &info) != 0 {
+                    guard errno == ENOENT else { return .problem(.environmentInvalid) }
+                    guard install, request.createEnvironment, !retry else { return .problem(.environmentMissing) }
+                    guard network else { return .problem(.network) }
+                    try create(name, job: job)
+                } else if request.createEnvironment, !createdBy(job, at: path) {
+                    return .problem(.environmentExists)
+                }
+                executable = try environment(name).0
+            } else {
+                guard let brew else { return .problem(.homebrewMissing) }
+                executable = brew
+            }
+            let before = try observed(id)
+            if let before, request.accepts(before) { return .installed(before) }
+            guard install else { return .absent }
+            guard network else { return .problem(.network) }
+            try Task.checkCancellation()
+            _ = try run(executable, request.installArguments)
+            try Task.checkCancellation()
+            guard let after = try observed(id), request.accepts(after) else { return .problem(.unverified) }
+            return .installed(after)
+        } catch let problem as Problem {
+            return .problem(problem)
+        } catch is CancellationError {
+            return .problem(.canceled)
+        } catch {
+            return .problem(install ? .failed : .unverified)
+        }
+    }
+
+    private func observed(_ id: GuestPackageRequest.Identity) throws -> String? {
+        var result = Snapshot()
+        if let name = id.environment {
+            try packages(in: name, snapshot: &result)
+        } else {
+            try formulae(snapshot: &result)
+        }
+        guard !result.ambiguous.contains(id) else { throw Problem.unverified }
+        return result.installed[id]
+    }
+}
