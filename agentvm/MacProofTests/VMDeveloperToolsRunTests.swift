@@ -7,6 +7,43 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func toolRowsIgnoreStaleProbesAndTrackTheCurrentSession() throws {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let replacement = GuestShutdown.Session(guestBoot: session.guestBoot, user: 501, app: UUID())
+        var observations = GuestToolObservations()
+        observations.updateSession(session)
+        for tool in GuestDeveloperTool.installationOrder {
+            let oldRequest = observations.begin(tool, session: session)
+            let newRequest = observations.begin(tool, session: session)
+            let old = try #require(oldRequest)
+            let latest = try #require(newRequest)
+            let installed = GuestToolInstallation.installed(version: "1.2.3", build: nil, supported: true)
+            observations.finish(tool, request: latest, status: installed)
+            observations.finish(tool, request: old, status: .notDetected)
+            #expect(observations.status(for: tool, session: session) == installed)
+        }
+        let priorRequest = observations.begin(.xcode, session: session)
+        let prior = try #require(priorRequest)
+        observations.updateSession(replacement)
+        let newRequest = observations.begin(.codex, session: replacement)
+        let fresh = try #require(newRequest)
+        let stale = observations.begin(.codex, session: session)
+        #expect(stale == nil)
+        observations.finish(.xcode, request: prior, status: .notDetected)
+        #expect(observations.status(for: .xcode, session: replacement) == nil)
+        observations.finish(.codex, request: fresh, status: .notDetected)
+        #expect(observations.status(for: .codex, session: replacement) == .notDetected)
+        #expect(observations.status(for: .codex, session: nil) == nil)
+        observations.updateSession(nil)
+        let localRequest = observations.begin(.xcode, session: nil)
+        let local = try #require(localRequest)
+        observations.updateSession(nil)
+        let disconnected = observations.begin(.xcode, session: replacement)
+        #expect(disconnected == nil)
+        observations.finish(.xcode, request: local, status: .notDetected)
+        #expect(observations.status(for: .xcode, session: nil) == .notDetected)
+    }
+
     @Test func shutdownRetryIgnoresOnlyThePreviousFailure() {
         var boot = VMBoot(id: UUID(), networkConnected: false)
         let previous = UUID()

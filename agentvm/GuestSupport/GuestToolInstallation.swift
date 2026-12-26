@@ -1,6 +1,36 @@
 import Darwin
 import Foundation
 
+struct GuestToolObservations {
+    private var session: GuestShutdown.Session?
+    private var readings: [GuestDeveloperTool: GuestToolInstallation] = [:]
+    private var pending: [GuestDeveloperTool: UUID] = [:]
+
+    func status(for tool: GuestDeveloperTool, session: GuestShutdown.Session?) -> GuestToolInstallation? {
+        self.session == session ? readings[tool] : nil
+    }
+
+    mutating func updateSession(_ session: GuestShutdown.Session?) {
+        guard self.session != session else { return }
+        self.session = session
+        readings.removeAll()
+        pending.removeAll()
+    }
+
+    mutating func begin(_ tool: GuestDeveloperTool, session: GuestShutdown.Session?) -> UUID? {
+        guard self.session == session else { return nil }
+        let request = UUID()
+        pending[tool] = request
+        return request
+    }
+
+    mutating func finish(_ tool: GuestDeveloperTool, request: UUID, status: GuestToolInstallation) {
+        guard pending[tool] == request else { return }
+        pending[tool] = nil
+        readings[tool] = status
+    }
+}
+
 enum GuestToolInstallation: Equatable, Sendable {
     case notDetected, unavailable
     case installed(version: String, build: String?, supported: Bool)

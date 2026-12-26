@@ -359,6 +359,7 @@ final class GuestAppState {
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
+                installers.updateSession(reachedHost ? shutdownSession : nil)
                 connected = reachedHost
                 if !reachedHost || administrator != administratorStatus?.account { administratorStatus = nil }
                 if contact?.checkedAdministrator == true { administratorStatus = contact?.administrator }
