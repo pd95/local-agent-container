@@ -29,22 +29,24 @@ struct GuestInstallationQueueView: View {
                 }
                 if queue.jobs.isEmpty { Text("No installations queued.").foregroundStyle(.secondary) }
                 ForEach(queue.jobs) { job in
-                    HStack(alignment: .firstTextBaseline) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(job.target.title)
-                            if let item = job.media, item.kind == .homebrew {
-                                Text("Package: \(item.name)").foregroundStyle(.secondary)
-                                if job.state == .waiting {
-                                    Text(GuestInstallerItem.homebrewNotice).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(job.target.title)
+                                if queue.setupJobs?.contains(job.id) == true {
+                                    Text("Required for setup").foregroundStyle(.secondary)
                                 }
+                                Text(status(job)).foregroundStyle(.secondary)
                             }
-                            if queue.setupJobs?.contains(job.id) == true {
-                                Text("Required for setup").foregroundStyle(.secondary)
-                            }
-                            Text(status(job)).foregroundStyle(.secondary)
+                            Spacer()
+                            controls(job)
                         }
-                        Spacer()
-                        controls(job)
+                        if let item = job.media, item.kind == .homebrew {
+                            Text("Package: \(item.name)").foregroundStyle(.secondary)
+                            if job.state == .waiting {
+                                Text(GuestInstallerItem.homebrewNotice).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
                 HStack {
