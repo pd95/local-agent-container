@@ -175,6 +175,9 @@ struct CreateVMSheet: View {
                 if !tools.isEmpty, installerSupportProblem == nil {
                     let toolNames = ListFormatter.localizedString(byJoining: tools)
                     Text("AgentVM installs \(toolNames) after Guest connects. Follow any prompts in the VM.")
+                    if software.waiting.contains(where: { $0.media?.kind == .homebrew }) {
+                        Text(GuestInstallerItem.homebrewNotice)
+                    }
                     if software.waiting.contains(where: { $0.onlineTool != nil }) && options.networkOnStart == false {
                         Text("Online jobs wait for Guest networking. Local installations can continue.")
                     }
@@ -202,6 +205,9 @@ struct CreateVMSheet: View {
                 ForEach(software.waiting) { job in
                     HStack {
                         Text(job.target.title)
+                        if let item = job.media, item.kind == .homebrew {
+                            Text(item.name).foregroundStyle(.secondary)
+                        }
                         Text(job.title).foregroundStyle(.secondary)
                         Spacer()
                         Button("Remove", systemImage: "minus.circle") {

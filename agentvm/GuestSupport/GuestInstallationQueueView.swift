@@ -32,6 +32,12 @@ struct GuestInstallationQueueView: View {
                     HStack(alignment: .firstTextBaseline) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(job.target.title)
+                            if let item = job.media, item.kind == .homebrew {
+                                Text("Package: \(item.name)").foregroundStyle(.secondary)
+                                if job.state == .waiting {
+                                    Text(GuestInstallerItem.homebrewNotice).foregroundStyle(.secondary)
+                                }
+                            }
                             if queue.setupJobs?.contains(job.id) == true {
                                 Text("Required for setup").foregroundStyle(.secondary)
                             }

@@ -15,6 +15,7 @@ struct GuestHomebrewInstaller {
             guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner, try receiptVersion() == expected else {
                 throw GuestDeveloperToolsError("This VM has an existing Homebrew prefix. Use a fresh VM to install.")
             }
+            return .init(tool: .homebrew, version: expected)
         } else {
             guard errno == ENOENT else { throw GuestDeveloperToolsError("Could not inspect the Homebrew prefix.") }
             try checkPrefixParent()
@@ -29,10 +30,10 @@ struct GuestHomebrewInstaller {
                 lstat(GuestHomebrewPackage.prefix, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner
             else { throw GuestDeveloperToolsError("The Homebrew receipt or install owner does not match this setup.") }
         }
-        return .init(tool: .homebrew, version: expected)
+        return .init(tool: .homebrew, version: expected, freshHomebrewPackage: expected)
     }
 
-    func verifyVersion(_ expected: String?) throws {
+    func verifyVersion(_ result: GuestDeveloperToolsReport.Result) throws -> String {
         let brew = GuestHomebrewPackage.executable
         guard geteuid() != 0, GuestDeveloperToolsWorker.consoleUser(matches: geteuid()),
             FileManager.default.isExecutableFile(atPath: brew)
@@ -48,9 +49,14 @@ struct GuestHomebrewInstaller {
                 "Homebrew is installed. Install Command Line Tools separately or select a working Xcode "
                     + "developer directory, then retry setup.")
         }
-        guard let version = GuestHomebrewPackage.version(from: output), version == expected else {
-            throw GuestDeveloperToolsError("brew --version does not match the selected Homebrew package.")
+        guard let expected = result.version,
+            let version = GuestHomebrewPackage.installedVersion(
+                output: output, package: expected, receipt: try receiptVersion(),
+                freshlyInstalled: result.freshHomebrewPackage == expected)
+        else {
+            throw GuestDeveloperToolsError("Could not verify Homebrew against the selected package and receipt.")
         }
+        return version
     }
 
     private func checkPrefixParent() throws {

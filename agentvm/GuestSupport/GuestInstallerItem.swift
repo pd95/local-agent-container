@@ -85,7 +85,10 @@ struct GuestInstallerPicker: View {
                 }
                 switch item.kind {
                 case .xcode: XcodeAgreementNotice()
-                case .homebrew, .commandLineTools:
+                case .homebrew:
+                    Text(GuestInstallerItem.homebrewNotice).foregroundStyle(.secondary)
+                    Text("Approve installation in Guest if macOS asks.").foregroundStyle(.secondary)
+                case .commandLineTools:
                     Text("Approve installation in Guest if macOS asks.").foregroundStyle(.secondary)
                 case .pkg, .manual:
                     Text("Finish in Guest and check the result manually.").foregroundStyle(.secondary)
@@ -97,6 +100,9 @@ struct GuestInstallerPicker: View {
 }
 
 struct GuestInstallerItem: Codable, Equatable, Identifiable, Sendable {
+    static let homebrewNotice =
+        "When connected, the Homebrew package may download and install a newer stable version."
+
     enum Kind: String, Codable, Sendable {
         case codex, xcode, commandLineTools, homebrew, app, zip, dmg, pkg, manual
 

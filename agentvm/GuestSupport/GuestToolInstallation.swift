@@ -58,7 +58,7 @@ enum GuestToolInstallation: Equatable, Sendable {
         }
     }
 
-    static func detect(_ tool: GuestDeveloperTool) async -> Self {
+    static func detect(_ tool: GuestDeveloperTool, requireRuntime: Bool = false) async -> Self {
         await Task.detached(priority: .utility) {
             switch tool {
             case .xcode:
@@ -81,15 +81,9 @@ enum GuestToolInstallation: Equatable, Sendable {
                 let brew = GuestHomebrewPackage.executable
                 let options = ["HOMEBREW_NO_AUTO_UPDATE=1", brew, "--version"]
                 let arguments = GuestHomebrewPackage.toolchainEnvironment + options
-                if let output = readToolOutput("/usr/bin/env", arguments),
-                    let version = reportedVersion(String(decoding: output, as: UTF8.self), prefix: "Homebrew ")
-                {
-                    return .installed(version: version, build: nil, supported: true)
-                }
-                guard let receipt = readReceipt(GuestHomebrewPackage.receipt),
-                    let version = packageVersion(from: receipt, receipt: GuestHomebrewPackage.receipt)
-                else { return .unavailable }
-                return .installed(version: version, build: nil, supported: true)
+                let output = readToolOutput("/usr/bin/env", arguments)
+                return homebrewStatus(
+                    output: output, receipt: readReceipt(GuestHomebrewPackage.receipt), requireRuntime: requireRuntime)
             case .codex:
                 let path = codexExecutable.path
                 guard isRegularExecutable(path) else { return .notDetected }
@@ -99,6 +93,16 @@ enum GuestToolInstallation: Equatable, Sendable {
                 return .installed(version: version, build: nil, supported: true)
             }
         }.value
+    }
+
+    static func homebrewStatus(output: Data?, receipt: @autoclosure () -> Data?, requireRuntime: Bool) -> Self {
+        if let output, let version = reportedVersion(String(decoding: output, as: UTF8.self), prefix: "Homebrew ") {
+            return .installed(version: version, build: nil, supported: true)
+        }
+        guard !requireRuntime, let receipt = receipt(),
+            let version = packageVersion(from: receipt, receipt: GuestHomebrewPackage.receipt)
+        else { return .unavailable }
+        return .installed(version: version, build: nil, supported: true)
     }
 
     static func findXcode(in directories: [URL], macOS: OperatingSystemVersion) -> Self {

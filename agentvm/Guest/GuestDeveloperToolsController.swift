@@ -252,9 +252,11 @@ final class GuestInstallerController {
     func refreshInventory() { inventoryDue = true }
 
     @discardableResult
-    func check(_ tool: GuestDeveloperTool, session: GuestShutdown.Session?) async -> GuestToolInstallation {
+    func check(
+        _ tool: GuestDeveloperTool, session: GuestShutdown.Session?, requireRuntime: Bool = false
+    ) async -> GuestToolInstallation {
         let request = observations.begin(tool, session: session)
-        let status = await GuestToolInstallation.detect(tool)
+        let status = await GuestToolInstallation.detect(tool, requireRuntime: requireRuntime)
         if let request, !Task.isCancelled { observations.finish(tool, request: request, status: status) }
         return status
     }
@@ -641,7 +643,7 @@ final class GuestInstallerController {
                 let result = report.results.first(where: { $0.tool == tool }),
                 let version = result.version, result.failure == nil
             else { throw GuestDeveloperToolsError("Check the installer result in Guest.") }
-            let status = await check(tool, session: session)
+            let status = await check(tool, session: session, requireRuntime: true)
             guard case .installed(let actual, _, _) = status, actual == version else {
                 throw GuestDeveloperToolsError("Could not verify the installed tool.")
             }

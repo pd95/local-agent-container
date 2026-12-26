@@ -840,6 +840,10 @@ existing Homebrew installation. Codex CLI sign-in happens after installation.
 For local Command Line Tools or an official Homebrew `.pkg` (7.0.4 or later),
 choose **Installer Library**. Both work when connected or disconnected.
 Approve the native prompt in Guest. Homebrew requires developer tools.
+When connected, the Homebrew package can fetch a newer stable release.
+AgentVM checks the selected package and its receipt, then reports the
+installed version from `brew --version`. Use a disconnected VM to install
+the packaged release.
 For Xcode and Command Line Tools, **Browse Apple Downloads…** opens Apple’s
 filtered download list.
 

@@ -362,7 +362,10 @@ enum GuestDeveloperToolsWorker {
                             throw GuestDeveloperToolsError("Xcode’s first-launch check failed (\(readiness.status)).")
                         }
                     case .homebrew:
-                        try GuestHomebrewInstaller(commands: commands).verifyVersion(report.results[index].version)
+                        let version = try GuestHomebrewInstaller(commands: commands)
+                            .verifyVersion(report.results[index])
+                        report.results[index].freshHomebrewPackage = nil
+                        report.results[index].version = version
                     case .codex:
                         throw GuestDeveloperToolsError("Codex CLI was not installed from the online source.")
                     }

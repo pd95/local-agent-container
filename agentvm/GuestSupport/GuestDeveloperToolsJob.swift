@@ -219,11 +219,13 @@ struct GuestDeveloperToolsReport: Codable, Equatable, Sendable {
         var needsFirstLaunch: Bool?
         var failure: String?
         var xcodeBuild: GuestXcodeBuild?
+        var freshHomebrewPackage: String?
 
         var isValid: Bool {
             (version.map(GuestDetails.isVersionText) ?? (failure != nil))
                 && (build.map(GuestDetails.isVersionText) ?? true)
                 && (needsFirstLaunch != true || tool == .xcode)
+                && (freshHomebrewPackage == nil || (tool == .homebrew && freshHomebrewPackage == version))
                 && (xcodeBuild.map {
                     tool == .xcode && $0.isValid && $0.version == version && $0.build == build
                 } ?? true)
