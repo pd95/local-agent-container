@@ -662,8 +662,10 @@ queue and other new features.
 
 Expand **Download Codex CLI** in the Installer Library or in **Install
 Software…** in Manager or Guest. **Check Releases** lists recent stable
-Apple silicon packages from OpenAI’s GitHub releases. Use **Find Version**
-for a specific release. Check the displayed size before choosing **Download**
+Apple silicon packages from OpenAI’s GitHub releases. It skips pages of
+prereleases and shows the first page with compatible packages, searching up
+to 60 releases. Use **Find Version** for a specific release or if the search
+reaches its limit. Check the displayed size before choosing **Download**
 or **Download & Install**. The Mac fetches and verifies the package. Guest
 networking and Guest Commands stay unchanged. The VM runner can serve Guest
 requests while Manager is closed.

@@ -13,7 +13,7 @@ struct VMCodexDownloadTests {
         var session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
     }
 
-    @Test func acceptsOnlyStableExactPublicPackages() throws {
+    @Test func acceptsOnlyStableExactPublicPackages() async throws {
         let offer = GuestCodexOffer(version: "1.2.3", bytes: 120, digest: String(repeating: "a", count: 64))
         let asset: [String: Any] = [
             "name": GuestCodexReleaseArchive.filename, "size": offer.bytes, "digest": "sha256:" + offer.digest,
@@ -23,11 +23,15 @@ struct VMCodexDownloadTests {
             "tag_name": "rust-v1.2.3", "draft": false, "prerelease": false, "assets": [asset],
         ]
         let data = try JSONSerialization.data(withJSONObject: release)
-        #expect(try VMCodexReleases.decode(data, exact: "1.2.3") == [offer])
+        let exact = try await VMCodexReleases.search(exact: "1.2.3") { path in
+            #expect(path == "/tags/rust-v1.2.3")
+            return data
+        }
+        #expect(exact == [offer])
         #expect(GuestCodexChoices.selection(for: nil, offers: [offer], allowsLatest: true) == "latest")
         #expect(GuestCodexChoices.selection(for: offer.version, offers: [offer], allowsLatest: true) == offer.id)
         #expect(GuestCodexChoices.selection(for: "1.2.4", offers: [offer], allowsLatest: true) == nil)
-        #expect(throws: AgentVMError.self) { try VMCodexReleases.decode(data, exact: "1.2.4") }
+        await #expect(throws: AgentVMError.self) { try await VMCodexReleases.search(exact: "1.2.4") { _ in data } }
         let variants: [[String: Any]] = [
             ["draft": true], ["prerelease": true], ["tag_name": "rust-v1.2.3-beta"],
             ["assets": [asset, asset]], ["assets": [asset.merging(["digest": "sha256:bad"]) { _, new in new }]],
@@ -35,7 +39,70 @@ struct VMCodexDownloadTests {
         ]
         for change in variants {
             let invalid = try JSONSerialization.data(withJSONObject: release.merging(change) { _, new in new })
-            #expect(throws: AgentVMError.self) { try VMCodexReleases.decode(invalid, exact: "1.2.3") }
+            await #expect(throws: AgentVMError.self) {
+                try await VMCodexReleases.search(exact: "1.2.3") { _ in invalid }
+            }
+        }
+    }
+
+    @Test func skipsPrereleasePagesAndSortsOnlyCompatibleOffers() async throws {
+        let older = GuestCodexOffer(version: "1.2.9", bytes: 120, digest: String(repeating: "a", count: 64))
+        let newer = GuestCodexOffer(version: "1.2.10", bytes: 125, digest: String(repeating: "b", count: 64))
+        func release(_ offer: GuestCodexOffer, prerelease: Bool = false) -> [String: Any] {
+            let asset: [String: Any] = [
+                "name": GuestCodexReleaseArchive.filename, "size": offer.bytes, "digest": "sha256:" + offer.digest,
+                "browser_download_url": VMCodexReleases.url(offer).absoluteString,
+            ]
+            return ["tag_name": "rust-v" + offer.version, "draft": false, "prerelease": prerelease, "assets": [asset]]
+        }
+        let preview = release(newer, prerelease: true)
+        let first = try JSONSerialization.data(withJSONObject: Array(repeating: preview, count: 10))
+        let mixed = try JSONSerialization.data(withJSONObject: [preview, release(older), release(newer)])
+        var paths: [String] = []
+        let offers = try await VMCodexReleases.search { path in
+            paths.append(path)
+            return paths.count == 1 ? first : mixed
+        }
+        #expect(paths == ["?per_page=10&page=1", "?per_page=10&page=2"])
+        #expect(offers == [newer, older])
+    }
+
+    @Test func distinguishesExhaustionFromAnIncompleteSearch() async throws {
+        let preview: [String: Any] = [
+            "tag_name": "rust-v1.2.3-alpha", "draft": false, "prerelease": true, "assets": [],
+        ]
+        let page = try JSONSerialization.data(withJSONObject: Array(repeating: preview, count: 10))
+        var requests = 0
+        do {
+            _ = try await VMCodexReleases.search { _ in
+                requests += 1
+                return page
+            }
+            Issue.record("Expected a bounded search.")
+        } catch let error as AgentVMError {
+            #expect(error.message.contains("releases checked"))
+            #expect(requests == 6)
+        }
+        do {
+            _ = try await VMCodexReleases.search { _ in Data("[]".utf8) }
+            Issue.record("Expected an exhausted release list.")
+        } catch let error as AgentVMError {
+            #expect(error.message.contains("No matching Codex package"))
+        }
+        requests = 0
+        await #expect(throws: URLError.self) {
+            try await VMCodexReleases.search { _ in
+                requests += 1
+                if requests == 2 { throw URLError(.notConnectedToInternet) }
+                return page
+            }
+        }
+        #expect(requests == 2)
+        await #expect(throws: DecodingError.self) {
+            try await VMCodexReleases.search { _ in Data("{}".utf8) }
+        }
+        await #expect(throws: CancellationError.self) {
+            try await VMCodexReleases.search { _ in throw CancellationError() }
         }
     }
 
