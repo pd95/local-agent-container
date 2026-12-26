@@ -7,6 +7,7 @@ struct GuestPackageInventoryView: View {
         VStack(alignment: .leading, spacing: 6) {
             if snapshot.homebrew {
                 DisclosureGroup("Homebrew formulae") { rows(environment: nil) }
+                DisclosureGroup("Homebrew casks") { rows(environment: nil, kind: .cask) }
             }
             ForEach(snapshot.environments, id: \.name) { environment in
                 DisclosureGroup("\(environment.name) · Python \(environment.python)") {
@@ -19,9 +20,9 @@ struct GuestPackageInventoryView: View {
         }
     }
 
-    private func rows(environment: String?) -> some View {
+    private func rows(environment: String?, kind: GuestPackageRequest.HomebrewKind = .formula) -> some View {
         let ids = Set(snapshot.installed.keys).union(snapshot.ambiguous)
-            .filter { $0.environment == environment }
+            .filter { $0.environment == environment && $0.kind == kind }
             .sorted { $0.name < $1.name }
         return VStack(alignment: .leading) {
             if ids.isEmpty { Text("No packages detected.").foregroundStyle(.secondary) }
@@ -40,7 +41,8 @@ struct GuestPackageInventoryView: View {
 struct GuestPackageSheet: View {
     let queue: GuestInstallationQueue
     let snapshot: GuestPackageTools.Snapshot
-    var offline = false
+    var offline: Bool?
+    let search: (String, Bool) async throws -> (GuestHomebrewSearch, Bool)
     let submit: (GuestInstallationQueue.Edit) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var ecosystem = GuestPackageRequest.Ecosystem.homebrew
@@ -51,24 +53,134 @@ struct GuestPackageSheet: View {
     @State private var prerequisite: UUID?
     @State private var busy = false
     @State private var problem: String?
+    @State private var results: GuestHomebrewSearch?
+    @State private var selection: String?
+    @State private var refreshID = UUID()
+    @State private var refreshing = false
+    @State private var guestConnected: Bool?
 
-    private var request: GuestPackageRequest {
-        let python = ecosystem == .python
-        let creating = python && selected == ""
+    private var query: String { GuestHomebrewSearch.normalized(name) }
+    private var connected: Bool? {
+        if let offline { return !offline }
+        return ecosystem == .homebrew ? guestConnected : nil
+    }
+    private var currentResults: GuestHomebrewSearch? { results?.query == query ? results : nil }
+
+    private var match: GuestHomebrewSearch.Entry? {
+        guard let results = currentResults, results.fresh else { return nil }
+        return results.entries.first { $0.id == selection } ?? results.automaticSelection
+    }
+
+    private var request: GuestPackageRequest? {
+        if ecosystem == .homebrew { return match?.request }
+        let creating = selected == ""
         return GuestPackageRequest(
-            ecosystem: ecosystem, name: name, environment: python ? (creating ? newEnvironment : selected) : nil,
-            version: python && !version.isEmpty ? version : nil, createEnvironment: creating)
+            ecosystem: ecosystem, name: name, environment: creating ? newEnvironment : selected,
+            version: version.isEmpty ? nil : version, createEnvironment: creating)
     }
 
     private var warning: String? {
         if ecosystem == .homebrew && !snapshot.homebrew { return GuestPackageTools.Problem.homebrewMissing.message }
-        if request.createEnvironment {
+        if let request, request.createEnvironment {
             if !snapshot.python { return GuestPackageTools.Problem.pythonMissing.message }
             if snapshot.environments.contains(where: { $0.name == request.identity.environment }) {
                 return GuestPackageTools.Problem.environmentExists.message
             }
         }
         return nil
+    }
+
+    private var homebrewSearch: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                TextField("Search Homebrew", text: $name, prompt: Text("Name or description, e.g. chatgpt or jq"))
+                Button("Refresh") {
+                    refreshing = true
+                    refreshID = UUID()
+                }
+                .disabled(query.isEmpty)
+            }
+            if query.utf8.count > 96 {
+                Text("Shorten the search to 96 bytes.").foregroundStyle(.secondary)
+            } else if let currentResults {
+                if !currentResults.fresh {
+                    Text(
+                        currentResults.updated == nil
+                            ? "Homebrew catalog unavailable. Check the Mac’s connection and refresh."
+                            : "This catalog is out of date. Refresh before installing."
+                    )
+                    .foregroundStyle(.secondary)
+                } else if currentResults.entries.isEmpty {
+                    Text("No matching formulae or casks.").foregroundStyle(.secondary)
+                } else if currentResults.exact.count > 1 {
+                    Text("Choose a formula or a cask with this name.")
+                } else if currentResults.suggestions {
+                    Text("Did you mean…")
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(currentResults.entries) { entry in
+                            Button {
+                                selection = entry.id
+                            } label: {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Image(systemName: match == entry ? "checkmark.circle.fill" : "circle")
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("\(entry.name) · \(entry.kind.title)").font(.headline)
+                                        Text(entry.summary).lineLimit(2)
+                                        Text("Catalog \(entry.version ?? "unknown") · \(installed(entry))")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!currentResults.fresh)
+                        }
+                    }
+                }
+                .frame(maxHeight: 205)
+            } else if !query.isEmpty && problem == nil {
+                ProgressView("Searching Homebrew…")
+            }
+            Text("Homebrew chooses the release in Guest.").foregroundStyle(.secondary)
+        }
+        .task(id: SearchKey(query: query, refreshID: refreshID)) {
+            let refresh = refreshing
+            refreshing = false
+            await lookup(refresh: refresh)
+        }
+    }
+
+    private struct SearchKey: Equatable {
+        let query: String
+        let refreshID: UUID
+    }
+
+    private func installed(_ entry: GuestHomebrewSearch.Entry) -> String {
+        let id = entry.request.identity
+        if let version = snapshot.installed[id] { return "Installed \(version)" }
+        if snapshot.ambiguous.contains(id) || snapshot.incomplete { return "Installation unconfirmed" }
+        return "Not installed"
+    }
+
+    private func lookup(refresh: Bool) async {
+        selection = nil
+        problem = nil
+        results = nil
+        let requested = query
+        guard !requested.isEmpty, requested.utf8.count <= 96 else { return }
+        do {
+            if !refresh { try await Task.sleep(for: .milliseconds(250)) }
+            let (reply, connected) = try await search(requested, refresh)
+            guard !Task.isCancelled, query == requested, reply.query == requested else { return }
+            results = reply
+            guestConnected = connected
+        } catch {
+            guard !Task.isCancelled, query == requested else { return }
+            problem = error.localizedDescription
+        }
     }
 
     var body: some View {
@@ -80,10 +192,7 @@ struct GuestPackageSheet: View {
             }
             .pickerStyle(.segmented)
             if ecosystem == .homebrew {
-                LabeledContent("Formula") {
-                    TextField("Formula", text: $name, prompt: Text("e.g. jq or python@3.13"))
-                }
-                Text("Homebrew chooses the release for this formula.").foregroundStyle(.secondary)
+                homebrewSearch
             } else {
                 LabeledContent("Package") {
                     TextField("Package", text: $name, prompt: Text("e.g. requests"))
@@ -110,30 +219,29 @@ struct GuestPackageSheet: View {
             }
             GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
             if let warning { Text(warning).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
-            if request.isValid {
+            if let request, request.isValid {
                 Text(request.title).font(.headline).fixedSize(horizontal: false, vertical: true)
                 if let observed = snapshot.installed[request.identity] {
                     Text("Last checked · Installed \(observed)").foregroundStyle(.secondary)
                 }
-            } else if !name.isEmpty {
+            } else if ecosystem == .python && !name.isEmpty {
                 Text("Check the package name, version and destination.").foregroundStyle(.secondary)
             }
-            Text(
-                offline
-                    ? "VM offline. Connect it and retry if a download is needed."
-                    : "New installations require a network connection in Guest."
-            )
-            .foregroundStyle(.secondary)
+            Text(networkHint)
+                .foregroundStyle(.secondary)
             if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
-                Button(queue.canStartNow && prerequisite == nil ? "Install" : "Add to Queue") {
+                let ready = queue.canStartNow && prerequisite == nil && connected != false
+                Button(ready ? "Install" : "Add to Queue") {
+                    guard let request, request.isValid, warning == nil else { return }
+                    let edit = GuestInstallationQueue.Edit.addPackage(request, after: prerequisite)
+                    busy = true
                     Task {
-                        busy = true
                         defer { busy = false }
                         do {
-                            try await submit(.addPackage(request, after: prerequisite))
+                            try await submit(edit)
                             dismiss()
                         } catch {
                             problem = error.localizedDescription
@@ -141,7 +249,7 @@ struct GuestPackageSheet: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!request.isValid || warning != nil)
+                .disabled(request?.isValid != true || warning != nil)
             }
         }
         .padding(24)
@@ -150,7 +258,17 @@ struct GuestPackageSheet: View {
         .interactiveDismissDisabled(busy)
         .onChange(of: ecosystem) { _, _ in
             name = ""
+            guestConnected = nil
             problem = nil
         }
+    }
+
+    private var networkHint: String {
+        if connected == false {
+            return ecosystem == .homebrew
+                ? "VM offline. Homebrew downloads wait for Guest networking."
+                : "VM offline. Connect it and retry if a download is needed."
+        }
+        return "New downloads require Guest networking."
     }
 }

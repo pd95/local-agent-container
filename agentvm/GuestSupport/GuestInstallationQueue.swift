@@ -72,6 +72,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         var packageProblem: GuestPackageTools.Problem?
         var packageRetry: Bool?
         var cancelRequested: Bool?
+        var dismissed: Bool?
         var onlineTool: GuestDeveloperTool?
         var onlineProblem: String?
         var manualConfirmed: Bool?
@@ -84,7 +85,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         var title: String {
             switch state {
             case .waiting:
-                if onlineTool != nil {
+                if packageProblem == .network {
+                    "Waiting for Guest networking"
+                } else if onlineTool != nil {
                     "Queued · Requires Guest networking"
                 } else if let offer, media == nil {
                     downloadPinned == true ? "Queued for download · \(offer.label)" : "Latest Compatible · Download"
@@ -243,6 +246,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
     var running: Job? { jobs.first { $0.state == .running || $0.state == .checking || $0.state == .downloading } }
     var waiting: [Job] { jobs.filter { $0.state == .waiting } }
+    var visibleJobs: [Job] { jobs.filter { $0.dismissed != true } }
     var canStartNow: Bool { !paused && running == nil && waiting.isEmpty }
     var hasUnfinishedWork: Bool {
         jobs.contains {
@@ -253,7 +257,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     var next: Job? { next(connected: true) }
     private func eligible(connected: Bool) -> [Job] {
         guard canDispatch else { return [] }
-        return waiting.filter { blocker(for: $0) == nil && (connected || $0.onlineTool == nil) }
+        return waiting.filter {
+            blocker(for: $0) == nil && (connected || ($0.onlineTool == nil && $0.packageProblem != .network))
+        }
     }
 
     func installerJob(connected: Bool) -> UUID? {
@@ -425,6 +431,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 throw unavailable
             }
             jobs[index].state = .canceled
+            jobs[index].dismissed = true
             jobs[index].needsDownloadApproval = nil
             jobs[index].needsFirstLaunch = nil
             jobs[index].superseded = nil
@@ -598,6 +605,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             return nil
         }
         jobs[index].state = next.firstLaunchCheck ? .checking : .running
+        jobs[index].packageProblem = nil
         if next.firstLaunchCheck { jobs[index].check = UUID() }
         jobs[index].boot = boot
         jobs[index].session = session
@@ -682,9 +690,16 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             jobs[index].state = .verified
             jobs[index].observedVersion = version
         case .problem(.canceled) where jobs[index].cancelRequested == true,
+            .problem(.network) where jobs[index].cancelRequested == true,
             .absent where jobs[index].cancelRequested == true:
             jobs[index].state = .canceled
             jobs[index].packageProblem = .canceled
+        case .problem(.network) where package.identity.ecosystem == .homebrew && check == nil:
+            jobs[index].state = .waiting
+            jobs[index].packageProblem = .network
+            jobs[index].attempt = nil
+            jobs[index].session = nil
+            jobs[index].boot = nil
         case .problem(let problem) where problem != .unverified && problem != .canceled:
             jobs[index].state = .failed
             jobs[index].packageProblem = problem

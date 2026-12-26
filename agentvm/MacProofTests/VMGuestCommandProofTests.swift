@@ -235,19 +235,26 @@ struct VMGuestCommandProofTests {
             try #require(current.liveGuestBuild()?.supportsPackages == true)
             let queue = vm.installationQueue
             let python = GuestPackageRequest(ecosystem: .python, name: "demo", environment: "missing")
-            let formula = GuestPackageRequest(ecosystem: .homebrew, name: "agentvm-proof-missing")
+            let formula = GuestPackageRequest(ecosystem: .homebrew, name: "jq")
+            let entries: [GuestHomebrewSearch.Entry] = [
+                .init(kind: .formula, name: "jq", version: nil, summary: "JSON"),
+                .init(kind: .cask, name: "chatgpt", version: nil, summary: "ChatGPT"),
+            ]
+            try VMHomebrewCatalog(library: work.library).publish(.init(updated: Date(), entries: entries))
             try await vm.editQueue(.addPackage(python), revision: queue.read().revision, boot: current)
             try await vm.editQueue(.addPackage(formula), revision: queue.read().revision, boot: current)
             let failed = try await waitForQueue(vm, boot: current, expectedFailure: true) {
-                $0.jobs.count == 2 && $0.jobs.allSatisfy { $0.state == .failed }
+                $0.jobs.count == 2 && $0.jobs.first?.state == .failed && $0.jobs.last?.packageProblem != nil
             }
             let first = try #require(failed.jobs.first)
             try #require(first.packageProblem == .environmentMissing)
             let last = try #require(failed.jobs.last)
             try #require(last.packageProblem == .homebrewMissing || last.packageProblem == .network)
+            try #require(last.state == (last.packageProblem == .network ? .waiting : .failed))
+            let notices: Set<UUID> = last.state == .waiting ? [first.id] : [first.id, last.id]
             try #require(try other.installationQueue.read().jobs.isEmpty)
             try #require(other.status()?.id == isolated.id && other.status()?.packageAttention?.isEmpty == true)
-            _ = try await packageInventory(vm, attention: Set(failed.jobs.map(\.id)))
+            _ = try await packageInventory(vm, attention: notices)
             let previous = try #require(GuestSoftwareInventory.read(from: vm.directory)?.packageDate)
             try vm.request(.stop, boot: current)
             try await vm.waitForCleanShutdown(bootID: current.id)
@@ -259,13 +266,17 @@ struct VMGuestCommandProofTests {
             }
             try #require(retried.jobs.first?.packageProblem == .environmentMissing)
             try #require(retried.jobs.last == last)
-            let inventory = try await packageInventory(vm, attention: Set(retried.jobs.map(\.id)), after: previous)
+            let inventory = try await packageInventory(vm, attention: notices, after: previous)
             try #require(inventory.environments.isEmpty)
             try #require(inventory.homebrew == (last.packageProblem == .network))
             for job in retried.jobs {
-                try await vm.editQueue(.discard(job.id), revision: queue.read().revision, boot: restarted)
+                let action: GuestInstallationQueue.Edit = job.state == .waiting ? .cancel(job.id) : .discard(job.id)
+                try await vm.editQueue(action, revision: queue.read().revision, boot: restarted)
             }
             _ = try await packageInventory(vm, attention: [])
+            try #require(try queue.read().visibleJobs.allSatisfy { $0.state == .canceled })
+            try await vm.editQueue(.clearCompleted, revision: queue.read().revision, boot: restarted)
+            try #require(try queue.read().visibleJobs.isEmpty)
             for runtime in vms {
                 let live = try #require(runtime.status())
                 try runtime.request(.stop, boot: live)

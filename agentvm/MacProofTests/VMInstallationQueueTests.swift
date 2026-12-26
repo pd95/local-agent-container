@@ -731,6 +731,47 @@ struct VMInstallationQueueTests {
         #expect(try store.read().jobs.first?.state == .verified)
     }
 
+    @Test func dismissKeepsAConfirmedManualPrerequisiteSatisfied() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let package = GuestInstallerItem(
+            id: String(repeating: "c", count: 64), name: "Example.pkg", version: nil, bytes: 42, kind: .pkg)
+        try queue.edit(.install(package), revision: queue.revision)
+        let claim = queue.claim(boot: UUID(), session: session)
+        let manual = try #require(claim)
+        try queue.edit(.installOnline(.codex, after: manual.id), revision: queue.revision)
+        try queue.edit(.pause(true), revision: queue.revision)
+        queue.record(.init(request: try #require(manual.attempt), item: package.id, phase: .manual), session: session)
+        try queue.edit(.confirmManual(manual.id), revision: queue.revision)
+        try queue.edit(.discard(manual.id), revision: queue.revision)
+        #expect(!queue.visibleJobs.contains { $0.id == manual.id })
+        try queue.edit(.pause(false), revision: queue.revision)
+        #expect(queue.next?.onlineTool == .codex)
+    }
+
+    @Test func dismissHidesTheFailedPackageButKeepsItsPrerequisite() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "chatgpt")
+        try queue.edit(.addPackage(request), revision: queue.revision)
+        let claim = queue.claim(boot: UUID(), session: session)
+        let job = try #require(claim)
+        try queue.finishPackage(
+            job: job.id, attempt: try #require(job.attempt), check: nil, session: session, result: .problem(.failed))
+        let dependent = GuestPackageRequest(ecosystem: .homebrew, name: "jq")
+        try queue.edit(.addPackage(dependent, after: job.id), revision: queue.revision)
+        try queue.edit(.discard(job.id), revision: queue.revision)
+        let reopened = try JSONDecoder().decode(GuestInstallationQueue.self, from: JSONEncoder().encode(queue))
+        #expect(reopened.visibleJobs.map(\.package) == [dependent])
+        try queue.edit(.clearCompleted, revision: queue.revision)
+        let waiting = try #require(queue.waiting.first)
+        #expect(queue.blocker(for: waiting)?.id == job.id)
+        #expect(queue.next == nil)
+        try queue.edit(.cancel(waiting.id), revision: queue.revision)
+        #expect(queue.visibleJobs.first?.state == .canceled)
+        try queue.edit(.clearCompleted, revision: queue.revision)
+        try queue.edit(.clearCompleted, revision: queue.revision)
+        #expect(queue.jobs.isEmpty)
+    }
+
     @Test func packageCancellationWaitsForReceiptAndRecoveryRejectsStaleAttempts() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()
@@ -828,6 +869,81 @@ struct VMInstallationQueueTests {
         #expect(!service.busy)
         #expect(try store.read().jobs.first?.state == .verified)
         #expect(try VMInstallationQueueStore(library: library, vm: UUID()).read().jobs.isEmpty)
+    }
+
+    @Test func olderGuestCannotInstallOrRecoverACaskAsAFormula() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        let edit = GuestInstallationQueue.Edit.addPackage(.init(ecosystem: .homebrew, name: "chatgpt", kind: .cask))
+        let catalog = VMHomebrewCatalog(library: library)
+        let entries: [GuestHomebrewSearch.Entry] = [
+            .init(kind: .formula, name: "jq", version: "1.8.1", summary: "JSON"),
+            .init(kind: .cask, name: "chatgpt", version: "1.0", summary: "ChatGPT"),
+        ]
+        try catalog.publish(.init(updated: Date(), entries: entries))
+        var supported = false
+        var current = session
+        let service = VMInstallerService(
+            storage: storage, current: { current }, queue: store, boot: UUID(),
+            packagesSupported: { true }, homebrewSearchSupported: { supported }, report: { _ in })
+        let revision = try store.read().revision
+        #expect(throws: AgentVMError.self) {
+            try service.editQueue(edit, revision: revision, session: session)
+        }
+        supported = true
+        let first = try service.editQueue(.latestCodex(), revision: revision, session: session)
+        _ = try service.editQueue(edit, revision: first.revision, session: session)
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        supported = false
+        guard case .failed = await service.handle(poll) else {
+            Issue.record("Cask dispatched to old Guest.")
+            return
+        }
+        #expect(try store.read().jobs.map(\.state) == [.failed, .waiting])
+        supported = true
+        guard case .package(let work) = await service.handle(poll), work.request.identity.kind == .cask else {
+            Issue.record("Expected a cask job.")
+            return
+        }
+        current = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        service.observe(current)
+        supported = false
+        let replacement = GuestInstallerWire.Request(session: current, operation: .poll)
+        guard case .failed = await service.handle(replacement) else {
+            Issue.record("Old Guest received a cask readback.")
+            return
+        }
+        supported = true
+        guard case .package(let check) = await service.handle(replacement) else {
+            Issue.record("Expected a read-only cask check.")
+            return
+        }
+        #expect(check.check != nil && check.request == work.request)
+        await service.stop()
+    }
+
+    @Test func offlineHomebrewChecksOnceThenWaitsWithoutBlockingOtherWork() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "chatgpt", kind: .cask)
+        try queue.edit(.addPackage(request), revision: queue.revision)
+        let boot = UUID()
+        let claim = queue.claim(boot: boot, session: session, connected: false)
+        let job = try #require(claim)
+        try queue.finishPackage(
+            job: job.id, attempt: try #require(job.attempt), check: nil, session: session, result: .problem(.network))
+        #expect(queue.waiting.first?.packageProblem == .network)
+        #expect(queue.next(connected: false) == nil)
+        let python = GuestPackageRequest(ecosystem: .python, name: "demo", environment: "docs")
+        try queue.edit(.addPackage(python), revision: queue.revision)
+        #expect(queue.next(connected: false)?.package == python)
+        let resumed = queue.claim(boot: boot, session: session, connected: true)
+        #expect(resumed?.id == job.id && resumed?.attempt != job.attempt)
+        #expect(resumed?.package == request && resumed?.packageProblem == nil)
     }
 
     @Test func missingPythonAllowsFirstCreationAfterRetry() throws {

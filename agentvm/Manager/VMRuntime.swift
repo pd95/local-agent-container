@@ -362,6 +362,17 @@ struct VMRuntime {
         try installationQueue.update { try $0.edit(edit, revision: revision) }
     }
 
+    func searchHomebrew(_ query: String, refresh: Bool, boot: VMBoot) async throws -> (GuestHomebrewSearch, Bool) {
+        guard let report = status()?.installerReport(matching: boot), report.supportsHomebrewSearch == true else {
+            throw AgentVMError("Choose Update Guest… in Manager to search Homebrew.")
+        }
+        let result = await VMHomebrewCatalog(library: library).search(query, refresh: refresh)
+        guard let current = status(), current.installerReport(matching: boot)?.session == report.session else {
+            throw AgentVMError("The Guest session changed. Reopen Install Package.")
+        }
+        return (result, current.networkConnected)
+    }
+
     func editQueue(_ edit: GuestInstallationQueue.Edit, revision: UUID, boot: VMBoot) async throws {
         guard let current = status(), let path = current.guestUpdateControl,
             let report = current.installerReport(matching: boot), report.supportsQueue == true
@@ -1018,6 +1029,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             self?.boot.liveGuestBuild()?.supportsXcodeSetup == true
                         },
                         packagesSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsPackages == true },
+                        homebrewSearchSupported: { [weak self] in
+                            self?.boot.liveGuestBuild()?.supportsHomebrewSearch == true
+                        },
                         onlineToolsSupported: { [weak self] in
                             self?.boot.liveGuestBuild()?.supportsOnlineTools == true
                         },
@@ -1027,7 +1041,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             guard let self, !finishing else { return }
                             let previous = boot.pendingInstallerJob
                             checkInstallerBuild()
+                            let supportsSearch = boot.liveGuestBuild()?.supportsHomebrewSearch == true
                             let notices = jobs.map {
+                                if $0.package?.identity.kind == .cask, !supportsSearch {
+                                    return ($0.id, "\($0.target.title) · Choose Update Guest… in Manager.")
+                                }
                                 let status =
                                     $0.id == boot.pendingInstallerJob ? "Matching Guest build required" : $0.title
                                 return ($0.id, "\($0.target.title) · \(status)")

@@ -27,8 +27,8 @@ struct GuestInstallationQueueView: View {
                     Text(queue.running == nil ? "Paused" : "Pausing after the current job")
                         .foregroundStyle(.secondary)
                 }
-                if queue.jobs.isEmpty { Text("No installations queued.").foregroundStyle(.secondary) }
-                ForEach(queue.jobs) { job in
+                if queue.visibleJobs.isEmpty { Text("No installations queued.").foregroundStyle(.secondary) }
+                ForEach(queue.visibleJobs) { job in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -74,6 +74,9 @@ struct GuestInstallationQueueView: View {
         .onChange(of: queue.hasUnfinishedWork) { _, pending in
             if pending { expanded = true }
         }
+        .onChange(of: queue.jobs.map(\.id)) { previous, current in
+            if current.contains(where: { !previous.contains($0) }) { expanded = true }
+        }
         .alert(
             "Retry an unverified installation?",
             isPresented: Binding(get: { retryUnverified != nil }, set: { if !$0 { retryUnverified = nil } })
@@ -93,6 +96,7 @@ struct GuestInstallationQueueView: View {
 
     private func status(_ job: GuestInstallationQueue.Job) -> String {
         if job.state == .waiting, let blocker = queue.blocker(for: job) {
+            if blocker.dismissed == true { return "Requires \(blocker.target.title) · Dismissed" }
             return "Requires \(blocker.target.title) · \(blocker.title)"
         }
         return job.title

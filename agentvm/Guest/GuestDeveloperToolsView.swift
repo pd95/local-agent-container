@@ -7,7 +7,8 @@ struct GuestDeveloperToolsSection: View {
 
     var body: some View {
         VMStatusSection(title: "Developer Tools") {
-            if let problem = installers.problem, !installers.showingPicker, !installingPackage {
+            let message = installers.problem ?? installers.pollProblem
+            if let problem = message, !installers.showingPicker, !installingPackage {
                 Text(problem).foregroundStyle(.red)
             }
             ForEach(GuestDeveloperTool.installationOrder) { tool in
@@ -28,9 +29,15 @@ struct GuestDeveloperToolsSection: View {
                     .disabled(installers.packages == nil || installers.editingQueue)
                     .sheet(isPresented: $installingPackage) {
                         if let packages = installers.packages {
-                            GuestPackageSheet(queue: queue, snapshot: packages) { edit in
-                                await installers.editQueue(edit, session: session)
-                                if let problem = installers.problem { throw GuestDeveloperToolsError(problem) }
+                            GuestPackageSheet(queue: queue, snapshot: packages) { query, refresh in
+                                let operation = GuestInstallerWire.Operation.homebrewSearch(
+                                    query: query, refresh: refresh)
+                                let reply = try await GuestInstallerWire.send(operation, session: session)
+                                guard case .homebrewSearch(let result, let connected) = reply
+                                else { throw GuestDeveloperToolsError("The Homebrew catalog is unavailable.") }
+                                return (result, connected)
+                            } submit: { edit in
+                                try await installers.submitPackage(edit, revision: queue.revision, session: session)
                             }
                         }
                     }

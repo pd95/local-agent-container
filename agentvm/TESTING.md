@@ -306,13 +306,18 @@ requires a separate explicit selection in Manager or Guest.
 
 ### Guest package requests
 
-Run `GuestPackageTests` and `VMInstallationQueueTests` in **AgentVM Mac
+Run `GuestPackageTests`, `VMHomebrewCatalogTests` and `VMInstallationQueueTests` in **AgentVM Mac
 Proofs** on My Mac. The package tests use synthetic tool output. They cover
 two Python environments, exact versions, retries, missing tools and ambiguous
 Homebrew versions. The queue tests exercise cancellation, stale sessions,
 recovery and persistence. The online tool tests simulate dispatch, network
 availability and lost results. The local Homebrew test stages a synthetic
 package in each network state. These tests do not run native installers.
+
+In **AgentVM Console-Free Proof**, run
+`VMHomebrewCatalogTests/searchesOfficialHomebrewCatalogWithoutHostBrew()`
+to fetch both public indexes and check `chatgpt` and `jq` against the same
+disposable cache. This requires Mac networking and no host Homebrew.
 
 For an offline check, use a prepared restore seed and **AgentVM Console-Free
 Proof**. Run `VMGuestCommandProofTests/preparesOfflineInstallerProof()` and
@@ -327,13 +332,18 @@ Homebrew, Command Line Tools and Python 3 with pip and venv. Start with
 Guest Commands disabled. Check each result from the Guest console.
 
 1. In Manager, choose **Install Package… → Homebrew** and enter `jq`.
+   Confirm the formula and choose **Install**.
    Compare the verified version with `/opt/homebrew/bin/brew list --formula --versions jq`.
-2. In Guest, choose **Install Package… → Python → Create Environment…**.
+2. With Manager closed, search for `chatgpt` in Guest. Confirm **Cask** and
+   choose **Install**. Check the version with
+   `/opt/homebrew/bin/brew list --cask --versions chatgpt` and verify the
+   Guest inventory. No account sign-in is needed.
+3. In Guest, choose **Install Package… → Python → Create Environment…**.
    Install `idna` version `3.7` in `docs` and `3.10` in `tools`. Under
    `~/Library/Application Support/AgentVM/Environments`, run
    `docs/bin/python3 -I -m pip show idna` and
    `tools/bin/python3 -I -m pip show idna`. Check each version and location.
-3. Restart the disposable VM offline. Refresh **Installed Software** and
+4. Restart the disposable VM offline. Refresh **Installed Software** and
    compare both versions and interpreter labels. Request the same version
    again in `docs` and check that Guest verifies it offline. Request `3.10`
    in `docs` and check that the version in `tools` cannot satisfy it.
