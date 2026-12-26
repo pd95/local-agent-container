@@ -193,7 +193,7 @@ struct VMAdministratorVerificationProofTests {
         let donor = try VMGuestCommandProofTests().useRetiredDonor(runtime, work: work, matching: checkpoint)
         records = [donor]
         let original = try store(for: .init(vm: donor), in: library)
-        try #require(try original.summary() == nil, "Finish the saved administrator CLT proof first.")
+        try #require(try original.summary() == nil, "The proof donor already has an administrator entry.")
         stores.append(original)
         let candidate = try VMAdministratorKeychain.Credential(username: account.username, password: password)
         let verified = try await check(donor, in: library, candidate: candidate)

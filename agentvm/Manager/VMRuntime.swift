@@ -560,7 +560,6 @@ struct VMRuntime {
     func start(
         showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
         installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false,
-        savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Entry)? = nil,
         guestCommands: Bool? = nil, requiresGuestCommands: Bool = false, skipGuestUpdate: Bool = false,
         scheduled: ScheduledInstallation? = nil
     ) async throws -> VMBoot {
@@ -596,9 +595,6 @@ struct VMRuntime {
         if !grantsCommands, guestCommands == true || requiresGuestCommands {
             throw AgentVMError("Finish guest setup or maintenance before starting with guest commands.")
         }
-        guard savedAdministrator == nil || (provisioning == nil && installers?.isLocalCLTOnly == true) else {
-            throw AgentVMError("Use the saved administrator for a standalone local Command Line Tools installation.")
-        }
         try checkGuestAccountInput(provisioning)
         let networkConnected = !(offline ?? !record.connectsNetworkOnStart)
         let toolsRun: VMDeveloperToolsRun.Staged?
@@ -607,8 +603,7 @@ struct VMRuntime {
                 throw AgentVMError("Online tools need a connected boot. Install the local Homebrew package separately.")
             }
             toolsRun = try await stageInstallers(
-                installers, bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword,
-                usesSavedAdministrator: savedAdministrator != nil)
+                installers, bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword)
         } else if resumeSetupPlan {
             toolsRun = try await stageSavedSetup(
                 bootID: bootID, requirement: provisioning == nil ? .normal : .guestPassword,
@@ -631,27 +626,9 @@ struct VMRuntime {
         }
         do {
             try Task.checkCancellation()
-            let grant: GuestCLTAuthorization.Grant?
-            if let (target, entry) = savedAdministrator, let toolsRun {
-                let subject = VMAdministratorKeychain.Subject(vm: record)
-                guard case .vm(record.id, let machineIdentifier) = target, try subject.target(in: library) == target,
-                    !entry.summary.inherited, try VMAdministratorKeychain(target: target).isCurrent(entry)
-                else {
-                    throw VMAdministratorKeychain.Failure.changed
-                }
-                let manifest = try GuestDeveloperToolsJob.read(from: toolsRun.run.directory, id: bootID)
-                grant = .init(
-                    vm: record.id, machineIdentifier: machineIdentifier,
-                    request: .init(
-                        job: bootID, manifestDigest: manifest.digest, username: entry.credential.username,
-                        accountID: entry.summary.accountID),
-                    password: entry.credential.password, generation: entry.generation)
-            } else {
-                grant = nil
-            }
             let runner = try spawn(
                 bootID: bootID, showConsole: showConsole, offline: offline, provisioning: provisioning,
-                developerTools: toolsRun != nil, cltAuthorization: grant,
+                developerTools: toolsRun != nil,
                 guestCommands: grantsCommands && toolsRun == nil, skipGuestUpdate: skipGuestUpdate)
             process = runner
             return try await waitForBoot(runner, id: bootID)
@@ -684,15 +661,14 @@ struct VMRuntime {
 
     @MainActor
     func stageInstallers(
-        _ installers: VMInstallerSelection, bootID: UUID, requirement: VMStartRequirement,
-        usesSavedAdministrator: Bool = false
+        _ installers: VMInstallerSelection, bootID: UUID, requirement: VMStartRequirement
     ) async throws -> VMDeveloperToolsRun.Staged {
         try checkInstallerStartup(automated: !installers.selectedTools.isEmpty, requirement: requirement)
         let run = VMDeveloperToolsRun(runtime: self, id: bootID)
         let preparation = Task.detached(priority: .userInitiated) {
             try run.prepare(
                 installers.tools, additionalFiles: installers.additionalFiles,
-                onlineTools: installers.requestedOnlineTools, usesSavedAdministrator: usesSavedAdministrator,
+                onlineTools: installers.requestedOnlineTools,
                 xcodeAgreement: installers.xcodeAgreement)
         }
         let identity = try await withTaskCancellationHandler {
@@ -724,8 +700,7 @@ struct VMRuntime {
     func spawn(
         bootID: UUID, showConsole: Bool, offline: Bool? = nil, provisioning: VMGuestProvisioning? = nil,
         privateNetworkProof: VMPrivateSetupProof? = nil, developerTools: Bool = false,
-        cltAuthorization: GuestCLTAuthorization.Grant? = nil, guestCommands: Bool = false,
-        skipGuestUpdate: Bool = false
+        guestCommands: Bool = false, skipGuestUpdate: Bool = false
     ) throws -> Process {
         guard let executable = Bundle.main.executableURL else {
             throw AgentVMError("Could not locate the AgentVM executable.")
@@ -750,15 +725,12 @@ struct VMRuntime {
         if let provisioning {
             process.arguments?.append("provision")
             payload = try JSONEncoder().encode(provisioning)
-        } else if let cltAuthorization {
-            process.arguments?.append("authorize-clt")
-            payload = try JSONEncoder().encode(cltAuthorization)
         } else {
             payload = nil
         }
         let input = payload.map { _ in Pipe() }
         if let input, let payload {
-            guard payload.count <= GuestCLTAuthorization.maximumBytes else {
+            guard payload.count <= VMGuestProvisioning.maximumInputBytes else {
                 throw AgentVMError("The guest account settings are too large.")
             }
             process.standardInput = input.fileHandleForReading
@@ -839,8 +811,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var administratorEnrollment: GuestAdministratorEnrollmentListener?
     private var administratorController: VMGuestAdministratorController?
     private var runningAdministratorTarget: VMAdministratorKeychain.Target?
-    private var cltGrant: GuestCLTAuthorization.Grant?
-    private var cltAuthorization: GuestCLTAuthorizationListener?
     private let startsDeveloperTools: Bool
     private var developerToolsRun: VMDeveloperToolsRun?
     private var developerToolsIdentity: VMDeveloperToolsRun.MediaIdentity?
@@ -883,7 +853,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     init(
         runtime: VMRuntime, bootID: UUID, showOnStart: Bool, connected: Bool, provisioning: VMGuestProvisioning?,
         privateNetworkProof: VMPrivateSetupProof?, developerTools: Bool = false,
-        cltGrant: GuestCLTAuthorization.Grant? = nil, startsGuestCommands: Bool = false, skipGuestUpdate: Bool = false
+        startsGuestCommands: Bool = false, skipGuestUpdate: Bool = false
     ) {
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
@@ -895,7 +865,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         checkStartupUpdate =
             !skipGuestUpdate && runtime.record.automaticGuestUpdates != false
             && provisioning == nil && privateNetworkProof == nil && !developerTools
-        self.cltGrant = cltGrant
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -958,9 +927,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             developerToolsRun = run
             let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id)
             let job = manifest.job
-            if cltGrant?.authorizes(job, digest: manifest.digest) != true {
-                cltGrant = nil
-            }
             let ordinary: VMStartRequirement = provisioning == nil ? .normal : .guestPassword
             let requirement = privateNetworkProof == .verify ? .verifyGuestSetup : ordinary
             try runtime.checkInstallerStartup(automated: !job.selectedTools.isEmpty, requirement: requirement)
@@ -1031,25 +997,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             listenForPasswordRequests(on: device)
             listenForAdministratorVerification(on: device)
             listenForAdministratorEnrollment(on: device)
-            if let grant = cltGrant, isOrdinarySession, activeDeveloperToolsID == grant.request.job,
-                runningAdministratorTarget == .vm(runtime.record.id, machineIdentifier: grant.machineIdentifier)
-            {
-                let job = grant.request.job
-                let id = grant.machineIdentifier
-                let target = VMAdministratorKeychain.Target.vm(runtime.record.id, machineIdentifier: id)
-                let generation = grant.generation
-                let request = grant.request
-                cltAuthorization = GuestCLTAuthorizationListener(device: device, grant: grant) { [weak self] in
-                    guard let self else { return false }
-                    let subject = VMAdministratorKeychain.Subject(vm: runtime.record)
-                    guard !finishing, boot.shutdown == nil, activeDeveloperToolsID == job,
-                        (try? subject.target(in: runtime.library)) == target,
-                        let summary = try? VMAdministratorKeychain(target: target).summary()
-                    else { return false }
-                    return summary.generation == generation && !summary.inherited
-                        && summary.matches(username: request.username, accountID: request.accountID)
-                }
-            }
             if relayAvailable, refreshRun == nil, codexMigration == nil {
                 xcodeMCPController = try? VMGuestXcodeMCPController(
                     runtime: runtime, device: device,
@@ -1161,7 +1108,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             checkStartupUpdate = checkStartupUpdate && guestUpdateController != nil && runtime.canStartGuestCommands()
             guestStatus?.checkingUpdate = checkStartupUpdate
         }
-        cltGrant = nil
         var statusWarning: String?
         do {
             try publish()
@@ -1717,7 +1663,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func recordDeveloperTools(_ report: GuestDeveloperToolsReport) {
         guard let job = developerToolsJob, let run = developerToolsRun, let machine,
             report.jobID == activeDeveloperToolsID, developerToolsReport?.phase.isFinished != true,
-            report.usedSavedAdministrator != true || job.usesSavedAdministrator == true,
             report != developerToolsReport
         else { return }
         let selected = job.selectedTools
@@ -2453,9 +2398,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         administratorEnrollment?.stop()
         administratorEnrollment = nil
         administratorController = nil
-        cltAuthorization?.invalidate()
-        cltAuthorization = nil
-        cltGrant = nil
         self.exitCode = exitCode
         work?.cancel()
         networkChange?.cancel()

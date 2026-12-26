@@ -21,8 +21,8 @@ enum GuestLocalAdministrator {
     }
 
     static func verify(username: String, uid: uid_t, password: String, accountID: UUID? = nil) -> Verification {
-        guard uid != 0, GuestCLTAuthorization.supportsPassword(password) else { return .unavailable }
-        var stage = GuestCLTAuthorization.VerificationFailure.Stage.node
+        guard uid != 0, GuestAdministratorValidation.supportsPassword(password) else { return .unavailable }
+        var stage = GuestAdministratorValidation.VerificationFailure.Stage.node
         do {
             let node = try ODNode(session: .default(), type: UInt32(kODNodeTypeLocalNodes))
             stage = .account
@@ -40,7 +40,7 @@ enum GuestLocalAdministrator {
             try record.verifyPassword(password)
             return .accepted
         } catch let error as NSError {
-            return GuestCLTAuthorization.VerificationFailure.classify(error, at: stage) == .credentialsInvalid
+            return GuestAdministratorValidation.VerificationFailure.classify(error, at: stage) == .credentialsInvalid
                 ? .incorrect : .unavailable
         }
     }

@@ -545,7 +545,7 @@ AgentVM copies the account-bound password when you clone that VM or save it
 as a base. Clones and refresh drafts use the selected base revision’s entry.
 Each copy is independent. A replacement VM uses its target revision’s entry.
 Start the destination, sign in and choose **Recheck** before using the saved
-password for Developer Tools or Xcode MCP, or saving a new revision or base.
+password for Xcode MCP or saving a new revision or base.
 If the signed-in account differs, use **Update Saved Credentials…** instead.
 An unverified first save, a rejected recheck or an older Guest without an
 account identifier cannot supply a new copy. Test Runs skip credential copying.
@@ -830,14 +830,10 @@ progress in Manager. For an unfinished Xcode setup, open Xcode in the guest
 and follow its prompts. To update AgentVM-Guest, open it from **My Shared Files →
 AgentVM Setup** in Finder.
 
-For a standalone local Command Line Tools installation, enable **Use saved
-administrator for Command Line Tools** to use this VM’s saved guest password
-once. If the entry needs a check, start the VM, sign in and choose
-**Guest Administrator → Recheck** in Manager. After verification, shut down
-the VM and reopen **Developer Tools…** to select the installer and enable
-the option. See [Guest administrator passwords](#guest-administrator-passwords).
-You can also approve the installation directly in the guest. Online
-Command Line Tools uses macOS’s normal installer prompt.
+For local Command Line Tools, approve the administrator prompt in Guest.
+Online Command Line Tools uses macOS’s normal installer prompt. The saved
+administrator option for installation has been removed. Saved credentials
+remain available for account verification and other authorized operations.
 
 Homebrew, Codex CLI, and Command Line Tools default to online installation from
 **Developer Tools & Files** in Create VM or **Developer Tools…** on a stopped

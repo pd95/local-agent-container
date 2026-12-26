@@ -186,12 +186,6 @@ with approval and check the reported result. Try **Update…** with a wrong
 password, then recheck the original. Approve a correct update and compare the
 result in Manager. Restart the VM and check that the new session starts unchecked.
 
-In the same scheme, run `VMDeveloperToolsProofTests/preparesGuestForSavedAdministratorCLT()`
-and then `installsAndCompilesCLTWithTheSavedAdministrator()`. The first test
-prepares a copy of the reusable restore seed. The second verifies offline
-installation and compiles and runs a program in the guest without typing the
-synthetic guest password. The cached Apple installer stays on the Mac.
-
 ## Guest accounts and offline reconnect
 
 Use **AgentVM Account Proof** to run

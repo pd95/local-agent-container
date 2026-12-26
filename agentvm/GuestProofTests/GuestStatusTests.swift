@@ -90,7 +90,7 @@ struct GuestStatusTests {
     }
 
     @Test func distinguishesGuestAccountLookupFromPasswordRejection() {
-        typealias Failure = GuestCLTAuthorization.VerificationFailure
+        typealias Failure = GuestAdministratorValidation.VerificationFailure
         let invalid = Int(kODErrorCredentialsInvalid.rawValue)
         let rejected = NSError(domain: ODFrameworkErrorDomain, code: invalid)
         let missing = NSError(domain: ODFrameworkErrorDomain, code: Int(kODErrorRecordNoLongerExists.rawValue))

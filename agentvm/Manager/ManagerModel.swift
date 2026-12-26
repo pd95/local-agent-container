@@ -288,36 +288,14 @@ final class ManagerModel {
         }
     }
 
-    func startDeveloperTools(
-        _ record: VMRecord, installers: VMInstallerSelection, savedAdministrator: VMAdministratorKeychain.Target? = nil,
-        expectedUsername: String? = nil
-    ) async throws {
+    func startDeveloperTools(_ record: VMRecord, installers: VMInstallerSelection) async throws {
         guard starting.insert(record.id).inserted else { throw AgentVMError("This VM is already starting.") }
         defer {
             starting.remove(record.id)
             reload()
         }
-        let authorization: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Entry)?
-        if let savedAdministrator {
-            let subject = VMAdministratorKeychain.Subject(vm: record)
-            guard installers.isLocalCLTOnly, try subject.target(in: library) == savedAdministrator else {
-                throw VMAdministratorKeychain.Failure.changed
-            }
-            do {
-                guard let entry = try VMAdministratorKeychain(target: savedAdministrator).entry(),
-                    entry.credential.username == expectedUsername, !entry.summary.inherited
-                else { throw VMAdministratorKeychain.Failure.changed }
-                authorization = (savedAdministrator, entry)
-            } catch {
-                throw AgentVMError(
-                    "The saved administrator couldn’t be used. Clear the option to approve in the guest.")
-            }
-        } else {
-            authorization = nil
-        }
         _ = try await VMRuntime(library: library, record: record).start(
-            showConsole: true, offline: installers.needsNetwork ? false : nil, installers: installers,
-            savedAdministrator: authorization)
+            showConsole: true, offline: installers.needsNetwork ? false : nil, installers: installers)
         selection = record.id
     }
 

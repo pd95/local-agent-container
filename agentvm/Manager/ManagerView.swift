@@ -234,22 +234,13 @@ struct ManagerView: View {
                 ) { try await model.rename(base, to: $0) }
             case .developerTools(let record):
                 if let guest = VMRuntime(library: model.library, record: record).guestVersion {
-                    let target = try? VMAdministratorKeychain.Subject(vm: record).target(in: model.library)
-                    let summary = target.flatMap { try? VMAdministratorKeychain(target: $0).summary() }
-                    let username = summary?.inherited == true ? nil : summary?.username
-                    VMDeveloperToolsSheet(
-                        name: record.name, guest: guest, savedAdministrator: username,
-                        needsAdministratorRecheck: summary?.inherited == true
-                    ) {
-                        installers, usesSavedAdministrator in
-                        try await model.startDeveloperTools(
-                            record, installers: installers, savedAdministrator: usesSavedAdministrator ? target : nil,
-                            expectedUsername: username)
+                    VMDeveloperToolsSheet(name: record.name, guest: guest) { installers in
+                        try await model.startDeveloperTools(record, installers: installers)
                     }
                 }
             case .retrySetup(let record, let replacement):
                 if let guest = VMRuntime(library: model.library, record: record).guestVersion {
-                    VMDeveloperToolsSheet(name: record.name, guest: guest, replacement: replacement) { installers, _ in
+                    VMDeveloperToolsSheet(name: record.name, guest: guest, replacement: replacement) { installers in
                         try model.retrySavedSetup(record, replacing: installers)
                     }
                 }

@@ -96,7 +96,6 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     }
     var needsAdministrator: Bool { !administratorMedia.isEmpty || resumeXcode != nil }
     var needsNetwork: Bool { !requestedOnlineTools.isEmpty }
-    var isLocalCLTOnly: Bool { media.map(\.tool) == [.commandLineTools] && !needsNetwork && hasAdditionalFiles != true }
 
     var isValid: Bool {
         if onlineJobID != nil {
@@ -115,7 +114,7 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
         return (!selectedTools.isEmpty || hasAdditionalFiles == true) && Set(media.map(\.tool)).count == media.count
             && media.allSatisfy(\.isValid) && requestedOnlineTools.allSatisfy(\.supportsOnlineInstallation)
             && requestedOnlineTools.isDisjoint(with: media.map(\.tool)) && (!needsNetwork || !includesHomebrew)
-            && (usesSavedAdministrator != true || isLocalCLTOnly)
+            && usesSavedAdministrator != true
     }
 
     static func read(from directory: URL, id: UUID) throws -> (job: Self, digest: String) {
@@ -249,14 +248,10 @@ struct GuestDeveloperToolsReport: Codable, Equatable, Sendable {
     var results: [Result] = []
     var message: String?
     var hasVerifiedResults: Bool?
-    var usedSavedAdministrator: Bool?
-    var cltWasAbsent: Bool?
 
     var isValid: Bool {
         results.count <= GuestDeveloperTool.allCases.count && Set(results.map(\.tool)).count == results.count
             && results.allSatisfy(\.isValid) && (message.map(Self.validMessage) ?? true)
-            && (usedSavedAdministrator != true || (phase.isFinished && results.map(\.tool) == [.commandLineTools]))
-            && (cltWasAbsent == nil || usedSavedAdministrator == true)
     }
 
     private static func validMessage(_ text: String) -> Bool {
