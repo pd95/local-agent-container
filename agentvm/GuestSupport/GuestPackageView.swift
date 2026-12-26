@@ -26,7 +26,11 @@ struct GuestPackageInventoryView: View {
         return VStack(alignment: .leading) {
             if ids.isEmpty { Text("No packages detected.").foregroundStyle(.secondary) }
             ForEach(ids, id: \.id) { id in
-                LabeledContent(id.name, value: snapshot.installed[id] ?? "Version unconfirmed")
+                HStack {
+                    Text(id.name)
+                    Spacer()
+                    Text(snapshot.installed[id] ?? "Version unconfirmed").foregroundStyle(.secondary)
+                }
             }
         }
         .padding(.leading, 12)
@@ -76,13 +80,18 @@ struct GuestPackageSheet: View {
             }
             .pickerStyle(.segmented)
             if ecosystem == .homebrew {
-                TextField("Formula", text: $name, prompt: Text("e.g. jq or python@3.13"))
+                LabeledContent("Formula") {
+                    TextField("Formula", text: $name, prompt: Text("e.g. jq or python@3.13"))
+                }
                 Text("Homebrew chooses the release for this formula.").foregroundStyle(.secondary)
             } else {
-                TextField("Package", text: $name, prompt: Text("e.g. requests"))
-                TextField("Package version (optional)", text: $version, prompt: Text("e.g. 2.32.5"))
-                Text("Use an exact numeric version or leave blank. pip installs wheels in the selected environment.")
-                    .foregroundStyle(.secondary)
+                LabeledContent("Package") {
+                    TextField("Package", text: $name, prompt: Text("e.g. requests"))
+                }
+                LabeledContent("Package version (optional)") {
+                    TextField("Package version (optional)", text: $version, prompt: Text("e.g. 2.32.5"))
+                }
+                Text("Use an exact numeric version or leave blank. pip installs wheels.").foregroundStyle(.secondary)
                 Picker("Environment", selection: $selected) {
                     Text("Choose an environment").tag(nil as String?)
                     ForEach(snapshot.environments, id: \.name) { environment in
@@ -91,15 +100,18 @@ struct GuestPackageSheet: View {
                     Text("Create Environment…").tag(Optional(""))
                 }
                 if selected == "" {
-                    TextField("New environment", text: $newEnvironment)
+                    LabeledContent("New environment") {
+                        TextField("New environment", text: $newEnvironment)
+                    }
                     Text("Use letters, digits, hyphens or underscores. Guest uses its available Python 3.")
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
-            if let warning { Text(warning).foregroundStyle(.orange) }
+            if let warning { Text(warning).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             if request.isValid {
-                Text(request.title).font(.headline)
+                Text(request.title).font(.headline).fixedSize(horizontal: false, vertical: true)
                 if let observed = snapshot.installed[request.identity] {
                     Text("Last checked · Installed \(observed)").foregroundStyle(.secondary)
                 }
@@ -112,7 +124,7 @@ struct GuestPackageSheet: View {
                     : "New installations require a network connection in Guest."
             )
             .foregroundStyle(.secondary)
-            if let problem { Text(problem).foregroundStyle(.red) }
+            if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
