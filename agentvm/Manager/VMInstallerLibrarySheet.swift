@@ -64,7 +64,7 @@ struct VMInstallerLibrarySheet: View {
     @State private var downloadProgress: VMRestoreImageDownload.Progress?
     @State private var selected: String?
     @State private var product: GuestDeveloperTool? = .codex
-    @State private var downloadOnMac = false
+    @State private var source = GuestInstallerPicker.Source.library
     @State private var connected = false
     @State private var guestCommands = false
     @State private var queue: GuestInstallationQueue?
@@ -90,7 +90,7 @@ struct VMInstallerLibrarySheet: View {
                 .foregroundStyle(.secondary)
             if target != nil {
                 GuestInstallerPicker(
-                    items: items, product: $product, selection: $selected, download: $downloadOnMac,
+                    items: items, product: $product, selection: $selected, source: $source,
                     latestCompatible: $latestCompatible)
             } else {
                 if items.isEmpty && !busy {
@@ -105,7 +105,7 @@ struct VMInstallerLibrarySheet: View {
                 }
                 .frame(height: 210)
             }
-            if target == nil || (queue != nil && downloadOnMac) {
+            if target == nil || (queue != nil && source == .download) {
                 GuestCodexChoices(
                     offers: offers, installed: items, queue: queue, offlineGuest: target != nil,
                     browse: { version in Task { await browseCodex(version) } },
@@ -115,7 +115,7 @@ struct VMInstallerLibrarySheet: View {
             }
             if let queue { GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite) }
             if let (_, boot) = target, let queue {
-                if !downloadOnMac && product == .codex && selected != nil {
+                if source == .library && product == .codex && selected != nil {
                     versionOptions
                 }
                 if boot == nil {
@@ -130,7 +130,7 @@ struct VMInstallerLibrarySheet: View {
                 ProgressView(value: Double(downloadProgress.received), total: Double(expected))
             }
             HStack {
-                if !downloadOnMac { Button("Import…") { choosing = true } }
+                if source == .library { Button("Import…") { choosing = true } }
                 Button("Show in Finder") { reveal() }
                 if target == nil {
                     Button("Manage Storage…") { managingStorage = true }
@@ -139,11 +139,21 @@ struct VMInstallerLibrarySheet: View {
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
                 Button("Close") { dismiss() }
-                if !downloadOnMac, let (record, boot) = target,
+                if let (record, boot) = target, source == .online, let product {
+                    Button(startNow ? "Start VM and Install Now" : "Queue Online Installation") {
+                        Task { await submit(.installOnline(product, after: prerequisite), record: record, boot: boot) }
+                    }
+                    .disabled(queue == nil || (startNow && !connected))
+                    .keyboardShortcut(.defaultAction)
+                }
+                if source == .library, let (record, boot) = target,
                     let item = GuestInstallerPicker.selected(in: items, product: product, id: selected)
                 {
                     Button(installTitle(item, boot: boot)) {
-                        Task { await install(item, record: record, boot: boot) }
+                        let edit: GuestInstallationQueue.Edit =
+                            item.kind == .codex && latestCompatible
+                            ? .latestCodex(after: prerequisite) : .install(item, after: prerequisite)
+                        Task { await submit(edit, record: record, boot: boot) }
                     }
                     .disabled(
                         queue == nil
@@ -255,6 +265,10 @@ struct VMInstallerLibrarySheet: View {
         }
         if startNow {
             VMStartupNetworkPicker(isConnected: $connected)
+            if source == .online && !connected {
+                Text("Choose Connected for this start or schedule for a later connected boot.")
+                    .foregroundStyle(.secondary)
+            }
             Toggle("Allow Guest Commands for this start", isOn: $guestCommands)
             Toggle("Shut Down When Finished", isOn: $shutDownWhenFinished)
                 .disabled(connected || guestCommands)
@@ -321,7 +335,7 @@ struct VMInstallerLibrarySheet: View {
         }
     }
 
-    private func install(_ item: GuestInstallerItem, record: VMRecord, boot: VMBoot?) async {
+    private func submit(_ edit: GuestInstallationQueue.Edit, record: VMRecord, boot: VMBoot?) async {
         busy = true
         defer { busy = false }
         do {
@@ -329,9 +343,6 @@ struct VMInstallerLibrarySheet: View {
             guard let queue else {
                 throw AgentVMError("Refresh the installation queue and try again.")
             }
-            let edit: GuestInstallationQueue.Edit =
-                item.kind == .codex && latestCompatible
-                ? .latestCodex(after: prerequisite) : .install(item, after: prerequisite)
             if let boot {
                 try await runtime.editQueue(edit, revision: queue.revision, boot: boot)
             } else if startNow {

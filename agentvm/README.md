@@ -693,10 +693,25 @@ groups formulae and Python packages by destination. Multiple installed
 versions can appear as **Version unconfirmed**. Refresh after changes made
 outside AgentVM.
 
+### Choose an installation source
+
+Choose a product in **Install Software…**. **Installer Library** uses a local
+copy. Importing a renamed installer under its product keeps it associated with
+that tool. The library is visible to every VM in it. Guest verifies the actual
+installer before use.
+
+**Install Online in Guest** uses macOS for Command Line Tools, the official
+Homebrew installer or update, or the official Codex CLI installer. These jobs
+wait for Guest networking. Other jobs without a dependency on them can proceed.
+Choose **Connected** for a dedicated start or queue the job for a later boot.
+Approve native prompts in Guest. If an installation is interrupted, check its
+result and confirm any open installer has finished before retrying.
+
 ### Download Codex CLI
 
-Expand **Download Codex CLI** in the Installer Library or in **Install
-Software…** in Manager or Guest. **Check Releases** lists recent stable
+Expand **Download Codex CLI** in the Installer Library or select **Codex CLI**
+and **Download on Mac** in **Install Software…** in Manager or Guest.
+**Check Releases** lists recent stable
 Apple silicon packages from OpenAI’s GitHub releases. It skips pages of
 prereleases and shows the first page with compatible packages, searching up
 to 60 releases. Use **Find Version** for a specific release or if the search

@@ -108,7 +108,7 @@ struct GuestInstallerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selection: String?
     @State private var product: GuestDeveloperTool? = .codex
-    @State private var downloadOnMac = false
+    @State private var source = GuestInstallerPicker.Source.library
     @State private var latestCompatible = false
     @State private var prerequisite: UUID?
 
@@ -119,12 +119,12 @@ struct GuestInstallerSheet: View {
                 Text("\(product.title) · \(installed.summary)")
             }
             GuestInstallerPicker(
-                items: controller.items, product: $product, selection: $selection, download: $downloadOnMac,
+                items: controller.items, product: $product, selection: $selection, source: $source,
                 latestCompatible: $latestCompatible
             )
             .disabled(controller.editingQueue)
             if let queue = controller.queue {
-                if downloadOnMac {
+                if source == .download {
                     GuestCodexChoices(
                         offers: controller.offers, installed: controller.items, queue: queue, offlineGuest: true,
                         browse: { version in
@@ -138,7 +138,7 @@ struct GuestInstallerSheet: View {
                                 await controller.editQueue(edit, session: session)
                             }
                         })
-                } else if product == .codex, selection != nil {
+                } else if source == .library, product == .codex, selection != nil {
                     Picker("Version", selection: $latestCompatible) {
                         Text("Selected Version").tag(false)
                         Text("Latest Compatible in Library").tag(true)
@@ -162,7 +162,14 @@ struct GuestInstallerSheet: View {
                     .disabled(controller.busy)
                 Spacer()
                 Button("Close") { dismiss() }
-                if let queue = controller.queue, !downloadOnMac,
+                if controller.queue != nil, source == .online, let product {
+                    Button("Queue Online Installation") {
+                        let edit = GuestInstallationQueue.Edit.installOnline(product, after: prerequisite)
+                        Task { await controller.editQueue(edit, session: session) }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+                if let queue = controller.queue, source == .library,
                     let item = GuestInstallerPicker.selected(in: controller.items, product: product, id: selection)
                 {
                     let queued = !queue.canStartNow || prerequisite != nil || controller.busy

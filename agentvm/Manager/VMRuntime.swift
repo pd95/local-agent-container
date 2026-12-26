@@ -348,6 +348,9 @@ struct VMRuntime {
         guard !edit.addsPackage || report.supportsPackages == true else {
             throw AgentVMError("Update Guest to install packages.")
         }
+        guard !edit.addsOnlineTool || report.supportsOnlineTools == true else {
+            throw AgentVMError("Update Guest to install tools online.")
+        }
         let action = VMGuestUpdateController.Approval.Action.editQueue(
             boot: boot.id, session: report.session, edit: edit, revision: revision)
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
@@ -590,6 +593,9 @@ struct VMRuntime {
             try checkScheduling()
             guard provisioning == nil, toolsRun == nil else {
                 throw AgentVMError("Finish initial setup before starting the queued installation.")
+            }
+            if scheduled.edit.addsOnlineTool && !networkConnected {
+                throw AgentVMError("Choose a connected start or queue the installation for later.")
             }
             if scheduled.shutDownWhenFinished && (networkConnected || grantsCommands) {
                 throw AgentVMError("Automatic shutdown requires a disconnected VM with Guest Commands disabled.")
@@ -1071,6 +1077,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             self?.boot.liveGuestBuild()?.supportsXcodeSetup == true
                         },
                         packagesSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsPackages == true },
+                        onlineToolsSupported: { [weak self] in
+                            self?.boot.liveGuestBuild()?.supportsOnlineTools == true
+                        },
                         networkConnected: { [weak self] in self?.boot.networkConnected == true },
                         packageAttention: { [weak self] jobs in
                             guard let self, !finishing else { return }

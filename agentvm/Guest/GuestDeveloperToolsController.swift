@@ -348,6 +348,10 @@ final class GuestInstallerController {
                 runPackage(work, session: session)
                 return
             }
+            if case .online(let job, let attempt, let tool) = result {
+                await installOnline(tool, job: job, attempt: attempt, session: session)
+                return
+            }
             if !showingPicker { await refreshQueue(session) }
             if case .checkXcode(let job, let attempt, let check, let launchForSetup, let expected) = result {
                 var observed = await GuestSetupXcode.checkFirstLaunch(expected: expected)
@@ -379,6 +383,37 @@ final class GuestInstallerController {
             }
             if inventoryDue, !busy { await publishInventory(session: session) }
         }
+    }
+
+    private func installOnline(
+        _ tool: GuestDeveloperTool, job: UUID, attempt: UUID, session: GuestShutdown.Session
+    ) async {
+        guard tool.supportsOnlineInstallation, !busy, session.user == geteuid() else { return }
+        busy = true
+        defer {
+            busy = false
+            inventoryDue = true
+        }
+        let controller = GuestDeveloperToolsController()
+        guard controller.receive(attempt, managed: true, online: (job, tool)) else { return }
+        while controller.report?.phase.isFinished != true {
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        }
+        let report = controller.report
+        let result = report?.results.first { $0.tool == tool }
+        let status = await check(tool, session: session)
+        let outcome: GuestDeveloperToolsReport.Result
+        if report?.phase == .complete, let version = result?.version, result?.failure == nil,
+            case .installed(let actual, _, true) = status, actual == version
+        {
+            outcome = .init(tool: tool, version: actual)
+        } else {
+            let reason = result?.failure ?? report?.message ?? "Check installation in Guest before retrying."
+            outcome = .init(tool: tool, failure: reason)
+        }
+        let operation = GuestInstallerWire.Operation.onlineResult(job: job, attempt: attempt, result: outcome)
+        _ = try? await GuestInstallerWire.send(operation, session: session)
+        await refreshQueue(session)
     }
 
     private func runPackage(_ work: GuestInstallerWire.PackageWork, session: GuestShutdown.Session) {
@@ -452,7 +487,7 @@ final class GuestInstallerController {
             self.queue = updated
             problem = nil
             switch edit {
-            case .add, .installXcode, .latestCodex, .downloadCodex: showingPicker = false
+            case .add, .installXcode, .latestCodex, .downloadCodex, .installOnline: showingPicker = false
             default: break
             }
             if case .addPackage = edit { showingPicker = false }
@@ -700,7 +735,7 @@ final class GuestDeveloperToolsController {
         }
     }
 
-    func receive(_ id: UUID, managed: Bool = false) -> Bool {
+    func receive(_ id: UUID, managed: Bool = false, online: (UUID, GuestDeveloperTool)? = nil) -> Bool {
         guard report?.jobID != id, work == nil, GuestInstall.isInstalled else { return false }
         hasManagedJob = true
         let result = GuestDeveloperToolsWorker.resultFile(id)
@@ -726,6 +761,13 @@ final class GuestDeveloperToolsController {
             try FileManager.default.createDirectory(
                 at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let job = try GuestDeveloperToolsJob.read(from: share, id: id).job
+            if let online {
+                guard job.matchesOnline(job: online.0, tool: online.1) else {
+                    throw GuestDeveloperToolsError("The online installation request changed.")
+                }
+            } else if job.onlineJobID != nil {
+                throw GuestDeveloperToolsError("Use the approved online installation request.")
+            }
             if job.needsNetwork { timeout = .seconds(6700) }
             let needsApproval = job.needsAdministrator
             let firstUserTool = GuestDeveloperTool.installationOrder.first(where: job.userTools.contains)

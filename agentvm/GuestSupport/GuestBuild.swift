@@ -21,6 +21,7 @@ struct GuestBuild: Codable, Equatable, Sendable {
 
         var supportsXcodeSetup: Bool?
         var supportsPackages: Bool?
+        var supportsOnlineTools: Bool?
 
         var isValid: Bool {
             session.user != 0 && installed.isValid && (offered?.isValid ?? true)

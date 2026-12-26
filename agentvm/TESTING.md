@@ -271,7 +271,7 @@ For the offline workflow, prepare a fresh pair with
 Console-Free Proof**, then run
 `VMGuestCommandProofTests/downloadsFromOfflineGuestAndReusesThePackageInAnotherRunner()`.
 The proof uses the local 0.172.0 archive listed above as the transfer source.
-In the first Guest, open **Install Software… → Download Codex CLI**, choose
+In the first Guest, open **Install Software… → Codex CLI → Download on Mac**, choose
 **Check Releases**, verify the version and size and choose **Download & Install**.
 The proof checks one transfer, verified reuse by the second runner, offline
 operation with Guest Commands disabled, clean shutdowns and workspace cleanup.
@@ -284,7 +284,9 @@ Run `GuestPackageTests` and `VMInstallationQueueTests` in **AgentVM Mac
 Proofs** on My Mac. The package tests use synthetic tool output. They cover
 two Python environments, exact versions, retries, missing tools and ambiguous
 Homebrew versions. The queue tests exercise cancellation, stale sessions,
-recovery and persistence.
+recovery and persistence. The online tool tests simulate dispatch, network
+availability and lost results. The local Homebrew test stages a synthetic
+package in each network state. These tests do not run native installers.
 
 For an offline check, use a prepared restore seed and **AgentVM Console-Free
 Proof**. Run `VMGuestCommandProofTests/preparesOfflineInstallerProof()` and

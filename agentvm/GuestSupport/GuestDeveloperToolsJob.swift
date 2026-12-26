@@ -81,6 +81,7 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     var usesSavedAdministrator: Bool?
     var xcodeAgreement: String?
     var resumeXcode: GuestXcodeBuild?
+    var onlineJobID: UUID?
 
     var includesHomebrew: Bool { media.contains { $0.tool == .homebrew } }
     var codexArchive: Media? { media.first { $0.tool == .codex } }
@@ -98,6 +99,12 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     var isLocalCLTOnly: Bool { media.map(\.tool) == [.commandLineTools] && !needsNetwork && hasAdditionalFiles != true }
 
     var isValid: Bool {
+        if onlineJobID != nil {
+            return media.isEmpty && requestedOnlineTools.count == 1
+                && requestedOnlineTools.allSatisfy(\.supportsOnlineInstallation)
+                && hasAdditionalFiles != true && usesSavedAdministrator != true
+                && xcodeAgreement == nil && resumeXcode == nil
+        }
         if let resumeXcode {
             return resumeXcode.isValid && xcodeAgreement == nil && media.isEmpty && requestedOnlineTools.isEmpty
                 && hasAdditionalFiles != true && usesSavedAdministrator != true
@@ -117,6 +124,10 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
             throw GuestDeveloperToolsError("The Developer Tools request does not match this VM boot.")
         }
         return request
+    }
+
+    func matchesOnline(job: UUID, tool: GuestDeveloperTool) -> Bool {
+        isValid && onlineJobID == job && requestedOnlineTools == [tool]
     }
 
     static func mountedJob() throws -> Self? {

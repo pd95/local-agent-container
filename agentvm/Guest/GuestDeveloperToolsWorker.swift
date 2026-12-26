@@ -77,6 +77,13 @@ enum GuestDeveloperToolsWorker {
     private static func performRequest(
         _ id: UUID, request: (job: GuestDeveloperToolsJob, digest: String), uid: uid_t, managed: Bool
     ) throws -> GuestDeveloperToolsReport {
+        if let job = request.job.onlineJobID {
+            guard managed, let tool = request.job.requestedOnlineTools.first,
+                request.job.matchesOnline(job: job, tool: tool)
+            else { throw GuestDeveloperToolsError("Check the approved online installation in Manager.") }
+            _ = try pinnedExecutable()
+            return installUserTools(request.job, owner: uid, completed: [])
+        }
         guard !managed || request.job.userTools.isEmpty else {
             throw GuestDeveloperToolsError("The local installer request is invalid.")
         }

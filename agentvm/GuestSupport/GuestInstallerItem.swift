@@ -2,10 +2,14 @@ import Foundation
 import SwiftUI
 
 struct GuestInstallerPicker: View {
+    enum Source {
+        case library, download, online
+    }
+
     let items: [GuestInstallerItem]
     @Binding var product: GuestDeveloperTool?
     @Binding var selection: String?
-    @Binding var download: Bool
+    @Binding var source: Source
     @Binding var latestCompatible: Bool
 
     static func selected(
@@ -23,7 +27,7 @@ struct GuestInstallerPicker: View {
             get: { product },
             set: { value in
                 product = value
-                download = false
+                source = .library
                 latestCompatible = false
                 selection = items.first { $0.kind.tool == value }?.id
             })
@@ -33,13 +37,24 @@ struct GuestInstallerPicker: View {
             }
             Text("Apps, Packages & Files").tag(nil as GuestDeveloperTool?)
         }
-        if product == .codex {
-            Picker("Source", selection: $download) {
-                Text("Installer Library").tag(false)
-                Text("Download on Mac").tag(true)
+        if let product, product.supportsOnlineInstallation {
+            Picker("Source", selection: $source) {
+                Text("Installer Library").tag(Source.library)
+                if product == .codex { Text("Download on Mac").tag(Source.download) }
+                Text("Install Online in Guest").tag(Source.online)
             }
         }
-        if !download {
+        if source == .online, let product {
+            Text("Requires Guest networking. The job waits while the VM is disconnected.")
+                .foregroundStyle(.secondary)
+            switch product {
+            case .commandLineTools: Text("Approve the macOS installer in Guest.")
+            case .homebrew: Text("Requires developer tools. Approve installation in Guest Terminal if prompted.")
+            case .codex: Text("Guest runs the official Codex CLI installer for the signed-in user.")
+            case .xcode: EmptyView()
+            }
+        }
+        if source == .library {
             if choices.isEmpty {
                 Text("Add an installer to the Mac’s Installer Library, then refresh.")
                     .foregroundStyle(.secondary)
