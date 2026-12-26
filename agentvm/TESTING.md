@@ -124,6 +124,14 @@ to verify restore and automatic setup through the Manager startup path in a
 fresh disposable library. It uses the configured or cached installer and
 requires no guest interaction.
 
+Run `RestoreTests/createsVMWithRequiredSoftwareAndFinishesSetup()` in the
+same scheme for a fresh restore with the full Codex package from
+`agentvm/inputs/installers/codex-package-aarch64-apple-darwin.tar.gz`.
+Use Xcode directly if the restore takes longer than the test client's timeout.
+Confirm normal shutdown in the disposable VM if prompted. The test checks
+that the required job verifies after temporary SSH retirement, setup releases
+the queue, and a new Guest boot completes setup. It removes its proof library.
+
 ## Developer tools
 
 Run the named `VMDeveloperToolsProofTests` individually in **AgentVM Automatic
@@ -258,6 +266,17 @@ package while online CLT waits. The test checks staged bytes and cleanup. The se
 VM uses the official online Codex installer and requests automatic shutdown.
 Check both boot identities, network states, verified versions and clean stops.
 The test creates its own fresh pair and removes the proof workspace.
+
+To verify base publication, run
+`VMGuestCommandProofTests/preparesOfflineInstallerProof()` in **AgentVM
+Console-Free Proof**. With the same Codex archive, run
+`publishesQueuedRefreshAsRevision()` and then `publishesQueuedRefreshAsNewBase()`
+individually. In each proof console, wait for **Refresh Restart Verified**,
+choose **Shut Down and Finalize**, and confirm **Shut Down** in macOS if
+prompted. Both tests reject premature saves and verify the new base lineage
+and an empty queue in a new clone. The second test also clones a stopped VM
+with a pending job, verifies that only the source keeps the job, and removes
+the proof workspace.
 
 For an independent app check, prepare a fresh pair and run
 `VMGuestCommandProofTests/installsOfflineApplicationFormats()`. It creates

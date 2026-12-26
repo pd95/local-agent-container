@@ -79,6 +79,90 @@ struct RestoreTests {
         removed = true
     }
 
+    @Test(.enabled(if: RestoreTests.assistedAction == "automatic-guest", "Run AgentVM Automatic Setup Proof."))
+    func createsVMWithRequiredSoftwareAndFinishesSetup() async throws {
+        let image = try #require(Self.proofImage, "A local macOS 27 restore image is required.")
+        let library = try disposableLibrary()
+        let identity = try automaticProofDirectoryIdentity(library.root)
+        let archive = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "inputs/installers/codex-package-aarch64-apple-darwin.tar.gz")
+        let item = try await Task.detached {
+            try VMInstallerLibrary(library: library).importInstaller(archive, tool: .codex)
+        }.value
+        var draft = GuestInstallationQueue(vm: UUID())
+        try draft.edit(.install(item), revision: draft.revision)
+        var options = VMCreation()
+        options.image = image
+        options.name = "AgentVM Proof — Required Software"
+        options.diskGiB = 80
+        options.networkOnStart = false
+        options.savesSetupPlan = true
+        options.software = draft
+        options.guestAccount = VMGuestAccount(
+            fullName: "Guest Setup Proof", username: "createguest", installGuestAutomatically: true)
+        let model = ManagerModel(library: library)
+        let started = await model.create(options, replacing: nil, password: UUID().uuidString + "aA7!")
+        let detail = model.notice ?? model.startupFailures.values.first ?? "Setup did not finish."
+        let runner = try #require(started, "\(detail)")
+        let record = try #require(model.records.first)
+        let runtime = VMRuntime(library: library, record: record)
+        do {
+            let boot = try #require(runtime.status())
+            try #require(boot.hasVerifiedGuestSetup(try runtime.readGuestSetupJournal()))
+            try #require(!boot.networkConnected && boot.guestCommandSocket == nil)
+            let required = try #require(record.setupPlan?.softwareJobs)
+            let baseline = try await waitForRequiredSoftware(runtime, boot: boot, required: required, item: item)
+            try runtime.request(.stop, boot: boot)
+            try await runtime.waitForCleanShutdown(bootID: boot.id)
+            let restarted = try await runtime.startWithGuestSetup(
+                showConsole: false, offline: true, guestCommands: false
+            ).boot
+            try #require(restarted.id != boot.id)
+            let deadline = ContinuousClock.now + .seconds(90)
+            while .now < deadline {
+                let current = try #require(runtime.status())
+                if try runtime.setupSnapshot(boot: current).isComplete, let session = current.liveGuestBuild()?.session
+                {
+                    try #require(session.guestBoot != baseline && current.id == restarted.id)
+                    try #require(try runtime.installationQueue.read().jobs.first?.state == .verified)
+                    try runtime.request(.stop, boot: current)
+                    try await runtime.waitForCleanShutdown(bootID: current.id)
+                    try removeAutomaticProof(library, record: record, identity: identity)
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            throw AgentVMError("Setup did not finish after the required restart.")
+        } catch {
+            if runner.isRunning { try await VMGuestSetupCoordinator.stopOwnedRunner(runner) }
+            try await VMGuestCommandProofTests().retireUnavailableGuest(runtime)
+            try removeAutomaticProof(library, record: record, identity: identity)
+            throw error
+        }
+    }
+
+    private func waitForRequiredSoftware(
+        _ runtime: VMRuntime, boot: VMBoot, required: Set<UUID>, item: GuestInstallerItem
+    ) async throws -> UUID {
+        let deadline = ContinuousClock.now + .seconds(90)
+        while .now < deadline {
+            let current = try #require(runtime.status())
+            try #require(current.id == boot.id && current.privateSetupEnded == true)
+            let queue = try runtime.installationQueue.read()
+            let job = try #require(queue.jobs.first)
+            try #require(required == [job.id] && job.media == item)
+            if job.state == .failed || job.state == .interrupted { throw AgentVMError(job.title) }
+            let plan = try runtime.setupSnapshot(boot: current)
+            if job.state == .verified, queue.setupJobs == nil, let baseline = plan.restart?.baselineGuestBoot {
+                try #require(job.observedVersion == item.version && job.boot == boot.id)
+                try #require(plan[.software]?.status == .complete && !plan.isComplete)
+                return baseline
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The required installation or setup restart checkpoint did not complete.")
+    }
+
     private func removeAutomaticProof(_ library: VMLibrary, record: VMRecord, identity: (dev_t, ino_t)) throws {
         let root = library.root
         let runtime = VMRuntime(library: library, record: record)

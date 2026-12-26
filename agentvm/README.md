@@ -35,7 +35,7 @@ AgentVM-Guest** in guest Finder. Choose **Install & Connect**. Enable **Open at
 login** if you want Guest to reconnect automatically after signing in.
 
 Follow the next action at the top of AgentVM-Guest. Finish any selected tool
-installations and use **Mark Files Done** after using additional files. Under
+installations and choose **Mark Files Done** after using additional files. Under
 **Unattended Use**, Guest checks automatic login and whether the idle lock
 requires a password. Use the links to open **Users & Groups** or **Lock Screen**,
 or choose **Keep Current Settings** if you want to keep your preferences.
@@ -174,8 +174,9 @@ Choose **Disconnected** for an offline refresh. On a stopped draft, use
 finalizing the draft. In AgentVM-Guest,
 the **Refresh** checklist can open **Software Update** in the guest’s System
 Settings. When your changes are ready, restart and then choose
-**Shut Down and Finalize**. Confirm the native macOS prompt if shown. You can
-also shut down the VM normally. In Manager, choose **Save as New Revision…**
+**Shut Down and Finalize**. Confirm the native macOS prompt if shown. A refresh
+with queued software requires this finalization step before saving. In Manager,
+choose **Save as New Revision…**
 to update the original base or **Save as New Base…** to publish the refresh
 under a separate name at Revision 1. The working VM stays in your library.
 **Clone…** and `agentctl vm create --base NAME` use the current revision of the
@@ -862,7 +863,9 @@ when you only want to share files.
 On a stopped VM, choose **Share Additional Files for Next Boot…** under
 **More Actions**. In **Create VM**, select files separately from software.
 The read-only share becomes available after temporary SSH retirement when
-using automatic Guest setup. In guided setup, choose **Mark Files Done**.
+using automatic Guest setup. During guided setup, choose **Mark Files Done**
+in AgentVM-Guest or **Mark Additional Files Done** in Manager while the
+files are shared.
 If a saved file changes or disappears, shut down and use **Retry Additional
 Files…**. The file share is independent of queued software.
 
