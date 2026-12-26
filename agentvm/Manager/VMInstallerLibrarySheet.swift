@@ -386,7 +386,11 @@ struct VMInstallationQueueView: View {
                         .sheet(isPresented: $installingPackage) {
                             if let packages {
                                 GuestPackageSheet(queue: queue, snapshot: packages, offline: !boot.networkConnected) {
-                                    try await runtime.editQueue($0, revision: queue.revision, boot: boot)
+                                    query, refresh in
+                                    try await runtime.searchHomebrew(query, refresh: refresh, boot: boot)
+                                } submit: { edit in
+                                    try await runtime.editQueue(edit, revision: queue.revision, boot: boot)
+                                    self.queue = try runtime.installationQueue.read()
                                 }
                             }
                         }

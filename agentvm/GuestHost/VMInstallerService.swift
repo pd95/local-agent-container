@@ -266,6 +266,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         let blocked = workerAvailable() ? nil : state.installerJob(connected: networkConnected())
         let notices = state.jobs.filter {
             $0.id == blocked
+                || ($0.package?.identity.kind == .cask && !homebrewSearchSupported()
+                    && ($0.state == .waiting || $0.state == .checking || $0.state == .running))
                 || ($0.package != nil || $0.onlineTool != nil) && ($0.state == .failed || $0.state == .interrupted)
                 || ($0.onlineTool != nil && $0.state == .running && $0.onlineTool != .codex)
         }
@@ -352,6 +354,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 boot: boot, session: session, recovering: recovering, connected: networkConnected(),
                 workerAvailable: workerAvailable())
             if selected?.package?.identity.kind == .cask, !homebrewSearchSupported() {
+                updateAttention($0)
                 throw AgentVMError("Choose Update Guest… in Manager to continue this Homebrew cask.")
             }
             return selected

@@ -74,6 +74,9 @@ struct GuestInstallationQueueView: View {
         .onChange(of: queue.hasUnfinishedWork) { _, pending in
             if pending { expanded = true }
         }
+        .onChange(of: queue.jobs.map(\.id)) { previous, current in
+            if current.contains(where: { !previous.contains($0) }) { expanded = true }
+        }
         .alert(
             "Retry an unverified installation?",
             isPresented: Binding(get: { retryUnverified != nil }, set: { if !$0 { retryUnverified = nil } })

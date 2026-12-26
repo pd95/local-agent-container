@@ -230,6 +230,7 @@ final class GuestInstallerController {
     private(set) var busy = false
     private(set) var message: String?
     private(set) var problem: String?
+    private(set) var pollProblem: String?
     private(set) var queue: GuestInstallationQueue?
     private(set) var packages: GuestPackageTools.Snapshot?
     @ObservationIgnored private var packageTask: Task<GuestPackageTools.Result, Never>?
@@ -337,8 +338,13 @@ final class GuestInstallerController {
                 await refreshQueue(session)
                 if queue == nil { return }
             }
-            guard let result = try? await GuestInstallerWire.send(.poll, session: session) else {
+            let result: GuestInstallerWire.Reply
+            do {
+                result = try await GuestInstallerWire.send(.poll, session: session)
+                pollProblem = nil
+            } catch {
                 lastSession = nil
+                pollProblem = error.localizedDescription
                 return
             }
             if lastSession != session {
@@ -466,6 +472,22 @@ final class GuestInstallerController {
         queue = current
     }
 
+    func submitPackage(
+        _ edit: GuestInstallationQueue.Edit, revision: UUID, session: GuestShutdown.Session
+    ) async throws {
+        guard !editingQueue, queue?.revision == revision else {
+            throw GuestDeveloperToolsError("The queue changed. Refresh and try again.")
+        }
+        editingQueue = true
+        defer { editingQueue = false }
+        let operation = GuestInstallerWire.Operation.edit(edit, revision: revision)
+        guard case .queue(let updated) = try await GuestInstallerWire.send(operation, session: session),
+            updated.vm == queue?.vm, updated.revision != revision
+        else { throw GuestDeveloperToolsError("Could not confirm this request. Check the queue before retrying.") }
+        queue = updated
+        problem = nil
+    }
+
     func editQueue(_ edit: GuestInstallationQueue.Edit, session: GuestShutdown.Session) async {
         guard let queue, !editingQueue else {
             problem = "Refresh the installation queue and try again."
@@ -493,7 +515,6 @@ final class GuestInstallerController {
                 showingPicker = false
             default: break
             }
-            if case .addPackage = edit { showingPicker = false }
         } catch {
             problem = error.localizedDescription
         }

@@ -677,10 +677,17 @@ Use **Refresh** in Manager or **Refresh Packages** in Guest to check the
 available tools and environments. You can queue requests with Guest Commands
 disabled and leave Manager closed when using Guest.
 
-- **Homebrew** uses the guest user’s Homebrew installation. Enter a formula
-  name, such as `jq` or `python@3.13`. Homebrew selects its release. Install
-  Homebrew and its prerequisites first. Casks and custom taps are outside
-  this workflow.
+- **Homebrew** uses the guest user’s Homebrew installation. Search by name
+  or description. For example, `jq` is a formula and `chatgpt` is a cask.
+  Select a result if both types share a name or you see a spelling suggestion.
+  **Install** or **Add to Queue** confirms the name and type. Homebrew chooses
+  the release in Guest. The catalog version is informational. The queue and
+  inventory show the installed version after verification.
+- AgentVM caches the official Homebrew core and cask catalogs on the Mac for
+  24 hours. Guest can search through its runner with Manager closed and the
+  VM offline. Use **Refresh** if the catalog is stale or unavailable. Custom
+  taps are outside this workflow. Install Homebrew and its prerequisites
+  first. Some casks require interactive installation in Guest Terminal.
 - **Python** uses pip in one named virtual environment. Select an existing
   environment or choose **Create Environment…**. Guest uses the first
   available Python 3 from Homebrew, Command Line Tools or Python.framework.
@@ -691,7 +698,8 @@ disabled and leave Manager closed when using Guest.
 
 Guest checks the selected destination before installing or retrying. A
 matching installation can be verified offline. New downloads require Guest
-networking. Connect the VM and choose **Retry** if needed. AgentVM leaves
+networking. Homebrew requests wait for Guest networking after the first
+offline check. Connect the VM and choose **Retry** for failed jobs. AgentVM leaves
 network settings unchanged. An interrupted job gets a read-only check
 before retry. If an environment was renamed or removed, dismiss the request
 and select the intended destination again. Guest never falls back to global
@@ -700,7 +708,7 @@ Python. A failed creation may leave a partial directory for manual review.
 The queue shows the requested package and destination separately from the
 verified version. **Cancel** requests that Guest stop the running package
 manager. Check for partial changes before retrying. **Installed Software**
-groups formulae and Python packages by destination. Multiple installed
+groups formulae, casks and Python packages by destination. Multiple installed
 versions can appear as **Version unconfirmed**. Refresh after changes made
 outside AgentVM.
 

@@ -927,6 +927,25 @@ struct VMInstallationQueueTests {
         await service.stop()
     }
 
+    @Test func offlineHomebrewChecksOnceThenWaitsWithoutBlockingOtherWork() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "chatgpt", kind: .cask)
+        try queue.edit(.addPackage(request), revision: queue.revision)
+        let boot = UUID()
+        let claim = queue.claim(boot: boot, session: session, connected: false)
+        let job = try #require(claim)
+        try queue.finishPackage(
+            job: job.id, attempt: try #require(job.attempt), check: nil, session: session, result: .problem(.network))
+        #expect(queue.waiting.first?.packageProblem == .network)
+        #expect(queue.next(connected: false) == nil)
+        let python = GuestPackageRequest(ecosystem: .python, name: "demo", environment: "docs")
+        try queue.edit(.addPackage(python), revision: queue.revision)
+        #expect(queue.next(connected: false)?.package == python)
+        let resumed = queue.claim(boot: boot, session: session, connected: true)
+        #expect(resumed?.id == job.id && resumed?.attempt != job.attempt)
+        #expect(resumed?.package == request && resumed?.packageProblem == nil)
+    }
+
     @Test func missingPythonAllowsFirstCreationAfterRetry() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let request = GuestPackageRequest(
