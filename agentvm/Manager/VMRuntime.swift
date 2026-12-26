@@ -1018,6 +1018,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             self?.boot.liveGuestBuild()?.supportsXcodeSetup == true
                         },
                         packagesSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsPackages == true },
+                        homebrewSearchSupported: { [weak self] in
+                            self?.boot.liveGuestBuild()?.supportsHomebrewSearch == true
+                        },
                         onlineToolsSupported: { [weak self] in
                             self?.boot.liveGuestBuild()?.supportsOnlineTools == true
                         },

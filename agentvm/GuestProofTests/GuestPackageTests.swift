@@ -26,6 +26,27 @@ struct GuestPackageTests {
         #expect(!GuestPackageRequest(ecosystem: .homebrew, name: "formula.rb").isValid)
     }
 
+    @Test func distinguishesCasksFromSameNamedFormulaeAndVerifiesEachDestination() throws {
+        let formula = GuestPackageRequest(ecosystem: .homebrew, name: "demo")
+        let cask = GuestPackageRequest(ecosystem: .homebrew, name: "demo", kind: .cask)
+        #expect(formula.identity.id == "homebrew:default:demo")
+        #expect(cask.identity.id == "homebrew:cask:demo")
+        #expect(cask.installArguments == ["install", "--cask", "demo"])
+        #expect(!GuestPackageRequest(ecosystem: .homebrew, name: "../demo", kind: .cask).isValid)
+        let installed = Mutex(false)
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let tools = GuestPackageTools(root: root, python: nil, brew: URL(filePath: "/brew")) { _, arguments in
+            if arguments == ["install", "--cask", "demo"] { installed.withLock { $0 = true } }
+            if arguments == ["list", "--formula", "--versions"] { return Data("demo 1.0\n".utf8) }
+            return installed.withLock { $0 } ? Data("demo 2.0,41\n".utf8) : Data()
+        }
+        #expect(tools.perform(cask, install: true, network: false) == .problem(.network))
+        #expect(tools.perform(cask, install: true, network: true) == .installed("2.0,41"))
+        let inventory = try tools.snapshot()
+        #expect(inventory.installed[formula.identity] == "1.0")
+        #expect(inventory.installed[cask.identity] == "2.0,41")
+    }
+
     @Test func keepsTwoEnvironmentsSeparateAndChecksBeforeRetrying() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -119,6 +140,7 @@ struct GuestPackageTests {
         let tools = GuestPackageTools(root: brew, python: nil, brew: brew) { executable, arguments in
             #expect(executable == brew)
             command.withLock { $0.append(arguments) }
+            if arguments.contains("--cask") { return Data() }
             if arguments.first == "install" { version.withLock { $0 = "1.8.1" } }
             let installed = version.withLock { $0 }.map { "jq \($0)\n" } ?? ""
             return Data(("openssl@3 3.5.4_1\nold 1.0 2.0\n" + installed).utf8)

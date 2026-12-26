@@ -47,7 +47,7 @@ struct GuestPackageTools: Sendable {
 
     enum Problem: String, Codable, Sendable, Error {
         case homebrewMissing, pythonMissing, environmentMissing, environmentExists, environmentInvalid
-        case network, failed, unverified, canceled
+        case network, failed, unverified, canceled, caskFailed
 
         var message: String {
             switch self {
@@ -58,6 +58,7 @@ struct GuestPackageTools: Sendable {
             case .environmentInvalid: "Check this environment’s Python and pip installation in Guest."
             case .network: "Connect the VM to the network, then retry."
             case .failed: "Installation failed. Check the package, version and Guest network, then retry."
+            case .caskFailed: "Check the cask in Guest. It may require an interactive install in Guest Terminal."
             case .unverified: "Couldn’t verify this package in its destination. Check in Guest before retrying."
             case .canceled: "Canceled. Check the destination before retrying."
             }
@@ -155,13 +156,14 @@ struct GuestPackageTools: Sendable {
         }
     }
 
-    private func formulae(snapshot: inout Snapshot) throws {
+    private func homebrew(_ kind: GuestPackageRequest.HomebrewKind, snapshot: inout Snapshot) throws {
         guard let brew else { throw Problem.homebrewMissing }
-        let data = try run(brew, ["list", "--formula", "--versions"])
-        for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
+        let data = try run(brew, ["list", kind.flag, "--versions"])
+        guard let output = String(data: data, encoding: .utf8) else { throw Problem.unverified }
+        for line in output.split(whereSeparator: \.isNewline) {
             let fields = line.split(whereSeparator: \.isWhitespace)
             guard !fields.isEmpty else { continue }
-            let id = GuestPackageRequest(ecosystem: .homebrew, name: String(fields[0])).identity
+            let id = GuestPackageRequest(ecosystem: .homebrew, name: String(fields[0]), kind: kind).identity
             snapshot.record(id, versions: fields.dropFirst().map(String.init))
         }
     }
@@ -171,7 +173,9 @@ struct GuestPackageTools: Sendable {
         result.homebrew = brew != nil
         result.python = python != nil
         if brew != nil {
-            do { try formulae(snapshot: &result) } catch { result.incomplete = true }
+            for kind in GuestPackageRequest.HomebrewKind.allCases {
+                do { try homebrew(kind, snapshot: &result) } catch { result.incomplete = true }
+            }
         }
         guard directory(root) else { return result }
         let children = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
@@ -186,6 +190,13 @@ struct GuestPackageTools: Sendable {
             do { try packages(in: name, snapshot: &result) } catch { result.incomplete = true }
         }
         result.environments.sort { $0.name < $1.name }
+        if result.installed.count + result.ambiguous.count > 256 {
+            result.incomplete = true
+            let retained = Set(result.installed.keys).union(result.ambiguous).sorted { $0.id < $1.id }.prefix(256)
+            let ids = Set(retained)
+            result.installed = result.installed.filter { ids.contains($0.key) }
+            result.ambiguous.formIntersection(ids)
+        }
         if !result.isValid {
             result.incomplete = true
             result.installed.removeAll()
@@ -223,7 +234,11 @@ struct GuestPackageTools: Sendable {
             guard install else { return .absent }
             guard network else { return .problem(.network) }
             try Task.checkCancellation()
-            _ = try run(executable, request.installArguments)
+            do {
+                _ = try run(executable, request.installArguments)
+            } catch Problem.failed where id.kind == .cask {
+                return .problem(.caskFailed)
+            }
             try Task.checkCancellation()
             guard let after = try observed(id), request.accepts(after) else { return .problem(.unverified) }
             return .installed(after)
@@ -241,7 +256,8 @@ struct GuestPackageTools: Sendable {
         if let name = id.environment {
             try packages(in: name, snapshot: &result)
         } else {
-            try formulae(snapshot: &result)
+            try homebrew(id.kind, snapshot: &result)
+            guard !result.incomplete else { throw Problem.unverified }
         }
         guard !result.ambiguous.contains(id) else { throw Problem.unverified }
         return result.installed[id]

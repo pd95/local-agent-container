@@ -94,6 +94,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
 
     private let xcodeSetupSupported: () -> Bool
     private let packagesSupported: () -> Bool
+    private let homebrewSearchSupported: () -> Bool
     private let onlineToolsSupported: () -> Bool
     private let networkConnected: () -> Bool
     private let workerAvailable: () -> Bool
@@ -124,6 +125,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
 
         xcodeSetupSupported: @escaping () -> Bool = { false },
         packagesSupported: @escaping () -> Bool = { false },
+        homebrewSearchSupported: @escaping () -> Bool = { false },
         onlineToolsSupported: @escaping () -> Bool = { false },
         networkConnected: @escaping () -> Bool = { false },
         workerAvailable: @escaping () -> Bool = { true },
@@ -166,6 +168,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
 
         self.xcodeSetupSupported = xcodeSetupSupported
         self.packagesSupported = packagesSupported
+        self.homebrewSearchSupported = homebrewSearchSupported
         self.onlineToolsSupported = onlineToolsSupported
         self.networkConnected = networkConnected
         self.workerAvailable = workerAvailable
@@ -233,6 +236,16 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             throw AgentVMError("Update Guest to install tools online.")
         }
         let updated = try queue.update { state in
+            if !homebrewSearchSupported() {
+                let cask: Bool
+                switch edit {
+                case .addPackage(let request, _): cask = request.identity.kind == .cask
+                case .retry(let id), .retryUnverified(let id), .check(let id):
+                    cask = state.jobs.first { $0.id == id }?.package?.identity.kind == .cask
+                default: cask = false
+                }
+                if cask { throw AgentVMError("Choose Update Guest… in Manager to install Homebrew casks.") }
+            }
             try state.edit(edit, revision: revision)
             if state.running?.state != .downloading { downloadTask?.cancel() }
             return state
@@ -327,9 +340,13 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             || (state.running?.package != nil && state.running?.state == .running)
             || (state.running?.onlineTool != nil && state.running?.state == .running)
         let claimed = try queue.update {
-            $0.claim(
+            let selected = $0.claim(
                 boot: boot, session: session, recovering: recovering, connected: networkConnected(),
                 workerAvailable: workerAvailable())
+            if selected?.package?.identity.kind == .cask, !homebrewSearchSupported() {
+                throw AgentVMError("Choose Update Guest… in Manager to continue this Homebrew cask.")
+            }
+            return selected
         }
         guard let job = claimed, let attempt = job.attempt else { return .accepted }
         needsRecovery = false
@@ -550,6 +567,9 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     return .failed("Reconnect Guest and check this package.")
                 }
                 let state = try queue.update {
+                    if $0.running?.package?.identity.kind == .cask, !homebrewSearchSupported() {
+                        throw AgentVMError("Update Guest to check this Homebrew cask.")
+                    }
                     try $0.finishPackage(
                         job: job, attempt: attempt, check: check, session: request.session, result: result)
                     return $0

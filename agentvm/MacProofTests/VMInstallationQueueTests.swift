@@ -871,6 +871,56 @@ struct VMInstallationQueueTests {
         #expect(try VMInstallationQueueStore(library: library, vm: UUID()).read().jobs.isEmpty)
     }
 
+    @Test func olderGuestCannotInstallOrRecoverACaskAsAFormula() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        let edit = GuestInstallationQueue.Edit.addPackage(.init(ecosystem: .homebrew, name: "chatgpt", kind: .cask))
+        var supported = false
+        var current = session
+        let service = VMInstallerService(
+            storage: storage, current: { current }, queue: store, boot: UUID(),
+            packagesSupported: { true }, homebrewSearchSupported: { supported }, report: { _ in })
+        let revision = try store.read().revision
+        #expect(throws: AgentVMError.self) {
+            try service.editQueue(edit, revision: revision, session: session)
+        }
+        supported = true
+        let first = try service.editQueue(.latestCodex(), revision: revision, session: session)
+        _ = try service.editQueue(edit, revision: first.revision, session: session)
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        supported = false
+        guard case .failed = await service.handle(poll) else {
+            Issue.record("Cask dispatched to old Guest.")
+            return
+        }
+        #expect(try store.read().jobs.map(\.state) == [.failed, .waiting])
+        supported = true
+        guard case .package(let work) = await service.handle(poll), work.request.identity.kind == .cask else {
+            Issue.record("Expected a cask job.")
+            return
+        }
+        current = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        service.observe(current)
+        supported = false
+        let replacement = GuestInstallerWire.Request(session: current, operation: .poll)
+        guard case .failed = await service.handle(replacement) else {
+            Issue.record("Old Guest received a cask readback.")
+            return
+        }
+        supported = true
+        guard case .package(let check) = await service.handle(replacement) else {
+            Issue.record("Expected a read-only cask check.")
+            return
+        }
+        #expect(check.check != nil && check.request == work.request)
+        await service.stop()
+    }
+
     @Test func missingPythonAllowsFirstCreationAfterRetry() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let request = GuestPackageRequest(

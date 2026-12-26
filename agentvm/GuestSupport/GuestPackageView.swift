@@ -7,6 +7,7 @@ struct GuestPackageInventoryView: View {
         VStack(alignment: .leading, spacing: 6) {
             if snapshot.homebrew {
                 DisclosureGroup("Homebrew formulae") { rows(environment: nil) }
+                DisclosureGroup("Homebrew casks") { rows(environment: nil, kind: .cask) }
             }
             ForEach(snapshot.environments, id: \.name) { environment in
                 DisclosureGroup("\(environment.name) · Python \(environment.python)") {
@@ -19,9 +20,9 @@ struct GuestPackageInventoryView: View {
         }
     }
 
-    private func rows(environment: String?) -> some View {
+    private func rows(environment: String?, kind: GuestPackageRequest.HomebrewKind = .formula) -> some View {
         let ids = Set(snapshot.installed.keys).union(snapshot.ambiguous)
-            .filter { $0.environment == environment }
+            .filter { $0.environment == environment && $0.kind == kind }
             .sorted { $0.name < $1.name }
         return VStack(alignment: .leading) {
             if ids.isEmpty { Text("No packages detected.").foregroundStyle(.secondary) }
