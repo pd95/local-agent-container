@@ -274,6 +274,11 @@ final class GuestInstallerController {
         inventoryDue = false
         watchApplications()
         let directories = applicationFolders
+        let snapshot = await Task.detached(priority: .utility) {
+            try? GuestPackageProcess.tools.snapshot()
+        }.value
+        packages = snapshot
+        var applications: [GuestSoftwareInventory.Entry]?
         do {
             var entries = try await Task.detached(priority: .utility) {
                 try GuestSoftwareInventory.applications(in: directories)
@@ -291,11 +296,12 @@ final class GuestInstallerController {
                     id: tool.rawValue, name: tool.title, version: version, managed: managed ? true : nil)
                 entries.append(entry)
             }
-            let snapshot = await Task.detached(priority: .utility) {
-                try? GuestPackageProcess.tools.snapshot()
-            }.value
-            packages = snapshot
-            _ = try await GuestInstallerWire.send(.inventory(entries, packages: snapshot), session: session)
+            applications = entries
+        } catch {
+            applications = nil
+        }
+        do {
+            _ = try await GuestInstallerWire.send(.inventory(applications, packages: snapshot), session: session)
         } catch {
             _ = try? await GuestInstallerWire.send(.inventoryFailed, session: session)
         }
@@ -328,7 +334,7 @@ final class GuestInstallerController {
                 runPackage(work, session: session)
                 return
             }
-            if queue != nil, !showingPicker { await refreshQueue(session) }
+            if !showingPicker { await refreshQueue(session) }
             if case .checkXcode(let job, let attempt, let check, let launchForSetup) = result {
                 var observed = await GuestSetupXcode.checkFirstLaunch()
                 if launchForSetup, case .xcode(_, _, false) = observed {
@@ -407,7 +413,10 @@ final class GuestInstallerController {
     }
 
     func editQueue(_ edit: GuestInstallationQueue.Edit, session: GuestShutdown.Session) async {
-        guard let queue, !editingQueue else { return }
+        guard let queue, !editingQueue else {
+            problem = "Refresh the installation queue and try again."
+            return
+        }
         editingQueue = true
         defer { editingQueue = false }
         do {

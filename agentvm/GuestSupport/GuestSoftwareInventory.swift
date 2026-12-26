@@ -19,6 +19,19 @@ struct GuestSoftwareInventory: Codable, Equatable, Sendable {
     let observedAt: Date
     let entries: [Entry]
     var packages: GuestPackageTools.Snapshot?
+    var packagesObservedAt: Date?
+
+    var packageDate: Date? { packages == nil ? nil : packagesObservedAt ?? observedAt }
+
+    static func updated(
+        entries: [Entry]?, packages: GuestPackageTools.Snapshot?, previous: Self?, at date: Date
+    ) -> Self {
+        var result = Self(
+            observedAt: entries == nil ? previous?.observedAt ?? date : date,
+            entries: entries ?? previous?.entries ?? [], packages: packages)
+        if entries == nil { result.packagesObservedAt = date }
+        return result
+    }
 
     var isValid: Bool {
         entries.count <= 256 && entries.allSatisfy(\.isValid) && Set(entries.map(\.id)).count == entries.count

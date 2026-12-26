@@ -49,11 +49,45 @@ struct GuestPackageTests {
         let inventory = try tools.snapshot()
         #expect(inventory.installed[first.identity] == "1.0" && inventory.installed[second.identity] == "2.0")
         #expect(inventory.environments.map(\.python) == ["3.13.2", "3.13.2"])
+        let report = GuestSoftwareInventory(observedAt: Date(), entries: [], packages: inventory)
+        let encoded = try JSONEncoder().encode(report)
+        let restored = try JSONDecoder().decode(GuestSoftwareInventory.self, from: encoded)
+        #expect(restored.isValid && restored.packages == inventory)
         #expect(tools.perform(first, install: true, network: false) == .installed("1.0"))
         #expect(tools.perform(second, install: true, network: false) == .problem(.network))
         #expect(tools.perform(second, install: true, network: true) == .installed("1.0"))
         #expect(tools.perform(second, install: true, network: true) == .installed("1.0"))
         #expect(installs.withLock { $0 } == ["two"])
+    }
+
+    @Test func distinguishesMissingBrewFromAnOfflineFormulaRequest() {
+        let brew = URL(filePath: GuestHomebrewPackage.executable)
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "jq")
+        let unavailable = GuestPackageTools(root: brew, python: nil, brew: nil) { _, _ in
+            Issue.record("Missing Homebrew must never launch a command.")
+            return Data()
+        }
+        #expect(unavailable.perform(request, install: true, network: false) == .problem(.homebrewMissing))
+        let offline = GuestPackageTools(root: brew, python: nil, brew: brew) { _, arguments in
+            #expect(arguments == ["list", "--formula", "--versions"])
+            return Data()
+        }
+        #expect(offline.perform(request, install: true, network: false) == .problem(.network))
+        let installed = GuestPackageTools(root: brew, python: nil, brew: brew) { _, arguments in
+            #expect(arguments == ["list", "--formula", "--versions"])
+            return Data("jq 1.8.1\n".utf8)
+        }
+        #expect(installed.perform(request, install: true, network: false) == .installed("1.8.1"))
+    }
+
+    @Test func updatesPackagesIndependentlyOfAnUnavailableAppScan() {
+        let original = GuestSoftwareInventory(
+            observedAt: .distantPast, entries: [.init(id: "demo", name: "Demo", version: "1")])
+        let snapshot = GuestPackageTools.Snapshot(homebrew: true)
+        let now = Date()
+        let next = GuestSoftwareInventory.updated(entries: nil, packages: snapshot, previous: original, at: now)
+        #expect(next.isValid && next.entries == original.entries && next.observedAt == original.observedAt)
+        #expect(next.packages == snapshot && next.packageDate == now)
     }
 
     @Test func rejectsMissingSymlinkedAndMismatchedDestinationsWithoutGlobalFallback() throws {

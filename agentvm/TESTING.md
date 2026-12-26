@@ -272,6 +272,39 @@ operation with Guest Commands disabled, clean shutdowns and workspace cleanup.
 This exercise uses a local proof provider. A live upstream package download
 requires a separate explicit selection in Manager or Guest.
 
+### Guest package requests
+
+Run `GuestPackageTests` and `VMInstallationQueueTests` in **AgentVM Mac
+Proofs** on My Mac. The package tests use synthetic tool output. They cover
+two Python environments, exact versions, retries, missing tools and ambiguous
+Homebrew versions. The queue tests exercise cancellation, stale sessions,
+recovery and persistence.
+
+For an offline check, use a prepared restore seed and **AgentVM Console-Free
+Proof**. Run `VMGuestCommandProofTests/preparesOfflineInstallerProof()` and
+then `VMGuestCommandProofTests/checksOfflinePackageRequestsAcrossGuestRestart()`.
+The proof uses two disposable VMs with Guest Commands disabled. It checks a
+missing Python environment and either missing Homebrew or a network block.
+It restarts the first VM, retries one request, dismisses the failures, verifies
+attention and isolation, shuts down both VMs and removes the workspace.
+
+For native installs, use a disposable connected VM with a current Guest,
+Homebrew, Command Line Tools and Python 3 with pip and venv. Start with
+Guest Commands disabled. Check each result from the Guest console.
+
+1. In Manager, choose **Install Package… → Homebrew** and enter `jq`.
+   Compare the verified version with `/opt/homebrew/bin/brew list --formula --versions jq`.
+2. In Guest, choose **Install Package… → Python → Create Environment…**.
+   Install `idna` version `3.7` in `docs` and `3.10` in `tools`. Under
+   `~/Library/Application Support/AgentVM/Environments`, run
+   `docs/bin/python3 -I -m pip show idna` and
+   `tools/bin/python3 -I -m pip show idna`. Check each version and location.
+3. Restart the disposable VM offline. Refresh **Installed Software** and
+   compare both versions and interpreter labels. Request the same version
+   again in `docs` and check that Guest verifies it offline. Request `3.10`
+   in `docs` and check that the version in `tools` cannot satisfy it.
+   Reconnect and retry the blocked request. Check that only `docs` changed.
+
 ### Installation queue and VM attention
 
 Use the prepared restore seed and **AgentVM Console-Free Proof** on My Mac.

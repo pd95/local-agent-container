@@ -458,11 +458,13 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 inventoryStatus("Could not refresh Installed Software. Check Guest and try again.")
                 return .accepted
             case .inventory(let entries, let packages):
-                let inventory = GuestSoftwareInventory(observedAt: Date(), entries: entries, packages: packages)
+                let directory = storage.session.deletingLastPathComponent()
+                let inventory = GuestSoftwareInventory.updated(
+                    entries: entries, packages: packages, previous: GuestSoftwareInventory.read(from: directory),
+                    at: Date())
                 guard inventory.isValid else { return .failed("The software inventory is incomplete.") }
-                let path = storage.session.deletingLastPathComponent().appending(path: "software.json")
-                try storage.catalog.library.write(inventory, to: path)
-                inventoryStatus(nil)
+                try storage.catalog.library.write(inventory, to: directory.appending(path: "software.json"))
+                inventoryStatus(entries == nil ? "Could not refresh applications and tools. Check Guest." : nil)
                 return .accepted
             case .poll:
                 if refreshInventory {
