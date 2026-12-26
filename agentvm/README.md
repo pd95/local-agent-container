@@ -658,6 +658,42 @@ its own snapshot. Guests that support single installations can continue
 using that workflow until updated. Use **Replace & Connect** to get the
 queue and other new features.
 
+### Download Codex CLI
+
+Expand **Download Codex CLI** in the Installer Library or in **Install
+Software…** in Manager or Guest. **Check Releases** lists recent stable
+Apple silicon packages from OpenAI’s GitHub releases. Use **Find Version**
+for a specific release. Check the displayed size before choosing **Download**
+or **Download & Install**. The Mac fetches and verifies the package. Guest
+networking and Guest Commands stay unchanged. The VM runner can serve Guest
+requests while Manager is closed.
+
+For **Latest Compatible**, the runner resolves the release when the job
+starts. A larger package waits for approval. Choose **Check Releases** and
+approve the displayed size for the existing job. An exact selection and an
+already resolved job keep the same release on retry. If the release list is
+unavailable, use an existing local installer or import the exact file.
+**Latest Compatible** in the local installer picker only searches the library.
+
+The Mac checks the byte count, SHA-256 and package manifest before publishing
+the download. A verified copy can serve multiple VMs. Canceling a request
+leaves other consumers intact. For Xcode and Command Line Tools, use Apple’s
+download page in a browser and sign in there if required. Import Homebrew,
+other apps and custom packages manually.
+
+### Installer storage
+
+Choose **Library Options → Installer Library… → Manage Storage…**. Products
+are ranked by combined file size. Expand a product to see versions, origin,
+pins and use. Actual reclaimed space depends on shared storage.
+
+**Keep All** is the default. **Review Cleanup…** previews the files to keep
+and remove. Choose **Remove Now** or **Enable Automatic Cleanup** for that
+product. Automatic cleanup runs after a new managed download. Only verified
+managed downloads are eligible. Manual imports, unknown files, pins, queued
+or active installers and ambiguous versions are protected. Review a new
+preview if a file, pin or queue changes before confirmation.
+
 ### Installation Queue
 
 Expand **Installation Queue** beside **Installed Software** in Manager or

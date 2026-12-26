@@ -60,6 +60,7 @@ struct VMInstallerLibrarySheet: View {
     @State private var shutDownWhenFinished = false
     @State private var latestCompatible = true
     @State private var choosing = false
+    @State private var managingStorage = false
     @State private var busy = false
     @State private var problem: String?
 
@@ -104,6 +105,9 @@ struct VMInstallerLibrarySheet: View {
             HStack {
                 Button("Import…") { choosing = true }
                 Button("Show in Finder") { reveal() }
+                if target == nil {
+                    Button("Manage Storage…") { managingStorage = true }
+                }
                 Button("Refresh") { Task { await refresh() } }
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
@@ -126,6 +130,9 @@ struct VMInstallerLibrarySheet: View {
             }
         }
         .interactiveDismissDisabled(busy)
+        .sheet(isPresented: $managingStorage, onDismiss: { Task { await refresh() } }) {
+            VMInstallerStorageSheet(catalog: VMInstallerLibrary(library: library))
+        }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.item]) { result in
             do {
                 let url = try result.get()

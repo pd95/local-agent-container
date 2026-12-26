@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import AgentVM
@@ -291,7 +293,128 @@ struct VMCodexDownloadTests {
         await service.stop()
     }
 
-    private func makeFixture() throws -> (catalog: VMInstallerLibrary, file: URL, offer: GuestCodexOffer) {
+    @Test func protectsStoppedQueuesPinsAndStagingAgainstStalePreviews() throws {
+        let first = try makeFixture()
+        let second = try makeFixture(version: "1.3.0")
+        defer {
+            try? FileManager.default.removeItem(at: first.catalog.library.root)
+            try? FileManager.default.removeItem(at: second.catalog.library.root)
+        }
+        let catalog = first.catalog
+        let old = try catalog.importDownload(first.file, offer: first.offer)
+        let newest = try catalog.importDownload(second.file, offer: second.offer)
+        let vm = VMRecord(
+            id: UUID(), name: "Stopped Proof", release: "27.3", build: "proof", diskGiB: 4, cpuCount: 4, memoryGiB: 8)
+        let location = catalog.library.instance(vm.id)
+        try FileManager.default.createDirectory(at: location, withIntermediateDirectories: false)
+        try catalog.library.write(vm, to: location.appending(path: "vm.json"))
+        let queue = VMInstallationQueueStore(library: catalog.library, vm: vm.id)
+        let preview = try catalog.storage()
+        let group = try #require(preview.products.first)
+        #expect(preview.policy.keep.isEmpty && group.candidates(keeping: 1).map(\.item) == [old])
+        #expect(preview.bytes == old.bytes + newest.bytes)
+        func cleanup() throws {
+            try catalog.applyRetention(preview: preview, product: group.id, keeping: 1, automatic: true)
+        }
+        try catalog.setPin(old.id, pinned: true)
+        #expect(throws: AgentVMError.self) { try cleanup() }
+        try catalog.setPin(old.id, pinned: false)
+        let lease = try catalog.lease(old.id)
+        #expect(throws: AgentVMError.self) { try cleanup() }
+        lease.release()
+        try queue.update {
+            try $0.edit(.add(old), revision: $0.revision)
+            try $0.edit(.pause(true), revision: $0.revision)
+        }
+        #expect(throws: AgentVMError.self) { try cleanup() }
+        let protected = try catalog.storage()
+        #expect(protected.products.first?.candidates(keeping: 1).isEmpty == true)
+        #expect(try catalog.catalog().contains(old))
+        let job = try #require(try queue.read().jobs.first)
+        try queue.update { try $0.edit(.cancel(job.id), revision: $0.revision) }
+        let path = location.appending(path: "installation-queue.json")
+        let saved = try Data(contentsOf: path)
+        try Data([0]).write(to: path)
+        #expect(throws: (any Error).self) { try cleanup() }
+        #expect(try catalog.catalog().contains(old))
+        try saved.write(to: path)
+        try cleanup()
+        #expect(try catalog.catalog() == [newest])
+        #expect(try catalog.storage().policy.keep[group.id] == 1)
+        #expect(throws: AgentVMError.self) {
+            try queue.update { try $0.edit(.add(old), revision: $0.revision) }
+        }
+        #expect(throws: AgentVMError.self) { try catalog.lease(old.id) }
+        #expect(try queue.read().waiting.isEmpty)
+    }
+
+    @Test func automaticRetentionKeepsManualUnknownPinnedAndNewImports() throws {
+        let first = try makeFixture()
+        let next = try makeFixture(version: "1.3.0")
+        let third = try makeFixture(version: "1.4.0")
+        let newest = try makeFixture(version: "1.5.0")
+        let sources = [first, next, third, newest]
+        defer {
+            for source in sources { try? FileManager.default.removeItem(at: source.catalog.library.root) }
+        }
+        let catalog = first.catalog
+        let manual = try catalog.importInstaller(first.file)
+        let pinned = try catalog.importDownload(next.file, offer: next.offer)
+        try catalog.setPin(pinned.id, pinned: true)
+        let preview = try catalog.storage()
+        let group = try #require(preview.products.first)
+        try catalog.applyRetention(preview: preview, product: group.id, keeping: 1, automatic: true)
+        let removed = try catalog.importDownload(third.file, offer: third.offer)
+        let latest = try catalog.importDownload(newest.file, offer: newest.offer)
+        #expect(try catalog.catalog() == [latest, pinned, manual])
+        #expect(try !catalog.catalog().contains(removed))
+        #expect(try catalog.storage().products.first?.versions.last?.origin == "Imported")
+        try catalog.setPin(pinned.id, pinned: false)
+        try Data([0]).write(to: catalog.receiptFile(pinned.id))
+        let unknown = try catalog.storage()
+        #expect(unknown.products.first?.candidates(keeping: 1).isEmpty == true)
+        #expect(unknown.products.first?.versions[1].origin == "Origin unknown")
+        try catalog.keepAll(group.id)
+        #expect(try catalog.storage().policy.keep.isEmpty)
+    }
+
+    @Test func ranksCombinedProductsAndPresentsStoragePreview() async throws {
+        let first = try makeFixture()
+        let second = try makeFixture(version: "1.3.0")
+        defer {
+            try? FileManager.default.removeItem(at: first.catalog.library.root)
+            try? FileManager.default.removeItem(at: second.catalog.library.root)
+        }
+        let catalog = first.catalog
+        let one = try catalog.importDownload(first.file, offer: first.offer)
+        let two = try catalog.importDownload(second.file, offer: second.offer)
+        let custom = catalog.library.root.appending(path: "Example.pkg")
+        let bytes = max(one.bytes, two.bytes) + 1
+        try Data(repeating: 1, count: Int(bytes)).write(to: custom)
+        let manual = try catalog.importInstaller(custom)
+        let storage = try catalog.storage()
+        #expect(storage.bytes == one.bytes + two.bytes + manual.bytes)
+        #expect(storage.products.map(\.id) == ["Codex CLI", "Example"])
+        let product = try #require(storage.products.first)
+        #expect(product.versions.map(\.item) == [two, one])
+        #expect(product.versions.map(\.origin) == ["Downloaded", "Downloaded"])
+        #expect(storage.policy.keep.isEmpty)
+        #expect(product.candidates(keeping: 1).map(\.item) == [one])
+        let content = NSHostingController(rootView: VMInstallerStorageSheet(catalog: catalog))
+        let window = NSWindow(contentViewController: content)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.setContentSize(.init(width: 650, height: 500))
+        window.orderBack(nil)
+        try await Task.sleep(for: .milliseconds(250))
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(content.view.window === window)
+        #expect(try catalog.catalog().count == 3)
+    }
+
+    private func makeFixture(
+        version: String = "1.2.3"
+    ) throws -> (catalog: VMInstallerLibrary, file: URL, offer: GuestCodexOffer) {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let library = VMLibrary(root: root)
         try library.prepare()
@@ -301,7 +424,7 @@ struct VMCodexDownloadTests {
             let target = root.appending(path: name)
             try FileManager.default.createDirectory(
                 at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let json = #"{"version":"1.2.3","target":"aarch64-apple-darwin","variant":"codex"}"#
+            let json = #"{"version":"\#(version)","target":"aarch64-apple-darwin","variant":"codex"}"#
             try Data(json.utf8).write(to: target)
         }
         let tar = Process()
@@ -314,7 +437,7 @@ struct VMCodexDownloadTests {
         let (handle, bytes) = try GuestDeveloperToolsJob.openFile(file)
         defer { try? handle.close() }
         let digest = try GuestDeveloperToolsJob.digest(of: handle, bytes: bytes)
-        let offer = GuestCodexOffer(version: "1.2.3", bytes: bytes, digest: digest)
+        let offer = GuestCodexOffer(version: version, bytes: bytes, digest: digest)
         return (VMInstallerLibrary(library: library), file, offer)
     }
 }

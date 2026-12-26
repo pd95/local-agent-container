@@ -58,6 +58,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private var stopping = false
     private var connections = 0
     private var pending: GuestInstallerItem?
+    private var installerLease: VMFileLock?
     private var refreshInventory = false
     private let queue: VMInstallationQueueStore?
     private let boot: UUID?
@@ -85,6 +86,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         if let queue {
             guard let state = try? queue.read(), state.canStartNow else { return false }
         }
+        guard let lease = try? storage.catalog.lease(item.id) else { return false }
+        installerLease = lease
         let progress = Wire.Progress(request: UUID(), item: item.id, phase: .waiting)
         active = (session, progress)
         pending = item
@@ -152,6 +155,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         worker?.cancel()
         _ = await worker?.result
         if let active { try? storage.release(active.progress.request) }
+        installerLease = nil
     }
 
     func observe(_ session: GuestShutdown.Session?, at now: ContinuousClock.Instant = .now) {
@@ -244,6 +248,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             return .check(job: job.id, attempt: attempt, check: check, target: job.target)
         }
         guard let item = job.media else { throw AgentVMError("This job has no installer.") }
+        installerLease = try storage.catalog.lease(item.id)
         let progress = Wire.Progress(request: attempt, item: item.id, phase: .waiting)
         active = (session, progress)
         pending = item
@@ -308,6 +313,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         worker?.cancel()
         pending = nil
         try? storage.release(id)
+        installerLease = nil
         active.progress.phase = .failed
         self.active = active
         deadline = nil
@@ -440,6 +446,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 guard worker == nil else {
                     return .failed("Finish the current installation first.")
                 }
+                if !matchesPending { installerLease = try storage.catalog.lease(item) }
                 pending = nil
                 var progress = Wire.Progress(request: id, item: item, phase: .preparing)
                 active = (request.session, progress)
@@ -465,6 +472,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     active.progress.phase != .preparing
                 else { return .failed("This installer request is no longer active.") }
                 try storage.release(id)
+                installerLease = nil
                 if active.progress.phase == .installing || active.progress.phase == .attention {
                     active.progress.phase = .verifying
                     self.active = active
