@@ -433,7 +433,7 @@ final class GuestAppState {
         guard shutdownRequest == nil, shutdownResult?.request != request, shutdownSession == request.session else {
             return
         }
-        if installing || installers.busy {
+        if installing || installers.busy || requestingRestart {
             shutdownResult = .init(request: request, outcome: .busy)
             return
         }
@@ -443,7 +443,7 @@ final class GuestAppState {
             installers.showingPicker = false
             try? await Task.sleep(for: .milliseconds(400))
         }
-        let outcome = GuestShutdownAction.submit(request)
+        let outcome = GuestShutdownAction.submit(.shutdown, session: request.session)
         shutdownResult = .init(request: request, outcome: outcome)
     }
 
@@ -481,16 +481,20 @@ final class GuestAppState {
             let checkpoint = plan.refresh?.restart ?? plan.restart, !checkpoint.verified,
             let baseline = checkpoint.baselineGuestBoot, baseline == guestBoot,
             let expectedUser = checkpoint.baselineConsoleUser, expectedUser == consoleUser,
-            plan.refresh?.tools == nil, !requestingRestart
+            plan.refresh?.tools == nil, canInstallSoftware, refreshAction == nil, let session = shutdownSession,
+            session.guestBoot == baseline, session.user == expectedUser
         else { return }
         requestingRestart = true
         problem = nil
         defer { requestingRestart = false }
-        do {
-            try await GuestRestartDialog.show()
-        } catch {
-            let task = plan.refresh == nil ? "setup" : "the refresh"
-            problem = "Choose Apple menu → Restart in this VM to continue \(task)."
+        switch GuestShutdownAction.submit(.restart, session: session) {
+        case .submitted, .unconfirmed:
+            try? await Task.sleep(for: .seconds(15))
+            if shutdownSession == session {
+                problem = "Check macOS for unsaved changes or a prompt before trying again."
+            }
+        case .failed, .denied, .busy:
+            problem = "Choose Apple menu → Restart in this VM to continue."
         }
     }
 
@@ -506,14 +510,16 @@ final class GuestAppState {
 
     func finalizeRefresh() {
         guard let plan = setupPlan, plan.refresh != nil, let bootID = plan.bootID,
-            let guest = GuestBoot.restartEvidence(), refreshAction == nil,
+            let guest = GuestBoot.restartEvidence(), let session = shutdownSession, refreshAction == nil,
+            canInstallSoftware,
             plan.nextAction(
                 connected: connected, additionalFilesAvailable: additionalFilesAvailable,
                 adHocInstallInProgress: installers.busy,
                 guestBoot: guestBoot, consoleUser: consoleUser) == .finalizeRefresh
         else { return }
         problem = nil
-        refreshAction = .init(id: UUID(), planID: plan.id, bootID: bootID, kind: .finalize, guest: guest)
+        refreshAction = .init(
+            id: UUID(), planID: plan.id, bootID: bootID, kind: .finalize, guest: guest, session: session)
     }
 
     func markAdditionalFilesDone() {

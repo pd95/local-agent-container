@@ -173,10 +173,11 @@ Choose **Disconnected** for an offline refresh. On a stopped draft, use
 **Install Software…** to queue software. Finish the queue before restarting and
 finalizing the draft. In AgentVM-Guest,
 the **Refresh** checklist can open **Software Update** in the guest’s System
-Settings. When your changes are ready, restart and then choose
-**Shut Down and Finalize**. Confirm the native macOS prompt if shown. A refresh
-with queued software requires this finalization step before saving. In Manager,
-choose **Save as New Revision…**
+Settings. When your changes are ready, choose **Restart VM** and then
+**Shut Down and Finalize**. Both actions use macOS System Events. Save any
+changes if macOS asks. With an older Guest or if Guest becomes unavailable
+during shutdown, confirm the native prompt if shown. A refresh with queued
+software requires finalization before saving. In Manager, choose **Save as New Revision…**
 to update the original base or **Save as New Base…** to publish the refresh
 under a separate name at Revision 1. The working VM stays in your library.
 **Clone…** and `agentctl vm create --base NAME` use the current revision of the

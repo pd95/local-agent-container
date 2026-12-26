@@ -1709,10 +1709,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 NSLog("Could not save refresh progress: %@", error.localizedDescription)
             }
         }
-        if shouldFinalize, requestStop(finalizingRefresh: true, retryingRefresh: retryingRefresh) {
-            refresh.trackShutdown(evidence, until: .now + .seconds(90))
-        }
         refreshRun = refresh
+        if shouldFinalize {
+            _ = requestStop(finalizingRefresh: true, retryingRefresh: retryingRefresh)
+        }
     }
 
     private func retireDeveloperToolsMedia() {
@@ -1747,8 +1747,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let draft =
             refreshRun != nil && refreshRun?.handledFinalizeID == nil && isOrdinarySession
             && privateNetworkProof == nil && runtime.canVerifyAdministrator()
-        if !finalizingRefresh, machine?.state == .running, boot.guestIsConnected(), let guestStatus,
-            codexMigration == nil, ordinary || draft
+        let desktopFinalize = finalizingRefresh && refreshRun?.finalizingSession != nil
+        if machine?.state == .running, boot.guestIsConnected(), let guestStatus,
+            codexMigration == nil, ordinary || draft || desktopFinalize
         {
             guestStatus.checkingShutdown = true
             shutdownProbeDeadline = .now + .seconds(5)
@@ -1760,6 +1761,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func observeDesktopShutdown(_ contact: GuestStatusWire.Contact) {
+        if let refreshRun, refreshRun.finalizingSession != nil, let current = contact.shutdownSession,
+            !refreshRun.matchesFinalizingSession(current)
+        {
+            shutdownFailed("Guest session changed. Open Console and finalize again from the same account.")
+            return
+        }
         guard let guestStatus, guestStatus.checkingShutdown, boot.shutdown == .waiting else { return }
         if let deadline = shutdownProbeDeadline {
             shutdownProbeDeadline = nil
@@ -1771,7 +1778,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let request = GuestShutdown.Request(id: boot.shutdownID ?? UUID(), hostBoot: boot.id, session: session)
             desktopShutdown = request
             guestStatus.shutdown = request
-            forceStopDeadline = .now + .seconds(15)
+            trackShutdownRequest()
             updateShutdown(.waiting, hint: "Shutting down…")
             return
         }
@@ -1790,6 +1797,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         case .failed:
             shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
         case .busy:
+            refreshRun?.cancelFinalization()
             boot.shutdown = nil
             boot.shutdownFailure = "Finish the installation in Guest, then request shutdown again."
             boot.shutdownHint = boot.installer?.busy == true ? boot.shutdownFailure : nil
@@ -1802,6 +1810,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
     }
 
+    private func trackShutdownRequest() {
+        if refreshRun?.finalizing == true {
+            let deadline = ContinuousClock.now + .seconds(90)
+            refreshRun?.trackShutdown(until: deadline)
+            forceStopDeadline = deadline
+        } else if isOrdinarySession {
+            forceStopDeadline = .now + .seconds(15)
+        }
+    }
+
     private func requestNativeStop() -> Bool {
         guard let machine, machine.canRequestStop else {
             shutdownRequestFailed(AgentVMError("macOS did not accept the shutdown request."))
@@ -1811,7 +1829,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             try machine.requestStop()
             guestCommands?.revoke()
             if isOrdinarySession {
-                forceStopDeadline = .now + .seconds(15)
+                trackShutdownRequest()
                 let hint =
                     boot.guestIsConnected()
                     ? "Open Console to confirm Shut Down if prompted."
@@ -1863,6 +1881,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func stopWaiting(_ id: VMAttention.ID) {
         guard boot.attention(for: runtime.record.id).contains(where: { $0.id == id }) else { return }
+        refreshRun?.cancelFinalization()
         shutdownProbeDeadline = nil
         forceStopDeadline = nil
         guestStatus?.shutdown = nil
@@ -1882,6 +1901,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.shutdown = state
         boot.shutdownHint = hint
         if state != .waiting {
+            refreshRun?.cancelFinalization()
             shutdownProbeDeadline = nil
             guestStatus?.shutdown = nil
             guestStatus?.checkingShutdown = false

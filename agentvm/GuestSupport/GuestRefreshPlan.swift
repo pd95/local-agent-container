@@ -18,6 +18,7 @@ struct GuestRefreshPlan: Codable, Equatable, Sendable {
         let bootID: UUID
         let kind: Kind
         let guest: GuestSetupPlan.RestartEvidence
+        var session: GuestShutdown.Session?
     }
 
     var restart: GuestSetupPlan.Restart

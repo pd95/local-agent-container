@@ -526,16 +526,22 @@ struct VMGuestCommandProofTests {
             let installed = try await waitForQueue(runtime, boot: boot) { $0.jobs.first?.state == .verified }
             try #require(installed.jobs.first?.observedVersion == item.version)
             let first = try await waitForRefresh(runtime, boot: boot, restarted: false)
-            try runtime.request(.stop, boot: boot)
-            try await runtime.waitForCleanShutdown(bootID: boot.id)
-            try #require(!runtime.refreshIsReadyToSave())
-            #expect(throws: AgentVMError.self) { try store.saveRevision(source: draft, replacing: base) }
-            #expect(throws: AgentVMError.self) { try store.save(source: draft, name: "Premature Proof") }
-            try #require(try store.revisions() == bases)
-            let second = try await startOfflineQueue(runtime)
+            let second: VMBoot
+            if fork {
+                try runtime.request(.console, boot: boot)
+                second = boot
+            } else {
+                try runtime.request(.stop, boot: boot)
+                try await runtime.waitForCleanShutdown(bootID: boot.id)
+                try #require(!runtime.refreshIsReadyToSave())
+                #expect(throws: AgentVMError.self) { try store.saveRevision(source: draft, replacing: base) }
+                #expect(throws: AgentVMError.self) { try store.save(source: draft, name: "Premature Proof") }
+                try #require(try store.revisions() == bases)
+                second = try await startOfflineQueue(runtime)
+                try runtime.request(.console, boot: second)
+            }
             let reconnected = try await waitForRefresh(runtime, boot: second, restarted: true)
             try #require(first.guestBoot != reconnected.guestBoot && first.consoleUser == reconnected.consoleUser)
-            try runtime.request(.console, boot: second)
             try await runtime.waitForCleanShutdown(bootID: second.id, timeout: .seconds(130))
             try #require(runtime.refreshIsReadyToSave())
             let saved =

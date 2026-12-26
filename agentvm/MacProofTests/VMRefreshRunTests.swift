@@ -26,7 +26,7 @@ struct VMRefreshRunTests {
         #expect(accepted)
         #expect(!run.canFinalizeCleanStop())
         let deadline = ContinuousClock.now + .seconds(20)
-        run.trackShutdown(restarted, until: deadline)
+        run.trackShutdown(until: deadline)
         #expect(run.canFinalizeCleanStop())
         #expect(!run.canFinalizeCleanStop(at: deadline))
         let duplicate = run.receive(restarted, action: action)
@@ -41,6 +41,57 @@ struct VMRefreshRunTests {
         #expect(run.progress.verifiedGuest == newKernel)
         let acceptedRetry = run.receive(newKernel, action: retry)
         #expect(acceptedRetry)
+        #expect(!run.canFinalizeCleanStop())
+    }
+
+    @Test func legacyFinalizeIsAcknowledgedWithoutAuthorizingDesktopShutdown() throws {
+        let original = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        let restarted = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        var run = makeRun()
+        run.receive(original)
+        run.receive(restarted)
+        var originalAction = finalizeAction(for: run, guest: restarted)
+        originalAction.session = nil
+        let encoded = try JSONEncoder().encode(originalAction)
+        let action = try JSONDecoder().decode(GuestRefreshPlan.Action.self, from: encoded)
+        let accepted = run.receive(restarted, action: action)
+        #expect(accepted && run.finalizing && run.finalizingSession == nil)
+        let snapshot = run.snapshot(shutdown: .waiting)
+        #expect(snapshot.refresh?.handledFinalizeID == action.id && snapshot.refresh?.shutdown == .requested)
+        run.trackShutdown(until: .now + .seconds(90))
+        #expect(run.canFinalizeCleanStop())
+        run.cancelFinalization()
+        #expect(!run.canFinalizeCleanStop())
+        let replay = run.receive(restarted, action: action)
+        #expect(!replay)
+        let retry = run.receive(restarted, action: finalizeAction(for: run, guest: restarted))
+        #expect(retry && run.finalizingSession != nil)
+    }
+
+    @Test func canceledFinalizationCannotAuthorizeAnotherCleanStop() throws {
+        let original = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        let restarted = GuestSetupPlan.RestartEvidence(guestBoot: UUID(), consoleUser: 501)
+        var run = makeRun()
+        run.receive(original)
+        run.receive(restarted)
+        let action = finalizeAction(for: run, guest: restarted)
+        let accepted = run.receive(restarted, action: action)
+        #expect(accepted)
+        let initiating = try #require(action.session)
+        let replacement = GuestShutdown.Session(guestBoot: restarted.guestBoot, user: 501, app: UUID())
+        #expect(run.finalizingSession == initiating)
+        #expect(!run.matchesFinalizingSession(replacement))
+        #expect(run.matchesFinalizingSession(initiating))
+        #expect(!run.canFinalizeCleanStop())
+        run.trackShutdown(until: .now + .seconds(90))
+        #expect(run.canFinalizeCleanStop())
+        run.cancelFinalization()
+        #expect(!run.canFinalizeCleanStop())
+        #expect(run.snapshot(shutdown: .forceAvailable).refresh?.shutdown == .tryAgain)
+        let replay = run.receive(restarted, action: action)
+        #expect(!replay)
+        let retry = run.receive(restarted, action: finalizeAction(for: run, guest: restarted))
+        #expect(retry)
         #expect(!run.canFinalizeCleanStop())
     }
 
@@ -127,6 +178,9 @@ struct VMRefreshRunTests {
     private func finalizeAction(
         for run: VMRefreshRun, guest: GuestSetupPlan.RestartEvidence
     ) -> GuestRefreshPlan.Action {
-        .init(id: UUID(), planID: run.progress.generation, bootID: run.bootID, kind: .finalize, guest: guest)
+        let session = GuestShutdown.Session(guestBoot: guest.guestBoot, user: guest.consoleUser, app: UUID())
+        return .init(
+            id: UUID(), planID: run.progress.generation, bootID: run.bootID, kind: .finalize, guest: guest,
+            session: session)
     }
 }

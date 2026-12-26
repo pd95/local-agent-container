@@ -57,6 +57,9 @@ struct GuestSetupNextStep: View {
                 if let restartLoginHint {
                     Text(restartLoginHint).foregroundStyle(.secondary)
                 }
+                if requestingRestart {
+                    ProgressView("Restart requested. Save changes if macOS asks.")
+                }
                 HStack {
                     Button("Restart VM", action: restart).buttonStyle(.borderedProminent)
                     Button("Later", action: later)
@@ -73,9 +76,9 @@ struct GuestSetupNextStep: View {
                 Text("Review the Installation Queue in AgentVM Manager or Guest.")
             case .finalizeRefresh:
                 Text("Refresh Restart Verified").font(.headline)
-                Text("Shut down the refresh VM, then choose Save as New Revision in AgentVM Manager.")
+                Text("After shutdown, save a new revision or a new base in AgentVM Manager.")
                 if refresh?.shutdown == .tryAgain {
-                    Text("Confirm in macOS if prompted. You can also shut down from the Apple menu.")
+                    Text("Check macOS for unsaved changes or a prompt before trying again.")
                         .foregroundStyle(.secondary)
                 }
                 Button("Shut Down and Finalize", action: finalize)

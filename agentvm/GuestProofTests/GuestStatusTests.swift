@@ -583,8 +583,10 @@ struct GuestStatusTests {
             guestBoot: evidence.guestBoot, consoleUser: evidence.consoleUser, unattendedSettingsReady: true)
         let plan = GuestSetupPlan(
             id: UUID(), bootID: bootID, steps: [], refresh: .init(restart: .init(verified: true)))
+        let session = GuestShutdown.Session(guestBoot: evidence.guestBoot, user: evidence.consoleUser, app: UUID())
         let action = GuestRefreshPlan.Action(
-            id: UUID(), planID: plan.id, bootID: stale ? UUID() : bootID, kind: .finalize, guest: evidence)
+            id: UUID(), planID: plan.id, bootID: stale ? UUID() : bootID, kind: .finalize, guest: evidence,
+            session: session)
         let details = GuestDetails(
             macOSVersion: "27.3.0", macOSBuild: nil, availableBytes: nil,
             xcode: .unavailable, commandLineTools: .unavailable, homebrew: .unavailable)

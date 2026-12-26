@@ -271,10 +271,12 @@ To verify base publication, run
 `VMGuestCommandProofTests/preparesOfflineInstallerProof()` in **AgentVM
 Console-Free Proof**. With the same Codex archive, run
 `publishesQueuedRefreshAsRevision()` and then `publishesQueuedRefreshAsNewBase()`
-individually. In each proof console, wait for **Refresh Restart Verified**,
-choose **Shut Down and Finalize**, and confirm **Shut Down** in macOS if
-prompted. Both tests reject premature saves and verify the new base lineage
-and an empty queue in a new clone. The second test also clones a stopped VM
+individually. The first test rejects both premature saves and starts the draft
+again. In the second, choose **Restart VM** in AgentVM-Guest. In both proof
+consoles, wait for **Refresh Restart Verified** and choose **Shut Down and
+Finalize**. Check that macOS proceeds without a second confirmation when
+there are no unsaved changes. Both tests verify the new base lineage and
+an empty queue in a new clone. The second test also clones a stopped VM
 with a pending job, verifies that only the source keeps the job, and removes
 the proof workspace.
 
