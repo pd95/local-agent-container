@@ -353,7 +353,7 @@ final class GuestAppState {
                         return .init(
                             session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild(),
                             supportsUpdate: canUpdate, execSession: session, supportsInstallers: true,
-                            supportsQueue: true)
+                            supportsQueue: true, supportsPackages: true)
                     }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
@@ -392,7 +392,7 @@ final class GuestAppState {
                 if let job = contact?.developerToolsID, developerTools.receive(job) {
                     presentSetupOnce(showJob)
                 }
-                if reachedHost, let shutdownSession, canUpdate, !installers.busy {
+                if reachedHost, let shutdownSession, canUpdate || installers.runningPackage {
                     installers.poll(session: shutdownSession, show: showJob)
                 } else if !reachedHost {
                     installers.refreshInventory()

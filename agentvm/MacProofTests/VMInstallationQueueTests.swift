@@ -321,4 +321,119 @@ struct VMInstallationQueueTests {
         }
         #expect(try store.read().jobs.first?.state == .verified)
     }
+
+    @Test func packageCancellationWaitsForReceiptAndRecoveryRejectsStaleAttempts() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        let one = GuestPackageRequest(ecosystem: .python, name: "Demo.Pkg", environment: "one", version: "1.0")
+        let two = GuestPackageRequest(ecosystem: .python, name: "demo-pkg", environment: "two", version: "2.0")
+        try queue.edit(.addPackage(one), revision: queue.revision)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.edit(.addPackage(one), revision: queue.revision)
+        }
+        try queue.edit(.addPackage(two), revision: queue.revision)
+        let firstClaim = queue.claim(boot: boot, session: session)
+        let first = try #require(firstClaim)
+        let attempt = try #require(first.attempt)
+        try queue.edit(.cancel(first.id), revision: queue.revision)
+        #expect(queue.running?.cancelRequested == true)
+        #expect(queue.next == nil)
+        try queue.finishPackage(
+            job: first.id, attempt: attempt, check: nil, session: session, result: .problem(.canceled))
+        #expect(queue.jobs.first?.state == .canceled)
+        let secondClaim = queue.claim(boot: boot, session: session)
+        let second = try #require(secondClaim)
+        let original = try #require(second.attempt)
+        let replacement = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        let recovery = queue.claim(boot: boot, session: replacement)
+        let check = try #require(recovery?.check)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.finishPackage(
+                job: second.id, attempt: original, check: nil, session: session, result: .installed("2.0"))
+        }
+        try queue.finishPackage(
+            job: second.id, attempt: original, check: check, session: replacement, result: .installed("1.0"))
+        #expect(queue.jobs.last?.state == .interrupted)
+        #expect(queue.jobs.last?.observedVersion == nil)
+        try queue.edit(.retryUnverified(second.id), revision: queue.revision)
+        let retryClaim = queue.claim(boot: boot, session: replacement)
+        let retry = try #require(retryClaim)
+        #expect(retry.package == two && retry.packageRetry == true)
+        let next = try #require(retry.attempt)
+        try queue.finishPackage(
+            job: second.id, attempt: next, check: nil, session: replacement, result: .installed("2.0.0"))
+        #expect(queue.jobs.last?.state == .verified && queue.jobs.last?.observedVersion == "2.0.0")
+        #expect(queue.jobs.last?.package?.version == "2.0")
+    }
+
+    @Test func packageDispatchRequiresNewCapabilityAndRecoversWithoutReinstalling() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "jq")
+        var supported = false
+        var current = session
+        let service = VMInstallerService(
+            storage: storage, current: { current }, queue: store, boot: UUID(),
+            packagesSupported: { supported }, report: { _ in })
+        let edit = GuestInstallationQueue.Edit.addPackage(request)
+        let revision = try store.read().revision
+        #expect(throws: AgentVMError.self) {
+            try service.editQueue(edit, revision: revision, session: session)
+        }
+        try store.update { try $0.edit(edit, revision: revision) }
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        guard case .accepted = await service.handle(poll) else {
+            Issue.record("An older Guest received a package job.")
+            return
+        }
+        supported = true
+        guard case .package(let work) = await service.handle(poll), work.check == nil else {
+            Issue.record("Expected a single dispatch.")
+            return
+        }
+        #expect(service.busy)
+        current = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        supported = false
+        service.observe(current)
+        let persisted = try store.read()
+        #expect(!service.busy && persisted.running?.id == work.job)
+        supported = true
+        let replacement = GuestInstallerWire.Request(session: current, operation: .poll)
+        guard case .package(let readback) = await service.handle(replacement), let check = readback.check
+        else {
+            Issue.record("Expected a single dispatch and a read-only recovery.")
+            return
+        }
+        #expect(!work.network && service.busy && work.job == readback.job)
+        let result = GuestInstallerWire.Operation.packageResult(
+            job: work.job, attempt: work.attempt, check: check, result: .installed("1.8.1"))
+        guard case .accepted = await service.handle(.init(session: current, operation: result)) else {
+            Issue.record("The package receipt was rejected.")
+            return
+        }
+        #expect(!service.busy)
+        #expect(try store.read().jobs.first?.state == .verified)
+        #expect(try VMInstallationQueueStore(library: library, vm: UUID()).read().jobs.isEmpty)
+    }
+
+    @Test func missingPythonAllowsFirstCreationAfterRetry() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let request = GuestPackageRequest(
+            ecosystem: .python, name: "demo", environment: "docs", createEnvironment: true)
+        try queue.edit(.addPackage(request), revision: queue.revision)
+        let boot = UUID()
+        let claimed = queue.claim(boot: boot, session: session)
+        let job = try #require(claimed)
+        let attempt = try #require(job.attempt)
+        try queue.finishPackage(
+            job: job.id, attempt: attempt, check: nil, session: session, result: .problem(.pythonMissing))
+        try queue.edit(.retry(job.id), revision: queue.revision)
+        let retried = queue.claim(boot: boot, session: session)
+        #expect(retried?.packageRetry == false && retried?.package == request)
+    }
 }

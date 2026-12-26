@@ -7,15 +7,33 @@ struct GuestPackageTools: Sendable {
         let python: String
     }
 
-    struct Snapshot: Sendable {
+    struct Snapshot: Codable, Equatable, Sendable {
         var installed: [GuestPackageRequest.Identity: String] = [:]
         var ambiguous: Set<GuestPackageRequest.Identity> = []
         var environments: [Environment] = []
         var homebrew = false
         var python = false
+        var incomplete = false
+
+        var isValid: Bool {
+            let names = Set(environments.map(\.name))
+            guard names.count == environments.count, names.count <= 48, installed.count + ambiguous.count <= 256,
+                environments.allSatisfy({
+                    GuestDetails.isVersionText($0.python)
+                        && GuestPackageRequest.Identity(ecosystem: .python, name: "pip", environment: $0.name).isValid
+                })
+            else { return false }
+            return installed.allSatisfy { id, version in
+                id.isValid && id.isVersion(version) && !ambiguous.contains(id)
+                    && (id.environment.map(names.contains) ?? homebrew)
+            } && ambiguous.allSatisfy { $0.isValid && ($0.environment.map(names.contains) ?? homebrew) }
+        }
 
         mutating func record(_ id: GuestPackageRequest.Identity, versions: [String]) {
-            guard id.isValid else { return }
+            guard id.isValid else {
+                incomplete = true
+                return
+            }
             guard !ambiguous.contains(id), installed[id] == nil, versions.count == 1,
                 let version = versions.first, id.isVersion(version)
             else {
@@ -152,17 +170,28 @@ struct GuestPackageTools: Sendable {
         var result = Snapshot()
         result.homebrew = brew != nil
         result.python = python != nil
-        if brew != nil { try formulae(snapshot: &result) }
+        if brew != nil {
+            do { try formulae(snapshot: &result) } catch { result.incomplete = true }
+        }
         guard directory(root) else { return result }
         let children = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         for child in children {
             let name = child.lastPathComponent
             let id = GuestPackageRequest(ecosystem: .python, name: "pip", environment: name).identity
-            guard id.isValid, let (_, info) = try? environment(name) else { continue }
+            guard id.isValid, let (_, info) = try? environment(name) else {
+                result.incomplete = true
+                continue
+            }
             result.environments.append(info)
-            try packages(in: name, snapshot: &result)
+            do { try packages(in: name, snapshot: &result) } catch { result.incomplete = true }
         }
         result.environments.sort { $0.name < $1.name }
+        if !result.isValid {
+            result.incomplete = true
+            result.installed.removeAll()
+            result.ambiguous.removeAll()
+            result.environments = Array(result.environments.prefix(48))
+        }
         return result
     }
 

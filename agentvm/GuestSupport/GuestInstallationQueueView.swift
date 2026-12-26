@@ -77,6 +77,9 @@ struct GuestInstallationQueueView: View {
             Button("Cancel") { edit(.cancel(job.id)) }
         case .downloading:
             Button("Cancel Download") { edit(.cancel(job.id)) }
+        case .running where job.package != nil:
+            Button("Cancel") { edit(.cancel(job.id)) }
+                .disabled(job.cancelRequested == true || stopped)
         case .interrupted:
             Button("Check Installation") { edit(.check(job.id)) }
                 .disabled(queue.running != nil || stopped)

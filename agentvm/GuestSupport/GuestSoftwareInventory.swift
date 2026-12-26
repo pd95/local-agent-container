@@ -18,9 +18,11 @@ struct GuestSoftwareInventory: Codable, Equatable, Sendable {
 
     let observedAt: Date
     let entries: [Entry]
+    var packages: GuestPackageTools.Snapshot?
 
     var isValid: Bool {
         entries.count <= 256 && entries.allSatisfy(\.isValid) && Set(entries.map(\.id)).count == entries.count
+            && (packages?.isValid ?? true)
     }
 
     static func applications(in directories: [URL]) throws -> [Entry] {
