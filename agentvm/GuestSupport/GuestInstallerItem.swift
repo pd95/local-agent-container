@@ -12,6 +12,7 @@ struct GuestInstallerItem: Codable, Equatable, Identifiable, Sendable {
     let version: String?
     let bytes: Int64
     var kind: Kind = .codex
+    var bundleID: String?
 
     var product: String {
         kind.tool?.title ?? (name as NSString).deletingPathExtension
@@ -27,6 +28,7 @@ struct GuestInstallerItem: Codable, Equatable, Identifiable, Sendable {
             && !name.contains("/") && !name.contains(":") && !name.hasPrefix(".")
             && name.rangeOfCharacter(from: .controlCharacters) == nil
             && (version.map { GuestDetails.isVersionText($0) && !$0.hasPrefix(".") } ?? true)
+            && (bundleID.map { kind == .app && !$0.isEmpty && $0.utf8.count <= 255 } ?? true)
     }
 
     static func isVersion(_ value: String) -> Bool {

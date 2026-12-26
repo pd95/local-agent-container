@@ -7,6 +7,61 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func shutdownRetryIgnoresOnlyThePreviousFailure() {
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        let previous = UUID()
+        boot.shutdownID = previous
+        boot.shutdownFailure = "Stopped waiting"
+        #expect(boot.shutdownFailure(ignoringAttempt: previous) == nil)
+        #expect(boot.shutdownFailure(ignoringAttempt: nil) == "Stopped waiting")
+        boot.shutdownID = UUID()
+        boot.shutdownFailure = "Guest busy"
+        #expect(boot.shutdownFailure(ignoringAttempt: previous) == "Guest busy")
+    }
+
+    @Test func ignoresStaleAttentionActionsAndScopesStopWaitingToOneShutdown() throws {
+        try withRuntime { runtime in
+            let vm = runtime.record.id
+            var boot = VMBoot(id: UUID(), networkConnected: false)
+            let session = runtime.session(boot.id)
+            try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
+            let runner = try VMFileLock(at: runtime.lock)
+            let lock = try VMFileLock(at: session.appending(path: "session.lock"))
+            defer {
+                lock.release()
+                runner.release()
+            }
+            boot.shutdown = .forceAvailable
+            boot.shutdownID = UUID()
+            boot.shutdownHint = "Waiting for macOS"
+            boot.installer = .init(request: UUID(), item: "proof", phase: .attention)
+            try runtime.library.write(boot, to: runtime.statusFile)
+            let requests = boot.attention(for: vm)
+            let installer = try #require(requests.first { $0.id.reason == .installation })
+            let shutdown = try #require(requests.first { $0.id.reason == .shutdown })
+            try runtime.stopWaiting(shutdown.id)
+            #expect(FileManager.default.fileExists(atPath: runtime.stopWaitingFile(shutdown.id).path))
+            let other = try #require(boot.attention(for: UUID()).first)
+            try runtime.openAttention(other.id.notificationID)
+            let file = runtime.attentionFile(installer.id)
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            try runtime.openAttention(installer.id.notificationID)
+            #expect(FileManager.default.fileExists(atPath: file.path))
+            try FileManager.default.removeItem(at: file)
+            boot.installer?.phase = .verifying
+            boot.shutdownID = UUID()
+            try runtime.library.write(boot, to: runtime.statusFile)
+            try runtime.openAttention(installer.id.notificationID)
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            #expect(throws: AgentVMError.self) { try runtime.stopWaiting(shutdown.id) }
+            let next = try #require(boot.attention(for: vm).first)
+            #expect(!FileManager.default.fileExists(atPath: runtime.stopWaitingFile(next.id).path))
+            lock.release()
+            try runtime.openAttention(next.id.notificationID)
+            #expect(!FileManager.default.fileExists(atPath: runtime.attentionFile(next.id).path))
+        }
+    }
+
     @Test func discoversNestedApplicationsWithoutDescendingIntoBundles() throws {
         try withRuntime { runtime in
             let root = runtime.directory
@@ -284,6 +339,74 @@ struct VMDeveloperToolsRunTests {
                 try temporaryTest.checkInstallerStartup(automated: true, requirement: .normal)
             }
         }
+    }
+
+    @Test func keepsPausedQueueIntactWhenStartingDeveloperTools() throws {
+        try withRuntime { runtime in
+            let item = GuestInstallerItem(
+                id: String(repeating: "a", count: 64), name: "Codex.tar.gz", version: "0.172.0", bytes: 42)
+            let store = runtime.installationQueue
+            try store.update {
+                try $0.edit(.add(item), revision: $0.revision)
+                try $0.edit(.pause(true), revision: $0.revision)
+            }
+            let before = try store.read()
+            let job = try #require(before.jobs.first)
+            #expect(throws: AgentVMError.self) {
+                try runtime.checkInstallerStartup(automated: true, requirement: .normal)
+            }
+            try runtime.checkInstallerStartup(automated: false, requirement: .normal)
+            #expect(try store.read() == before)
+            try store.update { try $0.edit(.cancel(job.id), revision: $0.revision) }
+            try runtime.checkInstallerStartup(automated: true, requirement: .normal)
+            #expect(try store.read().paused)
+        }
+    }
+
+    @Test(arguments: [GuestDeveloperTool.codex, .xcode])
+    func savedSetupPreservesQueuedWorkInsteadOfReportingMissingMedia(_ tool: GuestDeveloperTool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let media = root.appending(path: tool == .codex ? "codex-0.177.3.tar.gz" : "Xcode.xip")
+        try Data([1, 2]).write(to: media)
+        let selection = VMInstallerSelection(tools: [tool: media], additionalFiles: [])
+        let plan = try VMSetupPlan(id: UUID(), installers: selection)
+        var record = VMRecord(
+            id: UUID(), name: "Setup Fixture", release: "27.3", build: "proof", diskGiB: 4, cpuCount: 4, memoryGiB: 8)
+        record.setupPlan = plan
+        let runtime = VMRuntime(library: library, record: record)
+        try FileManager.default.createDirectory(at: runtime.directory, withIntermediateDirectories: false)
+        let progress = VMSetupProgress(plan: plan, supportsGuest: record.supportsAgentVMGuest)
+        try library.write(progress, to: runtime.directory.appending(path: VMSetupProgress.filename))
+        let item = GuestInstallerItem(
+            id: String(repeating: "a", count: 64), name: "Codex.tar.gz", version: "0.172.0", bytes: 42)
+        let store = runtime.installationQueue
+        try store.update {
+            try $0.edit(.add(item), revision: $0.revision)
+            try $0.edit(.pause(true), revision: $0.revision)
+        }
+        let before = try store.read()
+        do {
+            _ = try await runtime.stageSavedSetup(bootID: UUID(), requirement: .normal)
+            Issue.record("Startup proceeded despite the pending installation.")
+        } catch {
+            #expect(error.localizedDescription.contains("Installation Queue"))
+        }
+        #expect(try store.read() == before)
+        #expect(try runtime.setupHistory()?[.init(tool)]?.latest.reason != .savedMediaUnavailable)
+        let claimed = try store.update {
+            try $0.edit(.pause(false), revision: $0.revision)
+            return $0.claim(boot: UUID(), session: .init(guestBoot: UUID(), user: 501, app: UUID()))
+        }
+        let job = try #require(claimed)
+        let session = try #require(job.session)
+        let attempt = try #require(job.attempt)
+        try store.update {
+            $0.record(.init(request: attempt, item: item.id, phase: .complete, version: item.version), session: session)
+        }
+        try runtime.checkInstallerStartup(automated: true, requirement: .normal)
     }
 
     @Test func defaultsNewOnlineToolsToTheOfficialSourceAndKeepsSavedLocalInstallers() {

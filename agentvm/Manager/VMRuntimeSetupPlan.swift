@@ -115,6 +115,7 @@ extension VMRuntime {
         guard let installers = media.installers else { return nil }
         let selection = progress.installerBatch(from: installers, networkConnected: networkConnected)
         guard !selection.isEmpty else { return nil }
+        if !selection.selectedTools.isEmpty { try checkQueueBeforeDeveloperTools() }
         var staged: VMDeveloperToolsRun.Staged?
         do {
             try media.verifySources(for: selection)

@@ -1,0 +1,363 @@
+import Foundation
+
+struct GuestInstallationQueue: Codable, Equatable, Sendable {
+    struct Target: Codable, Equatable, Sendable {
+        let product: String
+        let version: String?
+        let tool: GuestDeveloperTool?
+        let bundleID: String?
+
+        init(_ item: GuestInstallerItem) {
+            product = item.product
+            version = item.version
+            tool = item.kind.tool
+            bundleID = item.bundleID
+        }
+
+        init(latest tool: GuestDeveloperTool) {
+            product = tool.title
+            version = nil
+            self.tool = tool
+            bundleID = nil
+        }
+
+        var title: String { [product, version].compactMap { $0 }.joined(separator: " ") }
+    }
+
+    struct Job: Codable, Equatable, Identifiable, Sendable {
+        enum State: String, Codable, Sendable {
+            case waiting, running, interrupted, checking, verified, failed, manual, canceled
+        }
+
+        let id: UUID
+        var target: Target
+        var media: GuestInstallerItem?
+        var latestCompatible: Bool?
+        let prerequisite: UUID?
+        var state: State = .waiting
+        var attempt: UUID?
+        var check: UUID?
+        var checkInconclusive: Bool?
+        var boot: UUID?
+        var session: GuestShutdown.Session?
+        var observedVersion: String?
+        var observedBuild: String?
+        var needsFirstLaunch: Bool?
+        var superseded: Bool?
+        var launchForSetup: Bool?
+        var progress: GuestInstallerWire.Progress?
+
+        var firstLaunchCheck: Bool { target.tool == .xcode && media == nil }
+
+        var title: String {
+            switch state {
+            case .waiting: latestCompatible == true && media == nil ? "Latest Compatible · On startup" : "Queued"
+            case .running: progress?.title ?? "Starting…"
+            case .checking: firstLaunchCheck ? "Checking first launch…" : "Checking installation…"
+            case .interrupted:
+                checkInconclusive == true
+                    ? "Couldn’t verify. Check in Guest before retrying."
+                    : "Interrupted. Check installation before retrying."
+            case .verified:
+                if superseded == true {
+                    "Xcode changed. Check or dismiss this result."
+                } else if needsFirstLaunch == true {
+                    "Open Xcode to finish setup."
+                } else if firstLaunchCheck {
+                    "Ready · \(observedVersion ?? "") (\(observedBuild ?? ""))"
+                } else {
+                    observedVersion.map { "Verified \($0)" } ?? "Verified"
+                }
+            case .failed: firstLaunchCheck ? "Couldn’t verify Xcode" : "Installation not verified"
+            case .manual: "Finish in Guest. Installation unverified."
+            case .canceled: "Canceled"
+            }
+        }
+    }
+
+    enum Edit: Codable, Sendable {
+        case add(GuestInstallerItem, after: UUID? = nil)
+        case latestCodex(after: UUID? = nil)
+        case checkXcode
+        case openXcodeForSetup
+        case pause(Bool)
+        case move(UUID, earlier: Bool)
+        case cancel(UUID)
+        case check(UUID)
+        case retry(UUID)
+        case retryUnverified(UUID)
+        case discard(UUID)
+        case clearCompleted
+    }
+
+    enum Observation: Codable, Sendable {
+        case installed(String)
+        case absent
+        case unknown
+        case xcode(version: String, build: String, ready: Bool)
+    }
+
+    let vm: UUID
+    private(set) var revision: UUID
+    private(set) var jobs: [Job] = []
+    private(set) var paused = false
+    private(set) var shutdown: Shutdown?
+
+    struct Shutdown: Codable, Equatable, Sendable {
+        let boot: UUID
+        let job: UUID
+    }
+
+    init(vm: UUID) {
+        self.vm = vm
+        revision = vm
+    }
+
+    var running: Job? { jobs.first { $0.state == .running || $0.state == .checking } }
+    var waiting: [Job] { jobs.filter { $0.state == .waiting } }
+    var canStartNow: Bool { !paused && running == nil && waiting.isEmpty }
+    var hasUnfinishedWork: Bool {
+        jobs.contains {
+            ($0.state != .verified && $0.state != .canceled) || $0.needsFirstLaunch == true || $0.superseded == true
+        }
+    }
+    var next: Job? { canDispatch ? waiting.first { blocker(for: $0) == nil } : nil }
+    var firstLaunchJob: Job? { jobs.first { $0.needsFirstLaunch == true && $0.superseded != true } }
+    private var canDispatch: Bool { !paused && running == nil }
+
+    func blocker(for job: Job) -> Job? {
+        guard let id = job.prerequisite else { return nil }
+        return jobs.first {
+            $0.id == id && ($0.state != .verified || $0.needsFirstLaunch == true || $0.superseded == true)
+        }
+    }
+
+    mutating func edit(_ edit: Edit, revision expected: UUID) throws {
+        guard expected == revision else { throw GuestDeveloperToolsError("The queue changed. Refresh and try again.") }
+        switch edit {
+        case .add(let item, let after):
+            let pending: [Job.State] = [.waiting, .running, .checking, .interrupted]
+            guard item.isValid, jobs.count < 40, after == nil || jobs.contains(where: { $0.id == after }),
+                !jobs.contains(where: { $0.media == item && pending.contains($0.state) })
+            else { throw GuestDeveloperToolsError("Check the selection, queue size and prerequisite.") }
+            jobs.append(.init(id: UUID(), target: .init(item), media: item, prerequisite: after))
+        case .latestCodex(let after):
+            guard jobs.count < 40, after == nil || jobs.contains(where: { $0.id == after }),
+                !waiting.contains(where: { $0.latestCompatible == true && $0.media == nil })
+            else { throw unavailable }
+            jobs.append(
+                .init(
+                    id: UUID(), target: .init(latest: .codex), media: nil, latestCompatible: true, prerequisite: after))
+        case .checkXcode, .openXcodeForSetup:
+            let pending = jobs.contains { $0.firstLaunchCheck && ($0.state == .waiting || $0.state == .checking) }
+            guard jobs.count < 40, !pending else { throw unavailable }
+            var job = Job(id: UUID(), target: .init(latest: .xcode), media: nil, prerequisite: nil)
+            if case .openXcodeForSetup = edit { job.launchForSetup = true }
+            jobs.append(job)
+        case .pause(let value):
+            paused = value
+        case .move(let id, let earlier):
+            let order = jobs.indices.filter { jobs[$0].state == .waiting }
+            guard let position = order.firstIndex(where: { jobs[$0].id == id }) else { throw unavailable }
+            let next = position + (earlier ? -1 : 1)
+            guard order.indices.contains(next) else { throw unavailable }
+            jobs.swapAt(order[position], order[next])
+        case .cancel(let id):
+            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .waiting }) else {
+                throw unavailable
+            }
+            jobs[index].state = .canceled
+        case .check(let id):
+            guard running == nil, let index = jobs.firstIndex(where: { $0.id == id && $0.state == .interrupted })
+            else { throw unavailable }
+            jobs[index].state = .checking
+            jobs[index].session = nil
+            jobs[index].checkInconclusive = nil
+        case .retry(let id):
+            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .failed }) else {
+                throw unavailable
+            }
+            reset(index)
+        case .retryUnverified(let id):
+            let match = jobs.firstIndex { $0.id == id && $0.state == .interrupted && $0.checkInconclusive == true }
+            guard let index = match else { throw unavailable }
+            reset(index)
+        case .discard(let id):
+            let removable: [Job.State] = [.failed, .manual, .interrupted]
+            let match = jobs.firstIndex {
+                $0.id == id && (removable.contains($0.state) || $0.needsFirstLaunch == true || $0.superseded == true)
+            }
+            guard let index = match else {
+                throw unavailable
+            }
+            jobs[index].state = .canceled
+            jobs[index].needsFirstLaunch = nil
+            jobs[index].superseded = nil
+        case .clearCompleted:
+            let required = Set(jobs.compactMap(\.prerequisite))
+            jobs.removeAll {
+                ($0.state == .verified || $0.state == .canceled) && $0.needsFirstLaunch != true
+                    && $0.superseded != true
+                    && !required.contains($0.id)
+            }
+        }
+        shutdown = nil
+        revision = UUID()
+    }
+
+    mutating func schedule(_ edit: Edit, revision: UUID, shutdownBoot: UUID?) throws {
+        guard canStartNow, !hasUnfinishedWork else {
+            throw GuestDeveloperToolsError("Finish the existing queue before starting a dedicated installation boot.")
+        }
+        let count = jobs.count
+        try self.edit(edit, revision: revision)
+        guard jobs.count == count + 1, let job = jobs.last, blocker(for: job) == nil else { throw unavailable }
+        if let shutdownBoot { shutdown = .init(boot: shutdownBoot, job: job.id) }
+    }
+
+    mutating func disarmShutdown(boot: UUID) {
+        guard shutdown?.boot == boot else { return }
+        shutdown = nil
+        revision = UUID()
+    }
+
+    mutating func takeShutdown(boot: UUID, session: GuestShutdown.Session) -> Bool {
+        guard let shutdown, shutdown.boot == boot, let job = jobs.first(where: { $0.id == shutdown.job }),
+            job.state == .verified, job.boot == boot, job.session == session, job.progress?.phase == .complete,
+            job.progress?.needsFirstLaunch != true, canStartNow
+        else { return false }
+        disarmShutdown(boot: boot)
+        return true
+    }
+
+    mutating func resolveLatest(_ item: GuestInstallerItem?, revision expected: UUID) throws {
+        guard expected == revision, let job = next, job.latestCompatible == true, job.media == nil,
+            let index = jobs.firstIndex(where: { $0.id == job.id })
+        else { throw unavailable }
+        if let item, item.kind == .codex, item.isValid, let version = item.version,
+            GuestInstallerItem.isVersion(version)
+        {
+            jobs[index].media = item
+            jobs[index].target = .init(item)
+        } else {
+            jobs[index].state = .failed
+            shutdown = nil
+        }
+        revision = UUID()
+    }
+
+    private var unavailable: GuestDeveloperToolsError {
+        GuestDeveloperToolsError("This job is no longer available for that action.")
+    }
+
+    private mutating func reset(_ index: Int) {
+        jobs[index].state = .waiting
+        jobs[index].attempt = nil
+        jobs[index].check = nil
+        jobs[index].checkInconclusive = nil
+        jobs[index].boot = nil
+        jobs[index].session = nil
+        jobs[index].progress = nil
+        jobs[index].observedVersion = nil
+        jobs[index].observedBuild = nil
+        jobs[index].needsFirstLaunch = nil
+    }
+
+    mutating func claim(boot: UUID, session: GuestShutdown.Session, recovering: Bool = false) -> Job? {
+        if let shutdown, shutdown.boot != boot { disarmShutdown(boot: shutdown.boot) }
+        if let active = running {
+            if active.boot == boot, active.session == session, !recovering {
+                return active.state == .checking ? active : nil
+            }
+            guard let index = jobs.firstIndex(where: { $0.id == active.id }) else { return nil }
+            jobs[index].state = .checking
+            shutdown = nil
+            jobs[index].check = UUID()
+            jobs[index].boot = boot
+            jobs[index].session = session
+            revision = UUID()
+            return jobs[index]
+        }
+        guard let next, next.media != nil || next.firstLaunchCheck,
+            let index = jobs.firstIndex(where: { $0.id == next.id })
+        else { return nil }
+        jobs[index].state = next.firstLaunchCheck ? .checking : .running
+        if next.firstLaunchCheck { jobs[index].check = UUID() }
+        jobs[index].boot = boot
+        jobs[index].session = session
+        jobs[index].attempt = UUID()
+        revision = UUID()
+        let dispatch = jobs[index]
+        // A lost reply may repeat a read-only check, but must never reopen Xcode.
+        jobs[index].launchForSetup = nil
+        return dispatch
+    }
+
+    mutating func record(_ progress: GuestInstallerWire.Progress, session: GuestShutdown.Session) {
+        let match = jobs.firstIndex {
+            $0.state == .running && $0.attempt == progress.request && $0.session == session
+        }
+        guard let index = match else { return }
+        jobs[index].progress = progress
+        switch progress.phase {
+        case .complete:
+            jobs[index].observedVersion = progress.version
+            jobs[index].observedBuild = progress.build
+            jobs[index].needsFirstLaunch = progress.needsFirstLaunch
+            jobs[index].state = .verified
+            if progress.needsFirstLaunch == true { shutdown = nil }
+        case .manual:
+            jobs[index].state = .manual
+            shutdown = nil
+        case .failed:
+            jobs[index].state = .interrupted
+            shutdown = nil
+        default: break
+        }
+        revision = UUID()
+    }
+
+    mutating func checked(
+        job: UUID, attempt: UUID, check: UUID, session: GuestShutdown.Session, result: Observation
+    ) throws {
+        let match = jobs.firstIndex {
+            $0.id == job && $0.attempt == attempt && $0.check == check && $0.session == session
+                && $0.state == .checking
+        }
+        guard let index = match else { throw unavailable }
+        if jobs[index].firstLaunchCheck {
+            guard case .xcode(let version, let build, let ready) = result,
+                GuestDetails.isVersionText(version), GuestDetails.isVersionText(build)
+            else {
+                jobs[index].state = .failed
+                revision = UUID()
+                return
+            }
+            jobs[index].state = .verified
+            jobs[index].observedVersion = version
+            jobs[index].observedBuild = build
+            jobs[index].needsFirstLaunch = !ready
+            let xcodeJobs = jobs.indices.filter { jobs[$0].target.tool == .xcode && jobs[$0].state == .verified }
+            for i in xcodeJobs {
+                let matches = jobs[i].observedVersion == version && jobs[i].observedBuild == build
+                jobs[i].superseded = !matches
+                if !matches { continue }
+                jobs[i].needsFirstLaunch = !ready
+                jobs[i].progress?.needsFirstLaunch = !ready
+            }
+            revision = UUID()
+            return
+        }
+        switch result {
+        case .installed(let version) where version == jobs[index].target.version:
+            jobs[index].state = .verified
+            jobs[index].observedVersion = version
+        case .absent, .installed:
+            jobs[index].state = .failed
+        case .unknown, .xcode:
+            jobs[index].state = .interrupted
+            jobs[index].checkInconclusive = true
+        }
+        revision = UUID()
+    }
+}

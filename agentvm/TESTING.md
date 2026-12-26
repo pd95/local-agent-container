@@ -253,6 +253,35 @@ For an independent app check, prepare a fresh pair and run
 synthetic applications and stages a standalone bundle, ZIP and disk image
 on one offline boot. The test checks inventory and removes the workspace.
 
+### Installation queue and VM attention
+
+Use the prepared restore seed and **AgentVM Console-Free Proof** on My Mac.
+For each of these tests, first run
+`VMGuestCommandProofTests/preparesOfflineInstallerProof()` on a fresh proof
+workspace. Use both Codex archives listed above for the first two tests.
+
+- `VMGuestCommandProofTests/runsOfflineInstallationQueueAcrossRestart()`
+  checks an offline queue with Guest Commands disabled and a second VM
+  running. It restores a pre-result snapshot after a real installation
+  to simulate a lost receipt. Check that the first attempt is verified
+  without new staging, pause survives, the second version installs after
+  resume and the missing-Xcode check reports an unverified result.
+- `VMGuestCommandProofTests/schedulesOfflineInstallationAndStopsOnlyItsOwnBoot()`
+  checks reorder and cancellation while stopped, stale edits after launch,
+  latest and exact versions, clean shutdown of the dedicated installation
+  boot and a clone with an empty queue.
+- `VMGuestCommandProofTests/routesClosedConsoleInstallationApproval()`
+  sends a synthetic ZIP with two apps to the first VM. When its console
+  opens, choose **Cancel** in Guest. Check that the pending request clears
+  and the other VM stays headless. This test invokes the same routing
+  path as the notification action. To test macOS delivery separately,
+  enable VM notifications in Manager and click the background alert.
+
+In **AgentVM Mac Proofs**, run `VMInstallationQueueTests`,
+`VMConsoleToolbarTests`, `ConsolePlacementTests` and
+`VMDeveloperToolsRunTests` for queue recovery, stale actions, request
+isolation, toolbar restoration and notice layout.
+
 ### Offline Guest updates
 
 Build the **AgentVM** scheme twice without changing the Guest sources. Check

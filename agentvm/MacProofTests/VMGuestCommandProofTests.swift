@@ -21,6 +21,287 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func routesClosedConsoleInstallationApproval() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == bases.first?.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let vm = vms[0]
+        let other = vms[1]
+        let items = try makeProofApplications(in: VMInstallerLibrary(library: work.library), multipleApps: true)
+        let zip = try #require(items.first { $0.kind == .zip })
+        do {
+            let boot = try await startOfflineQueue(vm)
+            let second = try await startOfflineQueue(other)
+            let first = try await readyForQueue(vm, boot: boot)
+            try await vm.install(zip, boot: first)
+            let deadline = ContinuousClock.now + .seconds(75)
+            while .now < deadline, vm.status()?.installer?.phase != .attention {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let current = try #require(vm.status())
+            let request = try #require(current.attention(for: vm.record.id).first)
+            try #require(request.actionable && request.id.reason == .installation)
+            try #require(current.consoleVisible == false && current.guestCommandSocket == nil)
+            try #require(other.status()?.attention(for: other.record.id).isEmpty == true)
+            try other.openAttention(request.id.notificationID)
+            try vm.openAttention(request.id.notificationID)
+            let until = ContinuousClock.now + .seconds(140)
+            while .now < until, vm.status()?.installer?.busy == true {
+                try #require(other.status()?.consoleVisible == false)
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let resolved = try #require(vm.status())
+            try #require(resolved.installer?.phase == .failed && resolved.attention(for: vm.record.id).isEmpty)
+            try #require(resolved.consoleVisible == true && resolved.id == boot.id)
+            try vm.openAttention(request.id.notificationID)
+            try #require(!FileManager.default.fileExists(atPath: vm.attentionFile(request.id).path))
+            try #require(other.status()?.id == second.id && other.status()?.installer == nil)
+            for (runtime, current) in [(vm, boot), (other, second)] {
+                try runtime.request(.stop, boot: current)
+                try await runtime.waitForCleanShutdown(bootID: current.id)
+            }
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+        } catch {
+            for runtime in vms { try await retireUnavailableGuest(runtime) }
+            throw error
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func schedulesOfflineInstallationAndStopsOnlyItsOwnBoot() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let base = try #require(bases.first)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == base.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let vm = vms[0]
+        let other = vms[1]
+        let store = VMInstallerLibrary(library: work.library)
+        let installers = checkout.appending(path: "agentvm/.agentvm/installers")
+        let items = try await Task.detached {
+            try ["0.172.0", "0.177.3"].map { version in
+                if let item = try store.catalog().first(where: { $0.version == version }) { return item }
+                let archive = installers.appending(path: "codex-package-aarch64-apple-darwin-\(version).tar.gz")
+                return try store.importInstaller(archive)
+            }
+        }.value
+        do {
+            let previous = try other.installationQueue.read()
+            if previous.jobs.map(\.state) == [.canceled, .verified] {
+                let latest = try vm.installationQueue.read()
+                let started = try #require(latest.jobs.first?.boot)
+                let ordinary = try #require(previous.jobs.last?.boot)
+                try #require(vm.hasCleanShutdown(bootID: started) && other.hasCleanShutdown(bootID: ordinary))
+                try #require(latest.jobs.map(\.state) == [.verified])
+                try #require(latest.jobs.first?.media == items[1] && latest.shutdown == nil)
+                try #require(latest.jobs.first?.observedVersion == items[1].version)
+                try #require(previous.jobs.first?.media == items[1] && previous.jobs.last?.media == items[0])
+                try #require(previous.jobs.last?.observedVersion == items[0].version)
+                try await verifyQueueCloneIsolation(other, item: items[1], work: work, checkpoint: checkpoint)
+                return
+            }
+            try other.editStoppedQueue(.add(items[0]), revision: other.installationQueue.read().revision)
+            let before = try other.installationQueue.read()
+            try other.editStoppedQueue(.add(items[1]), revision: before.revision)
+            let pending = try other.installationQueue.read()
+            let extra = try #require(pending.waiting.last)
+            try other.editStoppedQueue(.move(extra.id, earlier: true), revision: pending.revision)
+            let moved = try other.installationQueue.read()
+            try #require(moved.waiting.first?.id == extra.id)
+            try other.editStoppedQueue(.cancel(extra.id), revision: moved.revision)
+            let stopped = try other.installationQueue.read()
+            try #require(stopped.waiting.map(\.media) == [items[0]])
+            let scheduled = VMRuntime.ScheduledInstallation(
+                edit: .latestCodex(), revision: try vm.installationQueue.read().revision, shutDownWhenFinished: true)
+            let started = try await vm.start(
+                showConsole: false, offline: true, guestCommands: false, scheduled: scheduled)
+            let ordinary = try await startOfflineQueue(other)
+            let exact = try await waitForQueue(other, boot: ordinary) { $0.jobs.last?.state == .verified }
+            try #require(exact.jobs.first?.id == extra.id && exact.jobs.first?.state == .canceled)
+            try #require(exact.jobs.last?.id == before.jobs.first?.id && exact.jobs.last?.media == items[0])
+            try #require(exact.jobs.last?.observedVersion == "0.172.0")
+            try #require(throws: AgentVMError.self) {
+                try other.editStoppedQueue(.pause(true), revision: stopped.revision)
+            }
+            try await vm.waitForCleanShutdown(bootID: started.id, timeout: .seconds(120))
+            let finished = try vm.installationQueue.read()
+            try #require(finished.jobs.map(\.state) == [.verified])
+            try #require(finished.jobs.first?.observedVersion == "0.177.3")
+            try #require(finished.jobs.first?.media == items[1] && finished.shutdown == nil)
+            try #require(other.status()?.id == ordinary.id && other.status()?.shutdown == nil)
+            try other.request(.stop, boot: ordinary)
+            try await other.waitForCleanShutdown(bootID: ordinary.id)
+            try await verifyQueueCloneIsolation(other, item: items[1], work: work, checkpoint: checkpoint)
+        } catch {
+            for runtime in vms { try await retireUnavailableGuest(runtime) }
+            throw error
+        }
+    }
+
+    private func verifyQueueCloneIsolation(
+        _ other: VMRuntime, item: GuestInstallerItem, work: AssistedRestoreCheckpoint,
+        checkpoint: AssistedRestoreCheckpoint.Record
+    ) async throws {
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let base = try #require(bases.first)
+        try other.editStoppedQueue(.add(item), revision: other.installationQueue.read().revision)
+        var options = VMCloneOptions(base: base)
+        options.name = "AgentVM Proof — Queue Isolation"
+        let clone = try await VMCloneStore(library: work.library).createVM(from: other.record, options: options)
+        let cloned = VMRuntime(library: work.library, record: clone)
+        try #require(try cloned.installationQueue.read().jobs.isEmpty)
+        try #require(try other.installationQueue.read().waiting.count == 1)
+        try work.removeCloneWorkspace(
+            matching: checkpoint, records: records + [clone], revisions: bases, workspace: .installerLibrary)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func runsOfflineInstallationQueueAcrossRestart() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == bases.first?.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let vm = vms[0]
+        let other = vms[1]
+        let store = VMInstallerLibrary(library: work.library)
+        let installers = checkout.appending(path: "agentvm/.agentvm/installers")
+        let items = try await Task.detached {
+            try ["0.172.0", "0.177.3"].map { version in
+                if let item = try store.catalog().first(where: { $0.version == version }) { return item }
+                let archive = installers.appending(path: "codex-package-aarch64-apple-darwin-\(version).tar.gz")
+                return try store.importInstaller(archive)
+            }
+        }.value
+        do {
+            let started = try await startOfflineQueue(vm)
+            let isolated = try await startOfflineQueue(other)
+            let first = try await readyForQueue(vm, boot: started)
+            let queue = vm.installationQueue
+            try await vm.editQueue(.pause(true), revision: queue.read().revision, boot: first)
+            try await vm.install(items[0], boot: first)
+            let initial = try queue.read()
+            let firstJob = try #require(initial.jobs.first)
+            try await vm.editQueue(.add(items[1], after: firstJob.id), revision: initial.revision, boot: first)
+            let pending = try queue.read()
+            try #require(pending.paused && pending.waiting.count == 2)
+            try await vm.editQueue(.pause(false), revision: pending.revision, boot: first)
+            let claimed = try await waitForQueue(vm, boot: first) { $0.running?.id == firstJob.id }
+            try await vm.editQueue(.pause(true), revision: queue.read().revision, boot: first)
+            let completed = try await waitForQueue(vm, boot: first) {
+                $0.jobs.first?.state == .verified && $0.waiting.count == 1
+            }
+            try #require(completed.paused && completed.jobs.first?.observedVersion == "0.172.0")
+            try #require(try other.installationQueue.read().jobs.isEmpty)
+            try #require(other.status()?.id == isolated.id && other.status()?.installer == nil)
+            try vm.request(.stop, boot: first)
+            try await vm.waitForCleanShutdown(bootID: first.id)
+            // Restore the durable pre-result snapshot to simulate a lost receipt after the real install.
+            var interrupted = claimed
+            try interrupted.edit(.pause(true), revision: interrupted.revision)
+            try vm.library.write(interrupted, to: vm.directory.appending(path: "installation-queue.json"))
+            let restarted = try await startOfflineQueue(vm)
+            let recovered = try await waitForQueue(vm, boot: restarted) { $0.jobs.first?.state == .verified }
+            try #require(recovered.paused && recovered.waiting.count == 1)
+            try #require(recovered.jobs.first?.attempt == claimed.running?.attempt)
+            try #require(vm.status()?.installer == nil)
+            try await vm.editQueue(.pause(false), revision: recovered.revision, boot: restarted)
+            let finished = try await waitForQueue(vm, boot: restarted) {
+                $0.jobs.last?.state == .verified
+                    && GuestSoftwareInventory.read(from: vm.directory)?.entries.contains(where: {
+                        $0.id == "codex" && $0.version == "0.177.3"
+                    }) == true
+            }
+            try #require(finished.jobs.map(\.observedVersion) == ["0.172.0", "0.177.3"])
+            try await vm.editQueue(.checkXcode, revision: finished.revision, boot: restarted)
+            let deadline = ContinuousClock.now + .seconds(45)
+            while .now < deadline, try vm.installationQueue.read().jobs.last?.state != .failed {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let check = try #require(try vm.installationQueue.read().jobs.last)
+            try #require(check.firstLaunchCheck && check.media == nil && check.state == .failed)
+            try #require(vm.status()?.installer?.request == finished.jobs.last?.attempt)
+            try #require(vm.status()?.guestCommandSocket == nil)
+            try #require(other.status()?.id == isolated.id && other.status()?.installer == nil)
+            try #require(try other.installationQueue.read().jobs.isEmpty)
+            for (runtime, boot) in [(vm, restarted), (other, isolated)] {
+                try runtime.request(.stop, boot: boot)
+                try await runtime.waitForCleanShutdown(bootID: boot.id)
+            }
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+        } catch {
+            for runtime in vms { try await retireUnavailableGuest(runtime) }
+            throw error
+        }
+    }
+
+    private func startOfflineQueue(_ vm: VMRuntime) async throws -> VMBoot {
+        let boot = try await vm.start(showConsole: false, offline: true, guestCommands: false)
+        return try await readyForQueue(vm, boot: boot)
+    }
+
+    private func readyForQueue(_ vm: VMRuntime, boot: VMBoot) async throws -> VMBoot {
+        let deadline = ContinuousClock.now + .seconds(90)
+        while .now < deadline {
+            if let current = vm.status(), current.id == boot.id, let report = current.liveGuestBuild(),
+                report.supportsQueue == true, let offered = report.offered,
+                !report.installed.needsUpdate(from: offered), current.guestUpdate?.pending != true
+            {
+                try #require(current.consoleVisible == false && current.guestCommandSocket == nil)
+                try #require(!current.networkConnected)
+                return current
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("Guest did not report installation queue support.")
+    }
+
+    private func waitForQueue(
+        _ vm: VMRuntime, boot: VMBoot, until: (GuestInstallationQueue) -> Bool
+    ) async throws -> GuestInstallationQueue {
+        let deadline = ContinuousClock.now + .seconds(95)
+        while .now < deadline {
+            let current = try #require(vm.status())
+            try #require(current.id == boot.id && current.consoleVisible == false)
+            try #require(current.guestCommandSocket == nil && !current.networkConnected)
+            let queue = try vm.installationQueue.read()
+            if until(queue) { return queue }
+            if queue.jobs.contains(where: { $0.state == .failed || $0.state == .interrupted }) {
+                throw AgentVMError("Installation interrupted: \(queue.jobs.map(\.title))")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw AgentVMError("Timed out waiting for \(try vm.installationQueue.read().jobs.map(\.title)).")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func installsOfflineApplicationFormats() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
@@ -69,12 +350,15 @@ struct VMGuestCommandProofTests {
         }
     }
 
-    private func makeProofApplications(in store: VMInstallerLibrary) throws -> [GuestInstallerItem] {
+    private func makeProofApplications(
+        in store: VMInstallerLibrary, multipleApps: Bool = false
+    ) throws -> [GuestInstallerItem] {
         let root = store.library.root.appending(path: UUID().uuidString)
         let files = FileManager.default
         try files.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: root) }
-        return try ["app", "zip", "dmg"].map { format in
+        let formats = multipleApps ? ["zip"] : ["app", "zip", "dmg"]
+        return try formats.map { format in
             let folder = root.appending(path: format)
             let app = folder.appending(path: "Nested/Proof-\(format).app")
             let executable = app.appending(path: "Contents/MacOS/Proof")
@@ -87,6 +371,9 @@ struct VMGuestCommandProofTests {
             ]
             let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             try data.write(to: app.appending(path: "Contents/Info.plist"))
+            if multipleApps {
+                try files.copyItem(at: app, to: folder.appending(path: "Nested/Second.app"))
+            }
             if format == "app" { return try store.importInstaller(app) }
             let archive = root.appending(path: "Proof.\(format)")
             let process = Process()

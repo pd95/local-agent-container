@@ -147,6 +147,8 @@ final class GuestInstallerController {
     private(set) var busy = false
     private(set) var message: String?
     private(set) var problem: String?
+    private(set) var queue: GuestInstallationQueue?
+    private(set) var editingQueue = false
     @ObservationIgnored private var polling = false
     @ObservationIgnored private var lastSession: GuestShutdown.Session?
     @ObservationIgnored private var inventoryDue = true
@@ -209,10 +211,14 @@ final class GuestInstallerController {
     }
 
     func poll(session: GuestShutdown.Session, show: @escaping @MainActor () -> Void) {
-        guard !polling, !busy, !showingPicker else { return }
+        guard !polling, !busy else { return }
         polling = true
         Task {
             defer { polling = false }
+            if showingPicker {
+                await refreshQueue(session)
+                if queue == nil { return }
+            }
             guard let result = try? await GuestInstallerWire.send(.poll, session: session) else {
                 lastSession = nil
                 return
@@ -222,8 +228,27 @@ final class GuestInstallerController {
                 inventoryDue = true
             }
             if case .refreshInventory = result { inventoryDue = true }
+            if case .checkXcode(let job, let attempt, let check, let launchForSetup) = result {
+                var observed = await GuestSetupXcode.checkFirstLaunch()
+                if launchForSetup, case .xcode(_, _, false) = observed {
+                    if NSWorkspace.shared.open(GuestSetupXcode.application) {
+                        observed = await GuestSetupXcode.checkFirstLaunch()
+                    } else {
+                        observed = .unknown
+                    }
+                }
+                _ = try? await GuestInstallerWire.send(
+                    .checked(job: job, attempt: attempt, check: check, result: observed), session: session)
+                inventoryDue = true
+            }
+            if case .check(let job, let attempt, let check, let target) = result {
+                let observed = await observe(target)
+                _ = try? await GuestInstallerWire.send(
+                    .checked(job: job, attempt: attempt, check: check, result: observed), session: session)
+                inventoryDue = true
+            }
             if case .install(let id, let item) = result,
-                item.isValid, !busy, !showingPicker
+                item.isValid, !busy, !showingPicker || queue != nil
             {
                 await install(item, session: session, managerRequest: id)
                 if problem != nil { show() }
@@ -232,8 +257,58 @@ final class GuestInstallerController {
         }
     }
 
+    private func observe(_ target: GuestInstallationQueue.Target) async -> GuestInstallationQueue.Observation {
+        if let tool = target.tool {
+            switch await GuestToolInstallation.detect(tool) {
+            case .installed(let version, _, true): return .installed(version)
+            case .notDetected: return .absent
+            default: return .unknown
+            }
+        }
+        guard let id = target.bundleID else { return .unknown }
+        let directories = applicationFolders
+        let task = Task.detached(priority: .utility) {
+            try GuestSoftwareInventory.applications(in: directories)
+        }
+        guard let apps = try? await task.value else { return .unknown }
+        guard let app = apps.first(where: { $0.id == id }) else { return .absent }
+        guard let version = app.version else { return .unknown }
+        return .installed(version)
+    }
+
+    private func refreshQueue(_ session: GuestShutdown.Session) async {
+        guard !editingQueue else { return }
+        let revision = queue?.revision
+        guard case .queue(let current) = try? await GuestInstallerWire.send(.queue, session: session),
+            !editingQueue, queue?.revision == revision
+        else { return }
+        queue = current
+    }
+
+    func editQueue(_ edit: GuestInstallationQueue.Edit, session: GuestShutdown.Session) async {
+        guard let queue, !editingQueue else { return }
+        editingQueue = true
+        defer { editingQueue = false }
+        do {
+            let operation = GuestInstallerWire.Operation.edit(edit, revision: queue.revision)
+            guard case .queue(let updated) = try await GuestInstallerWire.send(operation, session: session) else {
+                throw GuestDeveloperToolsError("Could not update the installation queue.")
+            }
+            self.queue = updated
+            problem = nil
+            if case .add = edit {
+                showingPicker = false
+            }
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
     func refresh(session: GuestShutdown.Session) async {
-        guard !busy else { return }
+        guard !busy else {
+            await refreshQueue(session)
+            return
+        }
         busy = true
         defer { busy = false }
         problem = nil
@@ -243,6 +318,7 @@ final class GuestInstallerController {
                 entries.allSatisfy(\.isValid)
             else { throw GuestDeveloperToolsError("Could not read the Mac installer library.") }
             items = entries
+            await refreshQueue(session)
         } catch {
             items = []
             problem = error.localizedDescription
@@ -302,12 +378,19 @@ final class GuestInstallerController {
             }
             let job = try GuestDeveloperToolsJob.read(from: folder, id: request).job
             guard media.matches(job) else { throw GuestDeveloperToolsError("The selected installer changed.") }
-            _ = try await GuestInstallerWire.send(.attention(request: request), session: session)
             let controller = GuestDeveloperToolsController()
+            var awaitingApproval = !job.administratorMedia.isEmpty
+            if awaitingApproval {
+                _ = try await GuestInstallerWire.send(.attention(request: request), session: session)
+            }
             guard controller.receive(request, managed: true) else {
                 throw GuestDeveloperToolsError("The installer is unavailable.")
             }
             while controller.report?.phase.isFinished != true {
+                if awaitingApproval, controller.report?.phase == .installing {
+                    awaitingApproval = false
+                    _ = try? await GuestInstallerWire.send(.continuing(request: request), session: session)
+                }
                 try await Task.sleep(for: .milliseconds(250))
             }
             try await release(request, session: session)
@@ -320,7 +403,8 @@ final class GuestInstallerController {
                 throw GuestDeveloperToolsError("Could not verify the installed tool.")
             }
             let finished = GuestInstallerWire.Operation.finish(
-                request: request, version: actual, needsFirstLaunch: result.needsFirstLaunch == true)
+                request: request, version: actual, needsFirstLaunch: result.needsFirstLaunch == true,
+                build: result.build)
             _ = try await GuestInstallerWire.send(finished, session: session)
             message = result.needsFirstLaunch == true ? "Open Xcode to finish setup." : "\(tool.title) installed."
             showingPicker = false
@@ -342,6 +426,9 @@ final class GuestInstallerController {
             let apps = try await Task.detached { try installer.findApplications(in: local) }.value
             if apps.count > 1 { _ = try await GuestInstallerWire.send(.attention(request: request), session: session) }
             let app = try installer.chooseApplication(apps)
+            if apps.count > 1 {
+                _ = try? await GuestInstallerWire.send(.continuing(request: request), session: session)
+            }
             let version = try await Task.detached { try installer.installApp(app) }.value
             let result = GuestInstallerWire.Operation.finish(request: request, version: version, verified: true)
             _ = try await GuestInstallerWire.send(result, session: session)

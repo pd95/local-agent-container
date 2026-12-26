@@ -30,6 +30,9 @@ enum AgentVMEntry {
             app.run()
         default:
             if environment["XCTestConfigurationFilePath"] == nil, !VMManagerActivation.shared.claim() { return }
+            if environment["XCTestConfigurationFilePath"] == nil {
+                VMAttentionNotifications.shared.register(in: .configured())
+            }
             AgentVMApp.main()
         }
     }
@@ -88,6 +91,7 @@ enum AgentVMEntry {
                 cltGrant: cltGrant, startsGuestCommands: guestCommands, skipGuestUpdate: skipGuestUpdate)
             let application = NSApplication.shared
             application.setActivationPolicy(.accessory)
+            VMAttentionNotifications.shared.register(in: library)
             application.delegate = runner
             withExtendedLifetime(runner) { application.run() }
             withExtendedLifetime(runner) { exit(runner.exitCode) }

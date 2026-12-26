@@ -4,6 +4,25 @@ import Foundation
 import SwiftUI
 import Virtualization
 
+struct VMAttention: Identifiable, Equatable, Sendable {
+    enum Reason: String, Sendable {
+        case installation, shutdown
+    }
+
+    struct ID: Hashable, Sendable {
+        let vm: UUID
+        let boot: UUID
+        let workflow: UUID
+        let reason: Reason
+    }
+
+    let id: ID
+    let message: String
+    let actionable: Bool
+
+    var action: String { "Open Console" }
+}
+
 struct VMBoot: Codable, Equatable, Sendable {
     struct ClockReading: Codable, Equatable, Sendable {
         let guestBoot: UUID
@@ -23,6 +42,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     let id: UUID
     var networkConnected: Bool
     var shutdown: Shutdown?
+    var shutdownID: UUID?
     var shutdownHint: String?
     var shutdownFailure: String?
     var shutdownSession: GuestShutdown.Session?
@@ -35,6 +55,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuildObservedAt: TimeInterval?
     var guestUpdateControl: String?
     var installer: GuestInstallerWire.Progress?
+    var xcodeFirstLaunch: UUID?
     var inventoryProblem: String?
     var guestUpdate: GuestUpdate.Phase?
     var guestUpdateFinishedAt: TimeInterval?
@@ -64,6 +85,34 @@ struct VMBoot: Codable, Equatable, Sendable {
         var connectivityProof: [GuestConnectivityProof]?
         var connectivityProofError: String?
     #endif
+
+    func shutdownFailure(ignoringAttempt previous: UUID?) -> String? {
+        if let previous, previous == shutdownID { return nil }
+        return shutdownFailure
+    }
+
+    func attention(for vm: UUID) -> [VMAttention] {
+        var requests: [VMAttention] = []
+        if let installer, installer.phase == .attention {
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: installer.request, reason: .installation),
+                    message: "Continue the installation in Guest.", actionable: true))
+        }
+        if let xcodeFirstLaunch {
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: xcodeFirstLaunch, reason: .installation),
+                    message: "Open Xcode in Guest to finish setup.", actionable: true))
+        }
+        if let shutdownID, let shutdownHint, shutdown == .waiting || shutdown == .forceAvailable {
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: shutdownID, reason: .shutdown),
+                    message: shutdownHint, actionable: shutdown == .forceAvailable))
+        }
+        return requests
+    }
 
     func guestIsConnected(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard let lastGuestContact else { return false }
@@ -116,6 +165,13 @@ struct VMBoot: Codable, Equatable, Sendable {
         guard guestIsConnected() else { return "Disconnected" }
         guard let report = liveGuestBuild() else { return "Connected · Version unavailable" }
         return "Connected · \(report.installed.label)"
+    }
+
+    func installerReport(matching selected: VMBoot) -> GuestBuild.Report? {
+        guard id == selected.id, let report = liveGuestBuild(), report.supportsInstallers == true,
+            report.session == selected.guestBuild?.session
+        else { return nil }
+        return report
     }
 
     var guestGuidance: String? { guestGuidance(at: ProcessInfo.processInfo.systemUptime) }
@@ -224,6 +280,19 @@ struct VMRuntime {
         try Data().write(to: session(boot.id).appending(path: request.rawValue), options: .atomic)
     }
 
+    func stopWaiting(_ id: VMAttention.ID) throws {
+        guard id.reason == .shutdown, let boot = status(),
+            boot.attention(for: record.id).contains(where: { $0.id == id })
+        else {
+            throw AgentVMError("This shutdown request has ended.")
+        }
+        try Data().write(to: stopWaitingFile(id), options: .atomic)
+    }
+
+    func stopWaitingFile(_ id: VMAttention.ID) -> URL {
+        session(id.boot).appending(path: "stop-waiting-\(id.workflow)")
+    }
+
     func approveGuestUpdate(_ boot: VMBoot) async throws {
         guard let current = status(), current.id == boot.id, current.canUpdateGuest,
             let path = current.guestUpdateControl, let report = current.liveGuestBuild(),
@@ -237,12 +306,47 @@ struct VMRuntime {
         try await sendGuestAction(approval, path: path)
     }
 
+    var installationQueue: VMInstallationQueueStore { .init(library: library, vm: record.id) }
+
+    struct ScheduledInstallation {
+        let edit: GuestInstallationQueue.Edit
+        let revision: UUID
+        let shutDownWhenFinished: Bool
+    }
+
+    private func checkScheduling() throws {
+        guard record.temporaryClone != true, record.allowsInstallerMedia, canStartGuestCommands() else {
+            throw AgentVMError("Finish VM setup and maintenance before scheduling installations.")
+        }
+    }
+
+    func editStoppedQueue(_ edit: GuestInstallationQueue.Edit, revision: UUID) throws {
+        let leases = try lockStoppedRecord(busy: "This VM is running. Reopen its installation queue.")
+        defer { for lease in leases.reversed() { lease.release() } }
+        try checkScheduling()
+        try installationQueue.update { try $0.edit(edit, revision: revision) }
+    }
+
+    func editQueue(_ edit: GuestInstallationQueue.Edit, revision: UUID, boot: VMBoot) async throws {
+        guard let current = status(), let path = current.guestUpdateControl,
+            let report = current.installerReport(matching: boot), report.supportsQueue == true
+        else { throw AgentVMError("Reconnect a compatible Guest to change the installation queue.") }
+        let action = VMGuestUpdateController.Approval.Action.editQueue(
+            boot: boot.id, session: report.session, edit: edit, revision: revision)
+        try await sendGuestAction(.init(vm: record.id, action: action), path: path)
+    }
+
     func install(_ item: GuestInstallerItem, boot: VMBoot) async throws {
-        guard let current = status(), current.id == boot.id, let path = current.guestUpdateControl,
-            let report = current.liveGuestBuild(), report.supportsInstallers == true,
-            report.session == boot.guestBuild?.session
+        guard let current = status(), let path = current.guestUpdateControl,
+            let report = current.installerReport(matching: boot)
         else { throw AgentVMError("Reconnect the selected Guest and try again.") }
-        let action = VMGuestUpdateController.Approval.Action.install(boot: boot.id, session: report.session, item: item)
+        let action: VMGuestUpdateController.Approval.Action
+        if report.supportsQueue == true {
+            let revision = try installationQueue.read().revision
+            action = .editQueue(boot: boot.id, session: report.session, edit: .add(item), revision: revision)
+        } else {
+            action = .install(boot: boot.id, session: report.session, item: item)
+        }
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
     }
 
@@ -271,12 +375,16 @@ struct VMRuntime {
         }
     }
 
-    func waitForCleanShutdown(bootID: UUID, timeout: Duration = .seconds(90)) async throws {
+    func waitForCleanShutdown(
+        bootID: UUID, ignoringAttempt previous: UUID? = nil, timeout: Duration = .seconds(90)
+    ) async throws {
         let deadline = ContinuousClock.now + timeout
         while .now < deadline {
             if let active = status() {
                 guard active.id == bootID else { throw AgentVMError("The VM restarted during shutdown.") }
-                if let failure = active.shutdownFailure { throw AgentVMError(failure) }
+                if let failure = active.shutdownFailure(ignoringAttempt: previous) {
+                    throw AgentVMError(failure)
+                }
             } else if !VMFileLock.isHeld(at: lock) {
                 guard hasCleanShutdown(bootID: bootID), !VMFileLock.isHeld(at: lock) else {
                     throw AgentVMError("Could not verify a clean shutdown for the selected boot.")
@@ -405,13 +513,15 @@ struct VMRuntime {
         showConsole: Bool, offline: Bool? = nil, password: String? = nil, bootID: UUID = UUID(),
         installers: VMInstallerSelection? = nil, resumeSetupPlan: Bool = false,
         savedAdministrator: (VMAdministratorKeychain.Target, VMAdministratorKeychain.Entry)? = nil,
-        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false, skipGuestUpdate: Bool = false
+        guestCommands: Bool? = nil, requiresGuestCommands: Bool = false, skipGuestUpdate: Bool = false,
+        scheduled: ScheduledInstallation? = nil
     ) async throws -> VMBoot {
         let launchLock = try VMFileLock(at: directory.appending(path: "launch.lock"))
         defer { launchLock.release() }
         try requireCurrentRecord()
         try checkPrivateSetupBoot(nil, bootID: bootID, provisioning: nil)
         if let running = status() {
+            guard scheduled == nil else { throw AgentVMError("This VM is already running. Reopen its queue.") }
             guard !skipGuestUpdate else { throw AgentVMError("Use --no-guest-update when starting a stopped VM.") }
             guard password == nil, installers == nil else { throw AgentVMError("This VM is already running.") }
             guard offline != true || !running.networkConnected else {
@@ -459,6 +569,17 @@ struct VMRuntime {
             toolsRun = nil
         }
         var process: Process?
+        if let scheduled {
+            try checkScheduling()
+            guard !grantsCommands, !networkConnected, provisioning == nil, toolsRun == nil else {
+                throw AgentVMError("Start the installation on a dedicated offline boot.")
+            }
+            try installationQueue.update {
+                try $0.schedule(
+                    scheduled.edit, revision: scheduled.revision,
+                    shutdownBoot: scheduled.shutDownWhenFinished ? bootID : nil)
+            }
+        }
         do {
             try Task.checkCancellation()
             let grant: GuestCLTAuthorization.Grant?
@@ -486,6 +607,10 @@ struct VMRuntime {
             process = runner
             return try await waitForBoot(runner, id: bootID)
         } catch {
+            if scheduled != nil {
+                try? installationQueue.update { $0.disarmShutdown(boot: bootID) }
+                throw AgentVMError("The job remains queued. Could not start the VM. \(error.localizedDescription)")
+            }
             if process?.isRunning != true, let toolsRun {
                 try? toolsRun.remove()
             }
@@ -533,8 +658,16 @@ struct VMRuntime {
             throw AgentVMError("The VM’s guest setup state changed before the installer share could be prepared.")
         }
         try VMInstallerSelection.checkGuestSupport(guestVersion?.major ?? 0, automated: automated)
+        if automated { try checkQueueBeforeDeveloperTools() }
         try VMSharedFolder.requireInstallerShareNameAvailable(in: record.sharedFolders ?? [])
         if requirement != .verifyGuestSetup { try requireGuestSetupComplete() }
+    }
+
+    func checkQueueBeforeDeveloperTools() throws {
+        guard try !installationQueue.read().hasUnfinishedWork else {
+            throw AgentVMError(
+                "Finish or cancel pending work in Installation Queue before starting Developer Tools.")
+        }
     }
 
     @MainActor
@@ -913,9 +1046,30 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             else { return nil }
                             return boot.liveGuestBuild()?.session
                         },
+                        queue: runtime.installationQueue, boot: boot.id,
+                        queueSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsQueue == true },
+                        shutdown: { [weak self] in
+                            guard let self, !finishing, boot.shutdown == nil, machine?.state == .running,
+                                boot.liveGuestBuild()?.supportsQueue == true, !boot.networkConnected,
+                                guestCommands == nil, administratorController?.active != true,
+                                xcodeMCPController?.active != true, consoleStatus.passwordRequest == nil,
+                                consoleStatus.administratorEnrollment == nil
+                            else { return }
+                            requestStop()
+                        },
+                        firstLaunch: { [weak self] job in
+                            guard let self, !finishing, boot.xcodeFirstLaunch != job else { return }
+                            boot.xcodeFirstLaunch = job
+                            if job == nil { boot.installer?.needsFirstLaunch = nil }
+                            try? publish()
+                        },
                         report: { [weak self] progress in
                             guard let self, !finishing else { return }
                             boot.installer = progress
+                            if !progress.busy, boot.shutdown == nil {
+                                boot.shutdownHint = nil
+                                consoleStatus.shutdownHint = nil
+                            }
                             try? publish()
                         },
                         inventoryStatus: { [weak self] problem in
@@ -962,6 +1116,20 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             if let updateDeadline, .now >= updateDeadline { finishUpdate(.unconfirmed) }
             advanceCodexMigration(on: vm)
             if consume(.console) { showConsole() }
+            if let request = consoleStatus.attention.first(where: { $0.id.reason == .shutdown }),
+                (try? FileManager.default.removeItem(at: runtime.stopWaitingFile(request.id))) != nil
+            {
+                stopWaiting(request.id)
+            }
+            consoleToolbar?.updateNotices()
+            let foreground = window?.isKeyWindow == true && window?.isVisible == true && NSApp.isActive
+            VMAttentionNotifications.shared.reconcile(
+                consoleStatus.attention, name: runtime.record.name, foreground: foreground)
+            for request in consoleStatus.attention where request.actionable {
+                if (try? FileManager.default.removeItem(at: runtime.attentionFile(request.id))) != nil {
+                    showConsole()
+                }
+            }
             if consume(.stop) { requestStop() }
             offerForceStopIfOverdue()
             if consume(.forceStop) { forceStop() }
@@ -1373,6 +1541,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func publish() throws {
+        consoleStatus.attention = boot.attention(for: runtime.record.id)
         #if DEBUG
             boot.consoleVisible = window?.isVisible == true && window?.isMiniaturized == false
             boot.networkAttached = machine?.networkDevices.contains { $0.attachment != nil }
@@ -1545,6 +1714,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         case .install(let id, let session, let item):
             guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
             return installerService?.request(item, session: session) == true
+        case .editQueue(let id, let session, let edit, let revision):
+            guard id == boot.id, boot.liveGuestBuild()?.supportsQueue == true, let installerService else {
+                return false
+            }
+            return (try? installerService.editQueue(edit, revision: revision, session: session)) != nil
         }
     }
 
@@ -1636,6 +1810,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard !finishing, boot.shutdown == nil || retryingRefresh && boot.shutdown == .forceAvailable else {
             return false
         }
+        boot.shutdownID = UUID()
         let ordinary = relayAvailable && refreshRun == nil && runtime.canStartGuestCommands()
         let draft =
             refreshRun != nil && refreshRun?.handledFinalizeID == nil && isOrdinarySession
@@ -1661,7 +1836,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 _ = requestNativeStop()
                 return
             }
-            let request = GuestShutdown.Request(id: UUID(), hostBoot: boot.id, session: session)
+            let request = GuestShutdown.Request(id: boot.shutdownID ?? UUID(), hostBoot: boot.id, session: session)
             desktopShutdown = request
             guestStatus.shutdown = request
             forceStopDeadline = .now + .seconds(15)
@@ -1684,8 +1859,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
         case .busy:
             boot.shutdown = nil
-            boot.shutdownHint = "Finish the installation in Guest, then request shutdown again."
-            boot.shutdownFailure = boot.shutdownHint
+            boot.shutdownFailure = "Finish the installation in Guest, then request shutdown again."
+            boot.shutdownHint = boot.installer?.busy == true ? boot.shutdownFailure : nil
             consoleStatus.shutdownHint = boot.shutdownHint
             desktopShutdown = nil
             forceStopDeadline = nil
@@ -1752,6 +1927,21 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         forceStopDeadline = nil
         updateShutdown(
             .forceAvailable, hint: "Still waiting for macOS. Open Console to check for unsaved changes or a prompt.")
+    }
+
+    private func stopWaiting(_ id: VMAttention.ID) {
+        guard boot.attention(for: runtime.record.id).contains(where: { $0.id == id }) else { return }
+        shutdownProbeDeadline = nil
+        forceStopDeadline = nil
+        guestStatus?.shutdown = nil
+        guestStatus?.checkingShutdown = false
+        desktopShutdown = nil
+        boot.shutdown = nil
+        boot.shutdownHint = nil
+        boot.shutdownFailure = "Stopped waiting. macOS may still shut down."
+        consoleStatus.shutdownHint = nil
+        consoleStatus.canForceStop = false
+        try? publish()
     }
 
     private func updateShutdown(_ state: VMBoot.Shutdown, hint: String) {
@@ -1831,6 +2021,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     Task { await self.administratorEnrollment?.approve(offer) }
                 },
                 denyAdministratorEnrollment: { [weak self] offer in self?.administratorEnrollment?.deny(offer) },
+                stopWaiting: { [weak self] id in self?.stopWaiting(id) },
                 forceStop: { [weak self] in self?.forceStop() })
             let newWindow = VMConsolePlacement.makeWindow(rootView: content)
             newWindow.title = "AgentVM — \(runtime.record.name)"
@@ -2162,6 +2353,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func finish(exitCode: Int32, cleanShutdown: Bool = false) {
         guard !finishing else { return }
         finishing = true
+        VMAttentionNotifications.shared.reconcile([], name: runtime.record.name, foreground: false)
         guestCommands?.revoke()
         guestCommands = nil
         xcodeMCPController = nil

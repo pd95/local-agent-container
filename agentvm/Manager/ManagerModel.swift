@@ -650,6 +650,15 @@ final class ManagerModel {
         }
     }
 
+    func stopWaiting(_ record: VMRecord, id: VMAttention.ID) {
+        do {
+            try VMRuntime(library: library, record: record).stopWaiting(id)
+            notice = "Stopped waiting. macOS may still shut down."
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
     func forceStop(_ record: VMRecord, bootID: UUID) {
         let runtime = VMRuntime(library: library, record: record)
         do {

@@ -18,6 +18,16 @@ struct VMInstallerLibrary: Sendable {
         try entries().map(\.item).sorted(by: GuestInstallerItem.precedes)
     }
 
+    static func latestCodex(in items: [GuestInstallerItem]) -> GuestInstallerItem? {
+        let candidates = items.filter {
+            $0.kind == .codex && $0.isValid && $0.version.map(GuestInstallerItem.isVersion) == true
+        }.sorted(by: GuestInstallerItem.precedes)
+        guard let first = candidates.first, candidates.filter({ $0.version == first.version }).count == 1 else {
+            return nil
+        }
+        return first
+    }
+
     func importInstaller(_ source: URL) throws -> GuestInstallerItem {
         try prepare()
         let original = try entry(at: source)
@@ -127,6 +137,7 @@ struct VMInstallerLibrary: Sendable {
             throw AgentVMError("The Codex archive has an invalid size.")
         }
         var version: String?
+        var bundleID: String?
         var tree: GuestInstallerTree?
         if kind == .codex {
             version = try Self.codexVersion(url)
@@ -137,6 +148,7 @@ struct VMInstallerLibrary: Sendable {
                 FileManager.default.isExecutableFile(atPath: url.appending(path: "Contents/MacOS/\(executable)").path)
             else { throw AgentVMError("Choose a complete application bundle.") }
             tree = try GuestInstallerTree(url)
+            bundleID = info["CFBundleIdentifier"] as? String
             version = (info["CFBundleShortVersionString"] as? String).flatMap {
                 GuestDetails.isVersionText($0) ? $0 : nil
             }
@@ -149,7 +161,7 @@ struct VMInstallerLibrary: Sendable {
             + Data((tree?.digest ?? "").utf8) + Data(url.resolvingSymlinksInPath().path.utf8)
         let id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let item = GuestInstallerItem(
-            id: id, name: name, version: version, bytes: tree?.bytes ?? identity.size, kind: kind)
+            id: id, name: name, version: version, bytes: tree?.bytes ?? identity.size, kind: kind, bundleID: bundleID)
         guard item.isValid else { throw AgentVMError("The installer name or version is invalid.") }
         return Entry(item: item, url: url, identity: identity, tree: tree)
     }
