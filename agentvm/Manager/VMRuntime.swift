@@ -1741,10 +1741,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             return false
         }
         boot.shutdownID = UUID()
-        let ordinary = relayAvailable && refreshRun == nil && runtime.canStartGuestCommands()
+        let ordinary =
+            isOrdinarySession && privateNetworkProof == nil && refreshRun == nil
+            && runtime.canStartGuestCommands()
         let draft =
             refreshRun != nil && refreshRun?.handledFinalizeID == nil && isOrdinarySession
-            && privateNetworkProof == nil && developerToolsJob == nil && runtime.canVerifyAdministrator()
+            && privateNetworkProof == nil && runtime.canVerifyAdministrator()
         if !finalizingRefresh, machine?.state == .running, boot.guestIsConnected(), let guestStatus,
             codexMigration == nil, ordinary || draft
         {
