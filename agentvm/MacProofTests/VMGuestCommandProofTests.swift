@@ -235,7 +235,12 @@ struct VMGuestCommandProofTests {
             try #require(current.liveGuestBuild()?.supportsPackages == true)
             let queue = vm.installationQueue
             let python = GuestPackageRequest(ecosystem: .python, name: "demo", environment: "missing")
-            let formula = GuestPackageRequest(ecosystem: .homebrew, name: "agentvm-proof-missing")
+            let formula = GuestPackageRequest(ecosystem: .homebrew, name: "jq")
+            let entries: [GuestHomebrewSearch.Entry] = [
+                .init(kind: .formula, name: "jq", version: nil, summary: "JSON"),
+                .init(kind: .cask, name: "chatgpt", version: nil, summary: "ChatGPT"),
+            ]
+            try VMHomebrewCatalog(library: work.library).publish(.init(updated: Date(), entries: entries))
             try await vm.editQueue(.addPackage(python), revision: queue.read().revision, boot: current)
             try await vm.editQueue(.addPackage(formula), revision: queue.read().revision, boot: current)
             let failed = try await waitForQueue(vm, boot: current, expectedFailure: true) {
@@ -266,6 +271,7 @@ struct VMGuestCommandProofTests {
                 try await vm.editQueue(.discard(job.id), revision: queue.read().revision, boot: restarted)
             }
             _ = try await packageInventory(vm, attention: [])
+            try #require(try queue.read().visibleJobs.isEmpty)
             for runtime in vms {
                 let live = try #require(runtime.status())
                 try runtime.request(.stop, boot: live)

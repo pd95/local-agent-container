@@ -8,6 +8,7 @@ enum GuestInstallerWire {
 
     enum Operation: Codable, Sendable {
         case catalog
+        case homebrewSearch(query: String, refresh: Bool)
         case codexReleases(version: String?)
         case downloadCodex(id: String, latest: Bool, after: UUID?, revision: UUID, reapprove: UUID? = nil)
         case poll
@@ -72,6 +73,7 @@ enum GuestInstallerWire {
 
     enum Reply: Codable, Sendable {
         case catalog([GuestInstallerItem])
+        case homebrewSearch(GuestHomebrewSearch, connected: Bool)
         case codexReleases([GuestCodexOffer])
         case install(request: UUID, item: GuestInstallerItem)
         case queue(GuestInstallationQueue)

@@ -95,6 +95,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let xcodeSetupSupported: () -> Bool
     private let packagesSupported: () -> Bool
     private let homebrewSearchSupported: () -> Bool
+    private let homebrew: VMHomebrewCatalog
     private let onlineToolsSupported: () -> Bool
     private let networkConnected: () -> Bool
     private let workerAvailable: () -> Bool
@@ -169,6 +170,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         self.xcodeSetupSupported = xcodeSetupSupported
         self.packagesSupported = packagesSupported
         self.homebrewSearchSupported = homebrewSearchSupported
+        self.homebrew = VMHomebrewCatalog(library: storage.catalog.library)
         self.onlineToolsSupported = onlineToolsSupported
         self.networkConnected = networkConnected
         self.workerAvailable = workerAvailable
@@ -234,6 +236,12 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         }
         guard !edit.addsOnlineTool || onlineToolsSupported() else {
             throw AgentVMError("Update Guest to install tools online.")
+        }
+        if case .addPackage(let request, _) = edit, request.identity.ecosystem == .homebrew {
+            guard homebrewSearchSupported() else {
+                throw AgentVMError("Choose Update Guest… in Manager to search Homebrew.")
+            }
+            try homebrew.validate(request)
         }
         let updated = try queue.update { state in
             if !homebrewSearchSupported() {
@@ -532,6 +540,13 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     edit = .downloadCodex(offer, latest: latest, after: after)
                 }
                 return .queue(try editQueue(edit, revision: revision, session: request.session))
+            case .homebrewSearch(let query, let refresh):
+                guard homebrewSearchSupported(), packagesSupported(), query.utf8.count <= 96 else {
+                    return .failed("Update Guest or shorten the Homebrew search.")
+                }
+                let result = await homebrew.search(query, refresh: refresh)
+                guard !stopping, current() == request.session else { return .failed("The Guest session ended.") }
+                return .homebrewSearch(result, connected: networkConnected())
             case .queue:
                 guard let queue, queueSupported() else { return .failed("The installation queue is unavailable.") }
                 return .queue(try queue.read())
@@ -706,6 +721,9 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             if case .codexReleases = request.operation { return .failed(error.localizedDescription) }
             if case .downloadCodex = request.operation { return .failed(error.localizedDescription) }
             if case .edit = request.operation { return .failed(error.localizedDescription) }
+            if case .poll = request.operation, let error = error as? AgentVMError {
+                return .failed(error.localizedDescription)
+            }
             if case .prepare(let id, _) = request.operation { abandon(id) }
             if case .inventory = request.operation {
                 inventoryStatus("Could not save Installed Software. Try Refresh again.")

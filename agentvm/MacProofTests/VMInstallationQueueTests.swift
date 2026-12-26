@@ -880,6 +880,12 @@ struct VMInstallationQueueTests {
         try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
         let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
         let edit = GuestInstallationQueue.Edit.addPackage(.init(ecosystem: .homebrew, name: "chatgpt", kind: .cask))
+        let catalog = VMHomebrewCatalog(library: library)
+        let entries: [GuestHomebrewSearch.Entry] = [
+            .init(kind: .formula, name: "jq", version: "1.8.1", summary: "JSON"),
+            .init(kind: .cask, name: "chatgpt", version: "1.0", summary: "ChatGPT"),
+        ]
+        try catalog.publish(.init(updated: Date(), entries: entries))
         var supported = false
         var current = session
         let service = VMInstallerService(
