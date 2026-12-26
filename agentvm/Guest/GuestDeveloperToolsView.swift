@@ -104,12 +104,14 @@ struct GuestInstallerSheet: View {
             }
             if let queue = controller.queue {
                 GuestCodexChoices(
-                    offers: controller.offers, installed: controller.items, offlineGuest: true,
+                    offers: controller.offers, installed: controller.items, queue: queue, offlineGuest: true,
                     browse: { version in Task { await controller.browseCodex(version: version, session: session) } },
-                    select: { offer, latest in
+                    select: { offer, latest, reapprove in
                         Task {
-                            await controller.editQueue(
-                                .downloadCodex(offer, latest: latest, after: prerequisite), session: session)
+                            let edit: GuestInstallationQueue.Edit =
+                                reapprove.map { .approveDownload($0, offer) }
+                                ?? .downloadCodex(offer, latest: latest, after: prerequisite)
+                            await controller.editQueue(edit, session: session)
                         }
                     })
                 GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
@@ -153,7 +155,9 @@ struct GuestInstallerSheet: View {
 
     private func refresh() async {
         await controller.refresh(session: session)
-        selection = (controller.items.first(where: { $0.kind == .codex }) ?? controller.items.first)?.id
+        if !controller.items.contains(where: { $0.id == selection }) {
+            selection = (controller.items.first(where: { $0.kind == .codex }) ?? controller.items.first)?.id
+        }
     }
 }
 

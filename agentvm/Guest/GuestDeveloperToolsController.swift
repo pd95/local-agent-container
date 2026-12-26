@@ -295,6 +295,9 @@ final class GuestInstallerController {
             let operation: GuestInstallerWire.Operation
             if case .downloadCodex(let offer, let latest, let after) = edit {
                 operation = .downloadCodex(id: offer.id, latest: latest, after: after, revision: queue.revision)
+            } else if case .approveDownload(let job, let offer) = edit {
+                operation = .downloadCodex(
+                    id: offer.id, latest: false, after: nil, revision: queue.revision, reapprove: job)
             } else {
                 operation = .edit(edit, revision: queue.revision)
             }
@@ -323,6 +326,7 @@ final class GuestInstallerController {
             offers = releases
             problem = nil
         } catch {
+            offers = []
             problem = error.localizedDescription
         }
     }

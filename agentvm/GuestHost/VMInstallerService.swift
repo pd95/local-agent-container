@@ -270,6 +270,15 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             }
             try Task.checkCancellation()
             guard current() == session, queueSupported(), !stopping else { return }
+            if job.downloadPinned != true, offer.bytes > approved.bytes {
+                try store.update { state in
+                    guard state.revision == revision else { return }
+                    state.failSelection(
+                        job, message: "Package is larger. Check Releases and approve the new size.",
+                        needsApproval: true)
+                }
+                return
+            }
             let request = try store.update {
                 try $0.beginDownload(offer, revision: revision, boot: boot, session: session)
             }
@@ -362,19 +371,27 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 offers = results
                 offerSession = request.session
                 return .codexReleases(results)
-            case .downloadCodex(let id, let latest, let after, let revision):
+            case .downloadCodex(let id, let latest, let after, let revision, let reapprove):
                 guard offerSession == request.session, let offer = offers.first(where: { $0.id == id }),
                     !latest || offer == offers.first
                 else {
                     return .failed("Refresh the available Codex versions before downloading.")
                 }
-                let edit = GuestInstallationQueue.Edit.downloadCodex(offer, latest: latest, after: after)
+                let edit: GuestInstallationQueue.Edit
+                if let reapprove {
+                    edit = .approveDownload(reapprove, offer)
+                } else {
+                    edit = .downloadCodex(offer, latest: latest, after: after)
+                }
                 return .queue(try editQueue(edit, revision: revision, session: request.session))
             case .queue:
                 guard let queue, queueSupported() else { return .failed("The installation queue is unavailable.") }
                 return .queue(try queue.read())
             case .edit(let edit, let revision):
-                if case .downloadCodex = edit { return .failed("Select a release from the Mac catalog.") }
+                switch edit {
+                case .downloadCodex, .approveDownload: return .failed("Select a release from the Mac catalog.")
+                default: break
+                }
                 return .queue(try editQueue(edit, revision: revision, session: request.session))
             case .checked(let job, let attempt, let check, let result):
                 guard let queue, queueSupported() else { return .failed("The installation queue is unavailable.") }

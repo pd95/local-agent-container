@@ -87,10 +87,10 @@ struct VMInstallerLibrarySheet: View {
             .frame(height: 210)
             if target == nil || queue != nil {
                 GuestCodexChoices(
-                    offers: offers, installed: items, offlineGuest: target != nil,
+                    offers: offers, installed: items, queue: queue, offlineGuest: target != nil,
                     browse: { version in Task { await browseCodex(version) } },
-                    select: { offer, latest in
-                        download = Task { await downloadCodex(offer, latest: latest) }
+                    select: { offer, latest, reapprove in
+                        download = Task { await downloadCodex(offer, latest: latest, reapprove: reapprove) }
                     })
             }
             if let queue { GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite) }
@@ -149,7 +149,7 @@ struct VMInstallerLibrarySheet: View {
         }
     }
 
-    private func downloadCodex(_ offer: GuestCodexOffer, latest: Bool) async {
+    private func downloadCodex(_ offer: GuestCodexOffer, latest: Bool, reapprove: UUID?) async {
         busy = true
         defer {
             busy = false
@@ -159,10 +159,12 @@ struct VMInstallerLibrarySheet: View {
         do {
             if let (record, boot) = target, let queue {
                 let runtime = VMRuntime(library: library, record: record)
-                let edit = GuestInstallationQueue.Edit.downloadCodex(offer, latest: latest, after: prerequisite)
+                let edit: GuestInstallationQueue.Edit =
+                    reapprove.map { .approveDownload($0, offer) }
+                    ?? .downloadCodex(offer, latest: latest, after: prerequisite)
                 if let boot {
                     try await runtime.editQueue(edit, revision: queue.revision, boot: boot)
-                } else if startNow {
+                } else if startNow && reapprove == nil {
                     let scheduled = VMRuntime.ScheduledInstallation(
                         edit: edit, revision: queue.revision, shutDownWhenFinished: shutDownWhenFinished)
                     try await runtime.start(
@@ -234,7 +236,11 @@ struct VMInstallerLibrarySheet: View {
                 return (try store.catalog(), imported?.id)
             }.value
             items = result.0
-            selected = result.1 ?? items.first?.id
+            if let imported = result.1 {
+                selected = imported
+            } else if !items.contains(where: { $0.id == selected }) {
+                selected = items.first?.id
+            }
         } catch {
             problem = error.localizedDescription
         }

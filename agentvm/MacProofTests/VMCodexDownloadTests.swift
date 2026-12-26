@@ -22,6 +22,9 @@ struct VMCodexDownloadTests {
         ]
         let data = try JSONSerialization.data(withJSONObject: release)
         #expect(try VMCodexReleases.decode(data, exact: "1.2.3") == [offer])
+        #expect(GuestCodexChoices.selection(for: nil, offers: [offer], allowsLatest: true) == "latest")
+        #expect(GuestCodexChoices.selection(for: offer.version, offers: [offer], allowsLatest: true) == offer.id)
+        #expect(GuestCodexChoices.selection(for: "1.2.4", offers: [offer], allowsLatest: true) == nil)
         #expect(throws: AgentVMError.self) { try VMCodexReleases.decode(data, exact: "1.2.4") }
         let variants: [[String: Any]] = [
             ["draft": true], ["prerelease": true], ["tag_name": "rust-v1.2.3-beta"],
@@ -42,6 +45,20 @@ struct VMCodexDownloadTests {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()
         try queue.edit(.downloadCodex(approved, latest: true), revision: queue.revision)
+        var needingApproval = queue
+        let original = try #require(needingApproval.jobs.first)
+        needingApproval.failSelection(original, message: "Larger release", needsApproval: true)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try needingApproval.edit(.retry(original.id), revision: needingApproval.revision)
+        }
+        try needingApproval.edit(.approveDownload(original.id, larger), revision: needingApproval.revision)
+        #expect(needingApproval.jobs.first?.id == original.id)
+        #expect(needingApproval.jobs.first?.offer == larger && needingApproval.jobs.first?.downloadPinned == true)
+        var exact = GuestInstallationQueue(vm: UUID())
+        try exact.edit(.downloadCodex(approved, latest: false), revision: exact.revision)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try exact.beginDownload(newer, revision: exact.revision, boot: boot, session: session)
+        }
         #expect(throws: GuestDeveloperToolsError.self) {
             try queue.beginDownload(larger, revision: queue.revision, boot: boot, session: session)
         }

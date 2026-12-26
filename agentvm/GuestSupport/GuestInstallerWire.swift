@@ -9,7 +9,7 @@ enum GuestInstallerWire {
     enum Operation: Codable, Sendable {
         case catalog
         case codexReleases(version: String?)
-        case downloadCodex(id: String, latest: Bool, after: UUID?, revision: UUID)
+        case downloadCodex(id: String, latest: Bool, after: UUID?, revision: UUID, reapprove: UUID? = nil)
         case poll
         case queue
         case edit(GuestInstallationQueue.Edit, revision: UUID)

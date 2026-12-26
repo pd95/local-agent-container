@@ -43,6 +43,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         var offer: GuestCodexOffer?
         var downloadPinned: Bool?
         var downloadProblem: String?
+        var needsDownloadApproval: Bool?
         let prerequisite: UUID?
         var state: State = .waiting
         var attempt: UUID?
@@ -95,6 +96,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         case add(GuestInstallerItem, after: UUID? = nil)
         case latestCodex(after: UUID? = nil)
         case downloadCodex(GuestCodexOffer, latest: Bool, after: UUID? = nil)
+        case approveDownload(UUID, GuestCodexOffer)
         case checkXcode
         case openXcodeForSetup
         case pause(Bool)
@@ -173,6 +175,16 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 .init(
                     id: UUID(), target: .init(offer), media: nil, latestCompatible: latest, offer: offer,
                     downloadPinned: !latest, prerequisite: after))
+        case .approveDownload(let id, let offer):
+            let match = jobs.firstIndex { $0.id == id && $0.needsDownloadApproval == true }
+            guard offer.isValid, let index = match, let previous = jobs[index].offer,
+                offer.version.compare(previous.version, options: .numeric) != .orderedAscending
+            else { throw unavailable }
+            reset(index)
+            jobs[index].offer = offer
+            jobs[index].target = .init(offer)
+            jobs[index].downloadPinned = true
+            jobs[index].needsDownloadApproval = nil
         case .checkXcode, .openXcodeForSetup:
             let pending = jobs.contains { $0.firstLaunchCheck && ($0.state == .waiting || $0.state == .checking) }
             guard jobs.count < 40, !pending else { throw unavailable }
@@ -200,7 +212,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             jobs[index].session = nil
             jobs[index].checkInconclusive = nil
         case .retry(let id):
-            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .failed }) else {
+            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .failed }),
+                jobs[index].needsDownloadApproval != true
+            else {
                 throw unavailable
             }
             reset(index)
@@ -217,6 +231,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 throw unavailable
             }
             jobs[index].state = .canceled
+            jobs[index].needsDownloadApproval = nil
             jobs[index].needsFirstLaunch = nil
             jobs[index].superseded = nil
         case .clearCompleted:
@@ -333,9 +348,10 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         revision = UUID()
     }
 
-    mutating func failSelection(_ job: Job, message: String) {
+    mutating func failSelection(_ job: Job, message: String, needsApproval: Bool = false) {
         guard let index = jobs.firstIndex(where: { $0.id == job.id && $0.state == .waiting }) else { return }
         jobs[index].downloadProblem = message
+        jobs[index].needsDownloadApproval = needsApproval
         jobs[index].state = .failed
         shutdown = nil
         revision = UUID()

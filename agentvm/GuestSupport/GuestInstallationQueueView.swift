@@ -85,7 +85,9 @@ struct GuestInstallationQueueView: View {
             }
             Button("Dismiss") { edit(.discard(job.id)) }
         case .failed:
-            Button("Retry") { edit(.retry(job.id)) }
+            if job.needsDownloadApproval != true {
+                Button("Retry") { edit(.retry(job.id)) }
+            }
             Button("Dismiss") { edit(.discard(job.id)) }
         case .manual:
             Button("Dismiss") { edit(.discard(job.id)) }
