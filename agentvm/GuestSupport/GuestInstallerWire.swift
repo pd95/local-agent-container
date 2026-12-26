@@ -14,7 +14,8 @@ enum GuestInstallerWire {
         case queue
         case edit(GuestInstallationQueue.Edit, revision: UUID)
         case checked(job: UUID, attempt: UUID, check: UUID, result: GuestInstallationQueue.Observation)
-        case inventory([GuestSoftwareInventory.Entry])
+        case packageResult(job: UUID, attempt: UUID, check: UUID?, result: GuestPackageTools.Result)
+        case inventory([GuestSoftwareInventory.Entry]?, packages: GuestPackageTools.Snapshot? = nil)
         case inventoryFailed
         case prepare(request: UUID, item: String, fromManager: Bool = false)
         case release(request: UUID)
@@ -48,6 +49,15 @@ enum GuestInstallerWire {
         }
     }
 
+    struct PackageWork: Codable, Sendable {
+        let job: UUID
+        let attempt: UUID
+        let check: UUID?
+        let request: GuestPackageRequest
+        let network: Bool
+        let retry: Bool
+    }
+
     enum Reply: Codable, Sendable {
         case catalog([GuestInstallerItem])
         case codexReleases([GuestCodexOffer])
@@ -55,6 +65,7 @@ enum GuestInstallerWire {
         case queue(GuestInstallationQueue)
         case check(job: UUID, attempt: UUID, check: UUID, target: GuestInstallationQueue.Target)
         case checkXcode(job: UUID, attempt: UUID, check: UUID, launchForSetup: Bool)
+        case package(PackageWork)
         case refreshInventory
         case ready(Media)
         case accepted

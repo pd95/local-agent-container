@@ -21,6 +21,89 @@ struct VMGuestCommandProofTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func checksOfflinePackageRequestsAcrossGuestRestart() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let vms = try ["Disabled", "Enabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == bases.first?.id)
+            return VMRuntime(library: work.library, record: record)
+        }
+        do {
+            let vm = vms[0]
+            let other = vms[1]
+            let boot = try await startOfflineQueue(vm)
+            let isolated = try await startOfflineQueue(other)
+            let current = try await readyForQueue(vm, boot: boot)
+            try #require(current.liveGuestBuild()?.supportsPackages == true)
+            let queue = vm.installationQueue
+            let python = GuestPackageRequest(ecosystem: .python, name: "demo", environment: "missing")
+            let formula = GuestPackageRequest(ecosystem: .homebrew, name: "agentvm-proof-missing")
+            try await vm.editQueue(.addPackage(python), revision: queue.read().revision, boot: current)
+            try await vm.editQueue(.addPackage(formula), revision: queue.read().revision, boot: current)
+            let failed = try await waitForQueue(vm, boot: current, expectedFailure: true) {
+                $0.jobs.count == 2 && $0.jobs.allSatisfy { $0.state == .failed }
+            }
+            let first = try #require(failed.jobs.first)
+            try #require(first.packageProblem == .environmentMissing)
+            let last = try #require(failed.jobs.last)
+            try #require(last.packageProblem == .homebrewMissing || last.packageProblem == .network)
+            try #require(try other.installationQueue.read().jobs.isEmpty)
+            try #require(other.status()?.id == isolated.id && other.status()?.packageAttention?.isEmpty == true)
+            _ = try await packageInventory(vm, attention: Set(failed.jobs.map(\.id)))
+            let previous = try #require(GuestSoftwareInventory.read(from: vm.directory)?.packageDate)
+            try vm.request(.stop, boot: current)
+            try await vm.waitForCleanShutdown(bootID: current.id)
+            let restarted = try await startOfflineQueue(vm)
+            try #require(try queue.read() == failed)
+            try await vm.editQueue(.retry(first.id), revision: failed.revision, boot: restarted)
+            let retried = try await waitForQueue(vm, boot: restarted, expectedFailure: true) {
+                $0.jobs.first?.state == .failed && $0.jobs.first?.attempt != first.attempt
+            }
+            try #require(retried.jobs.first?.packageProblem == .environmentMissing)
+            try #require(retried.jobs.last == last)
+            let inventory = try await packageInventory(vm, attention: Set(retried.jobs.map(\.id)), after: previous)
+            try #require(inventory.environments.isEmpty)
+            try #require(inventory.homebrew == (last.packageProblem == .network))
+            for job in retried.jobs {
+                try await vm.editQueue(.discard(job.id), revision: queue.read().revision, boot: restarted)
+            }
+            _ = try await packageInventory(vm, attention: [])
+            for runtime in vms {
+                let live = try #require(runtime.status())
+                try runtime.request(.stop, boot: live)
+                try await runtime.waitForCleanShutdown(bootID: live.id)
+            }
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+        } catch {
+            for runtime in vms { try await retireUnavailableGuest(runtime) }
+            throw error
+        }
+    }
+
+    private func packageInventory(
+        _ vm: VMRuntime, attention: Set<UUID>, after: Date = .distantPast
+    ) async throws -> GuestPackageTools.Snapshot {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while .now < deadline {
+            if let live = vm.status(), let notices = live.packageAttention, Set(notices.keys) == attention,
+                let report = GuestSoftwareInventory.read(from: vm.directory), let date = report.packageDate,
+                date > after, let inventory = report.packages
+            {
+                return inventory
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("Guest did not publish package inventory and attention.")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func downloadsFromOfflineGuestAndReusesThePackageInAnotherRunner() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
@@ -344,7 +427,7 @@ struct VMGuestCommandProofTests {
     }
 
     private func waitForQueue(
-        _ vm: VMRuntime, boot: VMBoot, until: (GuestInstallationQueue) -> Bool
+        _ vm: VMRuntime, boot: VMBoot, expectedFailure: Bool = false, until: (GuestInstallationQueue) -> Bool
     ) async throws -> GuestInstallationQueue {
         let deadline = ContinuousClock.now + .seconds(95)
         while .now < deadline {
@@ -353,7 +436,7 @@ struct VMGuestCommandProofTests {
             try #require(current.guestCommandSocket == nil && !current.networkConnected)
             let queue = try vm.installationQueue.read()
             if until(queue) { return queue }
-            if queue.jobs.contains(where: { $0.state == .failed || $0.state == .interrupted }) {
+            if !expectedFailure, queue.jobs.contains(where: { $0.state == .failed || $0.state == .interrupted }) {
                 throw AgentVMError("Installation interrupted: \(queue.jobs.map(\.title))")
             }
             try await Task.sleep(for: .milliseconds(100))

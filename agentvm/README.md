@@ -658,6 +658,41 @@ its own snapshot. Guests that support single installations can continue
 using that workflow until updated. Use **Replace & Connect** to get the
 queue and other new features.
 
+### Install packages in Guest
+
+With a compatible Guest connected, choose **Install Package…** beside
+**Installed Software** in Manager or under **Developer Tools** in Guest.
+Use **Refresh** in Manager or **Refresh Packages** in Guest to check the
+available tools and environments. You can queue requests with Guest Commands
+disabled and leave Manager closed when using Guest.
+
+- **Homebrew** uses the guest user’s Homebrew installation. Enter a formula
+  name, such as `jq` or `python@3.13`. Homebrew selects its release. Install
+  Homebrew and its prerequisites first. Casks and custom taps are outside
+  this workflow.
+- **Python** uses pip in one named virtual environment. Select an existing
+  environment or choose **Create Environment…**. Guest uses the first
+  available Python 3 from Homebrew, Command Line Tools or Python.framework.
+  Environments live under `~/Library/Application Support/AgentVM/Environments`
+  in Guest. The picker shows the interpreter version. Enter an optional
+  exact numeric **Package version** such as `2.32.5` or leave it blank to
+  accept any installed version. New packages and dependencies require wheels.
+
+Guest checks the selected destination before installing or retrying. A
+matching installation can be verified offline. New downloads require Guest
+networking. Connect the VM and choose **Retry** if needed. AgentVM leaves
+network settings unchanged. An interrupted job gets a read-only check
+before retry. If an environment was renamed or removed, dismiss the request
+and select the intended destination again. Guest never falls back to global
+Python. A failed creation may leave a partial directory for manual review.
+
+The queue shows the requested package and destination separately from the
+verified version. **Cancel** requests that Guest stop the running package
+manager. Check for partial changes before retrying. **Installed Software**
+groups formulae and Python packages by destination. Multiple installed
+versions can appear as **Version unconfirmed**. Refresh after changes made
+outside AgentVM.
+
 ### Download Codex CLI
 
 Expand **Download Codex CLI** in the Installer Library or in **Install

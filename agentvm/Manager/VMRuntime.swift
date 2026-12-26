@@ -57,6 +57,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var installer: GuestInstallerWire.Progress?
     var xcodeFirstLaunch: UUID?
     var inventoryProblem: String?
+    var packageAttention: [UUID: String]?
     var guestUpdate: GuestUpdate.Phase?
     var guestUpdateFinishedAt: TimeInterval?
     var guestUpdateSession: GuestShutdown.Session?
@@ -93,6 +94,12 @@ struct VMBoot: Codable, Equatable, Sendable {
 
     func attention(for vm: UUID) -> [VMAttention] {
         var requests: [VMAttention] = []
+        for (job, message) in (packageAttention ?? [:]).sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: job, reason: .installation),
+                    message: message, actionable: true))
+        }
         if let installer, installer.phase == .attention {
             requests.append(
                 .init(
@@ -331,6 +338,9 @@ struct VMRuntime {
         guard let current = status(), let path = current.guestUpdateControl,
             let report = current.installerReport(matching: boot), report.supportsQueue == true
         else { throw AgentVMError("Reconnect a compatible Guest to change the installation queue.") }
+        guard !edit.addsPackage || report.supportsPackages == true else {
+            throw AgentVMError("Update Guest to install packages.")
+        }
         let action = VMGuestUpdateController.Approval.Action.editQueue(
             boot: boot.id, session: report.session, edit: edit, revision: revision)
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
@@ -1048,6 +1058,18 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                         },
                         queue: runtime.installationQueue, boot: boot.id,
                         queueSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsQueue == true },
+                        packagesSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsPackages == true },
+                        networkConnected: { [weak self] in self?.boot.networkConnected == true },
+                        packageAttention: { [weak self] jobs in
+                            guard let self, !finishing else { return }
+                            let notices = jobs.map {
+                                ($0.id, "\($0.target.title) · \($0.title)")
+                            }
+                            let messages = Dictionary(uniqueKeysWithValues: notices)
+                            guard messages != boot.packageAttention else { return }
+                            boot.packageAttention = messages
+                            try? publish()
+                        },
                         shutdown: { [weak self] in
                             guard let self, !finishing, boot.shutdown == nil, machine?.state == .running,
                                 boot.liveGuestBuild()?.supportsQueue == true, !boot.networkConnected,

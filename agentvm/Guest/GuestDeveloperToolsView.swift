@@ -13,11 +13,12 @@ struct GuestDeveloperToolsSection: View {
     let installers: GuestInstallerController
     let session: GuestShutdown.Session?
     @State private var selectedTool: GuestDeveloperTool?
+    @State private var installingPackage = false
     @State private var statuses: [GuestDeveloperTool: GuestToolInstallation] = [:]
 
     var body: some View {
         VMStatusSection(title: "Developer Tools") {
-            if let problem = installers.problem, !installers.showingPicker {
+            if let problem = installers.problem, !installers.showingPicker, !installingPackage {
                 Text(problem).foregroundStyle(.red)
             }
             ForEach(GuestDeveloperTool.installationOrder) { tool in
@@ -44,6 +45,29 @@ struct GuestDeveloperToolsSection: View {
                     let status = await GuestToolInstallation.detect(tool)
                     if !Task.isCancelled { statuses[tool] = status }
                 }
+            }
+            if offersManualInstall, let session, let queue = installers.queue {
+                Button("Install Package…") { installingPackage = true }
+                    .disabled(installers.packages == nil || installers.editingQueue)
+                    .sheet(isPresented: $installingPackage) {
+                        if let packages = installers.packages {
+                            GuestPackageSheet(queue: queue, snapshot: packages) { edit in
+                                await installers.editQueue(edit, session: session)
+                                if let problem = installers.problem { throw GuestDeveloperToolsError(problem) }
+                            }
+                        }
+                    }
+                if let packages = installers.packages {
+                    GuestPackageInventoryView(snapshot: packages)
+                    Button("Refresh Packages") { installers.refreshInventory() }
+                }
+                if let active = queue.running, active.package != nil {
+                    Text("\(active.target.title) · \(active.title)").foregroundStyle(.secondary)
+                }
+                GuestInstallationQueueView(queue: queue) { edit in
+                    Task { await installers.editQueue(edit, session: session) }
+                }
+                .disabled(installers.editingQueue)
             }
         }
         .sheet(item: $selectedTool) { tool in
