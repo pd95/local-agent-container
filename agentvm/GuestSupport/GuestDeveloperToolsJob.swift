@@ -2,6 +2,57 @@ import CryptoKit
 import Darwin
 import Foundation
 
+struct GuestXcodeBuild: Codable, Equatable, Sendable {
+    let version: String
+    let build: String
+    let codeHash: String
+
+    var isValid: Bool {
+        GuestDetails.isVersionText(version) && GuestDetails.isVersionText(build)
+            && codeHash.utf8.count == 40
+            && codeHash.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+}
+
+enum GuestXcodeSetup {
+    enum Step: String, Codable, Sendable {
+        case agreement, components, verifying
+
+        var title: String {
+            switch self {
+            case .agreement: "Accepting the Xcode agreement…"
+            case .components: "Installing required Xcode components…"
+            case .verifying: "Verifying Xcode first launch…"
+            }
+        }
+    }
+
+    static func complete(
+        _ build: GuestXcodeBuild, verify: () throws -> GuestXcodeBuild,
+        progress: (Step) throws -> Void, run: ([String]) throws -> Void
+    ) throws {
+        guard build.isValid, try verify() == build else {
+            throw GuestDeveloperToolsError("Xcode changed. Check the installed build before continuing.")
+        }
+        try progress(.agreement)
+        do {
+            try run(["-license", "accept"])
+        } catch {
+            throw GuestDeveloperToolsError("Could not accept the Xcode agreement. Open Xcode or retry setup.")
+        }
+        guard try verify() == build else {
+            throw GuestDeveloperToolsError("Xcode changed. Check the installed build before continuing.")
+        }
+        try progress(.components)
+        do {
+            try run(["-runFirstLaunch"])
+        } catch {
+            throw GuestDeveloperToolsError("Xcode components could not finish. Check free space and retry setup.")
+        }
+        try progress(.verifying)
+    }
+}
+
 struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     struct Media: Codable, Equatable, Sendable {
         let tool: GuestDeveloperTool
@@ -28,6 +79,8 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     var hasAdditionalFiles: Bool?
     var onlineTools: Set<GuestDeveloperTool>?
     var usesSavedAdministrator: Bool?
+    var xcodeAgreement: String?
+    var resumeXcode: GuestXcodeBuild?
 
     var includesHomebrew: Bool { media.contains { $0.tool == .homebrew } }
     var codexArchive: Media? { media.first { $0.tool == .codex } }
@@ -36,12 +89,23 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     var userTools: Set<GuestDeveloperTool> {
         codexArchive == nil ? requestedOnlineTools : requestedOnlineTools.union([.codex])
     }
-    var selectedTools: Set<GuestDeveloperTool> { Set(media.map(\.tool)).union(requestedOnlineTools) }
+    var selectedTools: Set<GuestDeveloperTool> {
+        let tools = Set(media.map(\.tool)).union(requestedOnlineTools)
+        return resumeXcode == nil ? tools : tools.union([.xcode])
+    }
+    var needsAdministrator: Bool { !administratorMedia.isEmpty || resumeXcode != nil }
     var needsNetwork: Bool { !requestedOnlineTools.isEmpty }
     var isLocalCLTOnly: Bool { media.map(\.tool) == [.commandLineTools] && !needsNetwork && hasAdditionalFiles != true }
 
     var isValid: Bool {
-        (!selectedTools.isEmpty || hasAdditionalFiles == true) && Set(media.map(\.tool)).count == media.count
+        if let resumeXcode {
+            return resumeXcode.isValid && xcodeAgreement == nil && media.isEmpty && requestedOnlineTools.isEmpty
+                && hasAdditionalFiles != true && usesSavedAdministrator != true
+        }
+        if let xcodeAgreement, !media.contains(where: { $0.tool == .xcode && $0.digest == xcodeAgreement }) {
+            return false
+        }
+        return (!selectedTools.isEmpty || hasAdditionalFiles == true) && Set(media.map(\.tool)).count == media.count
             && media.allSatisfy(\.isValid) && requestedOnlineTools.allSatisfy(\.supportsOnlineInstallation)
             && requestedOnlineTools.isDisjoint(with: media.map(\.tool)) && (!needsNetwork || !includesHomebrew)
             && (usesSavedAdministrator != true || isLocalCLTOnly)
@@ -153,11 +217,15 @@ struct GuestDeveloperToolsReport: Codable, Equatable, Sendable {
         var build: String?
         var needsFirstLaunch: Bool?
         var failure: String?
+        var xcodeBuild: GuestXcodeBuild?
 
         var isValid: Bool {
             (version.map(GuestDetails.isVersionText) ?? (failure != nil))
                 && (build.map(GuestDetails.isVersionText) ?? true)
                 && (needsFirstLaunch != true || tool == .xcode)
+                && (xcodeBuild.map {
+                    tool == .xcode && $0.isValid && $0.version == version && $0.build == build
+                } ?? true)
                 && (failure.map(GuestDeveloperToolsReport.validMessage) ?? true)
         }
     }
@@ -166,6 +234,7 @@ struct GuestDeveloperToolsReport: Codable, Equatable, Sendable {
     var phase: Phase
     var currentTool: GuestDeveloperTool?
     var currentToolIsOnline: Bool?
+    var xcodeStep: GuestXcodeSetup.Step?
     var results: [Result] = []
     var message: String?
     var hasVerifiedResults: Bool?

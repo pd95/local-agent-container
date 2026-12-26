@@ -56,6 +56,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestUpdateControl: String?
     var installer: GuestInstallerWire.Progress?
     var xcodeFirstLaunch: UUID?
+    var xcodeApproval: UUID?
     var inventoryProblem: String?
     var packageAttention: [UUID: String]?
     var guestUpdate: GuestUpdate.Phase?
@@ -105,6 +106,12 @@ struct VMBoot: Codable, Equatable, Sendable {
                 .init(
                     id: .init(vm: vm, boot: id, workflow: installer.request, reason: .installation),
                     message: "Continue the installation in Guest.", actionable: true))
+        }
+        if let xcodeApproval {
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: xcodeApproval, reason: .installation),
+                    message: "Approve Xcode installation in the VM.", actionable: true))
         }
         if let xcodeFirstLaunch {
             requests.append(
@@ -653,7 +660,8 @@ struct VMRuntime {
         let preparation = Task.detached(priority: .userInitiated) {
             try run.prepare(
                 installers.tools, additionalFiles: installers.additionalFiles,
-                onlineTools: installers.requestedOnlineTools, usesSavedAdministrator: usesSavedAdministrator)
+                onlineTools: installers.requestedOnlineTools, usesSavedAdministrator: usesSavedAdministrator,
+                xcodeAgreement: installers.xcodeAgreement)
         }
         let identity = try await withTaskCancellationHandler {
             try await preparation.value
@@ -918,9 +926,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             developerToolsRun = run
             let manifest = try GuestDeveloperToolsJob.read(from: run.directory, id: boot.id)
             let job = manifest.job
-            if cltGrant?.request.manifestDigest != manifest.digest || !job.isLocalCLTOnly
-                || job.usesSavedAdministrator != true
-            {
+            if cltGrant?.authorizes(job, digest: manifest.digest) != true {
                 cltGrant = nil
             }
             let ordinary: VMStartRequirement = provisioning == nil ? .normal : .guestPassword
@@ -1058,6 +1064,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                         },
                         queue: runtime.installationQueue, boot: boot.id,
                         queueSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsQueue == true },
+                        xcodeSetupSupported: { [weak self] in
+                            self?.boot.liveGuestBuild()?.supportsXcodeSetup == true
+                        },
                         packagesSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsPackages == true },
                         networkConnected: { [weak self] in self?.boot.networkConnected == true },
                         packageAttention: { [weak self] jobs in
@@ -1313,6 +1322,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard boot.installerShare == .attached, let job = developerToolsJob, !job.selectedTools.isEmpty else {
             return nil
         }
+        if job.xcodeAgreement != nil, boot.liveGuestBuild()?.supportsXcodeSetup != true { return nil }
         return job.id
     }
 
@@ -1630,6 +1640,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if let details = contact.details { boot.guestDetails = details }
         if let system = contact.guestSystem { boot.guestSystem = system }
+        if developerToolsJob?.xcodeAgreement != nil { guestStatus?.developerToolsID = activeDeveloperToolsID }
         if let report = contact.developerTools { recordDeveloperTools(report) }
         if isOrdinarySession, runtime.record.setupPlan != nil {
             do {
@@ -1676,6 +1687,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 NSLog("Could not save setup tool progress: %@", error.localizedDescription)
             }
             developerToolsReport = report
+            if job.xcodeAgreement != nil {
+                boot.xcodeApproval = report.phase == .approval ? job.id : nil
+            }
             recordRefreshTools(report)
             if report.phase.isFinished, report.phase != .interrupted, boot.additionalInstallerFiles != true {
                 GuestSetupShare.removeDeveloperTools(from: machine)

@@ -1,5 +1,18 @@
 import SwiftUI
 
+struct XcodeAgreementNotice: View {
+    var body: some View {
+        Text(
+            """
+            By installing Xcode, you agree to the [Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf). \
+            AgentVM will accept it in this VM and complete required first-launch setup.
+            """
+        )
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 struct GuestInstallationQueueView: View {
     let queue: GuestInstallationQueue
     var stopped = false
@@ -83,12 +96,15 @@ struct GuestInstallationQueueView: View {
         case .interrupted:
             Button("Check Installation") { edit(.check(job.id)) }
                 .disabled(queue.running != nil || stopped)
-            if job.checkInconclusive == true {
+            if job.checkInconclusive == true, job.xcodeAgreement == nil {
                 Button("Retry…") { retryUnverified = job }
             }
             Button("Dismiss") { edit(.discard(job.id)) }
         case .failed:
-            if job.needsDownloadApproval != true {
+            if let installed = job.expectedXcode, job.superseded != true, job.xcodeAgreement != nil {
+                Button(stopped ? "Finish Setup on Next Startup" : "Finish Setup") { edit(.finishXcode(job.id)) }
+                    .help("Verify Xcode \(installed.version) (\(installed.build)) and finish setup in Guest.")
+            } else if job.needsDownloadApproval != true && job.expectedXcode == nil {
                 Button("Retry") { edit(.retry(job.id)) }
             }
             Button("Dismiss") { edit(.discard(job.id)) }

@@ -226,7 +226,7 @@ enum GuestPackageProcess {
 final class GuestInstallerController {
     var showingPicker = false
     private(set) var items: [GuestInstallerItem] = []
-    private(set) var installed: GuestToolInstallation?
+    private(set) var observations = GuestToolObservations()
     private(set) var busy = false
     private(set) var message: String?
     private(set) var problem: String?
@@ -247,7 +247,17 @@ final class GuestInstallerController {
         return [URL(filePath: "/Applications"), home.appending(path: "Applications")]
     }
 
+    func updateSession(_ session: GuestShutdown.Session?) { observations.updateSession(session) }
+
     func refreshInventory() { inventoryDue = true }
+
+    @discardableResult
+    func check(_ tool: GuestDeveloperTool, session: GuestShutdown.Session?) async -> GuestToolInstallation {
+        let request = observations.begin(tool, session: session)
+        let status = await GuestToolInstallation.detect(tool)
+        if let request, !Task.isCancelled { observations.finish(tool, request: request, status: status) }
+        return status
+    }
 
     private func watchApplications() {
         guard watchers.isEmpty else { return }
@@ -259,7 +269,7 @@ final class GuestInstallerController {
             watcher.setCancelHandler { close(fd) }
             watcher.setEventHandler { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.inventoryDue = true
+                    self?.refreshInventory()
                     guard let self else { return }
                     for watcher in self.watchers { watcher.cancel() }
                     self.watchers.removeAll()
@@ -274,6 +284,10 @@ final class GuestInstallerController {
         inventoryDue = false
         watchApplications()
         let directories = applicationFolders
+        var statuses: [GuestDeveloperTool: GuestToolInstallation] = [:]
+        for tool in GuestDeveloperTool.installationOrder {
+            statuses[tool] = await check(tool, session: session)
+        }
         let snapshot = await Task.detached(priority: .utility) {
             try? GuestPackageProcess.tools.snapshot()
         }.value
@@ -284,7 +298,7 @@ final class GuestInstallerController {
                 try GuestSoftwareInventory.applications(in: directories)
             }.value
             for tool in GuestDeveloperTool.installationOrder {
-                let status = await GuestToolInstallation.detect(tool)
+                let status = statuses[tool]
                 guard status != .unavailable else { throw GuestDeveloperToolsError("Could not verify \(tool.title).") }
                 guard case .installed(let version, _, _) = status else { continue }
                 let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
@@ -327,22 +341,25 @@ final class GuestInstallerController {
             }
             if lastSession != session {
                 lastSession = session
-                inventoryDue = true
+                refreshInventory()
             }
-            if case .refreshInventory = result { inventoryDue = true }
+            if case .refreshInventory = result { refreshInventory() }
             if case .package(let work) = result {
                 runPackage(work, session: session)
                 return
             }
             if !showingPicker { await refreshQueue(session) }
-            if case .checkXcode(let job, let attempt, let check, let launchForSetup) = result {
-                var observed = await GuestSetupXcode.checkFirstLaunch()
+            if case .checkXcode(let job, let attempt, let check, let launchForSetup, let expected) = result {
+                var observed = await GuestSetupXcode.checkFirstLaunch(expected: expected)
                 if launchForSetup, case .xcode(_, _, false) = observed {
                     if NSWorkspace.shared.open(GuestSetupXcode.application) {
-                        observed = await GuestSetupXcode.checkFirstLaunch()
+                        observed = await GuestSetupXcode.checkFirstLaunch(expected: expected)
                     } else {
                         observed = .unknown
                     }
+                }
+                if let expected, case .xcode(_, _, let ready) = observed {
+                    observed = .signedXcode(expected, ready: ready)
                 }
                 _ = try? await GuestInstallerWire.send(
                     .checked(job: job, attempt: attempt, check: check, result: observed), session: session)
@@ -434,8 +451,9 @@ final class GuestInstallerController {
             }
             self.queue = updated
             problem = nil
-            if case .add = edit {
-                showingPicker = false
+            switch edit {
+            case .add, .installXcode: showingPicker = false
+            default: break
             }
             if case .addPackage = edit { showingPicker = false }
         } catch {
@@ -468,7 +486,7 @@ final class GuestInstallerController {
         busy = true
         defer { busy = false }
         problem = nil
-        installed = await GuestToolInstallation.detect(.codex)
+        await check(.codex, session: session)
         do {
             guard case .catalog(let entries) = try await GuestInstallerWire.send(.catalog, session: session),
                 entries.allSatisfy(\.isValid)
@@ -485,7 +503,10 @@ final class GuestInstallerController {
     func install(_ item: GuestInstallerItem, session: GuestShutdown.Session, managerRequest: UUID? = nil) async {
         guard !busy else { return }
         busy = true
-        defer { busy = false }
+        defer {
+            busy = false
+            refreshInventory()
+        }
         let request = managerRequest ?? UUID()
         message = "Preparing installer…"
         problem = nil
@@ -498,7 +519,6 @@ final class GuestInstallerController {
             message = "Installing \(item.product)…"
             if item.kind != .codex {
                 try await installSoftware(media, request: request, session: session)
-                inventoryDue = true
                 return
             }
             let version = try await Task.detached(priority: .userInitiated) {
@@ -506,14 +526,13 @@ final class GuestInstallerController {
             }.value
             try await release(request, session: session)
             message = "Verifying installation…"
-            installed = await GuestToolInstallation.detect(.codex)
+            let installed = await check(.codex, session: session)
             guard case .installed(let actual, _, true) = installed, actual == version, version == item.version
             else { throw GuestDeveloperToolsError("Could not verify the installed Codex CLI version.") }
             showingPicker = false
             _ = try await GuestInstallerWire.send(.finish(request: request, version: actual), session: session)
             let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
             if let file = try? GuestInstallerFile(executable) { verifiedCodex = (actual, file) }
-            inventoryDue = true
             message = "Codex CLI \(actual) installed."
         } catch {
             try? await release(request, session: session)
@@ -535,33 +554,65 @@ final class GuestInstallerController {
             }
             let job = try GuestDeveloperToolsJob.read(from: folder, id: request).job
             guard media.matches(job) else { throw GuestDeveloperToolsError("The selected installer changed.") }
+            if let installed = job.resumeXcode {
+                let observed = await GuestSetupXcode.checkFirstLaunch(expected: installed)
+                guard case .xcode(let version, let build, let ready) = observed else {
+                    throw GuestDeveloperToolsError("Check the signed Xcode build before finishing setup.")
+                }
+                if ready {
+                    try await release(request, session: session)
+                    let finished = GuestInstallerWire.Operation.finish(
+                        request: request, version: version, build: build, xcodeBuild: installed)
+                    _ = try await GuestInstallerWire.send(finished, session: session)
+                    message = "Xcode \(version) (\(build)) is ready."
+                    return
+                }
+            }
             let controller = GuestDeveloperToolsController()
-            var awaitingApproval = !job.administratorMedia.isEmpty
+            var awaitingApproval = job.needsAdministrator
             if awaitingApproval {
                 _ = try await GuestInstallerWire.send(.attention(request: request), session: session)
             }
             guard controller.receive(request, managed: true) else {
                 throw GuestDeveloperToolsError("The installer is unavailable.")
             }
+            var reportedBuild = false
             while controller.report?.phase.isFinished != true {
                 if awaitingApproval, controller.report?.phase == .installing {
                     awaitingApproval = false
                     _ = try? await GuestInstallerWire.send(.continuing(request: request), session: session)
                 }
+                if !reportedBuild,
+                    let build = controller.report?.results.first(where: { $0.tool == .xcode })?.xcodeBuild
+                {
+                    _ = try? await GuestInstallerWire.send(
+                        .xcodeInstalled(request: request, build: build), session: session)
+                    reportedBuild = true
+                }
                 try await Task.sleep(for: .milliseconds(250))
             }
             try await release(request, session: session)
+            if let result = controller.report?.results.first(where: { $0.tool == .xcode }),
+                let installed = result.xcodeBuild, let failure = result.failure,
+                job.xcodeAgreement != nil || job.resumeXcode != nil
+            {
+                let finished = GuestInstallerWire.Operation.finish(
+                    request: request, version: nil, xcodeBuild: installed, setupProblem: failure)
+                _ = try await GuestInstallerWire.send(finished, session: session)
+                problem = failure
+                return
+            }
             guard let report = controller.report, report.phase == .complete, report.message == nil,
                 let result = report.results.first(where: { $0.tool == tool }),
                 let version = result.version, result.failure == nil
             else { throw GuestDeveloperToolsError("Check the installer result in Guest.") }
-            let status = await GuestToolInstallation.detect(tool)
+            let status = await check(tool, session: session)
             guard case .installed(let actual, _, _) = status, actual == version else {
                 throw GuestDeveloperToolsError("Could not verify the installed tool.")
             }
             let finished = GuestInstallerWire.Operation.finish(
                 request: request, version: actual, needsFirstLaunch: result.needsFirstLaunch == true,
-                build: result.build)
+                build: result.build, xcodeBuild: result.xcodeBuild)
             _ = try await GuestInstallerWire.send(finished, session: session)
             message = result.needsFirstLaunch == true ? "Open Xcode to finish setup." : "\(tool.title) installed."
             showingPicker = false
@@ -604,7 +655,8 @@ final class GuestInstallerController {
     ) async throws -> URL {
         let folder = GuestInstallerWire.directory.appending(path: request.uuidString)
         let deadline = ContinuousClock.now + .seconds(12)
-        while !FileManager.default.fileExists(atPath: folder.appending(path: media.fileName).path),
+        let file = media.resumeXcode == nil ? media.fileName : GuestDeveloperToolsJob.filename
+        while !FileManager.default.fileExists(atPath: folder.appending(path: file).path),
             .now < deadline
         {
             try await Task.sleep(for: .milliseconds(250))
@@ -675,7 +727,7 @@ final class GuestDeveloperToolsController {
                 at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let job = try GuestDeveloperToolsJob.read(from: share, id: id).job
             if job.needsNetwork { timeout = .seconds(6700) }
-            let needsApproval = !job.administratorMedia.isEmpty
+            let needsApproval = job.needsAdministrator
             let firstUserTool = GuestDeveloperTool.installationOrder.first(where: job.userTools.contains)
             let initial = GuestDeveloperToolsReport(
                 jobID: id, phase: needsApproval ? .approval : .installing,

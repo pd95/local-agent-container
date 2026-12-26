@@ -38,7 +38,7 @@ struct VMDeveloperToolsStatus: View {
         case .waitingForGuest: return "Waiting for Guest"
         case .approval: return "Needs approval"
         case .installing:
-            return report.currentTool.map { "Installing \($0.title)…" } ?? "Installing…"
+            return report.xcodeStep?.title ?? report.currentTool.map { "Installing \($0.title)…" } ?? "Installing…"
         case .complete: return needsXcodeFirstLaunch ? "Xcode needs first launch" : "Installation finished"
         case .cancelled: return "Approval cancelled"
         case .failed: return "Needs attention"
@@ -102,7 +102,7 @@ struct VMDeveloperToolsStatus: View {
         } else {
             detail = result.failure ?? action
         }
-        let value = result.failure == nil ? release(result) : "Needs attention"
+        let value = result.failure == nil || result.xcodeBuild != nil ? release(result) : "Needs attention"
         let marker: SetupStatusMarker = awaitingVerification ? .pending : (detail == nil ? .complete : .attention)
         let status = awaitingVerification ? "Awaiting verification" : (detail == nil ? "Done" : "Needs attention")
         let spokenValue = result.failure == nil ? "\(status), \(value)" : nil

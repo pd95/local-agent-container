@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct GuestDeveloperToolsSection: View {
     private struct Refresh: Equatable {
+        var session: GuestShutdown.Session?
         var result: GuestDeveloperToolsReport.Result?
         var finishedJob: UUID?
     }
@@ -14,7 +15,6 @@ struct GuestDeveloperToolsSection: View {
     let session: GuestShutdown.Session?
     @State private var selectedTool: GuestDeveloperTool?
     @State private var installingPackage = false
-    @State private var statuses: [GuestDeveloperTool: GuestToolInstallation] = [:]
 
     var body: some View {
         VMStatusSection(title: "Developer Tools") {
@@ -22,7 +22,7 @@ struct GuestDeveloperToolsSection: View {
                 Text(problem).foregroundStyle(.red)
             }
             ForEach(GuestDeveloperTool.installationOrder) { tool in
-                let status = statuses[tool]
+                let status = installers.observations.status(for: tool, session: session)
                 VStack(alignment: .leading, spacing: 4) {
                     SetupStatusRow(
                         marker: marker(for: status), title: tool.title, value: status?.summary ?? "Checking…")
@@ -42,8 +42,7 @@ struct GuestDeveloperToolsSection: View {
                     }
                 }
                 .task(id: refresh(for: tool)) {
-                    let status = await GuestToolInstallation.detect(tool)
-                    if !Task.isCancelled { statuses[tool] = status }
+                    await installers.check(tool, session: session)
                 }
             }
             if offersManualInstall, let session, let queue = installers.queue {
@@ -71,13 +70,14 @@ struct GuestDeveloperToolsSection: View {
             }
         }
         .sheet(item: $selectedTool) { tool in
-            GuestDeveloperToolSheet(tool: tool, status: statuses[tool]) { statuses[tool] = $0 }
+            GuestDeveloperToolSheet(
+                tool: tool, status: installers.observations.status(for: tool, session: session)
+            ) {
+                await installers.check(tool, session: session)
+            }
         }
         .sheet(
-            isPresented: Binding(get: { installers.showingPicker }, set: { installers.showingPicker = $0 }),
-            onDismiss: {
-                if let installed = installers.installed { statuses[.codex] = installed }
-            }
+            isPresented: Binding(get: { installers.showingPicker }, set: { installers.showingPicker = $0 })
         ) {
             if let session { GuestInstallerSheet(controller: installers, session: session) }
         }
@@ -97,7 +97,8 @@ struct GuestDeveloperToolsSection: View {
 
     private func refresh(for tool: GuestDeveloperTool) -> Refresh {
         let result = report?.results.first { $0.tool == tool && $0.version != nil && $0.failure == nil }
-        return Refresh(result: result, finishedJob: report?.phase.isFinished == true ? report?.jobID : nil)
+        let finishedJob = report?.phase.isFinished == true ? report?.jobID : nil
+        return Refresh(session: session, result: result, finishedJob: finishedJob)
     }
 }
 
@@ -112,7 +113,7 @@ struct GuestInstallerSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Install Software").font(.title2.bold())
             if controller.items.first(where: { $0.id == selection })?.kind == .codex,
-                let installed = controller.installed
+                let installed = controller.observations.status(for: .codex, session: session)
             {
                 Text("Installed Codex CLI · \(installed.summary)")
             }
@@ -148,6 +149,13 @@ struct GuestInstallerSheet: View {
             }
             if let message = controller.message { Text(message) }
             if let problem = controller.problem { Text(problem).foregroundStyle(.red) }
+            if controller.items.first(where: { $0.id == selection })?.kind == .xcode {
+                if controller.queue == nil {
+                    Text("Update Manager before installing Xcode.").foregroundStyle(.secondary)
+                } else {
+                    XcodeAgreementNotice()
+                }
+            }
             HStack {
                 Button("Refresh") { Task { await refresh() } }
                     .disabled(controller.busy)
@@ -159,13 +167,13 @@ struct GuestInstallerSheet: View {
                     Button(queued ? "Add to Queue" : action) {
                         Task {
                             if controller.queue != nil {
-                                await controller.editQueue(.add(item, after: prerequisite), session: session)
+                                await controller.editQueue(.install(item, after: prerequisite), session: session)
                             } else {
                                 await controller.install(item, session: session)
                             }
                         }
                     }
-                    .disabled(controller.queue == nil && controller.busy)
+                    .disabled(controller.queue == nil && (controller.busy || item.kind == .xcode))
                     .keyboardShortcut(.defaultAction)
                 }
             }
@@ -188,7 +196,7 @@ struct GuestInstallerSheet: View {
 struct GuestDeveloperToolSheet: View {
     let tool: GuestDeveloperTool
     let status: GuestToolInstallation?
-    let updateStatus: (GuestToolInstallation) -> Void
+    let updateStatus: () async -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var installer: GuestDeveloperTool.Installer?
@@ -299,6 +307,6 @@ struct GuestDeveloperToolSheet: View {
         guard !checkingInstallation else { return }
         checkingInstallation = true
         defer { checkingInstallation = false }
-        updateStatus(await GuestToolInstallation.detect(tool))
+        await updateStatus()
     }
 }

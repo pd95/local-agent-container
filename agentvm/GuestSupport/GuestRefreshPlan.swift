@@ -7,6 +7,7 @@ struct GuestRefreshPlan: Codable, Equatable, Sendable {
     struct Xcode: Codable, Equatable, Sendable {
         let version: String
         let build: String
+        var signedXcode: GuestXcodeBuild?
     }
 
     struct Action: Codable, Equatable, Sendable {

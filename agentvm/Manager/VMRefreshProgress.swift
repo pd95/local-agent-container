@@ -40,6 +40,12 @@ struct VMRefreshProgress: Codable, Equatable, Sendable {
     mutating func recordTools(_ report: GuestDeveloperToolsReport) {
         guard report.jobID == toolJobID, report.jobID != terminalToolJobID, report.phase.isFinished else { return }
         terminalToolJobID = report.jobID
+        if selectedTools.contains(.xcode), let result = report.results.first(where: { $0.tool == .xcode }),
+            let installed = result.xcodeBuild, installed.isValid, result.failure != nil
+        {
+            pendingXcode = .init(version: installed.version, build: installed.build, signedXcode: installed)
+            unresolvedTools.remove(.xcode)
+        }
         guard report.phase == .complete else { return }
         for result in report.results where selectedTools.contains(result.tool) && result.failure == nil {
             guard let version = result.version else { continue }

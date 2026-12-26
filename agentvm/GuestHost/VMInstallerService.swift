@@ -21,12 +21,24 @@ struct VMInstallerStorage: Sendable {
         }
     }
 
-    func stage(_ item: String, request: UUID) throws -> GuestInstallerWire.Media {
+    func stage(
+        _ item: String, request: UUID, job: GuestInstallationQueue.Job? = nil
+    ) throws -> GuestInstallerWire.Media {
         let files = FileManager.default
         let work = session.appending(path: "staging-\(request.uuidString)")
         try files.createDirectory(at: work, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: work) }
-        let media = try catalog.stage(item, at: work, request: request)
+        let media: GuestInstallerWire.Media
+        if let job, let installed = job.resumeXcode {
+            guard let selected = job.media, selected.kind == .xcode, selected.id == item,
+                job.xcodeAgreement == item, job.attempt == request, installed.isValid
+            else { throw AgentVMError("Choose the installed Xcode again.") }
+            let manifest = GuestDeveloperToolsJob(id: request, media: [], resumeXcode: installed)
+            try catalog.library.write(manifest, to: work.appending(path: GuestDeveloperToolsJob.filename))
+            media = .init(item: selected, digest: item, fileName: "Xcode.app", resumeXcode: installed)
+        } else {
+            media = try catalog.stage(item, at: work, request: request, xcodeAgreement: job?.xcodeAgreement)
+        }
         try Task.checkCancellation()
         let target = installers.appending(path: request.uuidString)
         guard renamex_np(work.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
@@ -63,6 +75,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let queue: VMInstallationQueueStore?
     private let boot: UUID?
     private let queueSupported: () -> Bool
+
+    private let xcodeSetupSupported: () -> Bool
     private let packagesSupported: () -> Bool
     private let networkConnected: () -> Bool
     private let packageAttention: ([GuestInstallationQueue.Job]) -> Void
@@ -104,6 +118,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         storage: VMInstallerStorage, current: @escaping () -> GuestShutdown.Session?,
         queue: VMInstallationQueueStore? = nil, boot: UUID? = nil,
         queueSupported: @escaping () -> Bool = { true },
+
+        xcodeSetupSupported: @escaping () -> Bool = { false },
         packagesSupported: @escaping () -> Bool = { false },
         networkConnected: @escaping () -> Bool = { false },
         packageAttention: @escaping ([GuestInstallationQueue.Job]) -> Void = { _ in },
@@ -142,6 +158,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         self.queue = queue
         self.boot = boot
         self.queueSupported = queueSupported
+
+        self.xcodeSetupSupported = xcodeSetupSupported
         self.packagesSupported = packagesSupported
         self.networkConnected = networkConnected
         self.packageAttention = packageAttention
@@ -189,6 +207,12 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         guard let queue, queueSupported(), !stopping, current() == session else {
             throw AgentVMError("Reconnect Guest to change the installation queue.")
         }
+
+        switch edit {
+        case .installXcode, .finishXcode:
+            guard xcodeSetupSupported() else { throw AgentVMError("Update Guest before installing Xcode.") }
+        default: break
+        }
         guard !edit.addsPackage || packagesSupported() else {
             throw AgentVMError("Update Guest to install packages.")
         }
@@ -235,6 +259,11 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         let state = try queue.read()
         firstLaunch(state.firstLaunchJob?.id)
         updateAttention(state)
+
+        let candidate = state.running ?? state.next
+        if !xcodeSetupSupported(), candidate?.xcodeAgreement != nil || candidate?.expectedXcode != nil {
+            return .failed("Update Guest to continue the queued Xcode installation.")
+        }
         if state.running?.package != nil || state.next?.package != nil {
             guard packagesSupported() else { return .accepted }
         }
@@ -277,14 +306,15 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     network: networkConnected(), retry: job.packageRetry == true))
         }
         if job.state == .checking, let check = job.check {
-            if job.firstLaunchCheck {
+            if job.firstLaunchCheck || job.xcodeAgreement != nil {
                 return .checkXcode(
-                    job: job.id, attempt: attempt, check: check, launchForSetup: job.launchForSetup == true)
+                    job: job.id, attempt: attempt, check: check, launchForSetup: job.launchForSetup == true,
+                    expected: job.expectedXcode)
             }
             return .check(job: job.id, attempt: attempt, check: check, target: job.target)
         }
         guard let item = job.media else { throw AgentVMError("This job has no installer.") }
-        installerLease = try storage.catalog.lease(item.id)
+        if job.resumeXcode == nil { installerLease = try storage.catalog.lease(item.id) }
         let progress = Wire.Progress(request: attempt, item: item.id, phase: .waiting)
         active = (session, progress)
         pending = item
@@ -502,8 +532,13 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 active = (request.session, progress)
                 deadline = .now + .seconds(90)
                 publish(progress)
+                let queued = try queue?.read().running
+                let job = queued?.attempt == id && queued?.session == request.session ? queued : nil
+                if job?.xcodeAgreement != nil, !xcodeSetupSupported() {
+                    throw AgentVMError("Update Guest before installing Xcode.")
+                }
                 let task = Task.detached(priority: .utility) { [storage] in
-                    try storage.stage(item, request: id)
+                    try storage.stage(item, request: id, job: job)
                 }
                 worker = task
                 defer { worker = nil }
@@ -546,12 +581,35 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 self.active = active
                 publish(active.progress)
                 return .accepted
-            case .finish(let id, let version, let manual, let verified, let needsFirstLaunch, let build):
+            case .xcodeInstalled(let id, let build):
+                let job = try queue?.read().running
+                guard var active, active.session == request.session, active.progress.request == id,
+                    active.progress.phase == .verifying, job?.attempt == id,
+                    job?.xcodeAgreement == active.progress.item, build.isValid,
+                    job?.expectedXcode == nil || job?.expectedXcode == build
+                else { return .failed("The installed Xcode changed. Check First Launch in Guest.") }
+                active.progress.xcodeBuild = build
+                self.active = active
+                return publish(active.progress) ? .accepted : .failed("Could not save the installed Xcode build.")
+            case .finish(
+                let id, let version, let manual, let verified, let needsFirstLaunch, let build,
+                let installed, let problem
+            ):
                 guard var active, active.session == request.session, active.progress.request == id,
                     active.progress.phase == .verifying || active.progress.phase == .attention,
                     version.map(GuestDetails.isVersionText) ?? true, build.map(GuestDetails.isVersionText) ?? true
                 else { return .failed("The installer result does not match this request.") }
+                if let installed {
+                    let job = try queue?.read().running
+                    guard job?.attempt == id, job?.xcodeAgreement == active.progress.item, installed.isValid,
+                        job?.expectedXcode == nil || job?.expectedXcode == installed,
+                        !manual, !verified, !needsFirstLaunch,
+                        problem == nil ? version == installed.version && build == installed.build : version == nil
+                    else { return .failed("The Xcode setup result does not match this request.") }
+                }
                 active.progress.phase = manual ? .manual : (version != nil || verified ? .complete : .failed)
+                if let installed { active.progress.xcodeBuild = installed }
+                active.progress.setupProblem = problem
                 active.progress.version = version
                 active.progress.build = build
                 active.progress.needsFirstLaunch = needsFirstLaunch
@@ -560,6 +618,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 guard publish(active.progress) else {
                     return .failed("Could not save the result. Guest will check the installation again.")
                 }
+                if let queue { firstLaunch(try queue.read().firstLaunchJob?.id) }
                 return .accepted
             }
         } catch {

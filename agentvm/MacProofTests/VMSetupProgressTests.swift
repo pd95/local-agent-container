@@ -175,6 +175,21 @@ struct VMSetupProgressTests {
         #expect(progress.pendingMedia(from: selection).tools[.xcode] == nil)
     }
 
+    @Test func incompleteXcodeSetupPreservesTheSignedBuildForGuidedRecovery() throws {
+        let (plan, selection) = try fixture()
+        var progress = VMSetupProgress(plan: plan, supportsGuest: true)
+        let boot = UUID()
+        let installed = GuestXcodeBuild(version: "27.3", build: "27C47", codeHash: String(repeating: "e", count: 40))
+        let result = GuestDeveloperToolsReport.Result(
+            tool: .xcode, version: installed.version, build: installed.build, needsFirstLaunch: true,
+            failure: "Components incomplete", xcodeBuild: installed)
+        progress.claim(selection, bootID: boot)
+        progress.record(.init(jobID: boot, phase: .failed, results: [result]))
+        #expect(progress.snapshot(bootID: boot).xcodeFirstLaunch?.signedXcode == installed)
+        #expect(progress.pausedMedia(from: selection).tools[.xcode] == nil)
+        #expect(progress.pendingMedia(from: selection).tools[.xcode] == nil)
+    }
+
     @Test func rejectsAChangedSavedInstaller() throws {
         let file = FileManager.default.temporaryDirectory.appending(path: "\(UUID()).dmg")
         defer { try? FileManager.default.removeItem(at: file) }

@@ -192,7 +192,8 @@ struct VMDeveloperToolsProofTests {
         }
         try work.removeVerifiedLibrary(matching: checkpoint)
         #expect(result.version == "27.3" && result.build == "27C47")
-        #expect(result.needsFirstLaunch == true)
+        #expect(result.needsFirstLaunch != true)
+        #expect(result.xcodeBuild?.isValid == true && result.xcodeBuild?.build == "27C47")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "automatic-guest"))

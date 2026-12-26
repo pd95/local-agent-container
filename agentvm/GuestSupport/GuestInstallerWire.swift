@@ -21,9 +21,11 @@ enum GuestInstallerWire {
         case release(request: UUID)
         case finish(
             request: UUID, version: String?, manual: Bool = false, verified: Bool = false,
-            needsFirstLaunch: Bool = false, build: String? = nil)
+            needsFirstLaunch: Bool = false, build: String? = nil, xcodeBuild: GuestXcodeBuild? = nil,
+            setupProblem: String? = nil)
         case attention(request: UUID)
         case continuing(request: UUID)
+        case xcodeInstalled(request: UUID, build: GuestXcodeBuild)
     }
 
     struct Request: Codable, Sendable {
@@ -35,17 +37,26 @@ enum GuestInstallerWire {
         let item: GuestInstallerItem
         let digest: String
         let fileName: String
+        var xcodeAgreement: String?
+        var resumeXcode: GuestXcodeBuild?
 
         var bytes: Int64 { item.bytes }
 
         func matches(_ job: GuestDeveloperToolsJob) -> Bool {
+            if let resumeXcode {
+                return item.kind == .xcode && job.resumeXcode == resumeXcode && job.isValid
+            }
             guard let tool = item.kind.tool, job.media.count == 1, let media = job.media.first else { return false }
             return media.tool == tool && media.fileName == fileName && media.bytes == bytes && media.digest == digest
+                && job.xcodeAgreement == xcodeAgreement && (xcodeAgreement == nil || xcodeAgreement == digest)
                 && job.usesSavedAdministrator != true && !job.needsNetwork && job.hasAdditionalFiles != true
         }
         var isValid: Bool {
             item.isValid && GuestDeveloperToolsJob.isDigest(digest) && !fileName.contains("/")
                 && !fileName.hasPrefix(".") && !fileName.isEmpty
+                && (xcodeAgreement == nil || (item.kind == .xcode && xcodeAgreement == digest))
+                && (resumeXcode == nil
+                    || (item.kind == .xcode && resumeXcode?.isValid == true && xcodeAgreement == nil))
         }
     }
 
@@ -64,7 +75,7 @@ enum GuestInstallerWire {
         case install(request: UUID, item: GuestInstallerItem)
         case queue(GuestInstallationQueue)
         case check(job: UUID, attempt: UUID, check: UUID, target: GuestInstallationQueue.Target)
-        case checkXcode(job: UUID, attempt: UUID, check: UUID, launchForSetup: Bool)
+        case checkXcode(job: UUID, attempt: UUID, check: UUID, launchForSetup: Bool, expected: GuestXcodeBuild? = nil)
         case package(PackageWork)
         case refreshInventory
         case ready(Media)
@@ -83,6 +94,8 @@ enum GuestInstallerWire {
         var version: String?
         var build: String?
         var needsFirstLaunch: Bool?
+        var xcodeBuild: GuestXcodeBuild?
+        var setupProblem: String?
 
         var busy: Bool { phase != .complete && phase != .failed && phase != .manual }
 
@@ -97,7 +110,7 @@ enum GuestInstallerWire {
                 if needsFirstLaunch == true { return "Open Xcode to finish setup." }
                 return version.map { "Installed \($0)" } ?? "Installed"
             case .manual: return "Finish in Guest. Installation unverified."
-            case .failed: return "Installation unconfirmed. Check Guest before retrying."
+            case .failed: return setupProblem ?? "Installation unconfirmed. Check Guest before retrying."
             }
         }
     }

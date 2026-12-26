@@ -353,12 +353,13 @@ final class GuestAppState {
                         return .init(
                             session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild(),
                             supportsUpdate: canUpdate, execSession: session, supportsInstallers: true,
-                            supportsQueue: true, supportsPackages: true)
+                            supportsQueue: true, supportsXcodeSetup: true, supportsPackages: true)
                     }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
+                installers.updateSession(reachedHost ? shutdownSession : nil)
                 connected = reachedHost
                 if !reachedHost || administrator != administratorStatus?.account { administratorStatus = nil }
                 if contact?.checkedAdministrator == true { administratorStatus = contact?.administrator }

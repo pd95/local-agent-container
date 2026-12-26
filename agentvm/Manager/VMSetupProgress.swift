@@ -126,7 +126,8 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
         return VMInstallerSelection(
             tools: selection.tools.filter { steps[.init($0.key)]?.status == status },
             additionalFiles: steps[.additionalFiles]?.status == status ? selection.additionalFiles : [],
-            onlineTools: online.isEmpty ? nil : online)
+            onlineTools: online.isEmpty ? nil : online,
+            xcodeAgreement: steps[.xcode]?.status == status ? selection.xcodeAgreement : nil)
     }
 
     func installerBatch(from selection: VMInstallerSelection, networkConnected: Bool) -> VMInstallerSelection {
@@ -136,7 +137,7 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
         let local = pending.tools.filter { $0.key != .homebrew }
         return .init(
             tools: local, additionalFiles: pending.additionalFiles,
-            onlineTools: networkConnected ? pending.onlineTools : nil)
+            onlineTools: networkConnected ? pending.onlineTools : nil, xcodeAgreement: pending.xcodeAgreement)
     }
 
     mutating func claim(_ selection: VMInstallerSelection, bootID: UUID) {
@@ -187,6 +188,12 @@ struct VMSetupProgress: Codable, Equatable, Sendable {
                     steps[step]?.version = version
                     steps[step]?.build = result.build
                     steps[step]?.detail = nil
+                } else if key == .xcode, let installed = result?.xcodeBuild, installed.isValid {
+                    steps[step]?.status = .firstLaunch
+                    steps[step]?.version = installed.version
+                    steps[step]?.build = installed.build
+                    steps[step]?.signedXcode = installed
+                    steps[step]?.detail = result?.failure ?? "Xcode installed · Setup incomplete"
                 } else {
                     steps[step]?.status = .paused
                     steps[step]?.detail = result?.failure ?? report.message ?? "Installation needs to be retried."

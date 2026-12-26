@@ -141,6 +141,12 @@ administrator approval, use the disposable account password in
 and credential when it finishes. The CLT proof requires a
 matching package receipt and a successful compile, link, and execution. The
 Xcode proof checks the installed version, build, and first-launch status.
+Review the Xcode and Apple SDKs Agreement before starting the Xcode proof.
+Choosing Install accepts that agreement inside the disposable Guest and
+installs required components. Verify the matching build is ready before
+opening Xcode. Check that neither UI automation nor MCP access was granted.
+For a queue retry, use **Finish Setup** after a failed first launch. Check
+that it verifies the installed build without staging a second archive.
 
 ## Keychain and saved administrator
 

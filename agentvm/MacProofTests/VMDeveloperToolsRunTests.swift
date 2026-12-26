@@ -7,6 +7,43 @@ import Virtualization
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func toolRowsIgnoreStaleProbesAndTrackTheCurrentSession() throws {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let replacement = GuestShutdown.Session(guestBoot: session.guestBoot, user: 501, app: UUID())
+        var observations = GuestToolObservations()
+        observations.updateSession(session)
+        for tool in GuestDeveloperTool.installationOrder {
+            let oldRequest = observations.begin(tool, session: session)
+            let newRequest = observations.begin(tool, session: session)
+            let old = try #require(oldRequest)
+            let latest = try #require(newRequest)
+            let installed = GuestToolInstallation.installed(version: "1.2.3", build: nil, supported: true)
+            observations.finish(tool, request: latest, status: installed)
+            observations.finish(tool, request: old, status: .notDetected)
+            #expect(observations.status(for: tool, session: session) == installed)
+        }
+        let priorRequest = observations.begin(.xcode, session: session)
+        let prior = try #require(priorRequest)
+        observations.updateSession(replacement)
+        let newRequest = observations.begin(.codex, session: replacement)
+        let fresh = try #require(newRequest)
+        let stale = observations.begin(.codex, session: session)
+        #expect(stale == nil)
+        observations.finish(.xcode, request: prior, status: .notDetected)
+        #expect(observations.status(for: .xcode, session: replacement) == nil)
+        observations.finish(.codex, request: fresh, status: .notDetected)
+        #expect(observations.status(for: .codex, session: replacement) == .notDetected)
+        #expect(observations.status(for: .codex, session: nil) == nil)
+        observations.updateSession(nil)
+        let localRequest = observations.begin(.xcode, session: nil)
+        let local = try #require(localRequest)
+        observations.updateSession(nil)
+        let disconnected = observations.begin(.xcode, session: replacement)
+        #expect(disconnected == nil)
+        observations.finish(.xcode, request: local, status: .notDetected)
+        #expect(observations.status(for: .xcode, session: nil) == .notDetected)
+    }
+
     @Test func shutdownRetryIgnoresOnlyThePreviousFailure() {
         var boot = VMBoot(id: UUID(), networkConnected: false)
         let previous = UUID()
@@ -17,6 +54,18 @@ struct VMDeveloperToolsRunTests {
         boot.shutdownID = UUID()
         boot.shutdownFailure = "Guest busy"
         #expect(boot.shutdownFailure(ignoringAttempt: previous) == "Guest busy")
+    }
+
+    @Test func xcodeApprovalAttentionIsScopedToItsBootAndClearsAfterApproval() throws {
+        let vm = UUID()
+        let job = UUID()
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        boot.xcodeApproval = job
+        let request = try #require(boot.attention(for: vm).first)
+        #expect(request.id.vm == vm && request.id.boot == boot.id && request.id.workflow == job)
+        #expect(request.actionable && request.id.reason == .installation)
+        boot.xcodeApproval = nil
+        #expect(boot.attention(for: vm).isEmpty)
     }
 
     @Test func ignoresStaleAttentionActionsAndScopesStopWaitingToOneShutdown() throws {
@@ -107,6 +156,30 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
+    @Test func xcodeSetupRequiresTheSameSignedBuildBeforeEachStep() throws {
+        let build = GuestXcodeBuild(version: "27.3", build: "27C47", codeHash: String(repeating: "e", count: 40))
+        var steps: [GuestXcodeSetup.Step] = []
+        var commands: [[String]] = []
+        try GuestXcodeSetup.complete(
+            build, verify: { build }, progress: { steps.append($0) }, run: { commands.append($0) })
+        #expect(steps == [.agreement, .components, .verifying])
+        #expect(commands == [["-license", "accept"], ["-runFirstLaunch"]])
+        let other = GuestXcodeBuild(version: build.version, build: "27C48", codeHash: build.codeHash)
+        commands.removeAll()
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try GuestXcodeSetup.complete(
+                build, verify: { commands.isEmpty ? build : other }, progress: { _ in }, run: { commands.append($0) })
+        }
+        #expect(commands == [["-license", "accept"]])
+        steps.removeAll()
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try GuestXcodeSetup.complete(
+                build, verify: { build }, progress: { steps.append($0) },
+                run: { _ in throw GuestDeveloperToolsError("Canceled") })
+        }
+        #expect(steps == [.agreement])
+    }
+
     @Test func localFormatsPreserveToolRequestsAndExcludeRestoreImages() throws {
         try withRuntime { runtime in
             let store = VMInstallerLibrary(library: runtime.library)
@@ -130,6 +203,20 @@ struct VMDeveloperToolsRunTests {
             #expect(media.matches(job))
             let unauthorized = GuestDeveloperToolsJob(id: request, media: job.media, usesSavedAdministrator: true)
             #expect(!media.matches(unauthorized))
+            let xcode = try #require(items.first { $0.kind == .xcode })
+            let approved = UUID()
+            let destination = runtime.directory.appending(path: approved.uuidString)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            #expect(throws: AgentVMError.self) {
+                try store.stage(xcode.id, at: destination, request: approved, xcodeAgreement: clt.id)
+            }
+            let archive = try store.stage(xcode.id, at: destination, request: approved, xcodeAgreement: xcode.id)
+            var manifest = try GuestDeveloperToolsJob.read(from: destination, id: approved).job
+            #expect(archive.matches(manifest) && manifest.xcodeAgreement == archive.digest)
+            manifest.xcodeAgreement = nil
+            #expect(!archive.matches(manifest))
+            manifest.xcodeAgreement = clt.id
+            #expect(!manifest.isValid)
         }
     }
 

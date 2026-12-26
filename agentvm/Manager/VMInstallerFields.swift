@@ -44,6 +44,12 @@ struct VMInstallerFields: View {
             }
             if selected && draft.usesLocalInstaller(tool) {
                 localInstaller(for: tool).padding(.leading, 21)
+                if tool == .xcode, draft.installers[tool] != nil {
+                    XcodeAgreementNotice().padding(.leading, 21)
+                    if draft.xcodeAgreement == nil {
+                        Text("Select the Xcode archive again to install it.").foregroundStyle(.secondary)
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -155,6 +161,7 @@ struct VMInstallerFields: View {
     private func acceptInstaller(_ result: Result<URL, any Error>, for tool: GuestDeveloperTool) {
         do {
             let installer = try tool.installer(at: result.get())
+            if tool == .xcode { draft.xcodeAgreement = try VMSetupPlan.Source(installer.url) }
             draft.installers[tool] = installer.url
             draft.localTools.insert(tool)
             draft.selectedTools.insert(tool)

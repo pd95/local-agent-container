@@ -63,6 +63,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
         var detail: String?
         var version: String?
         var build: String?
+        var signedXcode: GuestXcodeBuild?
     }
 
     let id: UUID
@@ -72,6 +73,7 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
     var toolJobID: UUID?
     var restart: Restart?
     var onlineTools: Set<GuestDeveloperTool>?
+    var requiresXcodeSetup: Bool?
     var requiredNetworkOnNextStart: Bool?
     var refresh: GuestRefreshPlan?
     var offersAdministratorEnrollment: Bool?
@@ -101,7 +103,9 @@ struct GuestSetupPlan: Codable, Equatable, Sendable {
 
     var xcodeFirstLaunch: Entry? {
         if let xcode = refresh?.xcode {
-            return .init(id: .xcode, status: .firstLaunch, version: xcode.version, build: xcode.build)
+            return .init(
+                id: .xcode, status: .firstLaunch, version: xcode.version, build: xcode.build,
+                signedXcode: xcode.signedXcode)
         }
         guard let step = self[.xcode], step.status == .firstLaunch else { return nil }
         return step

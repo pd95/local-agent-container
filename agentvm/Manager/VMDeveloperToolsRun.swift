@@ -5,6 +5,7 @@ struct VMInstallerSelection: Codable, Equatable, Sendable {
     let tools: [GuestDeveloperTool: URL]
     let additionalFiles: [URL]
     var onlineTools: Set<GuestDeveloperTool>?
+    var xcodeAgreement: VMSetupPlan.Source?
 
     var requestedOnlineTools: Set<GuestDeveloperTool> { onlineTools ?? [] }
     var selectedTools: Set<GuestDeveloperTool> { Set(tools.keys).union(requestedOnlineTools) }
@@ -73,7 +74,8 @@ struct VMDeveloperToolsRun: Sendable {
 
     func prepare(
         _ selections: [GuestDeveloperTool: URL], additionalFiles: [URL] = [],
-        onlineTools: Set<GuestDeveloperTool> = [], usesSavedAdministrator: Bool = false
+        onlineTools: Set<GuestDeveloperTool> = [], usesSavedAdministrator: Bool = false,
+        xcodeAgreement: VMSetupPlan.Source? = nil
     ) throws -> MediaIdentity {
         let files = FileManager.default
         try VMInstallerSelection.validateAdditionalFiles(additionalFiles)
@@ -82,6 +84,7 @@ struct VMDeveloperToolsRun: Sendable {
         let identity = try mediaIdentity()
         do {
             var media: [GuestDeveloperToolsJob.Media] = []
+            var agreement: String?
             for tool in GuestDeveloperTool.installationOrder {
                 guard let selected = selections[tool] else { continue }
                 try Task.checkCancellation()
@@ -92,13 +95,19 @@ struct VMDeveloperToolsRun: Sendable {
                 let (file, size) = try GuestDeveloperToolsJob.openFile(destination)
                 defer { try? file.close() }
                 let digest = try GuestDeveloperToolsJob.digest(of: file, bytes: size)
+                if tool == .xcode, let xcodeAgreement {
+                    guard try VMSetupPlan.Source(selected) == xcodeAgreement else {
+                        throw AgentVMError("The Xcode archive changed. Select it again before installing.")
+                    }
+                    agreement = digest
+                }
                 media.append(.init(tool: tool, format: installer.format, bytes: size, digest: digest))
             }
             if !additionalFiles.isEmpty { try stageAdditionalFiles(additionalFiles) }
             let job = GuestDeveloperToolsJob(
                 id: id, media: media, hasAdditionalFiles: additionalFiles.isEmpty ? nil : true,
                 onlineTools: onlineTools.isEmpty ? nil : onlineTools,
-                usesSavedAdministrator: usesSavedAdministrator ? true : nil)
+                usesSavedAdministrator: usesSavedAdministrator ? true : nil, xcodeAgreement: agreement)
             guard job.isValid else { throw AgentVMError("Choose an installer or add a file or folder.") }
             let request = directory.appending(path: GuestDeveloperToolsJob.filename)
             try JSONEncoder().encode(job).write(to: request, options: .atomic)

@@ -5,11 +5,12 @@ enum GuestSetupXcode {
     static let application = URL(filePath: "/Applications/Xcode.app", directoryHint: .isDirectory)
 
     static func isReady(_ step: GuestSetupPlan.Entry) async -> Bool {
-        guard case .xcode(let version, let build, true) = await checkFirstLaunch() else { return false }
+        guard case .xcode(let version, let build, true) = await checkFirstLaunch(expected: step.signedXcode)
+        else { return false }
         return version == step.version && build == step.build
     }
 
-    static func checkFirstLaunch() async -> GuestInstallationQueue.Observation {
+    static func checkFirstLaunch(expected: GuestXcodeBuild? = nil) async -> GuestInstallationQueue.Observation {
         await Task.detached(priority: .utility) {
             var info = stat()
             guard lstat(application.path, &info) == 0,
@@ -21,8 +22,10 @@ enum GuestSetupXcode {
                     at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                 defer { try? FileManager.default.removeItem(at: work) }
                 let commands = GuestDeveloperToolsCommand(work: work)
-                let (version, build) = try GuestAppleToolInstallers(commands: commands).verifyXcode(application)
+                let installer = GuestAppleToolInstallers(commands: commands)
+                let (version, build) = try installer.verifyXcode(application, codeHash: expected?.codeHash)
                 guard let build else { return .unknown }
+                if let expected, expected.version != version || expected.build != build { return .unknown }
                 let xcodebuild = application.appending(path: "Contents/Developer/usr/bin/xcodebuild")
                 let result = try commands.run(
                     xcodebuild.path, ["-checkFirstLaunchStatus"], timeout: .seconds(5), acceptFailure: true)

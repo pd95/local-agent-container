@@ -50,7 +50,11 @@ struct VMDeveloperToolsSheet: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
-                if !useSavedAdministrator {
+                if draft.selection.tools[.xcode] != nil {
+                    Text("Approve Xcode installation in the VM’s macOS administrator prompt.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !useSavedAdministrator || !draft.selection.isLocalCLTOnly {
                     Text("If macOS asks, approve the administrator prompt inside the VM.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
