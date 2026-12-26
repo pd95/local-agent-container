@@ -725,6 +725,17 @@ and job. Editing the queue, pausing, failure, interruption or an outstanding
 setup step cancels automatic shutdown. If startup fails, the saved job
 remains available in the queue.
 
+Installing an Xcode archive through **Install Software…** or **Developer
+Tools…** includes accepting the [Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf)
+in this VM and installing required first-launch components. Review the
+agreement before submitting the installation. Approve the administrator prompt
+in Guest. AgentVM checks the signed build and verifies first-launch readiness
+from the guest account. Optional platforms, UI automation and Xcode MCP access
+remain separate.
+
+For an incomplete queue installation, **Finish Setup** checks the same build
+and can retry the required steps without copying the archive again. Existing
+requests submitted before the agreement notice use guided setup.
 **Check First Launch** checks the installed Xcode in Guest without staging
 an installer. If setup is required, choose **Open Xcode for Setup**, finish
 the native prompts and check again. Only a matching signed version and build
@@ -754,7 +765,7 @@ On a stopped VM running macOS 15 or later, choose **Developer Tools…** from
 or both, then choose **Start VM and Install**. AgentVM-Guest reads the archives
 directly from the read-only **AgentVM Installers** share. The VM can stay offline.
 Approve installation in the guest's macOS administrator prompt, then follow
-progress in Manager. If Xcode needs first-launch setup, open it in the guest
+progress in Manager. For an unfinished Xcode setup, open Xcode in the guest
 and follow its prompts. To update AgentVM-Guest, open it from **My Shared Files →
 AgentVM Setup** in Finder.
 

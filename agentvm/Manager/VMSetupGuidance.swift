@@ -48,6 +48,13 @@ struct VMSetupGuidance: Equatable {
                 title: "Finish Xcode Setup", detail: "Open Xcode in the VM and follow its first-launch prompts.",
                 step: .xcode)
         }
+        if plan.requiresXcodeSetup == true, plan[.xcode]?.status == .waitingForGuest,
+            let report = boot.liveGuestBuild(), report.supportsXcodeSetup != true
+        {
+            return .init(
+                title: "Update Guest to Continue Installing Xcode",
+                detail: "The other tools in this installation will wait for Guest to update.", step: .xcode)
+        }
         let waiting = plan.steps.first { $0.status == .waitingForGuest }
         if needsGuestUpdate, let waiting {
             return .init(

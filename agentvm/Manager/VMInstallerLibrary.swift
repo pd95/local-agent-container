@@ -125,10 +125,15 @@ struct VMInstallerLibrary: Sendable {
         return item
     }
 
-    func stage(_ id: String, at destination: URL, request: UUID? = nil) throws -> GuestInstallerWire.Media {
+    func stage(
+        _ id: String, at destination: URL, request: UUID? = nil, xcodeAgreement: String? = nil
+    ) throws -> GuestInstallerWire.Media {
         guard GuestDeveloperToolsJob.isDigest(id), let selected = try entries().first(where: { $0.item.id == id })
         else { throw AgentVMError("This installer changed or disappeared. Refresh and choose again.") }
         let item = selected.item
+        guard xcodeAgreement == nil || (item.kind == .xcode && xcodeAgreement == item.id && request != nil) else {
+            throw AgentVMError("Choose the Xcode archive again before accepting its agreement.")
+        }
         let format = item.kind == .codex ? "tar.gz" : selected.url.pathExtension.lowercased()
         let name = item.kind.tool.map { "\($0.rawValue).\(format)" } ?? item.name
         let file = destination.appending(path: name)
@@ -141,13 +146,14 @@ struct VMInstallerLibrary: Sendable {
         let (input, bytes) = try GuestDeveloperToolsJob.openFile(file)
         defer { try? input.close() }
         let digest = try GuestDeveloperToolsJob.digest(of: input, bytes: bytes)
+        let agreement = xcodeAgreement == nil ? nil : digest
         if let tool = item.kind.tool, tool != .codex, let request {
             let media = GuestDeveloperToolsJob.Media(tool: tool, format: format, bytes: bytes, digest: digest)
-            let job = GuestDeveloperToolsJob(id: request, media: [media])
+            let job = GuestDeveloperToolsJob(id: request, media: [media], xcodeAgreement: agreement)
             guard job.isValid else { throw AgentVMError("This installer format is unavailable.") }
             try library.write(job, to: destination.appending(path: GuestDeveloperToolsJob.filename))
         }
-        return .init(item: item, digest: digest, fileName: name)
+        return .init(item: item, digest: digest, fileName: name, xcodeAgreement: agreement)
     }
 
     struct Entry {

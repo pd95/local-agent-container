@@ -18,6 +18,7 @@ struct GuestBuild: Codable, Equatable, Sendable {
         var execSession: GuestExecWire.Session?
         var supportsInstallers: Bool?
         var supportsQueue: Bool?
+        var supportsXcodeSetup: Bool?
 
         var isValid: Bool {
             session.user != 0 && installed.isValid && (offered?.isValid ?? true)

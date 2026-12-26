@@ -80,7 +80,7 @@ enum GuestDeveloperToolsWorker {
         guard !managed || request.job.userTools.isEmpty else {
             throw GuestDeveloperToolsError("The local installer request is invalid.")
         }
-        if request.job.administratorMedia.isEmpty {
+        if !request.job.needsAdministrator {
             _ = try pinnedExecutable()
             return installUserTools(request.job, owner: uid, completed: [])
         }
@@ -315,7 +315,7 @@ enum GuestDeveloperToolsWorker {
         let installerShare = installerShare(for: id, managed: arguments.count == 7)
         try GuestDeveloperToolsJob.verifyInstallerMount(at: installerShare)
         let request = try GuestDeveloperToolsJob.read(from: installerShare, id: id)
-        guard request.digest == planDigest, !request.job.administratorMedia.isEmpty else {
+        guard request.digest == planDigest, request.job.needsAdministrator else {
             throw GuestDeveloperToolsError("The approved installer request changed.")
         }
         let lease = try claimJob(id, boot: boot)
@@ -326,6 +326,13 @@ enum GuestDeveloperToolsWorker {
         let commands = GuestDeveloperToolsCommand(work: work)
         let installer = GuestAppleToolInstallers(commands: commands)
         var report = GuestDeveloperToolsReport(jobID: id, phase: .installing)
+        if let installed = request.job.resumeXcode {
+            guard arguments.count == 7,
+                try installer.verifiedBuild(codeHash: installed.codeHash, elevated: true) == installed
+            else { throw GuestDeveloperToolsError("The installed Xcode changed. Check First Launch before retrying.") }
+            let result = try finishXcode(installed, installer: installer, report: &report)
+            report.results.append(result)
+        }
         for media in request.job.administratorMedia {
             report.currentTool = media.tool
             try JSONEncoder().encode(report).write(to: progressFile(id), options: .atomic)
@@ -339,7 +346,17 @@ enum GuestDeveloperToolsWorker {
                     guard arguments[4].hasPrefix("/"), arguments[5] != "-" else {
                         throw GuestDeveloperToolsError("Xcode could not be prepared by the guest user.")
                     }
-                    result = try installer.installXcode(URL(filePath: arguments[4]), codeHash: arguments[5], owner: uid)
+                    let installed = try installer.installXcode(
+                        URL(filePath: arguments[4]), codeHash: arguments[5], owner: uid)
+                    if request.job.xcodeAgreement != nil {
+                        let build = try installer.verifiedBuild(codeHash: arguments[5], elevated: true)
+                        guard installed.version == build.version, installed.build == build.build else {
+                            throw GuestDeveloperToolsError("The installed Xcode build changed.")
+                        }
+                        result = try finishXcode(build, installer: installer, report: &report)
+                    } else {
+                        result = installed
+                    }
                 case .homebrew:
                     let archive = try GuestInstallerFile(media, in: installerShare)
                     result = try GuestHomebrewInstaller(commands: commands).install(archive, owner: uid)
@@ -356,10 +373,37 @@ enum GuestDeveloperToolsWorker {
             }
         }
         report.currentTool = nil
+        report.xcodeStep = nil
         if report.phase == .installing {
             report.phase = report.results.contains(where: { $0.failure != nil }) ? .failed : .complete
         }
         return report
+    }
+
+    private static func finishXcode(
+        _ build: GuestXcodeBuild, installer: GuestAppleToolInstallers, report: inout GuestDeveloperToolsReport
+    ) throws -> GuestDeveloperToolsReport.Result {
+        let executable = GuestSetupXcode.application.appending(path: "Contents/Developer/usr/bin/xcodebuild")
+        var result = GuestDeveloperToolsReport.Result(
+            tool: .xcode, version: build.version, build: build.build, xcodeBuild: build)
+        do {
+            try GuestXcodeSetup.complete(
+                build, verify: { try installer.verifiedBuild(codeHash: build.codeHash, elevated: true) },
+                progress: { step in
+                    report.currentTool = .xcode
+                    report.xcodeStep = step
+                    var progress = report
+                    progress.results.append(result)
+                    try JSONEncoder().encode(progress).write(to: progressFile(report.jobID), options: .atomic)
+                },
+                run: { arguments in
+                    _ = try installer.commands.run(executable.path, arguments, timeout: .seconds(900))
+                })
+        } catch {
+            result.failure = describe(error)
+            result.needsFirstLaunch = true
+        }
+        return result
     }
 
     private static func verifyAsGuestUser(_ installed: GuestDeveloperToolsReport) -> GuestDeveloperToolsReport {
@@ -380,6 +424,13 @@ enum GuestDeveloperToolsWorker {
                         try verifyCLT(commands)
                     case .xcode:
                         let xcodebuild = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
+                        if let expected = report.results[index].xcodeBuild {
+                            let installer = GuestAppleToolInstallers(commands: commands)
+                            let actual = try installer.verifiedBuild(codeHash: expected.codeHash, elevated: false)
+                            guard actual == expected else {
+                                throw GuestDeveloperToolsError("Xcode changed. Check First Launch in Guest.")
+                            }
+                        }
                         let readiness = try commands.run(xcodebuild, ["-checkFirstLaunchStatus"], acceptFailure: true)
                         switch readiness.status {
                         case 0:
@@ -387,6 +438,9 @@ enum GuestDeveloperToolsWorker {
                         case 69:
                             // xcodebuild uses EX_UNAVAILABLE when first-launch tasks are pending.
                             report.results[index].needsFirstLaunch = true
+                            if report.results[index].xcodeBuild != nil {
+                                throw GuestDeveloperToolsError("Xcode still needs setup. Check First Launch or retry.")
+                            }
                         default:
                             throw GuestDeveloperToolsError("Xcode’s first-launch check failed (\(readiness.status)).")
                         }

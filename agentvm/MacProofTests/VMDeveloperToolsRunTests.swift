@@ -144,6 +144,30 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
+    @Test func xcodeSetupRequiresTheSameSignedBuildBeforeEachStep() throws {
+        let build = GuestXcodeBuild(version: "27.3", build: "27C47", codeHash: String(repeating: "e", count: 40))
+        var steps: [GuestXcodeSetup.Step] = []
+        var commands: [[String]] = []
+        try GuestXcodeSetup.complete(
+            build, verify: { build }, progress: { steps.append($0) }, run: { commands.append($0) })
+        #expect(steps == [.agreement, .components, .verifying])
+        #expect(commands == [["-license", "accept"], ["-runFirstLaunch"]])
+        let other = GuestXcodeBuild(version: build.version, build: "27C48", codeHash: build.codeHash)
+        commands.removeAll()
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try GuestXcodeSetup.complete(
+                build, verify: { commands.isEmpty ? build : other }, progress: { _ in }, run: { commands.append($0) })
+        }
+        #expect(commands == [["-license", "accept"]])
+        steps.removeAll()
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try GuestXcodeSetup.complete(
+                build, verify: { build }, progress: { steps.append($0) },
+                run: { _ in throw GuestDeveloperToolsError("Canceled") })
+        }
+        #expect(steps == [.agreement])
+    }
+
     @Test func localFormatsPreserveToolRequestsAndExcludeRestoreImages() throws {
         try withRuntime { runtime in
             let store = VMInstallerLibrary(library: runtime.library)
@@ -167,6 +191,20 @@ struct VMDeveloperToolsRunTests {
             #expect(media.matches(job))
             let unauthorized = GuestDeveloperToolsJob(id: request, media: job.media, usesSavedAdministrator: true)
             #expect(!media.matches(unauthorized))
+            let xcode = try #require(items.first { $0.kind == .xcode })
+            let approved = UUID()
+            let destination = runtime.directory.appending(path: approved.uuidString)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            #expect(throws: AgentVMError.self) {
+                try store.stage(xcode.id, at: destination, request: approved, xcodeAgreement: clt.id)
+            }
+            let archive = try store.stage(xcode.id, at: destination, request: approved, xcodeAgreement: xcode.id)
+            var manifest = try GuestDeveloperToolsJob.read(from: destination, id: approved).job
+            #expect(archive.matches(manifest) && manifest.xcodeAgreement == archive.digest)
+            manifest.xcodeAgreement = nil
+            #expect(!archive.matches(manifest))
+            manifest.xcodeAgreement = clt.id
+            #expect(!manifest.isValid)
         }
     }
 

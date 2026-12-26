@@ -125,6 +125,13 @@ struct GuestInstallerSheet: View {
             }
             if let message = controller.message { Text(message) }
             if let problem = controller.problem { Text(problem).foregroundStyle(.red) }
+            if controller.items.first(where: { $0.id == selection })?.kind == .xcode {
+                if controller.queue == nil {
+                    Text("Update Manager before installing Xcode.").foregroundStyle(.secondary)
+                } else {
+                    XcodeAgreementNotice()
+                }
+            }
             HStack {
                 Button("Refresh") { Task { await refresh() } }
                     .disabled(controller.busy)
@@ -136,13 +143,13 @@ struct GuestInstallerSheet: View {
                     Button(queued ? "Add to Queue" : action) {
                         Task {
                             if controller.queue != nil {
-                                await controller.editQueue(.add(item, after: prerequisite), session: session)
+                                await controller.editQueue(.install(item, after: prerequisite), session: session)
                             } else {
                                 await controller.install(item, session: session)
                             }
                         }
                     }
-                    .disabled(controller.queue == nil && controller.busy)
+                    .disabled(controller.queue == nil && (controller.busy || item.kind == .xcode))
                     .keyboardShortcut(.defaultAction)
                 }
             }

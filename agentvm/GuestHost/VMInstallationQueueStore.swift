@@ -28,7 +28,7 @@ struct VMInstallationQueueStore: Sendable {
         let result = try change(&queue)
         if queue.revision != revision {
             for job in queue.jobs where job.state == .waiting || job.state == .running {
-                if let item = job.media { try catalog.checkSelection(item.id) }
+                if let item = job.media, job.resumeXcode == nil { try catalog.checkSelection(item.id) }
             }
             try library.write(queue, to: file)
         }

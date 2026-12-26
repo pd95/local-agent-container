@@ -353,7 +353,7 @@ final class GuestAppState {
                         return .init(
                             session: shutdownSession, installed: build, offered: GuestInstall.signedSetupBuild(),
                             supportsUpdate: canUpdate, execSession: session, supportsInstallers: true,
-                            supportsQueue: true)
+                            supportsQueue: true, supportsXcodeSetup: true)
                     }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }

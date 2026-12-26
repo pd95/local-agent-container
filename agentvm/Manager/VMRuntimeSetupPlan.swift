@@ -61,6 +61,7 @@ extension VMRuntime {
             bootID: boot?.id, additionalFilesMounted: boot?.additionalInstallerFiles == true)
         if let installers = progress.replacementMedia?.installers ?? record.setupPlan?.installers {
             snapshot.onlineTools = installers.onlineTools
+            snapshot.requiresXcodeSetup = installers.xcodeAgreement != nil ? true : nil
             if progress.toolBootID == nil {
                 let pending = progress.pendingMedia(from: installers)
                 if pending.needsNetwork { snapshot.requiredNetworkOnNextStart = true }
@@ -227,7 +228,8 @@ extension VMRuntime {
             let updated = VMInstallerSelection(
                 tools: retainedLocal.merging(selected.tools) { _, replacement in replacement },
                 additionalFiles: paused.additionalFiles.isEmpty ? previous.additionalFiles : selected.additionalFiles,
-                onlineTools: online.isEmpty ? nil : online)
+                onlineTools: online.isEmpty ? nil : online,
+                xcodeAgreement: replaced.contains(.xcode) ? selected.xcodeAgreement : previous.xcodeAgreement)
             let selectedMedia = try VMSetupPlan(id: media.id, installers: selected)
             let sources = media.sources.merging(selectedMedia.sources) { _, new in new }
             progress.replacementMedia = VMSetupPlan(

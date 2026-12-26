@@ -643,7 +643,8 @@ struct VMRuntime {
         let preparation = Task.detached(priority: .userInitiated) {
             try run.prepare(
                 installers.tools, additionalFiles: installers.additionalFiles,
-                onlineTools: installers.requestedOnlineTools, usesSavedAdministrator: usesSavedAdministrator)
+                onlineTools: installers.requestedOnlineTools, usesSavedAdministrator: usesSavedAdministrator,
+                xcodeAgreement: installers.xcodeAgreement)
         }
         let identity = try await withTaskCancellationHandler {
             try await preparation.value
@@ -1048,6 +1049,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                         },
                         queue: runtime.installationQueue, boot: boot.id,
                         queueSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsQueue == true },
+                        xcodeSetupSupported: { [weak self] in
+                            self?.boot.liveGuestBuild()?.supportsXcodeSetup == true
+                        },
                         shutdown: { [weak self] in
                             guard let self, !finishing, boot.shutdown == nil, machine?.state == .running,
                                 boot.liveGuestBuild()?.supportsQueue == true, !boot.networkConnected,
@@ -1291,6 +1295,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard boot.installerShare == .attached, let job = developerToolsJob, !job.selectedTools.isEmpty else {
             return nil
         }
+        if job.xcodeAgreement != nil, boot.liveGuestBuild()?.supportsXcodeSetup != true { return nil }
         return job.id
     }
 
@@ -1608,6 +1613,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if let details = contact.details { boot.guestDetails = details }
         if let system = contact.guestSystem { boot.guestSystem = system }
+        if developerToolsJob?.xcodeAgreement != nil { guestStatus?.developerToolsID = activeDeveloperToolsID }
         if let report = contact.developerTools { recordDeveloperTools(report) }
         if isOrdinarySession, runtime.record.setupPlan != nil {
             do {

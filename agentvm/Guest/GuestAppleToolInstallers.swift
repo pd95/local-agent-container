@@ -217,6 +217,27 @@ struct GuestAppleToolInstallers {
         return (version, build)
     }
 
+    func verifiedBuild(codeHash: String, elevated: Bool) throws -> GuestXcodeBuild {
+        let app = GuestSetupXcode.application
+        let executable = app.appending(path: "Contents/Developer/usr/bin/xcodebuild")
+        if elevated {
+            guard geteuid() == 0 else { throw GuestDeveloperToolsError("Approve Xcode setup in Guest.") }
+            var path = app
+            for component in ["", "Contents", "Developer", "usr", "bin", "xcodebuild"] {
+                if !component.isEmpty { path.append(path: component) }
+                var info = stat()
+                let expected = path == executable ? S_IFREG : S_IFDIR
+                guard lstat(path.path, &info) == 0, info.st_uid == 0,
+                    info.st_mode & S_IFMT == expected, info.st_mode & 0o022 == 0
+                else { throw GuestDeveloperToolsError("Check the ownership of Xcode.app in Applications.") }
+            }
+        }
+        guard Self.validCodeHash(codeHash) else { throw GuestDeveloperToolsError("The Xcode signature changed.") }
+        let (version, build) = try verifyXcode(app, codeHash: codeHash)
+        guard let build else { throw GuestDeveloperToolsError("Could not verify the installed Xcode build.") }
+        return .init(version: version, build: build, codeHash: codeHash)
+    }
+
     private static func validCodeHash(_ hash: String) -> Bool {
         hash.utf8.count == 40 && hash.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }

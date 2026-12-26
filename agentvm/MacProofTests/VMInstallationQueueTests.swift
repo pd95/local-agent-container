@@ -80,6 +80,81 @@ struct VMInstallationQueueTests {
         #expect(automatic == nil)
     }
 
+    @Test func approvedXcodeNeedsReadinessAndCanResumeWithoutAnArchive() throws {
+        let xcode = GuestInstallerItem(
+            id: String(repeating: "c", count: 64), name: "Xcode.xip", version: nil, bytes: 55, kind: .xcode)
+        let installed = GuestXcodeBuild(version: "27.3", build: "27C47", codeHash: String(repeating: "e", count: 40))
+        let boot = UUID()
+        var queue = GuestInstallationQueue(vm: UUID())
+        try queue.schedule(.install(xcode), revision: queue.revision, shutdownBoot: boot)
+        let claimed = queue.claim(boot: boot, session: session)
+        let job = try #require(claimed)
+        #expect(job.xcodeAgreement == xcode.id)
+        let attempt = try #require(job.attempt)
+        var unready = queue
+        unready.record(
+            .init(
+                request: attempt, item: xcode.id, phase: .complete, version: installed.version,
+                build: installed.build, needsFirstLaunch: true), session: session)
+        #expect(unready.jobs.first?.state == .interrupted && unready.shutdown == nil)
+        queue.record(
+            .init(
+                request: attempt, item: xcode.id, phase: .failed, xcodeBuild: installed,
+                setupProblem: "Setup incomplete"), session: session)
+        #expect(queue.firstLaunchJob?.id == job.id && queue.shutdown == nil)
+        try queue.edit(.add(other, after: job.id), revision: queue.revision)
+        #expect(queue.next == nil)
+        var dismissed = queue
+        try dismissed.edit(.discard(job.id), revision: dismissed.revision)
+        try dismissed.edit(.checkXcode, revision: dismissed.revision)
+        let result = dismissed.claim(boot: boot, session: session)
+        let check = try #require(result)
+        try dismissed.checked(
+            job: check.id, attempt: try #require(check.attempt), check: try #require(check.check),
+            session: session, result: .xcode(version: installed.version, build: installed.build, ready: true))
+        #expect(dismissed.jobs.first?.state == .canceled && dismissed.next == nil)
+        #expect(throws: GuestDeveloperToolsError.self) { try queue.edit(.retry(job.id), revision: queue.revision) }
+        try queue.edit(.finishXcode(job.id), revision: queue.revision)
+        #expect(queue.firstLaunchJob?.id == job.id)
+        let resumed = queue.claim(boot: boot, session: session)
+        let retry = try #require(resumed)
+        #expect(retry.id == job.id && retry.attempt != attempt && retry.resumeXcode == installed)
+        var interrupted = queue
+        let recovered = interrupted.claim(boot: UUID(), session: session)
+        let recovery = try #require(recovered)
+        try interrupted.checked(
+            job: recovery.id, attempt: try #require(recovery.attempt), check: try #require(recovery.check),
+            session: session, result: .signedXcode(installed, ready: false))
+        #expect(interrupted.jobs.first?.state == .failed && interrupted.next == nil)
+        try interrupted.edit(.finishXcode(job.id), revision: interrupted.revision)
+        #expect(interrupted.next?.resumeXcode == installed)
+        var canceled = queue
+        canceled.record(
+            .init(request: try #require(retry.attempt), item: xcode.id, phase: .failed), session: session)
+        #expect(canceled.firstLaunchJob?.id == job.id)
+        try canceled.edit(.finishXcode(job.id), revision: canceled.revision)
+        #expect(canceled.next?.resumeXcode == installed)
+        queue.record(
+            .init(
+                request: try #require(retry.attempt), item: xcode.id, phase: .complete,
+                version: installed.version, build: installed.build, needsFirstLaunch: false,
+                xcodeBuild: installed), session: session)
+        #expect(queue.firstLaunchJob == nil && queue.next?.media == other)
+        #expect(queue.jobs.first?.state == .verified)
+        var probe = queue
+        try probe.edit(.checkXcode, revision: probe.revision)
+        let requested = try #require(probe.jobs.last)
+        try probe.edit(.move(requested.id, earlier: true), revision: probe.revision)
+        let dispatched = probe.claim(boot: boot, session: session)
+        let readiness = try #require(dispatched)
+        #expect(readiness.expectedXcode == installed)
+        try probe.checked(
+            job: readiness.id, attempt: try #require(readiness.attempt), check: try #require(readiness.check),
+            session: session, result: .signedXcode(installed, ready: true))
+        #expect(probe.firstLaunchJob == nil && probe.jobs.first?.superseded != true)
+        #expect(probe.next?.media == other)
+    }
+
     @Test func checksXcodeWithoutMediaAndResolvesOnlyTheMatchingBuild() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()
@@ -88,6 +163,7 @@ struct VMInstallationQueueTests {
         try queue.edit(.add(xcode), revision: queue.revision)
         let install = queue.claim(boot: boot, session: session)
         let job = try #require(install)
+        #expect(job.xcodeAgreement == nil)
         let attempt = try #require(job.attempt)
         queue.record(
             .init(
@@ -277,6 +353,65 @@ struct VMInstallationQueueTests {
         try queue.checked(job: job.id, attempt: attempt, check: next, session: session, result: .unknown)
         try queue.edit(.retryUnverified(job.id), revision: queue.revision)
         #expect(queue.waiting.count == 1)
+    }
+
+    @Test func approvedXcodeWaitsForCompatibleGuestAndRetriesWithoutMedia() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        try storage.prepare()
+        try storage.catalog.prepare()
+        let source = storage.catalog.directory.appending(path: "Xcode.xip")
+        try Data([1, 2, 3]).write(to: source)
+        let xcode = try #require(try storage.catalog.catalog().first)
+        try store.update { try $0.edit(.install(xcode), revision: $0.revision) }
+        var compatible = false
+        let service = VMInstallerService(
+            storage: storage, current: { session }, queue: store, boot: UUID(),
+            xcodeSetupSupported: { compatible }, report: { _ in })
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        guard case .failed = await service.handle(poll) else {
+            Issue.record("The legacy Guest received a managed Xcode installation.")
+            return
+        }
+        #expect(try store.read().waiting.count == 1)
+        compatible = true
+        guard case .install(let attempt, let selected) = await service.handle(poll), selected == xcode else {
+            Issue.record("The current Guest did not receive the selected archive.")
+            return
+        }
+        let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: xcode.id, fromManager: true)
+        guard case .ready(let media) = await service.handle(.init(session: session, operation: prepare)) else {
+            Issue.record("The approved archive did not stage.")
+            return
+        }
+        #expect(media.xcodeAgreement == media.digest)
+        let installed = GuestXcodeBuild(version: "27.3", build: "27C47", codeHash: String(repeating: "e", count: 40))
+        _ = await service.handle(.init(session: session, operation: .release(request: attempt)))
+        let failed = GuestInstallerWire.Operation.finish(
+            request: attempt, version: nil, xcodeBuild: installed, setupProblem: "Components failed.")
+        _ = await service.handle(.init(session: session, operation: failed))
+        let original = try #require(try store.read().jobs.first)
+        #expect(original.state == .failed && original.needsFirstLaunch == true)
+        try FileManager.default.removeItem(at: source)
+        try store.update { try $0.edit(.finishXcode(original.id), revision: $0.revision) }
+        guard case .install(let retry, _) = await service.handle(poll) else {
+            Issue.record("The setup retry was not dispatched.")
+            return
+        }
+        let action = GuestInstallerWire.Operation.prepare(request: retry, item: xcode.id, fromManager: true)
+        guard case .ready(let resumed) = await service.handle(.init(session: session, operation: action)) else {
+            Issue.record("The setup retry required the original archive.")
+            return
+        }
+        let folder = storage.setup.appending(path: "installers").appending(path: retry.uuidString)
+        let manifest = try GuestDeveloperToolsJob.read(from: folder, id: retry).job
+        #expect(resumed.matches(manifest) && manifest.resumeXcode == installed)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [GuestDeveloperToolsJob.filename])
     }
 
     @Test func legacyPollCannotClaimAndLostRecoveryReplyIsRedelivered() async throws {

@@ -98,6 +98,13 @@ struct VMInstallerLibrarySheet: View {
             if let (_, boot) = target, boot == nil, let queue {
                 schedulingOptions(queue)
             }
+            if let (_, boot) = target, items.first(where: { $0.id == selected })?.kind == .xcode {
+                if let boot, boot.liveGuestBuild()?.supportsXcodeSetup != true {
+                    Text("Update Guest before installing Xcode.").foregroundStyle(.secondary)
+                } else {
+                    XcodeAgreementNotice()
+                }
+            }
             if let problem { Text(problem).foregroundStyle(.red) }
             if let downloadProgress, let expected = downloadProgress.expected {
                 ProgressView(value: Double(downloadProgress.received), total: Double(expected))
@@ -116,6 +123,7 @@ struct VMInstallerLibrarySheet: View {
                     Button(installTitle(item, boot: boot)) {
                         Task { await install(item, record: record, boot: boot) }
                     }
+                    .disabled(item.kind == .xcode && boot != nil && boot?.liveGuestBuild()?.supportsXcodeSetup != true)
                     .keyboardShortcut(.defaultAction)
                 }
             }
@@ -269,13 +277,13 @@ struct VMInstallerLibrarySheet: View {
         do {
             let runtime = VMRuntime(library: library, record: record)
             if let queue, let boot {
-                try await runtime.editQueue(.add(item, after: prerequisite), revision: queue.revision, boot: boot)
+                try await runtime.editQueue(.install(item, after: prerequisite), revision: queue.revision, boot: boot)
             } else if let boot {
                 try await runtime.install(item, boot: boot)
             } else if let queue {
                 let edit: GuestInstallationQueue.Edit =
                     item.kind == .codex && latestCompatible
-                    ? .latestCodex(after: prerequisite) : .add(item, after: prerequisite)
+                    ? .latestCodex(after: prerequisite) : .install(item, after: prerequisite)
                 if startNow {
                     let scheduled = VMRuntime.ScheduledInstallation(
                         edit: edit, revision: queue.revision, shutDownWhenFinished: shutDownWhenFinished)
