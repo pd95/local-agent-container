@@ -786,7 +786,10 @@ struct ManagerView: View {
                         if state.automatic {
                             Text("Guest setup complete. Temporary SSH is off.")
                                 .foregroundStyle(.secondary)
-                        } else if record.setupPlan == nil, boot.guestSetupCompleted != true, !pendingRefresh {
+                        } else if record.setupPlan == nil, boot.guestSetupCompleted != true, !pendingRefresh,
+                            !boot.guestIsConnected(),
+                            !boot.waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime)
+                        {
                             Text(
                                 """
                                 After signing in to macOS, open AgentVM-Guest from \
@@ -1160,6 +1163,9 @@ struct ManagerView: View {
             if boot.guestIsConnected() {
                 return "Use the Refresh checklist in AgentVM-Guest or shut down normally to save your changes."
             }
+            if boot.waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime) {
+                return "Waiting for AgentVM-Guest to connect before continuing the refresh."
+            }
             if ((boot.guestSystem?.version ?? record.guestVersion)?.major ?? 0) >= 15 {
                 return "Sign in and open AgentVM-Guest to continue the refresh."
             }
@@ -1451,9 +1457,7 @@ struct ManagerView: View {
 
     private func guestStatusLabel(for boot: VMBoot, refreshing: Bool) -> String {
         if boot.guestIsConnected() { return boot.guestStatus }
-        if boot.waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime),
-            refreshing || boot.guestSetupCompleted == true
-        {
+        if boot.waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime) {
             return "Connecting…"
         }
         return refreshing || boot.guestSetupCompleted == true ? "Disconnected" : "Setup in progress"
