@@ -129,8 +129,9 @@ struct ManagerView: View {
                         let requests = model.boots[record.id]?.attention(for: record.id) ?? []
                         HStack {
                             Label(record.name, systemImage: "macwindow")
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                                .lineLimit(2)
+                                .truncationMode(.head)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .help(record.name)
                                 .accessibilityLabel(record.name)
                             if !requests.isEmpty {
