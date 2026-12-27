@@ -11,6 +11,55 @@ struct VMInstallationQueueTests {
     private let other = GuestInstallerItem(
         id: String(repeating: "b", count: 64), name: "Demo.app", version: "2.0", bytes: 50, kind: .app)
 
+    @Test func expiredOrReplacedChooserCannotResumeInstallation() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        try storage.prepare()
+        let source = root.appending(path: "Proof.zip")
+        try Data([0x50, 0x4b, 0x03, 0x04]).write(to: source)
+        let item = try storage.catalog.importInstaller(source)
+        var current = session
+        let service = VMInstallerService(
+            storage: storage, current: { current }, queue: store, boot: UUID(), report: { _ in })
+        _ = try service.editQueue(.install(item), revision: store.read().revision, session: session)
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        guard case .install(let attempt, _) = await service.handle(poll) else {
+            Issue.record("Expected installation")
+            return
+        }
+        let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: item.id)
+        guard case .ready = await service.handle(.init(session: session, operation: prepare)) else {
+            Issue.record("Expected staged installer")
+            return
+        }
+        for operation in [GuestInstallerWire.Operation.release(request: attempt), .attention(request: attempt)] {
+            guard case .accepted = await service.handle(.init(session: session, operation: operation)) else {
+                Issue.record("Expected active chooser")
+                return
+            }
+        }
+        let continuation = GuestInstallerWire.Operation.continuing(request: attempt)
+        let stale = GuestInstallerWire.Request(session: session, operation: continuation)
+        let wrong = GuestInstallerWire.Operation.continuing(request: UUID())
+        guard case .failed = await service.handle(.init(session: session, operation: wrong)) else {
+            Issue.record("Accepted another request")
+            return
+        }
+        current = .init(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        service.observe(current)
+        guard case .failed = await service.handle(stale) else {
+            Issue.record("Accepted a stale chooser")
+            return
+        }
+        #expect(try store.read().jobs.first?.state == .interrupted)
+        await service.stop()
+    }
+
     @Test func updateAllRespectsPinsAndExcludesAmbiguousAndUnmanagedOffers() throws {
         let check = GuestSoftwareInventory.Check(
             id: UUID(), session: session, system: .init(release: "26.1", build: "25B1"))

@@ -69,23 +69,6 @@ struct GuestSoftwareInstallation: Sendable {
         }
     }
 
-    @MainActor
-    func chooseApplication(_ apps: [URL]) throws -> URL {
-        if apps.count == 1, let app = apps.first { return app }
-        guard !apps.isEmpty else { throw GuestDeveloperToolsError("No application was found in this installer.") }
-        let alert = NSAlert()
-        alert.messageText = "Choose an application"
-        let picker = NSPopUpButton(frame: .init(x: 0, y: 0, width: 300, height: 26))
-        picker.addItems(withTitles: apps.enumerated().map { "\($0.offset + 1). \($0.element.lastPathComponent)" })
-        alert.accessoryView = picker
-        alert.addButton(withTitle: "Install")
-        alert.addButton(withTitle: "Cancel")
-        NSApp.activate()
-        guard alert.runModal() == .alertFirstButtonReturn, apps.indices.contains(picker.indexOfSelectedItem)
-        else { throw GuestDeveloperToolsError("Installation canceled.") }
-        return apps[picker.indexOfSelectedItem]
-    }
-
     func installApp(_ app: URL) throws -> String? {
         let infoPath = app.appending(path: "Contents/Info.plist")
         guard let info = GuestToolInstallation.boundedPlist(at: infoPath),
@@ -256,6 +239,7 @@ final class GuestInstallerController {
     private(set) var editingQueue = false
     @ObservationIgnored private var polling = false
     @ObservationIgnored private var lastSession: GuestShutdown.Session?
+    @ObservationIgnored private var choice: (session: GuestShutdown.Session, prompt: GuestPrompt)?
     @ObservationIgnored private var inventoryDue = true
     @ObservationIgnored private var watchers: [DispatchSourceFileSystemObject] = []
     @ObservationIgnored private var verifiedCodex: (version: String, file: GuestInstallerFile)?
@@ -265,7 +249,10 @@ final class GuestInstallerController {
         return [URL(filePath: "/Applications"), home.appending(path: "Applications")]
     }
 
-    func updateSession(_ session: GuestShutdown.Session?) { observations.updateSession(session) }
+    func updateSession(_ session: GuestShutdown.Session?) {
+        observations.updateSession(session)
+        if let session, let choice, choice.session != session { choice.prompt.cancel() }
+    }
 
     func refreshInventory() { inventoryDue = true }
 
@@ -735,17 +722,37 @@ final class GuestInstallerController {
             message = "Finish installation in Guest. The result has not been verified."
         } else {
             let apps = try await Task.detached { try installer.findApplications(in: local) }.value
-            if apps.count > 1 { _ = try await GuestInstallerWire.send(.attention(request: request), session: session) }
-            let app = try installer.chooseApplication(apps)
-            if apps.count > 1 {
-                _ = try? await GuestInstallerWire.send(.continuing(request: request), session: session)
-            }
+            let app = try await chooseApplication(apps, media: media, request: request, session: session)
             let version = try await Task.detached { try installer.installApp(app) }.value
             let result = GuestInstallerWire.Operation.finish(request: request, version: version, verified: true)
-            _ = try await GuestInstallerWire.send(result, session: session)
+            guard case .accepted = try await GuestInstallerWire.send(result, session: session)
+            else { throw GuestDeveloperToolsError("Check the installed application in Guest before retrying.") }
             message = "\(app.deletingPathExtension().lastPathComponent) installed."
         }
         showingPicker = false
+    }
+
+    private func chooseApplication(
+        _ apps: [URL], media: GuestInstallerWire.Media, request: UUID, session: GuestShutdown.Session
+    ) async throws -> URL {
+        if apps.count == 1, let app = apps.first { return app }
+        guard !apps.isEmpty else { throw GuestDeveloperToolsError("No application was found in this installer.") }
+        guard case .accepted = try await GuestInstallerWire.send(.attention(request: request), session: session)
+        else { throw GuestDeveloperToolsError("The installer request ended.") }
+        let picker = NSPopUpButton(frame: .init(x: 0, y: 0, width: 310, height: 26))
+        picker.addItems(withTitles: apps.enumerated().map { "\($0.offset + 1). \($0.element.lastPathComponent)" })
+        let prompt = GuestPrompt(
+            title: "Choose an application", detail: "Choose an application from \(media.item.name).",
+            action: "Install", accessory: picker)
+        choice = (session, prompt)
+        defer { choice = nil }
+        guard await prompt.present(), apps.indices.contains(picker.indexOfSelectedItem)
+        else { throw GuestDeveloperToolsError("Installation canceled.") }
+        try Task.checkCancellation()
+        guard case .accepted = try await GuestInstallerWire.send(.continuing(request: request), session: session)
+        else { throw GuestDeveloperToolsError("The installer request ended.") }
+        try Task.checkCancellation()
+        return apps[picker.indexOfSelectedItem]
     }
 
     private func release(_ request: UUID, session: GuestShutdown.Session) async throws {

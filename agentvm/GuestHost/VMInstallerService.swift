@@ -864,7 +864,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 return .accepted
             case .continuing(let id):
                 guard var active, active.session == request.session, active.progress.request == id,
-                    active.progress.phase == .attention
+                    active.progress.phase == .attention, let deadline, .now < deadline
                 else { return .failed("The installer request ended.") }
                 active.progress.phase = .verifying
                 self.active = active

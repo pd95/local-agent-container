@@ -384,25 +384,32 @@ struct VMGuestCommandProofTests {
         let other = vms[1]
         let items = try makeProofApplications(in: VMInstallerLibrary(library: work.library), multipleApps: true)
         let zip = try #require(items.first { $0.kind == .zip })
+        let model = ManagerModel(library: work.library)
+        model.reload()
+        model.selection = vm.record.id
+        let window = NSWindow(contentViewController: NSHostingController(rootView: ManagerView(model: model)))
+        window.title = "AgentVM — Inventory Proof"
+        window.setContentSize(.init(width: 940, height: 770))
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        defer { window.close() }
         do {
             let boot = try await startOfflineQueue(vm)
             let second = try await startOfflineQueue(other)
             let first = try await readyForQueue(vm, boot: boot)
             try await vm.install(zip, boot: first)
-            let deadline = ContinuousClock.now + .seconds(75)
-            while .now < deadline, vm.status()?.installer?.phase != .attention {
-                try await Task.sleep(for: .milliseconds(250))
-            }
-            let current = try #require(vm.status())
-            let request = try #require(current.attention(for: vm.record.id).first)
-            try #require(request.actionable && request.id.reason == .installation)
-            try #require(current.consoleVisible == false && current.guestCommandSocket == nil)
+            let request = try await holdClosedChooser(vm, boot: first, model: model)
             try #require(other.status()?.attention(for: other.record.id).isEmpty == true)
+            let sibling = try await readyForQueue(other, boot: second)
+            try await other.install(zip, boot: sibling)
+            let otherRequest = try await holdClosedChooser(other, boot: sibling, model: model)
+            try #require(vm.status()?.attention(for: vm.record.id) == [request])
             try other.openAttention(request.id.notificationID)
             try vm.openAttention(request.id.notificationID)
             let until = ContinuousClock.now + .seconds(140)
             while .now < until, vm.status()?.installer?.busy == true {
                 try #require(other.status()?.consoleVisible == false)
+                try #require(other.status()?.attention(for: other.record.id) == [otherRequest])
                 try await Task.sleep(for: .milliseconds(250))
             }
             let resolved = try #require(vm.status())
@@ -410,7 +417,9 @@ struct VMGuestCommandProofTests {
             try #require(resolved.consoleVisible == true && resolved.id == boot.id)
             try vm.openAttention(request.id.notificationID)
             try #require(!FileManager.default.fileExists(atPath: vm.attentionFile(request.id).path))
-            try #require(other.status()?.id == second.id && other.status()?.installer == nil)
+            try #require(try vm.installationQueue.read().jobs.first?.state == .interrupted)
+            try #require(other.status()?.attention(for: other.record.id) == [otherRequest])
+            try await waitForChooserSelection(other, boot: second, request: otherRequest)
             for (runtime, current) in [(vm, boot), (other, second)] {
                 try runtime.request(.stop, boot: current)
                 try await runtime.waitForCleanShutdown(bootID: current.id)
@@ -421,6 +430,52 @@ struct VMGuestCommandProofTests {
             for runtime in vms { try await retireUnavailableGuest(runtime) }
             throw error
         }
+    }
+
+    private func holdClosedChooser(_ vm: VMRuntime, boot: VMBoot, model: ManagerModel) async throws -> VMAttention {
+        let deadline = ContinuousClock.now + .seconds(75)
+        while .now < deadline, vm.status()?.installer?.phase != .attention {
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        let current = try #require(vm.status())
+        let request = try #require(current.attention(for: vm.record.id).first)
+        try #require(request.actionable && request.id.reason == .installation && request.id.boot == boot.id)
+        let start = try #require(current.lastGuestContact)
+        let until = ContinuousClock.now + .seconds(13)
+        while .now < until {
+            let state = try #require(vm.status())
+            try #require(state.id == boot.id && state.guestIsConnected())
+            try #require(state.consoleVisible == false && state.guestCommandSocket == nil)
+            try #require(state.attention(for: vm.record.id) == [request])
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        let heartbeat = try #require(vm.status()?.lastGuestContact)
+        try #require(heartbeat - start > GuestStatusWire.leaseDuration)
+        let visible = try #require(model.boots[vm.record.id])
+        try #require(visible.guestIsConnected() && visible.attention(for: vm.record.id) == [request])
+        return request
+    }
+
+    private func waitForChooserSelection(_ vm: VMRuntime, boot: VMBoot, request: VMAttention) async throws {
+        try vm.openAttention(request.id.notificationID)
+        let deadline = ContinuousClock.now + .seconds(75)
+        while .now < deadline {
+            let state = try #require(vm.status())
+            try #require(state.id == boot.id && state.guestIsConnected())
+            if state.installer?.phase == .complete,
+                let inventory = GuestSoftwareInventory.read(from: vm.directory),
+                inventory.entries.contains(where: { $0.name == "Second" && $0.version == "1.0.0" })
+            {
+                let jobs = try vm.installationQueue.read().jobs
+                try #require(jobs.count == 1 && jobs.first?.state == .verified)
+                try #require(state.attention(for: vm.record.id).isEmpty)
+                try vm.openAttention(request.id.notificationID)
+                try #require(!FileManager.default.fileExists(atPath: vm.attentionFile(request.id).path))
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The selected proof application was not verified in the second VM.")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))

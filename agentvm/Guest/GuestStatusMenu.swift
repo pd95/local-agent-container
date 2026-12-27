@@ -6,6 +6,7 @@ final class GuestStatusMenu: NSObject, NSMenuDelegate {
     private let state: GuestAppState
     private let showSetup: () -> Void
     private let openAI: GuestOpenAIService?
+    private var desktopPrompt: GuestPrompt?
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
     init(state: GuestAppState, openAI: GuestOpenAIService?, showSetup: @escaping () -> Void) {
@@ -111,16 +112,21 @@ final class GuestStatusMenu: NSObject, NSMenuDelegate {
     @objc private func restoreDesktopDefault() { changeDesktopDefault(restore: true) }
 
     @objc private func useAsDesktopDefault() {
-        let detail = "New chats in the ChatGPT app’s Codex view and new plain codex sessions will use the Mac relay."
-        let confirmed = confirmDesktopDefaultChange(
-            "Use ChatGPT on the Mac as Codex Default?", detail: detail, button: "Use as Codex Default")
-        guard confirmed else { return }
-        changeDesktopDefault(restore: false)
+        Task {
+            let detail =
+                "New chats in the ChatGPT app’s Codex view and new plain codex sessions "
+                + "will use the Mac relay."
+            let confirmed = await confirmDesktopDefaultChange(
+                "Use ChatGPT on the Mac as Codex Default?", detail: detail, button: "Use as Codex Default")
+            if confirmed { changeDesktopDefault(restore: false) }
+        }
     }
 
     @objc private func showDesktopDefaultWarning() {
         guard let message = openAI?.desktopDefaultWarning else { return }
-        presentDesktopDefaultMessage("Could Not Refresh the Codex Default", detail: message, warning: true)
+        Task {
+            await presentDesktopDefaultMessage("Could Not Refresh the Codex Default", detail: message)
+        }
     }
 
     private func changeDesktopDefault(restore: Bool, replaceLaterEdits: Bool = false) {
@@ -136,14 +142,14 @@ final class GuestStatusMenu: NSObject, NSMenuDelegate {
                 switch outcome {
                 case .enabled:
                     let detail = "Start a new chat in Codex. Reopen the ChatGPT app if it uses the previous provider."
-                    presentDesktopDefaultMessage("ChatGPT on the Mac Is the Codex Default", detail: detail)
+                    await presentDesktopDefaultMessage("ChatGPT on the Mac Is the Codex Default", detail: detail)
                 case .restored:
-                    presentDesktopDefaultMessage(
+                    await presentDesktopDefaultMessage(
                         "Previous Codex Default Restored",
                         detail: "Start a new Codex session to use the restored settings.")
                 case .restoreNeedsApproval:
                     let detail = "This replaces later edits to the defaults and preserves other Codex settings."
-                    if confirmDesktopDefaultChange(
+                    if await confirmDesktopDefaultChange(
                         "Replace Later Codex Default Edits?", detail: detail, button: "Restore Previous Default")
                     {
                         changeDesktopDefault(restore: true, replaceLaterEdits: true)
@@ -152,29 +158,26 @@ final class GuestStatusMenu: NSObject, NSMenuDelegate {
                     break
                 }
             } catch {
-                presentDesktopDefaultMessage(
-                    "Could Not Change the Codex Default", detail: error.localizedDescription, warning: true)
+                await presentDesktopDefaultMessage(
+                    "Could Not Change the Codex Default", detail: error.localizedDescription)
             }
         }
     }
 
-    private func confirmDesktopDefaultChange(_ title: String, detail: String, button: String) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = detail
-        alert.addButton(withTitle: button)
-        alert.addButton(withTitle: "Cancel")
-        NSApp.activate()
-        return alert.runModal() == .alertFirstButtonReturn
+    private func confirmDesktopDefaultChange(_ title: String, detail: String, button: String) async -> Bool {
+        guard desktopPrompt == nil else { return false }
+        let prompt = GuestPrompt(title: title, detail: detail, action: button)
+        desktopPrompt = prompt
+        defer { desktopPrompt = nil }
+        return await prompt.present()
     }
 
-    private func presentDesktopDefaultMessage(_ title: String, detail: String, warning: Bool = false) {
-        let alert = NSAlert()
-        alert.alertStyle = warning ? .warning : .informational
-        alert.messageText = title
-        alert.informativeText = detail
-        NSApp.activate()
-        alert.runModal()
+    private func presentDesktopDefaultMessage(_ title: String, detail: String) async {
+        guard desktopPrompt == nil else { return }
+        let prompt = GuestPrompt(title: title, detail: detail, action: "OK", cancellable: false)
+        desktopPrompt = prompt
+        defer { desktopPrompt = nil }
+        _ = await prompt.present()
     }
 
     @objc private func openAtLogin() { state.enableOpenAtLogin() }
