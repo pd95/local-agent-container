@@ -107,6 +107,7 @@ struct VMTemporaryCloneProofTests {
         model.makePermanent(clone)
         var expected = clone
         expected.temporaryClone = nil
+        expected.deleteOnCleanShutdown = nil
         try #require(try record(named: keptName, in: library) == expected)
         try #require(runtime.status()?.id == boot.id)
         try await shutDown(runtime, boot: boot, process: process)
@@ -126,14 +127,11 @@ struct VMTemporaryCloneProofTests {
         let original = try #require(try library.records().first { $0.id == checkpoint.vmID })
         let base = try proofBase(in: library)
         let runtime = VMRuntime(library: library, record: clone)
-        let identity = try #require(try VMBaseTest.Directory.identity(at: runtime.directory))
+        try #require(clone.deleteOnCleanShutdown == true)
         let files = FileManager.default
         let trash = try files.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: library.root, create: true)
         let trashed = trash.appending(path: runtime.directory.lastPathComponent)
         try #require(try VMBaseTest.Directory.identity(at: trashed) == nil)
-        defer {
-            if (try? VMBaseTest.Directory.identity(at: trashed)) == identity { try? files.removeItem(at: trashed) }
-        }
         let subject = VMAdministratorKeychain.Subject(vm: clone)
         let store = try VMAdministratorKeychain(target: subject.target(in: library))
         try store.save(.init(username: account.username, password: "disposable-proof-only"))
@@ -141,10 +139,10 @@ struct VMTemporaryCloneProofTests {
 
         let (boot, process) = try await start(runtime)
         try await shutDown(runtime, boot: boot, process: process)
-        try #require(try VMBaseTest.Directory.identity(at: trashed) == identity)
+        try #require(try VMBaseTest.Directory.identity(at: runtime.directory) == nil)
+        try #require(try VMBaseTest.Directory.identity(at: trashed) == nil)
         try #require(try store.savedUsername() == nil)
         try #require(try VMBaseStore(library: library).currentRevisions() == [base])
-        try files.removeItem(at: trashed)
         try work.removeCloneWorkspace(
             matching: checkpoint, records: [original, kept], revisions: [base], workspace: .temporaryClone)
         try FileManager.default.removeItem(at: cue)

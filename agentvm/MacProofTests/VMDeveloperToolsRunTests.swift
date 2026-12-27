@@ -60,12 +60,39 @@ struct VMDeveloperToolsRunTests {
         let vm = UUID()
         let job = UUID()
         var boot = VMBoot(id: UUID(), networkConnected: false)
+        boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
         boot.installer = .init(request: job, item: String(repeating: "a", count: 64), phase: .attention)
         let request = try #require(boot.attention(for: vm).first)
         #expect(request.id.vm == vm && request.id.boot == boot.id && request.id.workflow == job)
         #expect(request.actionable && request.id.reason == .installation)
+        boot.lastGuestContact = nil
+        #expect(boot.attention(for: vm).isEmpty)
+        #expect(boot.installer?.phase == .attention)
+        boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        #expect(boot.attention(for: vm) == [request])
         boot.installer?.phase = .installing
         #expect(boot.attention(for: vm).isEmpty)
+    }
+
+    @Test func expiresGuestAttentionWithoutErasingShutdownOrSavedWork() throws {
+        let vm = UUID()
+        let job = UUID()
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        boot.xcodeFirstLaunch = job
+        boot.packageAttention = [UUID(): "Check installation"]
+        boot.shutdown = .waiting
+        boot.shutdownID = UUID()
+        boot.shutdownHint = "Shutdown unconfirmed"
+        let active = boot.attention(for: vm)
+        #expect(active.count == 3)
+        boot.lastGuestContact = nil
+        #expect(boot.attention(for: vm) == active.filter { $0.id.reason == .shutdown })
+        #expect(boot.xcodeFirstLaunch == job)
+        boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        #expect(boot.attention(for: vm) == active)
+        boot.xcodeFirstLaunch = nil
+        #expect(boot.attention(for: vm).count == 2)
     }
 
     @Test func ignoresStaleAttentionActionsAndScopesStopWaitingToOneShutdown() throws {
@@ -83,6 +110,7 @@ struct VMDeveloperToolsRunTests {
             boot.shutdown = .forceAvailable
             boot.shutdownID = UUID()
             boot.shutdownHint = "Waiting for macOS"
+            boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
             boot.installer = .init(request: UUID(), item: "proof", phase: .attention)
             try runtime.library.write(boot, to: runtime.statusFile)
             let requests = boot.attention(for: vm)
@@ -101,6 +129,8 @@ struct VMDeveloperToolsRunTests {
             boot.shutdownID = UUID()
             try runtime.library.write(boot, to: runtime.statusFile)
             try runtime.openAttention(installer.id.notificationID)
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+            try runtime.openAttention(installer.id.notificationID, includeWaiting: true)
             #expect(!FileManager.default.fileExists(atPath: file.path))
             #expect(throws: AgentVMError.self) { try runtime.stopWaiting(shutdown.id) }
             let next = try #require(boot.attention(for: vm).first)

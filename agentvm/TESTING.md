@@ -195,6 +195,23 @@ with approval and check the reported result. Try **Update…** with a wrong
 password, then recheck the original. Approve a correct update and compare the
 result in Manager. Restart the VM and check that the new session starts unchecked.
 
+## Temporary clones
+
+Use the saved proof seed and **AgentVM Keychain Proof** on My Mac. Run the
+following `VMTemporaryCloneProofTests` individually in order.
+
+1. Run `preparesTemporaryCloneBase()` to prepare the isolated library.
+2. Run `opensTemporaryCloneForNativeRestart()`. In the proof Manager choose
+   **Temporary VM** and name it **AgentVM Proof — Temporary Clone to Keep**.
+   Read the deletion warning, then clone. Restart from the guest Apple menu.
+3. After the guest reconnects, run `keepsTemporaryCloneAfterRestartAndForceStop()`.
+   This test force stops only the disposable clone.
+4. Run `makesARunningTemporaryClonePermanentAndKeepsItAfterShutdown()`.
+5. Run `retiresOnlyTheTemporaryCloneAndItsSavedPasswordAfterCleanShutdown()`.
+   Check that the new temporary clone disappears without a Trash entry, its
+   synthetic credential is forgotten and the base and promoted VM survive.
+   The test removes the proof library.
+
 ## Guest accounts and offline reconnect
 
 Use **AgentVM Account Proof** to run

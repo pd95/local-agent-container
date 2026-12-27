@@ -112,7 +112,7 @@ struct CreateVMSheet: View {
                     LabeledContent("") { Text(inspectionError).foregroundStyle(.red) }
                 } else if options.image != nil, imageInfo == nil {
                     LabeledContent("") {
-                        ProgressView("Checking the restore image…").controlSize(.small)
+                        VMInlineProgress("Checking the restore image…")
                     }
                 }
                 TextField("Name", text: $options.name, prompt: Text("Automatic"))

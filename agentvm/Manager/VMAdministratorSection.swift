@@ -270,7 +270,7 @@ private struct VMAdministratorRecheck: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            if let message { Text(message) } else { ProgressView("Checking the saved password…") }
+            if let message { Text(message) } else { VMInlineProgress("Checking the saved password…") }
             Button(message == nil ? "Cancel" : "Close") { dismiss() }.keyboardShortcut(.cancelAction)
         }
         .padding(24)
@@ -300,7 +300,7 @@ private struct VMAdministratorDisclosure: View {
             } else if let notice {
                 Text(notice).foregroundStyle(.red)
             } else {
-                ProgressView("Authenticate on this Mac…").controlSize(.small)
+                VMInlineProgress("Authenticate on this Mac…")
             }
             HStack {
                 Spacer()

@@ -143,7 +143,7 @@ enum VMCommand {
                 }
             case "stop":
                 if waitForStop, record.temporaryClone == true {
-                    throw AgentVMError("Use stop without --wait for temporary VMs that move to Trash after shutdown.")
+                    throw AgentVMError("Use stop without --wait for temporary VMs removed after clean shutdown.")
                 }
                 guard let boot = runtime.status() else {
                     guard !VMFileLock.isHeld(at: runtime.lock) else {

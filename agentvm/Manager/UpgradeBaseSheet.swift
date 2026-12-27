@@ -81,7 +81,7 @@ struct UpgradeBaseSheet: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             if creating {
-                ProgressView("Creating replacement…")
+                VMInlineProgress("Creating replacement…")
             } else if let problem {
                 Text(problem).foregroundStyle(.red)
             } else if target == nil {

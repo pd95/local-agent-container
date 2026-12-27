@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct VMLibraryTrash: Sendable {
@@ -146,6 +147,7 @@ struct VMLibraryTrash: Sendable {
         }
         var permanent = expected
         permanent.temporaryClone = nil
+        permanent.deleteOnCleanShutdown = nil
         try library.write(permanent, to: recordFile)
     }
 
@@ -168,12 +170,35 @@ struct VMLibraryTrash: Sendable {
         let current = try library.read(VMRecord.self, from: recordFile)
         var permanent = expected
         permanent.temporaryClone = nil
+        permanent.deleteOnCleanShutdown = nil
         if current == permanent { return nil }
         guard current == expected, runtime.hasCleanShutdown(bootID: bootID) else {
             throw AgentVMError("AgentVM kept the temporary VM because it could not verify this shutdown.")
         }
         try requireNoSharedFolder(in: runtime.directory, for: library.records())
         var report = DeletionReport()
+        if expected.deleteOnCleanShutdown == true {
+            let subject = VMAdministratorKeychain.Subject(vm: expected)
+            let target = try subject.target(in: library, matching: expected, directoryIdentity: identity)
+            let directory = runtime.directory
+            let retired = directory.deletingLastPathComponent().appending(path: ".retired-\(UUID().uuidString)")
+            try requireUnchanged(directory, identity: identity)
+            guard renamex_np(directory.path, retired.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw AgentVMError("Could not retire the temporary VM. It is still in the library.")
+            }
+            do {
+                try requireUnchanged(retired, identity: identity)
+                try FileManager.default.removeItem(at: retired)
+            } catch {
+                throw AgentVMError("Temporary VM removal failed. Check \(retired.path). Saved credentials were kept.")
+            }
+            do {
+                try forget(target)
+            } catch {
+                report.credentialFailures.append("“\(expected.name)” — \(error.localizedDescription)")
+            }
+            return report
+        }
         try moveAndForget(
             .vm(expected), from: runtime.directory, identity: identity, root: candidate.libraryDirectory,
             report: &report, forget: forget)

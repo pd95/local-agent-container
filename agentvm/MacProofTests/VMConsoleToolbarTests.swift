@@ -9,6 +9,7 @@ struct VMConsoleToolbarTests {
     @Test func keepsRequestsIndependentAndRestoresHiddenNoticesFromToolbar() throws {
         let vm = UUID()
         var boot = VMBoot(id: UUID(), networkConnected: false)
+        boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
         boot.installer = .init(request: UUID(), item: "installer", phase: .attention)
         boot.shutdown = .waiting
         boot.shutdownID = UUID()

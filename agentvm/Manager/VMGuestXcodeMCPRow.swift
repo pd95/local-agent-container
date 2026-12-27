@@ -89,7 +89,7 @@ struct VMGuestXcodeMCPRow: View {
     @ViewBuilder
     private var actions: some View {
         if busy {
-            ProgressView("Checking…").controlSize(.small)
+            VMInlineProgress("Checking…")
         } else if let status, status.canChange, boot.xcodeMCPControl != nil {
             if status.permission == .allAgents {
                 Button("Require Approval…") { prepare(.ordinary) }

@@ -184,7 +184,8 @@ struct VMCloneStore: Sendable {
             temporaryTest: testRunID == nil ? nil : true, refreshSourceRevisionID: refreshing ? base.id : nil,
             sharedFolders: shares, upgradeSourceVMID: upgradeSource?.id,
             copyCodexOnUpgrade: upgradeSource != nil && options.copyCodexOnUpgrade ? true : nil,
-            temporaryClone: temporary ? true : nil, guestSystem: base.guestSystem)
+            temporaryClone: temporary ? true : nil, deleteOnCleanShutdown: temporary ? true : nil,
+            guestSystem: base.guestSystem)
         return try library.publish(record, from: stage, credentialSource: .init(base: base), warn: warn)
     }
 

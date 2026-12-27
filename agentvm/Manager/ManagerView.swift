@@ -2,6 +2,20 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct VMInlineProgress: View {
+    let message: String
+
+    init(_ message: String) { self.message = message }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            ProgressView().controlSize(.small).padding(.top, 1)
+            Text(message).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct ManagerView: View {
     private struct ForceStopTarget {
         let record: VMRecord
@@ -76,6 +90,7 @@ struct ManagerView: View {
     @State private var shareDrafts: [UUID: VMSharedFoldersOverview.Draft] = [:]
     @State private var expandedSetupPlans: [UUID: UUID] = [:]
     @State private var codexExportToConfirm: VMRecord?
+    @State private var temporaryInfo: UUID?
     private let onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)?
 
     init(library: VMLibrary, onLibraryChange: ((VMLibrary.Selection, URL) throws -> Void)? = nil) {
@@ -524,10 +539,39 @@ struct ManagerView: View {
         let plan = model.setupPlans[record.id]
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
-                Text(record.name).font(.title2.bold())
+                Text(record.name).font(.title2.bold()).lineLimit(1).help(record.name)
                 if !state.setupActive {
                     Text(state.starting ? "Starting…" : (boot == nil ? "Stopped" : "Running"))
                         .foregroundStyle(.secondary)
+                }
+                if record.temporaryClone == true {
+                    Spacer()
+                    Text("Temporary").font(.headline).foregroundStyle(.orange)
+                    Button {
+                        temporaryInfo = record.id
+                    } label: {
+                        Image(systemName: "info.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Temporary VM details")
+                    .help("Temporary VM details")
+                    .popover(
+                        isPresented: Binding(
+                            get: { temporaryInfo == record.id }, set: { temporaryInfo = $0 ? record.id : nil })
+                    ) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Temporary VM").font(.headline)
+                            Text(record.temporaryDisposalNotice)
+                            Text(
+                                VMAdministratorKeychain.accessGroup == nil
+                                    ? "This build cannot remove saved credentials."
+                                    : "AgentVM forgets this clone’s saved administrator credentials after removal.")
+                            Text("Restart, Force Stop and unconfirmed shutdowns keep the VM.")
+                            Text("Choose Make Permanent before shutdown to keep this VM.")
+                        }
+                        .padding()
+                        .frame(width: 340)
+                    }
                 }
             }
             if let boot {
@@ -535,7 +579,13 @@ struct ManagerView: View {
                     HStack {
                         Label(request.message, systemImage: "bell.badge")
                         Spacer()
-                        Button(request.action) { model.request(.console, for: record, bootID: boot.id) }
+                        if request.id.workflow == boot.xcodeFirstLaunch, boot.liveGuestBuild()?.supportsQueue == true {
+                            Button("Check First Launch") {
+                                Task { await model.checkFirstLaunch(record, boot: boot, job: request.id.workflow) }
+                            }
+                            .help("Verify the installed Xcode in Guest without opening it or running setup.")
+                        }
+                        Button(request.action) { model.openAttention(request.id, for: record) }
                         if request.id.reason == .shutdown {
                             Button("Stop Waiting") { model.stopWaiting(record, id: request.id) }
                                 .help("macOS may still shut down.")
@@ -690,7 +740,7 @@ struct ManagerView: View {
             }
             if record.temporaryTest != true { administrator(for: .init(vm: record), boot: boot) }
             if state.setupActive {
-                ProgressView(model.guestSetupProgress[record.id]?.rawValue ?? "Starting private guest setup…")
+                VMInlineProgress(model.guestSetupProgress[record.id]?.rawValue ?? "Starting private guest setup…")
             } else {
                 if state.needsAutomaticSetup {
                     guestSetupStatus(for: record, requirement: state.requirement)
@@ -703,7 +753,7 @@ struct ManagerView: View {
                 }
                 if record.temporaryClone == true {
                     HStack {
-                        Text(temporaryCloneStatus(state)).foregroundStyle(.secondary)
+                        Text(temporaryCloneStatus(record, state: state)).foregroundStyle(.secondary)
                         makePermanentButton(record, state: state)
                     }
                 }
@@ -785,7 +835,7 @@ struct ManagerView: View {
                 }
             }
             if state.saving {
-                ProgressView("Saving base…")
+                VMInlineProgress("Saving base…")
             } else if boot == nil, state.canSaveBase, !state.clean, !state.starting,
                 !state.setupActive, !state.needsAutomaticSetup
             {
@@ -832,7 +882,7 @@ struct ManagerView: View {
                 }
             case .running(let role):
                 let name = role == .export ? "original VM" : "replacement VM"
-                ProgressView(role == .export ? "Copying Codex data…" : "Importing Codex data…")
+                VMInlineProgress(role == .export ? "Copying Codex data…" : "Importing Codex data…")
                 Text("Sign in and open the current AgentVM-Guest in the \(name). Keep Codex closed while copying.")
                     .foregroundStyle(.secondary)
             case .waitingForGuest(let role):
@@ -1047,11 +1097,11 @@ struct ManagerView: View {
         vmMoreActions(record, state: state)
     }
 
-    private func temporaryCloneStatus(_ state: VMActionState) -> String {
+    private func temporaryCloneStatus(_ record: VMRecord, state: VMActionState) -> String {
         if state.boot == nil && state.clean && !state.starting {
-            return "Temporary VM · Still in the library after shutdown"
+            return "Still in the library after shutdown"
         }
-        return "Temporary VM · A clean shutdown moves it to Finder Trash"
+        return record.temporaryDisposalNotice
     }
 
     private func makePermanentButton(_ record: VMRecord, state: VMActionState) -> some View {
@@ -1310,7 +1360,7 @@ struct ManagerView: View {
 
     @ViewBuilder private func baseTestDetail(_ test: VMBaseTest, base: VMBaseRevision) -> some View {
         if model.activeTests.contains(base.id) || model.baseTestLeases.contains(base.id) {
-            ProgressView(test.phase.title)
+            VMInlineProgress(test.phase.title)
             if test.phase == .stopping {
                 Text("macOS may ask you to confirm in the test console.")
                     .foregroundStyle(.secondary)
@@ -1329,10 +1379,17 @@ struct ManagerView: View {
                 .foregroundStyle(.secondary)
             guestTestDetails(test.guestDetails)
         } else {
-            let waiting = test.message == nil && test.phase != .needsGuest
-            Text(waiting ? "Test interrupted" : test.phase.title).font(.headline)
-            Text(test.message ?? "AgentVM kept the temporary VM from the previous test.")
-                .foregroundStyle(.secondary)
+            if model.stoppedTests.contains(test.vmID) {
+                Text("Test VM shut down cleanly").font(.headline)
+                Text("Choose Check Again to finish cleanup and record the test result.")
+                    .foregroundStyle(.secondary)
+            } else {
+                let interrupted = test.message == nil && test.phase != .needsGuest
+                let title = test.phase == .stopping ? "Test shutdown incomplete" : test.phase.title
+                Text(interrupted ? "Test interrupted" : title).font(.headline)
+                Text(test.message ?? "AgentVM kept the temporary VM from the previous test.")
+                    .foregroundStyle(.secondary)
+            }
             HStack {
                 if model.testBoots[base.id] != nil {
                     Button("Open Console") { model.openTestConsole(test) }
@@ -1403,7 +1460,7 @@ struct ManagerView: View {
             if let progress = model.progress, model.activeAttempt == attempt.id {
                 ProgressView(stage, value: progress)
             } else {
-                ProgressView(stage)
+                VMInlineProgress(stage)
             }
             if !model.cancelling {
                 Text(

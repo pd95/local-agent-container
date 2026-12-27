@@ -21,7 +21,15 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var upgradeSourceVMID: UUID?
     var copyCodexOnUpgrade: Bool?
     var temporaryClone: Bool?
+    // Older temporary clones have no deletion opt-in and continue to use Finder Trash.
+    var deleteOnCleanShutdown: Bool?
     var guestSystem: VMGuestSystem?
+
+    var temporaryDisposalNotice: String {
+        deleteOnCleanShutdown == true
+            ? "A clean shutdown permanently deletes this VM and its files. Shared Mac folders stay in place."
+            : "A clean shutdown moves this VM to Finder Trash."
+    }
 
     var connectsNetworkOnStart: Bool { networkOnStart != false }
 

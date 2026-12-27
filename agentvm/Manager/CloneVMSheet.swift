@@ -86,12 +86,13 @@ struct CloneVMSheet: View {
                     ? "This build cannot remove saved credentials."
                     : "AgentVM also forgets saved administrator credentials."
                 Text(
-                    "A clean shutdown moves this VM to Finder Trash. "
+                    "A clean shutdown permanently deletes this VM and its files without using Finder Trash. "
+                        + "Shared Mac folders stay in place. "
                         + "Choose Make Permanent before shutting down to keep it. "
                         + credentials
                 )
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
             }
             Divider()
             VMSharedFoldersEditor(library: library, supported: supportsSharedFolders, folders: $sharedFolders)
@@ -101,7 +102,7 @@ struct CloneVMSheet: View {
                     .foregroundStyle(.secondary)
             }
             if creating {
-                ProgressView("Cloning VM…")
+                VMInlineProgress("Cloning VM…")
             } else if case .failure(let error) = resources {
                 Text(error.localizedDescription).foregroundStyle(.red)
             } else if let problem {

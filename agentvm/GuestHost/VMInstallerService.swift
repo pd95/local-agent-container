@@ -79,6 +79,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private let storage: VMInstallerStorage
     private let current: () -> GuestShutdown.Session?
     private let report: (GuestInstallerWire.Progress) -> Void
+    private let clearProgress: (UUID) -> Void
     private let inventoryStatus: (String?) -> Void
     private var active: (session: GuestShutdown.Session, progress: GuestInstallerWire.Progress)?
     private var worker: Task<GuestInstallerWire.Media, Error>?
@@ -136,6 +137,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         shutdown: @escaping () -> Void = {},
         firstLaunch: @escaping (UUID?) -> Void = { _ in },
         report: @escaping (GuestInstallerWire.Progress) -> Void,
+        clearProgress: @escaping (UUID) -> Void = { _ in },
         inventoryStatus: @escaping (String?) -> Void = { _ in }
     ) {
         self.storage = storage
@@ -179,6 +181,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         self.firstLaunch = firstLaunch
         self.current = current
         self.report = report
+        self.clearProgress = clearProgress
         self.inventoryStatus = inventoryStatus
         super.init()
     }
@@ -263,6 +266,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     }
 
     private func updateAttention(_ state: GuestInstallationQueue) {
+        reconcileXcodeProgress(state)
+        firstLaunch(state.firstLaunchJob?.id)
         let blocked = workerAvailable() ? nil : state.installerJob(connected: networkConnected())
         let notices = state.jobs.filter {
             $0.id == blocked
@@ -272,6 +277,24 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 || ($0.onlineTool != nil && $0.state == .running && $0.onlineTool != .codex)
         }
         packageAttention(notices)
+    }
+
+    private func reconcileXcodeProgress(_ state: GuestInstallationQueue) {
+        guard let active, !active.progress.busy,
+            active.progress.xcodeBuild != nil || active.progress.needsFirstLaunch == true
+        else { return }
+        let request = active.progress.request
+        guard let job = state.jobs.first(where: { $0.progress?.request == request }),
+            job.dismissed != true, job.superseded != true, let progress = job.progress
+        else {
+            self.active = nil
+            clearProgress(request)
+            return
+        }
+        if progress != active.progress {
+            self.active = (active.session, progress)
+            report(progress)
+        }
     }
 
     @discardableResult
@@ -302,7 +325,6 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             let queue, let boot
         else { return .accepted }
         let state = try queue.read()
-        firstLaunch(state.firstLaunchJob?.id)
         updateAttention(state)
 
         let connected = networkConnected()
@@ -565,7 +587,6 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     try $0.checked(job: job, attempt: attempt, check: check, session: request.session, result: result)
                 }
                 let state = try queue.read()
-                firstLaunch(state.firstLaunchJob?.id)
                 updateAttention(state)
                 return .accepted
             case .onlineResult(let job, let attempt, let result):
@@ -717,7 +738,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 guard publish(active.progress) else {
                     return .failed("Could not save the result. Guest will check the installation again.")
                 }
-                if let queue { firstLaunch(try queue.read().firstLaunchJob?.id) }
+                if let queue { updateAttention(try queue.read()) }
                 return .accepted
             }
         } catch {
