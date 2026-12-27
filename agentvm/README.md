@@ -692,6 +692,48 @@ its own snapshot. Guests that support single installations can continue
 using that workflow until updated. Use **Replace & Connect** to get the
 queue and other new features.
 
+### Review software updates
+
+In a running VM or writable refresh draft, expand **Installed Software** and
+choose **Check for Updates…**. Update Guest first if this action is missing.
+Manager requests a fresh inventory, checks the Installer Library and looks up
+available Codex and Homebrew offers on the Mac when applicable. A failed lookup
+can leave local offers available. Checking never installs software.
+
+Select individual offers or use **Update All…** to add the newest eligible
+offer per product to the selection. Remove any you want to skip, then choose
+**Queue Update** or **Queue N Updates**. **Pin** saves an exclusion immediately
+for this VM. **Unpin** removes it. Explicit installs use their own selections.
+The queue runs the reviewed updates in order. If an installed version changes,
+cancel the stale request and check again. An interrupted installation may have
+made changes. Use **Check Installation** before retrying.
+
+- **Codex CLI** uses an exact library item or an official download on the Mac.
+  The Guest must recognize the installed executable as managed in this session.
+  Otherwise use **Install Software…** to select an installer explicitly.
+- **Python packages** require a connected Guest and a manually entered exact
+  version in an existing named environment. AgentVM checks the interpreter and
+  installed version before installing a wheel without changing dependencies.
+- **Homebrew formulae** can use a fresh catalog version as a target. Check
+  dependencies and upgrade the named formula in Guest Terminal. For Homebrew
+  itself or Command Line Tools, enter the target and complete the guided steps
+  in Guest. **Check Again** verifies the result. These steps never run a bulk
+  upgrade. Casks remain manual.
+- **macOS** uses Guest Software Update. Enter the newer release and its build
+  from the offer. Approve the update in Guest and restart there. AgentVM checks
+  the same account, a new Guest boot, the release and exact build, and fresh
+  inventory before continuing. If the result is unclear, use **Check Again**.
+  AgentVM does not change networking or install updates on the host.
+- **Xcode** still uses **Install Software…** with a newer archive, explicit
+  agreement and first-launch verification. Move the old app in Guest first.
+  Other apps can use their own updater. These choices stay outside Update All.
+
+An unverified update blocks saving a refresh, even after cancellation.
+Recheck the result or complete a new reviewed update for the same product.
+If the final update verified a macOS restart, proceed to **Shut Down and
+Finalize**. Later changes require another restart. The original base and its
+existing clones retain their previous software.
+
 ### Install packages in Guest
 
 With a compatible Guest connected, choose **Install Package…** beside

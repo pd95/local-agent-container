@@ -37,7 +37,7 @@ struct GuestInstallationQueueView: View {
                                 if let update = job.update {
                                     Text(update.summary).foregroundStyle(.secondary)
                                     if job.state == .canceled {
-                                        Text("Canceled · Review again before saving a base.")
+                                        Text("Canceled · Check for changes in Guest before reviewing again.")
                                             .foregroundStyle(.secondary)
                                     }
                                 }
@@ -112,6 +112,12 @@ struct GuestInstallationQueueView: View {
 
     @ViewBuilder private func controls(_ job: GuestInstallationQueue.Job) -> some View {
         switch job.state {
+        case .canceled where job.update != nil:
+            if job.session != nil, job.update?.instructions != nil {
+                Button("Check Again") { edit(.check(job.id)) }.disabled(stopped || queue.running != nil)
+            } else {
+                Button("Retry") { edit(.retry(job.id)) }.disabled(stopped || queue.running != nil)
+            }
         case .awaitingApproval:
             if let openSoftwareUpdate, let source = job.update?.source {
                 switch source {
@@ -145,7 +151,10 @@ struct GuestInstallationQueueView: View {
                 Text("Choose an installer in Install Software and select this job to retry.")
                     .foregroundStyle(.secondary)
             }
-            if queue.setupJobs?.contains(job.id) != true { Button("Dismiss") { edit(.discard(job.id)) } }
+            if queue.setupJobs?.contains(job.id) != true, job.update == nil {
+                Button("Dismiss") { edit(.discard(job.id)) }
+            }
+            if job.update != nil { Button("Cancel") { edit(.cancel(job.id)) } }
         case .failed:
             if let installed = job.expectedXcode, job.superseded != true, job.xcodeAgreement != nil {
                 Button("Check Installation") { edit(.check(job.id)) }
@@ -155,7 +164,10 @@ struct GuestInstallationQueueView: View {
             } else if job.needsDownloadApproval != true && job.expectedXcode == nil {
                 Button("Retry") { edit(.retry(job.id)) }
             }
-            if queue.setupJobs?.contains(job.id) != true { Button("Dismiss") { edit(.discard(job.id)) } }
+            if queue.setupJobs?.contains(job.id) != true, job.update == nil {
+                Button("Dismiss") { edit(.discard(job.id)) }
+            }
+            if job.update != nil { Button("Cancel") { edit(.cancel(job.id)) } }
         case .manual:
             if job.manualConfirmed != true {
                 Button("Mark Done") { edit(.confirmManual(job.id)) }

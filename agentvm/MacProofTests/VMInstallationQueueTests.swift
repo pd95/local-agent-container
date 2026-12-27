@@ -11,6 +11,38 @@ struct VMInstallationQueueTests {
     private let other = GuestInstallerItem(
         id: String(repeating: "b", count: 64), name: "Demo.app", version: "2.0", bytes: 50, kind: .app)
 
+    @Test func updateAllRespectsPinsAndExcludesAmbiguousAndUnmanagedOffers() throws {
+        let check = GuestSoftwareInventory.Check(
+            id: UUID(), session: session, system: .init(release: "26.1", build: "25B1"))
+        let inventory = GuestSoftwareInventory(
+            observedAt: Date(), entries: [.init(id: "codex", name: "Codex", version: "1.0.0", managed: true)],
+            packages: .init(), check: check)
+        let remote = GuestCodexOffer(version: "1.10.0", bytes: 50, digest: item.id)
+        let ambiguous = VMSoftwareReview.offers(
+            inventory: inventory, local: [item, item], remote: [], homebrew: nil)
+        #expect(ambiguous.isEmpty)
+        let offers = VMSoftwareReview.offers(
+            inventory: inventory, local: [item], remote: [remote], homebrew: nil)
+        #expect(offers.map(\.offered) == ["1.10.0", "1.2.3"])
+        var review = VMSoftwareReview(
+            inventory: inventory, check: check, queue: .init(vm: UUID()), offers: offers, issues: [], media: [item])
+        #expect(review.automatic == Array(offers.prefix(1)))
+        try review.queue.edit(.pinUpdate("codex", true), revision: review.queue.revision)
+        #expect(review.automatic.isEmpty)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try review.queue.enqueueUpdates([offers[0]], inventory: inventory, revision: review.queue.revision)
+        }
+        try review.queue.edit(.pinUpdate("codex", false), revision: review.queue.revision)
+        try review.queue.enqueueUpdates(review.automatic, inventory: inventory, revision: review.queue.revision)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try review.queue.edit(.pinUpdate("codex", true), revision: review.queue.revision)
+        }
+        let unmanaged = GuestSoftwareInventory(
+            observedAt: Date(), entries: [.init(id: "codex", name: "Codex", version: "1.0.0")],
+            packages: .init(), check: check)
+        #expect(VMSoftwareReview.offers(inventory: unmanaged, local: [item], remote: [remote], homebrew: nil).isEmpty)
+    }
+
     @Test func reviewsOnlyNewerExactUpdatesAsOneBatch() throws {
         let offer = GuestCodexOffer(version: "1.10.0", bytes: 50, digest: item.id)
         let update = GuestSoftwareUpdate(installed: "1.9.0", source: .download(offer))
@@ -131,6 +163,21 @@ struct VMInstallationQueueTests {
             return
         }
         #expect(try store.read().jobs.first?.state == .failed)
+        _ = try service.editQueue(.cancel(id), revision: store.read().revision, session: session)
+        let canceled = try store.read()
+        #expect(!canceled.hasUnfinishedWork && canceled.hasUnverifiedUpdates)
+        let replacement = GuestSoftwareUpdate(installed: "1.1", source: update.source)
+        let newCheck = UUID()
+        #expect(service.requestInventory(session: session, check: newCheck))
+        guard case .checkInventory(newCheck) = await service.handle(poll) else {
+            Issue.record("Missing replacement review")
+            return
+        }
+        let current = GuestInstallerWire.Operation.inventory(
+            [], packages: packages, check: .init(id: newCheck, session: session, system: system))
+        _ = await service.handle(.init(session: session, operation: current))
+        try service.enqueueUpdates([replacement], session: session, check: newCheck, revision: canceled.revision)
+        #expect(try store.read().next?.update == replacement)
     }
 
     @Test func runnerResumesGuidedUpdateOnceAfterGuestRestart() async throws {

@@ -158,8 +158,16 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             review?.id == check, review?.session == session, review?.approved == true,
             let inventory = GuestSoftwareInventory.read(from: directory),
             inventory.check?.id == check, inventory.check?.session == session,
-            packagesSupported() || !updates.contains(where: { if case .python = $0.source { true } else { false } })
+            packagesSupported() || !updates.contains(where: { if case .python = $0.source { true } else { false } }),
+            networkConnected() || !updates.contains(where: { if case .python = $0.source { true } else { false } })
         else { throw AgentVMError("The review expired. Check for updates again.") }
+        for update in updates {
+            if case .formula(let request, let version) = update.source {
+                let catalog = try homebrew.read()
+                guard catalog.fresh, catalog.entries.contains(where: { $0.request == request && $0.version == version })
+                else { throw AgentVMError("The Homebrew offer changed. Check for updates again.") }
+            }
+        }
         review = nil
         let updated = try queue.update {
             try $0.enqueueUpdates(updates, inventory: inventory, revision: revision)
@@ -686,6 +694,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 guard let queue, queueSupported() else { return .failed("The installation queue is unavailable.") }
                 return .queue(try queue.read())
             case .edit(let edit, let revision):
+                if case .pinUpdate = edit { return .failed("Manage update pins in Manager.") }
                 switch edit {
                 case .downloadCodex, .approveDownload: return .failed("Select a release from the Mac catalog.")
                 default: break

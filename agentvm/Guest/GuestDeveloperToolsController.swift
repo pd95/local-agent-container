@@ -303,14 +303,14 @@ final class GuestInstallerController {
             for tool in GuestDeveloperTool.installationOrder {
                 let status = statuses[tool]
                 guard status != .unavailable else { throw GuestDeveloperToolsError("Could not verify \(tool.title).") }
-                guard case .installed(let version, _, _) = status else { continue }
+                guard case .installed(let version, let build, _) = status else { continue }
                 let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
                 let managed =
                     tool == .codex && verifiedCodex?.version == version
                     && (try? verifiedCodex?.file.checkedURL()) == executable
                 if tool == .codex && !managed { verifiedCodex = nil }
                 let entry = GuestSoftwareInventory.Entry(
-                    id: tool.rawValue, name: tool.title, version: version, managed: managed ? true : nil)
+                    id: tool.rawValue, name: tool.title, version: version, managed: managed ? true : nil, build: build)
                 entries.append(entry)
             }
             applications = entries

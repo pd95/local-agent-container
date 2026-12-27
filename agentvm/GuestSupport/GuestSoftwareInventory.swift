@@ -6,6 +6,7 @@ struct GuestSoftwareInventory: Codable, Equatable, Sendable {
         let name: String
         let version: String?
         var managed: Bool?
+        var build: String?
 
         var isValid: Bool {
             !id.isEmpty && id.utf8.count <= 255 && !name.isEmpty && name.utf8.count <= 255
@@ -13,6 +14,7 @@ struct GuestSoftwareInventory: Codable, Equatable, Sendable {
                 && id.rangeOfCharacter(from: .controlCharacters) == nil
                 && name.rangeOfCharacter(from: .controlCharacters) == nil
                 && (version.map(GuestDetails.isVersionText) ?? true)
+                && (build.map(GuestDetails.isVersionText) ?? true)
         }
     }
 

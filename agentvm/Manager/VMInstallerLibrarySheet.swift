@@ -7,6 +7,7 @@ struct VMSoftwareInventoryView: View {
     var target: (VMRuntime, VMBoot)?
     var snapshot = false
     @State private var problem: String?
+    @State private var reviewing = false
 
     var body: some View {
         DisclosureGroup("Installed Software") {
@@ -36,14 +37,24 @@ struct VMSoftwareInventoryView: View {
                     Text("Inventory unavailable").foregroundStyle(.secondary)
                 }
                 if let (runtime, boot) = target, boot.liveGuestBuild()?.supportsInstallers == true {
-                    Button("Refresh") {
-                        Task {
-                            do {
-                                try await runtime.refreshInventory(boot: boot)
-                                problem = nil
-                            } catch {
-                                problem = error.localizedDescription
+                    HStack {
+                        Button("Refresh") {
+                            Task {
+                                do {
+                                    try await runtime.refreshInventory(boot: boot)
+                                    problem = nil
+                                } catch {
+                                    problem = error.localizedDescription
+                                }
                             }
+                        }
+                        if boot.liveGuestBuild()?.supportsSoftwareUpdates == true {
+                            Button("Check for Updates…") { reviewing = true }
+                                .sheet(isPresented: $reviewing) {
+                                    VMSoftwareUpdateSheet(runtime: runtime, boot: boot)
+                                }
+                        } else {
+                            Text("Choose Update Guest… to check for software updates.").foregroundStyle(.secondary)
                         }
                     }
                 }

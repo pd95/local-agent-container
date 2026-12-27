@@ -182,6 +182,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         case discard(UUID)
         case confirmManual(UUID)
         case clearCompleted
+        case pinUpdate(String, Bool)
 
         static func install(_ item: GuestInstallerItem, after: UUID? = nil) -> Self {
             item.kind == .xcode ? .installXcode(item, after: after) : .add(item, after: after)
@@ -212,13 +213,15 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     private(set) var paused = false
     private(set) var shutdown: Shutdown?
     private(set) var setupJobs: Set<UUID>?
+    private(set) var pinnedUpdates: Set<String>?
 
     mutating func enqueueUpdates(
         _ updates: [GuestSoftwareUpdate], inventory: GuestSoftwareInventory, revision expected: UUID
     ) throws {
         guard revision == expected, !updates.isEmpty, updates.count <= 40 - jobs.count,
             !hasUnfinishedWork, setupJobs == nil, shutdown == nil, inventory.isValid, inventory.complete,
-            Set(updates.map(\.id)).count == updates.count, updates.allSatisfy({ $0.matches(inventory) })
+            Set(updates.map(\.id)).count == updates.count,
+            updates.allSatisfy({ pinnedUpdates?.contains($0.id) != true && $0.matches(inventory) })
         else { throw GuestDeveloperToolsError("Check for updates again after finishing the current queue.") }
         var copy = self
         var after: UUID?
@@ -392,6 +395,16 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     mutating func edit(_ edit: Edit, revision expected: UUID) throws {
         guard expected == revision else { throw GuestDeveloperToolsError("The queue changed. Refresh and try again.") }
         switch edit {
+        case .pinUpdate(let id, let pinned):
+            guard !id.isEmpty, id.utf8.count <= 255, !hasUnfinishedWork else { throw unavailable }
+            var pins = pinnedUpdates ?? []
+            if pinned {
+                pins.insert(id)
+            } else {
+                pins.remove(id)
+            }
+            guard pins.count <= 256 else { throw unavailable }
+            pinnedUpdates = pins
         case .installOnline(let tool, let after):
             guard tool.supportsOnlineInstallation, jobs.count < 40,
                 after == nil || jobs.contains(where: { $0.id == after }),
@@ -481,12 +494,19 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 break
             }
             let match = jobs.firstIndex {
-                $0.id == id && ($0.state == .waiting || $0.state == .downloading || $0.state == .awaitingApproval)
+                let unresolved = $0.update != nil && ($0.state == .failed || $0.state == .interrupted)
+                let pending = $0.state == .waiting || $0.state == .downloading || $0.state == .awaitingApproval
+                return $0.id == id && (unresolved || pending)
             }
             guard let index = match else { throw unavailable }
             jobs[index].state = .canceled
         case .check(let id):
-            if let index = jobs.firstIndex(where: { $0.id == id && $0.state == .awaitingApproval }) {
+            let guided = jobs.lastIndex { $0.id == id && $0.update?.instructions != nil && $0.session != nil }
+            if let index = guided {
+                let latest = jobs.last { $0.update?.id == jobs[index].update?.id }
+                let canceled = jobs[index].state == .canceled && latest?.id == id && awaitingApproval == nil
+                guard running == nil, jobs[index].state == .awaitingApproval || canceled else { throw unavailable }
+                jobs[index].state = .awaitingApproval
                 jobs[index].lastUpdateCheck = nil
                 jobs[index].downloadProblem = nil
                 break
@@ -499,10 +519,17 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             jobs[index].session = nil
             jobs[index].checkInconclusive = nil
         case .retry(let id):
-            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .failed }),
+            guard let index = jobs.firstIndex(where: { $0.id == id && ($0.state == .failed || $0.state == .canceled) }),
                 jobs[index].needsDownloadApproval != true, jobs[index].expectedXcode == nil
             else {
                 throw unavailable
+            }
+            if jobs[index].state == .canceled {
+                guard let update = jobs[index].update, pinnedUpdates?.contains(update.id) != true,
+                    jobs.last(where: { $0.update?.id == update.id })?.id == id, running == nil,
+                    awaitingApproval == nil
+                else { throw unavailable }
+                jobs[index].dismissed = nil
             }
             reset(index)
         case .retryUnverified(let id):
