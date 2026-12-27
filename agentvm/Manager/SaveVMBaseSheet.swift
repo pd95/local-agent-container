@@ -31,7 +31,7 @@ struct SaveVMBaseSheet: View {
             TextField("Base Name", text: $name)
                 .disabled(saving)
             if saving {
-                ProgressView("Saving base…")
+                VMInlineProgress("Saving base…")
             } else if let problem {
                 Text(problem).foregroundStyle(.red)
             }

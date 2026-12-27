@@ -20,7 +20,7 @@ struct RefreshBaseSheet: View {
             .fixedSize()
             .disabled(opening)
             if opening {
-                ProgressView("Opening Refresh VM…")
+                VMInlineProgress("Opening Refresh VM…")
             } else if let problem {
                 Text(problem).foregroundStyle(.red)
             }

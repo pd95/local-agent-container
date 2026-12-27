@@ -30,7 +30,7 @@ struct VMLibraryDiskUsageSheet: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             } else {
-                ProgressView("Measuring disk images…")
+                VMInlineProgress("Measuring disk images…")
             }
             Button("Done") { dismiss() }
                 .keyboardShortcut(.defaultAction)

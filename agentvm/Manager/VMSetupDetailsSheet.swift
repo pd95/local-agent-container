@@ -16,7 +16,7 @@ struct VMSetupDetailsSheet: View {
             }
             switch history {
             case .none:
-                ProgressView("Reading setup details…")
+                VMInlineProgress("Reading setup details…")
             case .failure:
                 Text("Saved setup details are unavailable.").foregroundStyle(.secondary)
             case .success(let history):

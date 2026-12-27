@@ -9,7 +9,7 @@ struct VMRestoreImageTransferProgress: View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 if case .inspecting = activity {
-                    ProgressView("Checking the restore image…").controlSize(.small)
+                    VMInlineProgress("Checking the restore image…")
                 } else {
                     downloadProgress
                 }
@@ -28,13 +28,13 @@ struct VMRestoreImageTransferProgress: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
-                ProgressView(label).controlSize(.small)
+                VMInlineProgress(label)
                 Text("\(size(progress.received)) downloaded")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
         } else {
-            ProgressView(label).controlSize(.small)
+            VMInlineProgress(label)
         }
     }
 

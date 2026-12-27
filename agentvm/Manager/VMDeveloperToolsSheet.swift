@@ -26,7 +26,7 @@ struct VMAdditionalFilesSheet: View {
                 .font(.title2.bold())
             Text(name).foregroundStyle(.secondary)
             VMInstallerFields(draft: $draft, replacement: replacement)
-            if preparing { ProgressView("Preparing files…") }
+            if preparing { VMInlineProgress("Preparing files…") }
             if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Spacer()

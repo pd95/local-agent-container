@@ -101,7 +101,7 @@ struct CloneVMSheet: View {
                     .foregroundStyle(.secondary)
             }
             if creating {
-                ProgressView("Cloning VM…")
+                VMInlineProgress("Cloning VM…")
             } else if case .failure(let error) = resources {
                 Text(error.localizedDescription).foregroundStyle(.red)
             } else if let problem {
