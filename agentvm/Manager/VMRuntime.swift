@@ -50,6 +50,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var administratorControl: String?
     var lastGuestContact: TimeInterval?
     var waitingForFirstGuestUntil: TimeInterval?
+    var waitingForFirstBuildUntil: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSystem: VMGuestSystem?
     var guestBuild: GuestBuild.Report?
@@ -235,6 +236,11 @@ struct VMBoot: Codable, Equatable, Sendable {
         if waitingForFirstGuest(at: uptime) { return "Waiting for AgentVM-Guest to connect…" }
         if !guestIsConnected(at: uptime) { return "Open Console, sign in if needed and open AgentVM-Guest." }
         let report = liveGuestBuild(at: uptime)
+        if report == nil, let deadline = waitingForFirstBuildUntil, (0...5).contains(deadline - uptime),
+            startupWarning == nil, startupUpdateFailure == nil
+        {
+            return "Waiting for AgentVM-Guest version information…"
+        }
         if pendingInstallerJob != nil, report?.matchesInstallerBuild == false {
             if canUpdateGuest(at: uptime) {
                 return "Installation is waiting for a matching signed build. Choose Update Guest… in Manager."
@@ -1630,6 +1636,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let uptime = ProcessInfo.processInfo.systemUptime
         boot.observeClock(contact, at: uptime)
         boot.lastGuestContact = uptime
+        if boot.waitingForFirstGuestUntil != nil { boot.waitingForFirstBuildUntil = uptime + 5 }
         boot.waitingForFirstGuestUntil = nil
         if contact.checkedSystem, xcodeMCPController?.active != true {
             boot.xcodeMCP = contact.xcodeMCP
@@ -1641,6 +1648,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.computerName = contact.computerName
             boot.guestBuild = contact.guestBuild
             if boot.guestBuild?.offered != offeredGuest { boot.guestBuild?.offered = nil }
+            if boot.guestBuild != nil { boot.waitingForFirstBuildUntil = nil }
             boot.guestBuildObservedAt = boot.guestBuild == nil ? nil : uptime
             checkInstallerBuild()
             if let report = boot.liveGuestBuild(), report.session != boot.guestUpdateSession {

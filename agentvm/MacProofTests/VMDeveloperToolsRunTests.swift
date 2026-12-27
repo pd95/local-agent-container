@@ -55,6 +55,9 @@ struct VMDeveloperToolsRunTests {
         boot.startupWarning = nil
         boot.waitingForFirstGuestUntil = nil
         boot.lastGuestContact = 101
+        boot.waitingForFirstBuildUntil = 106
+        #expect(boot.guestGuidance(at: 102) == "Waiting for AgentVM-Guest version information…")
+        #expect(boot.guestGuidance(at: 107)?.contains("Open Console") == true)
         #expect(boot.guestGuidance(at: 108)?.contains("Open Console") == true)
         #expect(!boot.guestIsConnected(at: 108))
     }
