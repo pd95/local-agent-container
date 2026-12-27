@@ -165,7 +165,7 @@ struct VMInstallationQueueTests {
         #expect(try store.read().jobs.first?.state == .failed)
         _ = try service.editQueue(.cancel(id), revision: store.read().revision, session: session)
         let canceled = try store.read()
-        #expect(!canceled.hasUnfinishedWork && canceled.hasUnverifiedUpdates)
+        #expect(!canceled.hasUnfinishedWork && !canceled.hasUnverifiedUpdates)
         let replacement = GuestSoftwareUpdate(installed: "1.1", source: update.source)
         let newCheck = UUID()
         #expect(service.requestInventory(session: session, check: newCheck))

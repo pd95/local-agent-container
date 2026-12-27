@@ -728,7 +728,8 @@ made changes. Use **Check Installation** before retrying.
   agreement and first-launch verification. Move the old app in Guest first.
   Other apps can use their own updater. These choices stay outside Update All.
 
-An unverified update blocks saving a refresh, even after cancellation.
+Canceling before dispatch leaves the draft usable. An update that may have
+changed the VM blocks saving a refresh until verified, even after cancellation.
 Recheck the result or complete a new reviewed update for the same product.
 If the final update verified a macOS restart, proceed to **Shut Down and
 Finalize**. Later changes require another restart. The original base and its

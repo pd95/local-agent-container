@@ -89,6 +89,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         var onlineProblem: String?
         var manualConfirmed: Bool?
         var update: GuestSoftwareUpdate?
+        var updateStarted: Bool?
         var updateResult: GuestSoftwareInventory.Check?
         var lastUpdateCheck: UUID?
 
@@ -234,12 +235,14 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             case .macOS, .tool, .formula:
                 let job = Job(id: UUID(), target: .init(guided: update), prerequisite: after, update: update)
                 copy.jobs.append(job)
+                copy.jobs[copy.jobs.count - 1].updateStarted = false
                 copy.revision = UUID()
                 after = job.id
                 continue
             }
             try copy.edit(edit, revision: copy.revision)
             copy.jobs[copy.jobs.count - 1].update = update
+            copy.jobs[copy.jobs.count - 1].updateStarted = false
             after = copy.jobs.last?.id
         }
         self = copy
@@ -250,6 +253,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             let index = jobs.firstIndex(where: { $0.id == job.id })
         else { throw unavailable }
         jobs[index].state = .awaitingApproval
+        jobs[index].updateStarted = true
         jobs[index].session = session
         jobs[index].lastUpdateCheck = session.guestBoot
         revision = UUID()
@@ -352,6 +356,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     var hasUnverifiedUpdates: Bool {
         var checked = Set<String>()
         for job in jobs.reversed() {
+            if job.state == .canceled && job.updateStarted == false { continue }
             if let update = job.update, checked.insert(update.id).inserted, job.state != .verified {
                 return true
             }
@@ -742,6 +747,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             return nil
         }
         jobs[index].state = next.firstLaunchCheck ? .checking : .running
+        if next.update != nil { jobs[index].updateStarted = true }
         jobs[index].packageProblem = nil
         if next.firstLaunchCheck { jobs[index].check = UUID() }
         jobs[index].boot = boot

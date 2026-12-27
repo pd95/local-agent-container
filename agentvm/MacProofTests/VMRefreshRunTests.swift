@@ -173,6 +173,32 @@ struct VMRefreshRunTests {
         #expect(!run.progress.matchesQueue(queue) && run.progress.verifiedGuest == nil)
     }
 
+    @Test func cancelingUnstartedUpdatesLeavesTheDraftUsable() throws {
+        var run = makeRun()
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let before = VMGuestSystem(release: "26.1", build: "25B1")
+        let target = VMGuestSystem(release: "26.2", build: "25C2")
+        let inventory = GuestSoftwareInventory(
+            observedAt: Date(), entries: [], packages: .init(),
+            check: .init(id: UUID(), session: session, system: before))
+        let update = GuestSoftwareUpdate(installed: before.release, source: .macOS(from: before, to: target))
+        var queue = GuestInstallationQueue(vm: run.progress.vmID)
+        try queue.enqueueUpdates([update], inventory: inventory, revision: queue.revision)
+        let job = try #require(queue.next)
+        try queue.edit(.cancel(job.id), revision: queue.revision)
+        run.progress.observeQueue(queue)
+        #expect(run.progress.matchesQueue(queue))
+        try queue.enqueueUpdates([update], inventory: inventory, revision: queue.revision)
+        let later = try #require(queue.next)
+        try queue.beginGuidedUpdate(later, session: session)
+        try queue.edit(.cancel(later.id), revision: queue.revision)
+        try queue.enqueueUpdates([update], inventory: inventory, revision: queue.revision)
+        let neverStarted = try #require(queue.next)
+        try queue.edit(.cancel(neverStarted.id), revision: queue.revision)
+        run.progress.observeQueue(queue)
+        #expect(!run.progress.matchesQueue(queue))
+    }
+
     @Test func canceledUpdatesCannotPublishOrBeClearedAsSuccess() throws {
         var run = makeRun()
         let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())

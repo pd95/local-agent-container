@@ -36,7 +36,7 @@ struct GuestInstallationQueueView: View {
                                 Text(job.target.title)
                                 if let update = job.update {
                                     Text(update.summary).foregroundStyle(.secondary)
-                                    if job.state == .canceled {
+                                    if job.state == .canceled && job.updateStarted != false {
                                         Text("Canceled · Check for changes in Guest before reviewing again.")
                                             .foregroundStyle(.secondary)
                                     }
