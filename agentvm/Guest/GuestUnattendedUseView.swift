@@ -35,7 +35,7 @@ struct GuestPermissionGuide: View {
             }
         }
         .padding(24)
-        .frame(width: 460)
+        .frame(width: 400)
         .onAppear(perform: check)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             check()
@@ -54,7 +54,7 @@ struct GuestPermissionGuide: View {
                 Spacer()
                 Text(status).foregroundStyle(.secondary)
             }
-            Text(detail)
+            Text(detail).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
