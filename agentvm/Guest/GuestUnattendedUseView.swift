@@ -20,7 +20,7 @@ struct GuestPermissionGuide: View {
             Text("Running AgentVM-Guest.app · Guest Commands remain separate.")
             permission(
                 "Accessibility", status: status.accessibility ? "Allowed" : "Not allowed",
-                detail: "Control other apps. If Guest is missing from Settings, request access here.")
+                detail: "Control other apps. If no prompt appears, check Accessibility in Privacy & Security.")
             if !status.accessibility {
                 Button("Request Accessibility…") {
                     let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
@@ -30,7 +30,7 @@ struct GuestPermissionGuide: View {
             }
             permission(
                 "Screen Recording", status: status.screenCapture ? "Allowed" : "Not allowed",
-                detail: "For screen capture. If macOS asks, reopen Guest when idle and recheck.")
+                detail: "If no prompt appears, check Screen & System Audio Recording. Reopen Guest if asked.")
             if !status.screenCapture {
                 Button("Request Screen Recording…") {
                     _ = CGRequestScreenCaptureAccess()
@@ -44,8 +44,8 @@ struct GuestPermissionGuide: View {
                 "Automation", status: "Per app",
                 detail: "For shutdown and restart, check AgentVM-Guest → System Events.")
             Text(
-                "Command access: Not checked. A command or helper can have different permissions. "
-                    + "Check the app named in its prompt."
+                "Enable only the requested permission for the app that needs it. If absent, continue without it. "
+                    + "Command access: Not checked. Review each helper separately."
             )
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

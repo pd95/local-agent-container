@@ -248,12 +248,12 @@ struct GuestSetupView: View {
                 VMStatusSection(title: "Lock Screen Password") {
                     Text("The source used Never. This clone requires a password immediately.")
                     Text(
-                        "To restore Never, use your signed-in Guest password in Lock Screen. "
-                            + "Waking the VM may then require no password."
+                        "Choose Never in Lock Screen, enter your Guest account password and confirm. "
+                            + "The VM may then wake without a password."
                     )
                     .foregroundStyle(.secondary)
                     HStack {
-                        Button("Restore Never…") { openSystemSettings(.lockScreen) }
+                        Button("Open Lock Screen…") { openSystemSettings(.lockScreen) }
                         Button("Keep Current Settings") { state.keepCurrentCloneLock() }
                     }
                 }

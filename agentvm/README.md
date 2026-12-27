@@ -43,7 +43,7 @@ Manager and `agentctl vm status` show fresh readings for the signed-in guest
 account. A fresh clone can reset the lock delay to **Immediately** even if
 the source used **Never**. When a clean Guest shutdown confirms **Never** and
 automatic login for the same account, a new direct or base clone can show the
-repair once at first login. **Restore Never…** opens Lock Screen in the guest.
+repair once at first login. **Open Lock Screen…** opens Lock Screen in the guest.
 Choose **Never**, enter the signed-in user's password and confirm the change.
 **Keep Current Settings** keeps the clone's lock delay without dismissing other
 issues. A saved administrator password does not authorize this change. If the
