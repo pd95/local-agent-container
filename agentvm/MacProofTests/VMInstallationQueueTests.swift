@@ -882,10 +882,22 @@ struct VMInstallationQueueTests {
         let source = root.appending(path: "renamed.pkg")
         try Data("xar!fixture".utf8).write(to: source)
         let item = try storage.catalog.importInstaller(source, tool: .homebrew)
-        try store.update { try $0.schedule(.install(item), revision: $0.revision, shutdownBoot: nil) }
+        var compatible = true
+        var current = session
+        var progress: GuestInstallerWire.Progress?
         let service = VMInstallerService(
-            storage: storage, current: { session }, queue: store, boot: UUID(),
-            networkConnected: { connected }, report: { _ in })
+            storage: storage, current: { current }, queue: store, boot: UUID(),
+            networkConnected: { connected }, workerAvailable: { compatible }, report: { progress = $0 })
+        let revision = try store.read().revision
+        if connected {
+            _ = try service.editQueue(.install(item), revision: revision, session: session)
+        } else {
+            let edit = GuestInstallerWire.Operation.edit(.install(item), revision: revision)
+            guard case .queue = await service.handle(.init(session: session, operation: edit)) else {
+                Issue.record("Guest request did not queue")
+                return
+            }
+        }
         let poll = GuestInstallerWire.Request(session: session, operation: .poll)
         guard case .install(let attempt, let selected) = await service.handle(poll), selected == item else {
             Issue.record("Expected the same local installer with either network setting.")
@@ -897,9 +909,49 @@ struct VMInstallationQueueTests {
             return
         }
         let folder = storage.setup.appending(path: "installers/\(attempt.uuidString)")
-        let job = try GuestDeveloperToolsJob.read(from: folder, id: attempt).job
+        let request = try GuestDeveloperToolsJob.read(from: folder, id: attempt)
+        let job = request.job
         #expect(media.matches(job) && !job.needsNetwork && job.includesHomebrew)
+        #expect(job.nativeSession == session && job.usesSavedAdministrator == nil)
         #expect(try store.read().running?.attempt == attempt)
+        let status = GuestInstallerWire.Operation.checkNativeInstall(request: attempt, manifest: request.digest)
+        let lookup = GuestInstallerWire.Request(session: session, operation: status)
+        guard case .failed = await service.handle(lookup) else {
+            Issue.record("The request had not reached native approval")
+            return
+        }
+        let attention = GuestInstallerWire.Operation.attention(request: attempt)
+        _ = await service.handle(.init(session: session, operation: attention))
+        #expect(progress?.approvalTool == .homebrew && progress?.title == "Approve Homebrew in Guest.")
+        let snapshot = try store.read()
+        for _ in 0..<2 {
+            guard case .accepted = await service.handle(lookup) else {
+                Issue.record("Expected only read-only status")
+                return
+            }
+        }
+        #expect(try store.read() == snapshot && progress?.phase == .attention)
+        let wrong = GuestInstallerWire.Operation.checkNativeInstall(request: attempt, manifest: item.id)
+        guard case .failed = await service.handle(.init(session: session, operation: wrong)) else {
+            Issue.record("A different digest passed")
+            return
+        }
+        compatible = false
+        guard case .failed = await service.handle(lookup) else {
+            Issue.record("A changed Guest build passed")
+            return
+        }
+        compatible = true
+        if connected {
+            current = .init(guestBoot: session.guestBoot, user: session.user, app: UUID())
+            service.observe(current)
+        } else {
+            _ = await service.handle(.init(session: session, operation: .release(request: attempt)))
+        }
+        guard case .failed = await service.handle(lookup) else {
+            Issue.record("A stale request passed")
+            return
+        }
         await service.stop()
     }
 

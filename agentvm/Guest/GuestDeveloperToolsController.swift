@@ -672,14 +672,16 @@ final class GuestInstallerController {
             let controller = GuestDeveloperToolsController()
             var awaitingApproval = job.needsAdministrator
             if awaitingApproval {
-                _ = try await GuestInstallerWire.send(.attention(request: request), session: session)
+                guard job.nativeSession == session,
+                    case .accepted = try await GuestInstallerWire.send(.attention(request: request), session: session)
+                else { throw GuestDeveloperToolsError("Update Guest and review this installer again in Manager.") }
             }
             guard controller.receive(request) else {
                 throw GuestDeveloperToolsError("The installer is unavailable.")
             }
             var reportedBuild = false
             while controller.report?.phase.isFinished != true {
-                if awaitingApproval, controller.report?.phase == .installing {
+                if awaitingApproval, controller.elevated {
                     awaitingApproval = false
                     _ = try? await GuestInstallerWire.send(.continuing(request: request), session: session)
                 }
@@ -786,6 +788,7 @@ final class GuestInstallerController {
 @Observable
 final class GuestDeveloperToolsController {
     private(set) var report: GuestDeveloperToolsReport?
+    private(set) var elevated = false
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var waitingForManifest: (id: UUID, deadline: ContinuousClock.Instant)?
 
@@ -877,7 +880,10 @@ final class GuestDeveloperToolsController {
                 report = current
                 if current.phase.isFinished { return }
             }
-            if let current = Self.readReport(progress, id: id, owner: 0) { report = current }
+            if let current = Self.readReport(progress, id: id, owner: 0) {
+                elevated = true
+                report = current
+            }
             let now = ContinuousClock.now
             if now >= deadline || (now >= claimDeadline && process?.isRunning != true) {
                 let finished = GuestDeveloperToolsWorker.withIdleAuthorization(id) {

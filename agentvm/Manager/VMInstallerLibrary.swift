@@ -150,7 +150,8 @@ struct VMInstallerLibrary: Sendable {
     }
 
     func stage(
-        _ id: String, at destination: URL, request: UUID? = nil, xcodeAgreement: String? = nil
+        _ id: String, at destination: URL, request: UUID? = nil, xcodeAgreement: String? = nil,
+        nativeSession: GuestShutdown.Session? = nil
     ) throws -> GuestInstallerWire.Media {
         guard GuestDeveloperToolsJob.isDigest(id), let selected = try entries().first(where: { $0.item.id == id })
         else { throw AgentVMError("This installer changed or disappeared. Refresh and choose again.") }
@@ -173,7 +174,8 @@ struct VMInstallerLibrary: Sendable {
         let agreement = xcodeAgreement == nil ? nil : digest
         if let tool = item.kind.tool, tool != .codex, let request {
             let media = GuestDeveloperToolsJob.Media(tool: tool, format: format, bytes: bytes, digest: digest)
-            let job = GuestDeveloperToolsJob(id: request, media: [media], xcodeAgreement: agreement)
+            let job = GuestDeveloperToolsJob(
+                id: request, media: [media], xcodeAgreement: agreement, nativeSession: nativeSession)
             guard job.isValid else { throw AgentVMError("This installer format is unavailable.") }
             try library.write(job, to: destination.appending(path: GuestDeveloperToolsJob.filename))
         }

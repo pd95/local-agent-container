@@ -84,12 +84,14 @@ struct GuestInstallerPicker: View {
                     }
                 }
                 switch item.kind {
-                case .xcode: XcodeAgreementNotice()
+                case .xcode:
+                    XcodeAgreementNotice()
+                    Text("Approve the installation in Guest.").foregroundStyle(.secondary)
                 case .homebrew:
                     Text(GuestInstallerItem.homebrewNotice).foregroundStyle(.secondary)
-                    Text("Approve installation in Guest if macOS asks.").foregroundStyle(.secondary)
+                    Text("Approve the installation in Guest.").foregroundStyle(.secondary)
                 case .commandLineTools:
-                    Text("Approve installation in Guest if macOS asks.").foregroundStyle(.secondary)
+                    Text("Approve the installation in Guest.").foregroundStyle(.secondary)
                 case .pkg, .manual:
                     Text("Finish in Guest and check the result manually.").foregroundStyle(.secondary)
                 default: EmptyView()
