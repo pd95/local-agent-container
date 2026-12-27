@@ -206,6 +206,7 @@ final class GuestAppState {
     private(set) var requestingRestart = false
     private(set) var sessionSettings: GuestSessionSettings?
     private(set) var namesToReview: GuestComputerName?
+    private(set) var needsLockReview = false
     private(set) var applyingNames = false
     var passwordRequestPresentation = 0
     let installers = GuestInstallerController()
@@ -367,6 +368,12 @@ final class GuestAppState {
                     nameSync.apply(target)
                 }
                 namesToReview = reachedHost && shutdownSession != nil ? nameSync.needsReview : nil
+                needsLockReview = reachedHost && shutdownSession != nil && nameSync.needsLockReview(settingsForContact)
+                if let shutdownSession, reachedHost,
+                    nameSync.shouldPresentReview(session: shutdownSession, needsLock: needsLockReview)
+                {
+                    showJob()
+                }
                 if !reachedHost, connected { willOpenSessionSettings() }
                 installers.updateSession(reachedHost ? shutdownSession : nil)
                 connected = reachedHost
@@ -411,6 +418,12 @@ final class GuestAppState {
                 }
             }
         }
+    }
+
+    func keepCurrentCloneLock() {
+        guard connected, shutdownSession != nil else { return }
+        nameSync.keepCurrentLock(settingsForContact)
+        needsLockReview = nameSync.needsLockReview(settingsForContact)
     }
 
     func applyNames(_ target: GuestComputerName) async {

@@ -1,8 +1,14 @@
 import Foundation
 
 struct GuestComputerName: Codable, Equatable, Sendable {
+    struct LockReview: Codable, Equatable, Sendable {
+        let vm: UUID
+        let login: GuestSessionSettings.Login
+    }
+
     let computer: String
     let local: String
+    var lockReview: LockReview?
 
     init(vm: UUID, name: String) {
         computer = name
@@ -15,7 +21,11 @@ struct GuestComputerName: Codable, Equatable, Sendable {
     }
 
     var isValid: Bool {
-        Self.validComputer(computer) && Self.validLocal(local)
+        Self.validComputer(computer) && Self.validLocal(local) && lockReview?.login.user != 0
+    }
+
+    func sameNames(as other: GuestComputerName) -> Bool {
+        computer == other.computer && local == other.local
     }
 
     static func validComputer(_ value: String) -> Bool {
@@ -33,6 +43,16 @@ struct GuestComputerName: Codable, Equatable, Sendable {
         var local: String?
         var attempted: GuestComputerName?
         var rejected: Bool?
+        var keptCurrent: LockReview?
+
+        func needsRequest(_ target: GuestComputerName) -> Bool {
+            target.lockReview != nil || (!matches(target) && attempted?.sameNames(as: target) != true)
+        }
+
+        func keepsCurrent(_ review: LockReview?, settings: GuestSessionSettings) -> Bool {
+            guard let review else { return false }
+            return keptCurrent == review && settings.login == review.login && settings.automaticLogin == .thisUser
+        }
 
         var isValid: Bool {
             if let computer, computer.utf8.count > 255 { return false }
@@ -48,7 +68,7 @@ struct GuestComputerName: Codable, Equatable, Sendable {
         }
 
         func guidance(for target: GuestComputerName) -> String? {
-            guard attempted == target, !matches(target) else { return nil }
+            guard attempted?.sameNames(as: target) == true, !matches(target) else { return nil }
             let message = rejected == true ? "macOS did not apply the requested names." : "Names not yet verified."
             return message + " Choose Apply Names… in AgentVM-Guest or check About and Sharing in guest Settings."
         }

@@ -6,7 +6,7 @@ import Virtualization
 
 struct VMAttention: Identifiable, Equatable, Sendable {
     enum Reason: String, Sendable {
-        case installation, shutdown, unattendedUse
+        case installation, shutdown, unattendedUse, names
     }
 
     struct ID: Hashable, Sendable {
@@ -58,6 +58,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var sessionSettings: GuestSessionSettings?
     var computerName: GuestComputerName.Reading?
     var unattendedUse: GuestSetupPlan.UnattendedUse?
+    var lockReview: GuestComputerName.LockReview?
     var guestUpdateControl: String?
     var pendingInstallerJob: UUID?
     var installer: GuestInstallerWire.Progress?
@@ -120,7 +121,16 @@ struct VMBoot: Codable, Equatable, Sendable {
                     id: .init(vm: vm, boot: id, workflow: xcodeFirstLaunch, reason: .installation),
                     message: "Open Xcode in Guest to finish setup.", actionable: true))
         }
+        if let reading = liveComputerName(), let target = reading.attempted, !reading.matches(target),
+            let session = shutdownSession
+        {
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: session.app, reason: .names),
+                    message: "Guest names differ. Choose Apply Names in AgentVM-Guest.", actionable: true))
+        }
         if unattendedUse == .configured, let settings = liveSessionSettings(),
+            computerName?.keepsCurrent(lockReview, settings: settings) != true,
             settings.unattendedReadiness != true, let session = shutdownSession
         {
             let message: String
@@ -908,6 +918,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
         boot.unattendedUse = try? runtime.unattendedChoice()
+        if boot.unattendedUse == .configured, let login = runtime.record.verifiedNever {
+            boot.lockReview = .init(vm: runtime.record.id, login: login)
+        }
         self.showOnStart = showOnStart
         self.provisioning = provisioning
         self.privateNetworkProof = privateNetworkProof
@@ -1080,7 +1093,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     return commands.readiness != .revoked && !checkStartupUpdate && boot.guestUpdate?.pending != true
                 },
                 computerName: runtime.record.temporaryTest == true
-                    ? nil : .init(vm: runtime.record.id, name: runtime.record.name),
+                    ? nil : guestNameTarget,
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
             if relayAvailable && refreshRun == nil || installerStorage != nil, codexMigration == nil {
                 if let installerStorage {
@@ -1620,6 +1633,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.xcodeFirstLaunch = nil
         boot.packageAttention = nil
         boot.sessionSettings = nil
+    }
+
+    private var guestNameTarget: GuestComputerName {
+        var target = GuestComputerName(vm: runtime.record.id, name: runtime.record.name)
+        target.lockReview = boot.lockReview
+        return target
     }
 
     private func recordGuestContact(_ contact: GuestStatusWire.Contact) {

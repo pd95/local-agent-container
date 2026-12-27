@@ -242,6 +242,21 @@ struct GuestSetupView: View {
         let reviewUnattendedUse = nextAction == .unattendedUse || state.needsUnattendedReviewAfterRestart
         let showLegacyUnattendedUse = nextAction == .restart && plan?.refresh == nil && plan?.unattendedUse == nil
         return Group {
+            if state.needsLockReview {
+                VMStatusSection(title: "Lock Screen Password") {
+                    Text("The source used Never. This clone requires a password immediately.")
+                    Text(
+                        "To restore Never, use your signed-in Guest password in Lock Screen. "
+                            + "Waking the VM may then require no password."
+                    )
+                    .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Restore Never…") { openSystemSettings(.lockScreen) }
+                        Button("Keep Current Settings") { state.keepCurrentCloneLock() }
+                    }
+                }
+                Divider()
+            }
             if reviewUnattendedUse || showLegacyUnattendedUse {
                 unattendedUse(settings: sessionSettings, canKeepCurrentSettings: reviewUnattendedUse)
                 Divider()

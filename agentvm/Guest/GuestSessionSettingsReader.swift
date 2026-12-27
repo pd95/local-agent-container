@@ -4,25 +4,94 @@ import Security
 import SystemConfiguration
 
 struct GuestNameSync {
+    private static let attemptKey = "guestSetup.nameAttempt"
     private var attempted: GuestComputerName?
     private var rejected = false
+    private(set) var lockReview: GuestComputerName.LockReview?
 
     var reading: GuestComputerName.Reading {
         .init(
             computer: SCDynamicStoreCopyComputerName(nil, nil) as String?,
             local: SCDynamicStoreCopyLocalHostName(nil) as String?,
-            attempted: attempted, rejected: attempted == nil ? nil : rejected)
+            attempted: attempted, rejected: attempted == nil ? nil : rejected,
+            keptCurrent: lockReview.flatMap { decision(for: $0) == "kept" ? $0 : nil })
     }
 
     mutating func apply(_ target: GuestComputerName) {
-        guard target.isValid, attempted != target, !reading.matches(target) else { return }
+        guard target.isValid else { return }
+        lockReview = target.lockReview
+        guard attempted?.sameNames(as: target) != true else { return }
+        if reading.matches(target) {
+            attempted = nil
+            return
+        }
         attempted = target
+        if let data = UserDefaults.standard.data(forKey: Self.attemptKey),
+            let saved = try? JSONDecoder().decode(GuestComputerName.self, from: data), saved.sameNames(as: target)
+        {
+            rejected = true
+            return
+        }
+        if let data = try? JSONEncoder().encode(target) {
+            UserDefaults.standard.set(data, forKey: Self.attemptKey)
+        }
         rejected = !Self.write(target)
     }
 
     var needsReview: GuestComputerName? {
         guard let attempted, !reading.matches(attempted) else { return nil }
         return attempted
+    }
+
+    private func decisionKey(_ review: GuestComputerName.LockReview) -> String {
+        "guestSetup.lock.\(review.vm).\(review.login.accountID)"
+    }
+
+    private func decision(for review: GuestComputerName.LockReview) -> String? {
+        UserDefaults.standard.string(forKey: decisionKey(review))
+    }
+
+    func needsLockReview(_ settings: GuestSessionSettings?) -> Bool {
+        guard let review = lockReview, let settings, settings.login == review.login,
+            GuestBoot.consoleUser == review.login.user, settings.automaticLogin == .thisUser,
+            decision(for: review) == nil
+        else { return false }
+        if settings.idleLockPassword == .never {
+            UserDefaults.standard.set("verified", forKey: decisionKey(review))
+        }
+        if case .after = settings.idleLockPassword {
+            UserDefaults.standard.set("verified", forKey: decisionKey(review))
+        }
+        return settings.idleLockPassword == .immediately
+    }
+
+    func keepCurrentLock(_ settings: GuestSessionSettings?) {
+        guard let review = lockReview, needsLockReview(settings) else { return }
+        UserDefaults.standard.set("kept", forKey: decisionKey(review))
+    }
+
+    func shouldPresentReview(session: GuestShutdown.Session, needsLock: Bool) -> Bool {
+        let defaults = UserDefaults.standard
+        var show = false
+        if let review = lockReview {
+            let key = "guestSetup.firstLogin.\(review.vm)"
+            if defaults.string(forKey: key) == nil {
+                defaults.set(session.guestBoot.uuidString, forKey: key)
+            }
+            if needsLock, defaults.string(forKey: key) == session.guestBoot.uuidString {
+                let presented = decisionKey(review) + ".presented"
+                show = !defaults.bool(forKey: presented)
+                defaults.set(true, forKey: presented)
+            }
+        }
+        if let target = needsReview {
+            let key = "guestSetup.namesPresented.\(target.local)"
+            if defaults.string(forKey: key) != target.computer {
+                defaults.set(target.computer, forKey: key)
+                show = true
+            }
+        }
+        return show
     }
 
     static func applyWithApproval(_ target: GuestComputerName) -> Bool {

@@ -353,6 +353,33 @@ struct GuestStatusTests {
         #expect(!GuestComputerName.validLocal("other.local"))
     }
 
+    @Test func cloneLockReviewRequiresTheExactAccountAndSurvivesMatchingNames() {
+        let vm = UUID()
+        let login = GuestSessionSettings.Login(user: 501, accountID: UUID())
+        var target = GuestComputerName(vm: vm, name: "Proof")
+        target.lockReview = .init(vm: vm, login: login)
+        let reading = GuestComputerName.Reading(
+            computer: target.computer, local: target.local, attempted: target, keptCurrent: target.lockReview)
+        var settings = GuestSessionSettings(login: login, automaticLogin: .thisUser, idleLockPassword: .immediately)
+        #expect(reading.needsRequest(target))
+        let kept = reading.keepsCurrent(target.lockReview, settings: settings)
+        #expect(kept)
+        let differentVM = reading.keepsCurrent(.init(vm: UUID(), login: login), settings: settings)
+        #expect(!differentVM)
+        settings.automaticLogin = .off
+        let disabledLogin = reading.keepsCurrent(target.lockReview, settings: settings)
+        #expect(!disabledLogin)
+        settings.automaticLogin = .thisUser
+        settings.login = .init(user: login.user, accountID: UUID())
+        let differentUser = reading.keepsCurrent(target.lockReview, settings: settings)
+        #expect(!differentUser)
+        settings.login = nil
+        let unknown = reading.keepsCurrent(target.lockReview, settings: settings)
+        #expect(!unknown)
+        target.lockReview = nil
+        #expect(!reading.needsRequest(target))
+    }
+
     @Test(arguments: [true, false])
     func sendsComputerNameOnlyForAnInstalledGuestWithAMismatch(matching: Bool) async throws {
         let sockets = try makeSocketPair()
