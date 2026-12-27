@@ -1,10 +1,17 @@
 import Foundation
 
-struct GuestSessionSettings: Equatable, Sendable {
+struct GuestSessionSettings: Codable, Equatable, Sendable {
     var automaticLogin = AutomaticLogin.unavailable
     var idleLockPassword = IdleLockPassword.unavailable
     var screenSaverStarts: Int?
     var displayTurnsOff: Int?
+    var screenSaverText: String { Self.idleTimerText(seconds: screenSaverStarts) }
+    var displayOffText: String { Self.idleTimerText(seconds: displayTurnsOff) }
+
+    var isValid: Bool {
+        if case .after(let seconds) = idleLockPassword, !(1..<Int(Int32.max)).contains(seconds) { return false }
+        return [screenSaverStarts, displayTurnsOff].compactMap { $0 }.allSatisfy { (0...Int(Int32.max)).contains($0) }
+    }
 
     var unattendedReadiness: Bool? {
         if automaticLogin == .thisUser, idleLockPassword == .never { return true }
@@ -24,6 +31,7 @@ struct GuestSessionSettings: Equatable, Sendable {
         case usersAndGroups = "com.apple.Users-Groups-Settings.extension"
         case lockScreen = "com.apple.Lock-Screen-Settings.extension"
         case softwareUpdate = "com.apple.Software-Update-Settings.extension"
+        case privacy = "com.apple.settings.PrivacySecurity.extension"
 
         var url: URL? { URL(string: "x-apple.systempreferences:\(rawValue)") }
 
@@ -32,6 +40,7 @@ struct GuestSessionSettings: Equatable, Sendable {
             case .usersAndGroups: "Open Users & Groups…"
             case .lockScreen: "Open Lock Screen Settings…"
             case .softwareUpdate: "Open Software Update…"
+            case .privacy: "Open Privacy & Security…"
             }
         }
     }
@@ -45,7 +54,7 @@ struct GuestSessionSettings: Equatable, Sendable {
         Duration.seconds(seconds).formatted(.units(allowed: [.days, .hours, .minutes, .seconds]))
     }
 
-    enum AutomaticLogin: Equatable, Sendable {
+    enum AutomaticLogin: String, Codable, Sendable {
         case thisUser, otherUser, off, unavailable
 
         var text: String {
@@ -70,7 +79,7 @@ struct GuestSessionSettings: Equatable, Sendable {
         }
     }
 
-    enum IdleLockPassword: Hashable, Sendable {
+    enum IdleLockPassword: Codable, Hashable, Sendable {
         case after(seconds: Int)
         case immediately, never, unavailable
 

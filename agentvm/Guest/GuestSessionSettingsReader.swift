@@ -1,5 +1,58 @@
 import Foundation
 import IOKit.pwr_mgt
+import Security
+import SystemConfiguration
+
+struct GuestNameSync {
+    private var attempted: GuestComputerName?
+    private var rejected = false
+
+    var reading: GuestComputerName.Reading {
+        .init(
+            computer: SCDynamicStoreCopyComputerName(nil, nil) as String?,
+            local: SCDynamicStoreCopyLocalHostName(nil) as String?,
+            attempted: attempted, rejected: attempted == nil ? nil : rejected)
+    }
+
+    mutating func apply(_ target: GuestComputerName) {
+        guard target.isValid, attempted != target, !reading.matches(target) else { return }
+        attempted = target
+        rejected = !Self.write(target)
+    }
+
+    var needsReview: GuestComputerName? {
+        guard let attempted, !reading.matches(attempted) else { return nil }
+        return attempted
+    }
+
+    static func applyWithApproval(_ target: GuestComputerName) -> Bool {
+        guard target.isValid else { return false }
+        var authorization: AuthorizationRef?
+        guard AuthorizationCreate(nil, nil, [], &authorization) == errAuthorizationSuccess,
+            let authorization
+        else { return false }
+        defer { AuthorizationFree(authorization, []) }
+        guard
+            let preferences = SCPreferencesCreateWithAuthorization(
+                nil, "AgentVM-Guest" as CFString, nil, authorization)
+        else { return false }
+        return write(target, preferences: preferences)
+    }
+
+    private static func write(_ target: GuestComputerName) -> Bool {
+        guard let preferences = SCPreferencesCreate(nil, "AgentVM-Guest" as CFString, nil) else { return false }
+        return write(target, preferences: preferences)
+    }
+
+    private static func write(_ target: GuestComputerName, preferences: SCPreferences) -> Bool {
+        guard SCPreferencesLock(preferences, false) else { return false }
+        defer { SCPreferencesUnlock(preferences) }
+        let encoding = CFStringBuiltInEncodings.UTF8.rawValue
+        return SCPreferencesSetComputerName(preferences, target.computer as CFString, encoding)
+            && SCPreferencesSetLocalHostName(preferences, target.local as CFString)
+            && SCPreferencesCommitChanges(preferences) && SCPreferencesApplyChanges(preferences)
+    }
+}
 
 enum GuestSessionSettingsReader {
     static func read() async -> GuestSessionSettings {
@@ -10,14 +63,8 @@ enum GuestSessionSettingsReader {
         let loginDomain = "com.apple.loginwindow" as CFString
         let login = CFPreferencesCopyAppValue("autoLoginUser" as CFString, loginDomain) as? String
         let screenDomain = "com.apple.screensaver" as CFString
-        let password = CFPreferencesCopyAppValue("askForPassword" as CFString, screenDomain) as? NSNumber
-        let requiresPassword = password.flatMap { value -> Bool? in
-            guard value == 0 || value == 1 else { return nil }
-            return value.boolValue
-        }
-        let passwordStatus =
-            readScreenLockStatus()
-            ?? .init(requiresPassword: requiresPassword, delaySeconds: seconds("askForPasswordDelay", in: screenDomain))
+        // Preference values may survive a change to the effective lock policy.
+        let passwordStatus = readScreenLockStatus() ?? .unavailable
         return .init(
             automaticLogin: .init(configuredUser: login, currentUser: NSUserName()),
             idleLockPassword: passwordStatus,

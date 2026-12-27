@@ -39,6 +39,18 @@ installations and choose **Mark Files Done** after using additional files. Under
 **Unattended Use**, Guest checks automatic login and whether the idle lock
 requires a password. Use the links to open **Users & Groups** or **Lock Screen**,
 or choose **Keep Current Settings** if you want to keep your preferences.
+Manager and `agentctl vm status` show fresh readings for the signed-in guest
+account. A fresh clone can reset the lock delay to **Immediately** even if
+the source used **Never**. For a VM configured for unattended use, open its
+console, choose **Open Lock Screen Settings…** in Guest and review the delay.
+Changing it can require approval inside the guest. Use **Recheck Settings**
+to refresh the readings. Display sleep and the screen saver have separate timers.
+
+Use **Review Permissions…** during setup or **Review Guest Permissions…**
+later. Access is optional. Guest checks its own Accessibility and Screen
+Recording status. Review Full Disk Access in guest Privacy & Security and
+Automation for the specific app requesting control. A command or helper can
+have different permissions. Choose **Skip for Now** to continue without grants.
 With a [Keychain-enabled build](#guest-administrator-passwords), Guest can
 validate a manually created administrator’s password locally. Choose **Save
 Password…** in Guest and approve **Authenticate and Save** on the Mac, or
@@ -158,6 +170,15 @@ VM. Each start uses the saved setting. `agentctl vm start --name NAME --no-netwo
 forces a disconnected start for that boot. Both `create --ipsw` and `create --base`
 accept `--network connected` or `--network disconnected` to set the preference.
 Clones inherit guest settings, including any enabled Remote Login service.
+
+On connection, the installed AgentVM-Guest checks the VM name against the
+guest Computer Name and local hostname. It tries to synchronize them once
+per session. The Bonjour name includes a VM-specific suffix so clones with
+similar names remain distinct. Rename a stopped VM and start it to check the
+new names. Manager and `agentctl vm status` display the guest’s actual values.
+If macOS requires approval, choose **Apply Names…** in Guest or check
+**General → About** and **General → Sharing**
+inside the guest. A displayed `.local` name does not establish network reachability.
 
 In Manager, select **Temporary VM** in **Clone…** to permanently delete the new
 clone and its files after a verified clean shutdown. Shared Mac folders stay

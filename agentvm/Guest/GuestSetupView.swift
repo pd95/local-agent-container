@@ -13,6 +13,8 @@ struct GuestSetupView: View {
     @State private var showsAdministratorEnrollment = false
     @State private var updatingAdministrator: GuestAdministratorVerification.Status?
     @State private var confirmingUninstall = false
+    @State private var reviewingPermissions = false
+    @AppStorage("guestSetup.deferredPermissions") private var deferredPermissions = false
     @AppStorage("guestSetup.administratorEnrollmentDeferred") private var deferredAdministratorPlan = ""
 
     var body: some View {
@@ -46,7 +48,7 @@ struct GuestSetupView: View {
         .ignoresSafeArea(.container, edges: .top)
         .task(id: settingsRefresh) {
             guard state.isInstalled else { return }
-            await state.refreshSessionSettings()
+            state.refreshSessionSettings()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             settingsRefresh += 1
@@ -55,6 +57,9 @@ struct GuestSetupView: View {
             if let plan = state.setupPlan {
                 GuestAdministratorEnrollmentSheet(enrollment: state.administratorEnrollment, plan: plan)
             }
+        }
+        .sheet(isPresented: $reviewingPermissions) {
+            GuestPermissionGuide(openSettings: { openSystemSettings(.privacy) })
         }
         .sheet(
             isPresented: Binding(
@@ -241,6 +246,29 @@ struct GuestSetupView: View {
                 unattendedUse(settings: sessionSettings, canKeepCurrentSettings: reviewUnattendedUse)
                 Divider()
             }
+            if !deferredPermissions, reviewUnattendedUse || nextAction == .restart || plan == nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Optional Guest Permissions").font(.headline)
+                    Text("Review access for UI control, screen capture and protected files in this VM.")
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Review Permissions…") { reviewingPermissions = true }
+                        Button("Skip for Now") { deferredPermissions = true }
+                    }
+                }
+                Divider()
+            }
+            if let names = state.namesToReview {
+                VMStatusSection(title: "Guest Names") {
+                    Text("Computer Name: \(names.computer)")
+                    Text("Bonjour: \(names.local).local")
+                    Text("macOS may ask for approval to apply these names in this VM.")
+                        .foregroundStyle(.secondary)
+                    Button("Apply Names…") { Task { await state.applyNames(names) } }
+                        .disabled(state.applyingNames)
+                }
+                Divider()
+            }
             if showOptionalStep, let plan {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Save Administrator Password on Mac").font(.headline)
@@ -276,9 +304,11 @@ struct GuestSetupView: View {
             Divider()
             GuestStatusOverview(
                 settings: sessionSettings, showUnattendedUse: !reviewUnattendedUse && !showLegacyUnattendedUse,
-                offersSettings: plan?.isComplete != false, guestBuild: state.builds.opened
-            ) { pane in
-                openSystemSettings(pane)
+                offersSettings: plan?.isComplete != false, guestBuild: state.builds.opened,
+                openSystemSettings: { openSystemSettings($0) }, recheck: { settingsRefresh += 1 })
+            if deferredPermissions || (plan != nil && !reviewUnattendedUse && nextAction != .restart) {
+                Button("Review Guest Permissions…") { reviewingPermissions = true }
+                    .buttonStyle(.link)
             }
             if let status = state.administratorStatus, status.saved {
                 let enrollment = state.administratorEnrollment

@@ -49,6 +49,13 @@ extension VMRuntime {
         try readSetupProgress().history
     }
 
+    func unattendedChoice() throws -> GuestSetupPlan.UnattendedUse? {
+        guard record.setupPlan != nil else { return record.unattendedUse }
+        let progress = try readSetupProgress()
+        guard progress.restart?.verifiedGuestBoot != nil else { return nil }
+        return progress.unattendedUse
+    }
+
     func setupSnapshot(boot: VMBoot?) throws -> GuestSetupPlan {
         var progress = try readSetupProgress()
         if let required = record.setupPlan?.softwareJobs {

@@ -205,6 +205,8 @@ final class GuestAppState {
     private(set) var refreshAction: GuestRefreshPlan.Action?
     private(set) var requestingRestart = false
     private(set) var sessionSettings: GuestSessionSettings?
+    private(set) var namesToReview: GuestComputerName?
+    private(set) var applyingNames = false
     var passwordRequestPresentation = 0
     let installers = GuestInstallerController()
     let passwordRequest = GuestPasswordRequestController()
@@ -217,6 +219,8 @@ final class GuestAppState {
     @ObservationIgnored private var presentedSetup = false
     @ObservationIgnored private let restartPresentation = GuestRestartPresentation()
     @ObservationIgnored private var sessionSettingsGeneration = 0
+    @ObservationIgnored private var sessionSettingsCheck: Task<Void, Never>?
+    @ObservationIgnored private var nameSync = GuestNameSync()
     @ObservationIgnored private var sessionSettingsValid = false
     @ObservationIgnored private var nextSessionSettingsCheck = ContinuousClock.now
     @ObservationIgnored private var unknownSessionSettingsReads = 0
@@ -325,12 +329,13 @@ final class GuestAppState {
             while !Task.isCancelled {
                 let action = self?.setupAction
                 let refresh = self?.refreshAction
-                let unattendedReadiness =
-                    self?.sessionSettingsValid == true ? self?.sessionSettings?.unattendedReadiness : nil
+                let settings = self?.sessionSettingsValid == true ? self?.sessionSettings : nil
+                let unattendedReadiness = settings?.unattendedReadiness
                 let session = execSession()
                 self?.refreshMCP(session)
                 let mcp = self?.xcodeMCP
                 let shutdownSession = self?.shutdownSession
+                let computerName = shutdownSession == nil ? nil : self?.nameSync.reading
                 let shutdownResult = self?.shutdownResult
                 let administrator = self?.administratorService?.account
                 let installed = self?.runningInstallation?.signingIdentity
@@ -343,7 +348,7 @@ final class GuestAppState {
                         details: GuestDetailsReporter.collect, setupAction: action,
                         restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp,
                         shutdownSession: shutdownSession, shutdownResult: shutdownResult,
-                        administrator: administrator
+                        administrator: administrator, sessionSettings: settings, computerName: computerName
                     ) {
                         guard let shutdownSession, let build, build.identity == installed else { return nil }
                         return .init(
@@ -356,6 +361,11 @@ final class GuestAppState {
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
+                if let target = contact?.computerName, shutdownSession == self.shutdownSession {
+                    nameSync.apply(target)
+                }
+                namesToReview = reachedHost && shutdownSession != nil ? nameSync.needsReview : nil
+                if !reachedHost, connected { willOpenSessionSettings() }
                 installers.updateSession(reachedHost ? shutdownSession : nil)
                 connected = reachedHost
                 if !reachedHost || administrator != administratorStatus?.account { administratorStatus = nil }
@@ -376,16 +386,14 @@ final class GuestAppState {
                 if let plan = contact?.setupPlan {
                     updateSetupPlan(plan)
                     restartPresentation.update(plan)
-                    if plan.unattendedUse == .pending || plan.unattendedUse == .configured,
-                        plan.restart?.verified == false, .now >= nextSessionSettingsCheck
-                    {
-                        await refreshSessionSettings()
-                    }
                     if (needsUnattendedReviewAfterRestart && unknownSessionSettingsReads >= 2)
                         || restartPresentation.shouldOpenSetup(plan, guestBoot: guestBoot, consoleUser: consoleUser)
                     {
                         presentSetupOnce(showJob)
                     }
+                }
+                if reachedHost, shutdownSession != nil, .now >= nextSessionSettingsCheck {
+                    refreshSessionSettings()
                 }
                 if reachedHost, let shutdownSession, canInstallSoftware || installers.runningPackage {
                     installers.poll(session: shutdownSession, show: showJob)
@@ -400,6 +408,22 @@ final class GuestAppState {
                     return
                 }
             }
+        }
+    }
+
+    func applyNames(_ target: GuestComputerName) async {
+        guard connected, !applyingNames, target == namesToReview, target == nameSync.needsReview,
+            let session = shutdownSession
+        else { return }
+        applyingNames = true
+        defer { applyingNames = false }
+        let accepted = await Task.detached(priority: .userInitiated) {
+            GuestNameSync.applyWithApproval(target)
+        }.value
+        guard shutdownSession == session, connected else { return }
+        namesToReview = nameSync.needsReview
+        if !accepted, namesToReview != nil {
+            problem = "macOS did not apply the names. Check General → About and Sharing in Guest."
         }
     }
 
@@ -529,15 +553,20 @@ final class GuestAppState {
         setupAction = .init(planID: setupPlan.id, bootID: bootID, kind: .additionalFilesDone)
     }
 
-    func refreshSessionSettings() async {
+    func refreshSessionSettings() {
+        guard sessionSettingsCheck == nil else { return }
         sessionSettingsGeneration += 1
         let generation = sessionSettingsGeneration
         nextSessionSettingsCheck = .now + .seconds(5)
-        let settings = await GuestSessionSettingsReader.read()
-        guard !Task.isCancelled, generation == sessionSettingsGeneration else { return }
-        sessionSettings = settings
-        sessionSettingsValid = true
-        unknownSessionSettingsReads = settings.unattendedReadiness == nil ? unknownSessionSettingsReads + 1 : 0
+        sessionSettingsCheck = Task { [weak self] in
+            let settings = await GuestSessionSettingsReader.read()
+            guard let self else { return }
+            sessionSettingsCheck = nil
+            guard !Task.isCancelled, generation == sessionSettingsGeneration else { return }
+            sessionSettings = settings
+            sessionSettingsValid = true
+            unknownSessionSettingsReads = settings.unattendedReadiness == nil ? unknownSessionSettingsReads + 1 : 0
+        }
     }
 
     func willOpenSessionSettings() {

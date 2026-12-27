@@ -6,6 +6,7 @@ struct GuestStatusOverview: View {
     let offersSettings: Bool
     let guestBuild: GuestBuild?
     let openSystemSettings: (GuestSessionSettings.SettingsPane) -> Void
+    var recheck: (() -> Void)?
 
     var body: some View {
         VMStatusSection(title: "Status Overview") {
@@ -39,6 +40,14 @@ struct GuestStatusOverview: View {
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
 
             if showUnattendedUse, offersSettings {
+                if let recheck {
+                    Button("Recheck Settings", systemImage: "arrow.clockwise", action: recheck)
+                }
+                if settings.idleLockPassword == .unavailable {
+                    Button(GuestSessionSettings.SettingsPane.lockScreen.buttonTitle, systemImage: "gear") {
+                        openSystemSettings(.lockScreen)
+                    }
+                }
                 ForEach(settings.settingsPanesToReview, id: \.self) { pane in
                     Button(pane.buttonTitle, systemImage: "gear") { openSystemSettings(pane) }
                 }

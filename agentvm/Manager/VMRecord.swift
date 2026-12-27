@@ -24,6 +24,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     // Older temporary clones have no deletion opt-in and continue to use Finder Trash.
     var deleteOnCleanShutdown: Bool?
     var guestSystem: VMGuestSystem?
+    var unattendedUse: GuestSetupPlan.UnattendedUse?
 
     var temporaryDisposalNotice: String {
         deleteOnCleanShutdown == true

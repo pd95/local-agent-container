@@ -650,6 +650,24 @@ struct ManagerView: View {
                         Text(guestStatusLabel(for: boot, refreshing: pendingRefresh))
                             .help(boot.liveGuestBuild()?.installed.details ?? "Build information unavailable")
                     }
+                    if let reading = boot.liveComputerName() {
+                        metadata("Guest Computer Name", reading.computer ?? "Unavailable")
+                        metadata("Bonjour Hostname", reading.local.map { $0 + ".local" } ?? "Unavailable")
+                        if let guidance = reading.guidance(for: .init(vm: record.id, name: record.name)) {
+                            HStack {
+                                Text(guidance).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                Button("Open Console") { model.request(.console, for: record, bootID: boot.id) }
+                            }
+                        }
+                    }
+                    if let settings = boot.liveSessionSettings() {
+                        metadata("Automatic Login", settings.automaticLogin.text)
+                        metadata("Lock Screen Password", settings.idleLockPassword.text)
+                        metadata("Screen Saver Starts", settings.screenSaverText)
+                        metadata("Display Turns Off", settings.displayOffText)
+                    } else if boot.unattendedUse == .configured {
+                        metadata("Unattended Use", "Unverified · Check AgentVM-Guest")
+                    }
                     if let offered = boot.liveGuestBuild()?.offered {
                         GridRow {
                             Text("Guest in AgentVM Setup").foregroundStyle(.secondary)

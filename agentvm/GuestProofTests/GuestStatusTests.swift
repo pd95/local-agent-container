@@ -310,11 +310,63 @@ struct GuestStatusTests {
                         macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
                         commandLineTools: .unavailable, homebrew: .unavailable)
                 },
-                restartEvidence: evidence, shutdownSession: session, guestBuild: { report })
+                restartEvidence: evidence, shutdownSession: session,
+                sessionSettings: .init(automaticLogin: .thisUser, idleLockPassword: .never),
+                guestBuild: { report })
         }
         let (contact, _) = await (host, guest)
         #expect(contact?.guestBuild == (matching ? report : nil))
+        #expect(contact?.sessionSettings?.unattendedReadiness == (matching ? true : nil))
         #expect(contact?.exec == nil)
+    }
+
+    @Test func derivesUniqueBoundedBonjourNamesAndPreservesTheDisplayName() {
+        let vm = UUID()
+        let name = "Build & Test 1"
+        let first = GuestComputerName(vm: vm, name: name)
+        let other = GuestComputerName(vm: UUID(), name: "Build + Test 1")
+        #expect(first.computer == name && first.local.hasPrefix("build-test-1-"))
+        #expect(first.local != other.local && first.isValid && other.isValid)
+        let fallback = GuestComputerName(vm: vm, name: "✦")
+        #expect(fallback.local.hasPrefix("vm-") && fallback.isValid)
+        let long = GuestComputerName(vm: vm, name: String(repeating: "a", count: 80))
+        #expect(long.local.utf8.count == 63 && long.isValid)
+        #expect(!GuestComputerName(vm: vm, name: "a\nb").isValid)
+        #expect(!GuestComputerName.validLocal("-unsafe"))
+        #expect(!GuestComputerName.validLocal("other.local"))
+    }
+
+    @Test(arguments: [true, false])
+    func sendsComputerNameOnlyForAnInstalledGuestWithAMismatch(matching: Bool) async throws {
+        let sockets = try makeSocketPair()
+        defer { for socket in sockets { close(socket) } }
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let target = GuestComputerName(vm: UUID(), name: "Build & Test")
+        let account = GuestAdministratorVerification.Account(session: session, username: "proof")
+        let status = GuestAdministratorVerification.Status(
+            boot: UUID(), account: account, saved: true, generation: UUID(), result: .rejected)
+        let reading = GuestComputerName.Reading(
+            computer: matching ? target.computer : "Old VM", local: matching ? target.local : "old-vm")
+        let evidence = GuestSetupPlan.RestartEvidence(
+            guestBoot: session.guestBoot, consoleUser: session.user, guestSystem: .init(release: "27.3", build: nil))
+        async let host = GuestSocketIO.perform {
+            GuestStatusWire.checkGuest(on: sockets[0], requestSystem: true, administrator: status, computerName: target)
+        }
+        async let guest = GuestSocketIO.perform {
+            GuestStatusWire.respondToHost(
+                on: sockets[1], deadline: .now + .seconds(1),
+                details: {
+                    .init(
+                        macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
+                        commandLineTools: .unavailable, homebrew: .unavailable)
+                },
+                restartEvidence: evidence, shutdownSession: session, administrator: account, computerName: reading,
+                guestBuild: { .init(session: session, installed: .init(identity: Data(repeating: 1, count: 20))) })
+        }
+        let (contact, reply) = await (host, guest)
+        #expect(contact?.computerName == reading)
+        #expect(reply?.administrator == status)
+        #expect(reply?.computerName == (matching ? nil : target))
     }
 
     @Test func rejectsUnreliableClockSamples() {

@@ -114,6 +114,19 @@ enum VMCommand {
                         print("Shutdown: \(hint)")
                     }
                     print("AgentVM-Guest: \(boot.guestStatus)")
+                    if let reading = boot.liveComputerName() {
+                        print("Guest computer name: \(reading.computer ?? "Unavailable")")
+                        print("Bonjour hostname: \(reading.local.map { $0 + ".local" } ?? "Unavailable")")
+                        if let guidance = reading.guidance(for: .init(vm: record.id, name: record.name)) {
+                            print(guidance)
+                        }
+                    }
+                    if let settings = boot.liveSessionSettings() {
+                        print("Automatic login: \(settings.automaticLogin.text)")
+                        print("Lock screen password: \(settings.idleLockPassword.text)")
+                        print("Screen saver: \(settings.screenSaverText)")
+                        print("Display off: \(settings.displayOffText)")
+                    }
                     if let report = boot.liveGuestBuild() {
                         if let offered = report.offered { print("Guest in AgentVM Setup: \(offered.label)") }
                         if showDetails {

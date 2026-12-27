@@ -4,6 +4,34 @@ import Testing
 @testable import AgentVM
 
 struct VMSetupRestartTests {
+    @Test func checksCurrentSettingsWithoutOverridingDeliberateChoices() {
+        let vm = UUID()
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let now = ProcessInfo.processInfo.systemUptime
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        boot.lastGuestContact = now
+        boot.guestBuildObservedAt = now
+        boot.shutdownSession = session
+        boot.guestBuild = .init(session: session, installed: .init(identity: Data(repeating: 1, count: 20)))
+        boot.sessionSettings = .init(automaticLogin: .thisUser, idleLockPassword: .immediately)
+        boot.unattendedUse = .keptCurrent
+        #expect(boot.attention(for: vm).isEmpty)
+        boot.unattendedUse = .configured
+        #expect(boot.attention(for: vm).first?.id.reason == .unattendedUse)
+        boot.sessionSettings?.idleLockPassword = .never
+        #expect(boot.attention(for: vm).isEmpty)
+        boot.sessionSettings?.idleLockPassword = .unavailable
+        #expect(boot.attention(for: vm).first?.id.reason == .unattendedUse)
+        boot.shutdownSession = .init(guestBoot: session.guestBoot, user: 502, app: UUID())
+        #expect(boot.liveSessionSettings() == nil && boot.attention(for: vm).isEmpty)
+        boot.shutdownSession = session
+        boot.lastGuestContact = nil
+        #expect(boot.liveSessionSettings() == nil)
+        boot.lastGuestContact = now
+        boot.sessionSettings?.displayTurnsOff = -1
+        #expect(boot.liveSessionSettings() == nil)
+    }
+
     @Test func waitsForAllOtherStepsAndKeepsItsBaselineAcrossRelaunch() throws {
         let plan = try VMSetupPlan(id: UUID(), installers: nil)
         var progress = VMSetupProgress(plan: plan, supportsGuest: true)
