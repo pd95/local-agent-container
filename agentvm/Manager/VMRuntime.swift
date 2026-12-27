@@ -95,19 +95,20 @@ struct VMBoot: Codable, Equatable, Sendable {
 
     func attention(for vm: UUID) -> [VMAttention] {
         var requests: [VMAttention] = []
-        for (job, message) in (packageAttention ?? [:]).sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
+        let packages = guestIsConnected() ? packageAttention ?? [:] : [:]
+        for (job, message) in packages.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
             requests.append(
                 .init(
                     id: .init(vm: vm, boot: id, workflow: job, reason: .installation),
                     message: message, actionable: true))
         }
-        if let installer, installer.phase == .attention {
+        if let installer, installer.phase == .attention, guestIsConnected() {
             requests.append(
                 .init(
                     id: .init(vm: vm, boot: id, workflow: installer.request, reason: .installation),
                     message: "Continue the installation in Guest.", actionable: true))
         }
-        if let xcodeFirstLaunch {
+        if let xcodeFirstLaunch, guestIsConnected() {
             requests.append(
                 .init(
                     id: .init(vm: vm, boot: id, workflow: xcodeFirstLaunch, reason: .installation),
@@ -1125,6 +1126,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             }
             advanceRelay()
             installerService?.observe(boot.shutdownSession)
+            if !boot.guestIsConnected(), consoleStatus.attention.contains(where: { $0.id.reason == .installation }) {
+                clearGuestAttention()
+                try? publish()
+            }
             if let updateDeadline, .now >= updateDeadline { finishUpdate(.unconfirmed) }
             advanceCodexMigration(on: vm)
             if consume(.console) { showConsole() }
@@ -1137,7 +1142,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let foreground = window?.isKeyWindow == true && window?.isVisible == true && NSApp.isActive
             VMAttentionNotifications.shared.reconcile(
                 consoleStatus.attention, name: runtime.record.name, foreground: foreground)
-            for request in consoleStatus.attention where request.actionable {
+            for request in consoleStatus.attention {
                 if (try? FileManager.default.removeItem(at: runtime.attentionFile(request.id))) != nil {
                     showConsole()
                 }
@@ -1539,8 +1544,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         try runtime.library.write(boot, to: runtime.statusFile)
     }
 
+    private func clearGuestAttention() {
+        boot.xcodeFirstLaunch = nil
+        boot.packageAttention = nil
+    }
+
     private func recordGuestContact(_ contact: GuestStatusWire.Contact) {
         guard !finishing, machine?.state == .running else { return }
+        if !boot.guestIsConnected() || (contact.checkedSystem && contact.shutdownSession != boot.shutdownSession) {
+            clearGuestAttention()
+        }
         if !boot.guestIsConnected() || (contact.checkedExec && contact.exec?.session != boot.xcodeMCP?.session) {
             boot.xcodeMCP = nil
             boot.xcodeMCPObservedAt = nil
@@ -1817,7 +1830,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         case .denied:
             shutdownFailed("Automation unavailable. Open Console to shut down macOS.")
         case .failed:
-            shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
+            if result.canceled == true {
+                endShutdownWait("Shutdown canceled in macOS.")
+            } else {
+                shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
+            }
         case .busy:
             refreshRun?.cancelFinalization()
             boot.shutdown = nil
@@ -1903,6 +1920,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func stopWaiting(_ id: VMAttention.ID) {
         guard boot.attention(for: runtime.record.id).contains(where: { $0.id == id }) else { return }
+        endShutdownWait("Stopped waiting. macOS may still shut down.")
+    }
+
+    private func endShutdownWait(_ message: String) {
         refreshRun?.cancelFinalization()
         shutdownProbeDeadline = nil
         forceStopDeadline = nil
@@ -1911,7 +1932,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         desktopShutdown = nil
         boot.shutdown = nil
         boot.shutdownHint = nil
-        boot.shutdownFailure = "Stopped waiting. macOS may still shut down."
+        boot.shutdownFailure = message
         consoleStatus.shutdownHint = nil
         consoleStatus.canForceStop = false
         try? publish()

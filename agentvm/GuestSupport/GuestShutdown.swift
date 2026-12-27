@@ -20,5 +20,6 @@ enum GuestShutdown {
     struct Result: Codable, Equatable, Sendable {
         let request: Request
         let outcome: Outcome
+        var canceled: Bool?
     }
 }

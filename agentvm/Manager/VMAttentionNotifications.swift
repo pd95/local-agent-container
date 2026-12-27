@@ -8,9 +8,9 @@ extension VMAttention.ID {
 }
 
 extension VMRuntime {
-    func openAttention(_ identifier: String) throws {
+    func openAttention(_ identifier: String, includeWaiting: Bool = false) throws {
         guard let boot = status() else { return }
-        let requests = boot.attention(for: record.id).filter(\.actionable)
+        let requests = boot.attention(for: record.id).filter { $0.actionable || includeWaiting }
         guard let request = requests.first(where: { $0.id.notificationID == identifier }) else { return }
         try Data().write(to: attentionFile(request.id), options: .atomic)
     }
@@ -57,6 +57,9 @@ final class VMAttentionNotifications: NSObject, UNUserNotificationCenterDelegate
         let next = Dictionary(uniqueKeysWithValues: visible.map { ($0.id, $0) })
         if requests != next {
             let removed = requests.keys.filter { next[$0] == nil }.map(\.notificationID)
+            for id in next.keys where requests[id] != nil && requests[id] != next[id] {
+                announced.remove(id)
+            }
             if !removed.isEmpty {
                 center.removePendingNotificationRequests(withIdentifiers: removed)
                 center.removeDeliveredNotifications(withIdentifiers: removed)
@@ -88,7 +91,7 @@ final class VMAttentionNotifications: NSObject, UNUserNotificationCenterDelegate
         }
         if requests[request.id] == nil {
             center.removeDeliveredNotifications(withIdentifiers: [identifier])
-        } else {
+        } else if requests[request.id] == current {
             announced.insert(request.id)
         }
     }

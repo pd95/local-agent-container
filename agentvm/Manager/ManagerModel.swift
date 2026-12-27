@@ -626,6 +626,14 @@ final class ManagerModel {
         }
     }
 
+    func openAttention(_ id: VMAttention.ID, for record: VMRecord) {
+        do {
+            try VMRuntime(library: library, record: record).openAttention(id.notificationID, includeWaiting: true)
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
     func checkFirstLaunch(_ record: VMRecord, boot: VMBoot, job: UUID) async {
         let runtime = VMRuntime(library: library, record: record)
         do {

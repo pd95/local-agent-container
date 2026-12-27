@@ -443,8 +443,8 @@ final class GuestAppState {
             installers.showingPicker = false
             try? await Task.sleep(for: .milliseconds(400))
         }
-        let outcome = GuestShutdownAction.submit(.shutdown, session: request.session)
-        shutdownResult = .init(request: request, outcome: outcome)
+        let result = GuestShutdownAction.submit(.shutdown, session: request.session)
+        shutdownResult = .init(request: request, outcome: result.outcome, canceled: result.canceled ? true : nil)
     }
 
     private func refreshMCP(_ session: GuestExecWire.Session?) {
@@ -487,7 +487,7 @@ final class GuestAppState {
         requestingRestart = true
         problem = nil
         defer { requestingRestart = false }
-        switch GuestShutdownAction.submit(.restart, session: session) {
+        switch GuestShutdownAction.submit(.restart, session: session).outcome {
         case .submitted, .unconfirmed:
             try? await Task.sleep(for: .seconds(15))
             if shutdownSession == session {

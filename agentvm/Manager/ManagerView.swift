@@ -541,7 +541,7 @@ struct ManagerView: View {
                             }
                             .help("Verify the installed Xcode in Guest without opening it or running setup.")
                         }
-                        Button(request.action) { model.request(.console, for: record, bootID: boot.id) }
+                        Button(request.action) { model.openAttention(request.id, for: record) }
                         if request.id.reason == .shutdown {
                             Button("Stop Waiting") { model.stopWaiting(record, id: request.id) }
                                 .help("macOS may still shut down.")
