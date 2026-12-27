@@ -326,6 +326,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             $0.id == blocked
                 || ($0.package?.identity.kind == .cask && !homebrewSearchSupported()
                     && ($0.state == .waiting || $0.state == .checking || $0.state == .running))
+                || $0.state == .awaitingApproval
                 || ($0.update != nil || $0.package != nil || $0.onlineTool != nil)
                     && ($0.state == .failed || $0.state == .interrupted)
                 || ($0.onlineTool != nil && $0.state == .running && $0.onlineTool != .codex)
@@ -383,7 +384,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
 
         let connected = networkConnected()
         var next = state.next(connected: connected, workerAvailable: workerAvailable())
-        let candidate = state.running ?? next
+        let candidate = state.running ?? state.awaitingApproval ?? next
         if candidate?.update != nil, !updatesSupported() {
             return .failed("Choose Update Guest… in Manager to continue this update.")
         }
@@ -396,7 +397,9 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         if candidate?.package != nil {
             guard packagesSupported() else { return .accepted }
         }
-        if let next, let update = next.update {
+        let awaiting = state.awaitingApproval
+        if let awaiting, awaiting.lastUpdateCheck == session.guestBoot { return .accepted }
+        if let selected = awaiting ?? next, let update = selected.update {
             if preflight?.revision != state.revision || preflight?.session != session {
                 preflight = .init(revision: state.revision, session: session)
             }
@@ -406,14 +409,35 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 return .checkInventory(challenge.id)
             }
             preflight = nil
-            let inventory = GuestSoftwareInventory.read(from: storage.session.deletingLastPathComponent())
-            guard challenge.approved == true, let inventory, inventory.complete, inventory.check?.id == challenge.id,
-                inventory.check?.session == session, update.matches(inventory)
+            let report = GuestSoftwareInventory.read(from: storage.session.deletingLastPathComponent())
+            let inventory = report.flatMap {
+                challenge.approved == true && $0.complete && $0.check?.id == challenge.id
+                    && $0.check?.session == session ? $0 : nil
+            }
+            if awaiting != nil {
+                let updated = try queue.update {
+                    guard $0.revision == state.revision else { return $0 }
+                    try $0.verifyGuidedUpdate(session: session, inventory: inventory)
+                    return $0
+                }
+                updateAttention(updated)
+                return .accepted
+            }
+            guard let inventory, update.matches(inventory)
             else {
                 let updated = try queue.update { latest in
                     guard latest.revision == state.revision else { return latest }
-                    latest.failSelection(next, message: "Installed software changed or is unverified. Check again.")
+                    latest.failSelection(selected, message: "Installed software changed or is unverified. Check again.")
                     return latest
+                }
+                updateAttention(updated)
+                return .accepted
+            }
+            if update.instructions != nil {
+                let updated = try queue.update {
+                    guard $0.revision == state.revision else { return $0 }
+                    try $0.beginGuidedUpdate(selected, session: session)
+                    return $0
                 }
                 updateAttention(updated)
                 return .accepted

@@ -289,7 +289,7 @@ final class GuestInstallerController {
         let directories = applicationFolders
         var statuses: [GuestDeveloperTool: GuestToolInstallation] = [:]
         for tool in GuestDeveloperTool.installationOrder {
-            statuses[tool] = await check(tool, session: session)
+            statuses[tool] = await check(tool, session: session, requireRuntime: checkID != nil)
         }
         let snapshot = await Task.detached(priority: .utility) {
             try? GuestPackageProcess.tools.snapshot()

@@ -133,6 +133,68 @@ struct VMInstallationQueueTests {
         #expect(try store.read().jobs.first?.state == .failed)
     }
 
+    @Test func runnerResumesGuidedUpdateOnceAfterGuestRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        let directory = library.instance(store.vm)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(
+            catalog: .init(library: library), session: directory.appending(path: "session"))
+        try storage.prepare()
+        var current = session
+        let service = VMInstallerService(
+            storage: storage, current: { current }, queue: store, boot: UUID(),
+            updatesSupported: { true }, report: { _ in })
+        let before = VMGuestSystem(release: "26.1", build: "25B1")
+        let target = VMGuestSystem(release: "26.2", build: "25C2")
+        let update = GuestSoftwareUpdate(installed: before.release, source: .macOS(from: before, to: target))
+        let initial = GuestSoftwareInventory(
+            observedAt: Date(), entries: [], packages: .init(),
+            check: .init(id: UUID(), session: current, system: before))
+        try store.update { try $0.enqueueUpdates([update], inventory: initial, revision: $0.revision) }
+        let poll = GuestInstallerWire.Request(session: current, operation: .poll)
+        guard case .checkInventory(let first) = await service.handle(poll) else {
+            Issue.record("Missing preflight")
+            return
+        }
+        let report = GuestInstallerWire.Operation.inventory(
+            [], packages: .init(), check: .init(id: first, session: current, system: before))
+        _ = await service.handle(.init(session: current, operation: report))
+        _ = await service.handle(poll)
+        #expect(try store.read().awaitingApproval != nil && !service.busy)
+        current = .init(guestBoot: UUID(), user: current.user, app: UUID())
+        service.observe(current)
+        let resumed = GuestInstallerWire.Request(session: current, operation: .poll)
+        guard case .checkInventory(let second) = await service.handle(resumed), second != first else {
+            Issue.record("Missing restart check")
+            return
+        }
+        let stale = GuestInstallerWire.Operation.inventory(
+            [], packages: .init(), check: .init(id: second, session: current, system: before))
+        _ = await service.handle(.init(session: current, operation: stale))
+        _ = await service.handle(resumed)
+        guard case .accepted = await service.handle(resumed) else {
+            Issue.record("Repeated the restart check")
+            return
+        }
+        let pending = try store.read()
+        let id = try #require(pending.awaitingApproval?.id)
+        _ = try service.editQueue(.check(id), revision: pending.revision, session: current)
+        guard case .checkInventory(let third) = await service.handle(resumed), third != second else {
+            Issue.record("Missing explicit recheck")
+            return
+        }
+        let result = GuestInstallerWire.Operation.inventory(
+            [], packages: .init(), check: .init(id: third, session: current, system: target))
+        _ = await service.handle(.init(session: current, operation: result))
+        _ = await service.handle(resumed)
+        let final = try store.read()
+        #expect(final.jobs.count == 1 && final.jobs.first?.state == .verified && !final.hasUnverifiedUpdates)
+    }
+
     @Test func expiredPickerUsesCurrentCapabilityOnlyForTheSameGuestSession() {
         var selected = VMBoot(id: UUID(), networkConnected: false)
         let build = GuestBuild(identity: Data(repeating: 1, count: 20))

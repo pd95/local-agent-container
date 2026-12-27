@@ -5,14 +5,21 @@ struct GuestSoftwareUpdate: Codable, Equatable, Sendable {
         case library(GuestInstallerItem)
         case download(GuestCodexOffer)
         case python(GuestPackageRequest, interpreter: String)
+        case macOS(from: VMGuestSystem, to: VMGuestSystem)
+        case tool(GuestDeveloperTool, version: String)
+        case formula(GuestPackageRequest, version: String)
     }
 
     let installed: String
     let source: Source
 
     var id: String {
-        if case .python(let request, _) = source { return request.identity.id }
-        return GuestDeveloperTool.codex.rawValue
+        switch source {
+        case .python(let request, _), .formula(let request, _): request.identity.id
+        case .macOS: "macOS"
+        case .tool(let tool, _): tool.rawValue
+        case .library, .download: GuestDeveloperTool.codex.rawValue
+        }
     }
 
     var offered: String? {
@@ -20,7 +27,28 @@ struct GuestSoftwareUpdate: Codable, Equatable, Sendable {
         case .library(let item): item.version
         case .download(let offer): offer.version
         case .python(let request, _): request.version
+        case .macOS(_, let target): target.release
+        case .tool(_, let version), .formula(_, let version): version
         }
+    }
+
+    var instructions: String? {
+        switch source {
+        case .macOS:
+            "Approve the update in Guest Software Update and restart. Sign in to the same account."
+        case .tool(.commandLineTools, _):
+            "Install Command Line Tools in Guest Software Update, then check again."
+        case .tool(.homebrew, _):
+            "Run brew update in Guest Terminal, then check again."
+        case .formula(let request, _):
+            "Review dependencies in Guest Terminal before running brew upgrade --formula \(request.identity.name)."
+        default: nil
+        }
+    }
+
+    var summary: String {
+        if case .macOS(let before, let after) = source { return "\(before.summary) → \(after.summary)" }
+        return "\(installed) → \(offered ?? "Unknown")"
     }
 
     static func newer(_ offered: String, than installed: String) -> Bool {
@@ -52,6 +80,33 @@ struct GuestSoftwareUpdate: Codable, Equatable, Sendable {
             else { return false }
             return packages.installed[request.identity] == installed
                 && packages.environments.contains { $0.name == environment && $0.python == interpreter }
+        case .macOS(let before, let after):
+            guard before.release == installed, before == inventory.check?.system,
+                let build = after.build, let current = before.build
+            else { return false }
+            return GuestDetails.isVersionText(build) && build != current && after.version != nil
+        case .tool(let tool, _):
+            return (tool == .homebrew || tool == .commandLineTools)
+                && inventory.entries.contains { $0.id == id && $0.version == installed }
+        case .formula(let request, _):
+            return request.isValid && request.identity.ecosystem == .homebrew && request.identity.kind == .formula
+                && !request.identity.name.contains("@") && inventory.packages?.installed[request.identity] == installed
+        }
+    }
+
+    func verified(in inventory: GuestSoftwareInventory, after session: GuestShutdown.Session) -> Bool {
+        guard let check = inventory.check, inventory.complete, check.session.user == session.user,
+            let offered
+        else { return false }
+        switch source {
+        case .macOS(_, let target):
+            return check.session.guestBoot != session.guestBoot && check.system.version == target.version
+                && target.build != nil && check.system.build == target.build
+        case .tool:
+            return inventory.entries.contains { $0.id == id && $0.version == offered }
+        case .formula(let request, _):
+            return inventory.packages?.installed[request.identity] == offered
+        default: return false
         }
     }
 

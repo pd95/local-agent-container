@@ -16,6 +16,7 @@ struct XcodeAgreementNotice: View {
 struct GuestInstallationQueueView: View {
     let queue: GuestInstallationQueue
     var stopped = false
+    var openSoftwareUpdate: (() -> Void)?
     let edit: (GuestInstallationQueue.Edit) -> Void
     @State private var retryUnverified: GuestInstallationQueue.Job?
     @State private var expanded = false
@@ -33,6 +34,13 @@ struct GuestInstallationQueueView: View {
                         HStack(alignment: .firstTextBaseline) {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(job.target.title)
+                                if let update = job.update {
+                                    Text(update.summary).foregroundStyle(.secondary)
+                                    if job.state == .canceled {
+                                        Text("Canceled · Review again before saving a base.")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                                 if queue.setupJobs?.contains(job.id) == true {
                                     Text("Required for setup").foregroundStyle(.secondary)
                                 }
@@ -104,6 +112,16 @@ struct GuestInstallationQueueView: View {
 
     @ViewBuilder private func controls(_ job: GuestInstallationQueue.Job) -> some View {
         switch job.state {
+        case .awaitingApproval:
+            if let openSoftwareUpdate, let source = job.update?.source {
+                switch source {
+                case .macOS, .tool(.commandLineTools, _):
+                    Button("Open Software Update…", action: openSoftwareUpdate)
+                default: EmptyView()
+                }
+            }
+            Button("Check Again") { edit(.check(job.id)) }.disabled(stopped)
+            Button("Cancel") { edit(.cancel(job.id)) }
         case .waiting:
             Button("Move Earlier", systemImage: "arrow.up") { edit(.move(job.id, earlier: true)) }
                 .disabled(queue.waiting.first?.id == job.id)
