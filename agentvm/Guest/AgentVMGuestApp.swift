@@ -205,6 +205,8 @@ final class GuestAppState {
     private(set) var refreshAction: GuestRefreshPlan.Action?
     private(set) var requestingRestart = false
     private(set) var sessionSettings: GuestSessionSettings?
+    private(set) var namesToReview: GuestComputerName?
+    private(set) var applyingNames = false
     var passwordRequestPresentation = 0
     let installers = GuestInstallerController()
     let passwordRequest = GuestPasswordRequestController()
@@ -218,6 +220,7 @@ final class GuestAppState {
     @ObservationIgnored private let restartPresentation = GuestRestartPresentation()
     @ObservationIgnored private var sessionSettingsGeneration = 0
     @ObservationIgnored private var sessionSettingsCheck: Task<Void, Never>?
+    @ObservationIgnored private var nameSync = GuestNameSync()
     @ObservationIgnored private var sessionSettingsValid = false
     @ObservationIgnored private var nextSessionSettingsCheck = ContinuousClock.now
     @ObservationIgnored private var unknownSessionSettingsReads = 0
@@ -332,6 +335,7 @@ final class GuestAppState {
                 self?.refreshMCP(session)
                 let mcp = self?.xcodeMCP
                 let shutdownSession = self?.shutdownSession
+                let computerName = shutdownSession == nil ? nil : self?.nameSync.reading
                 let shutdownResult = self?.shutdownResult
                 let administrator = self?.administratorService?.account
                 let installed = self?.runningInstallation?.signingIdentity
@@ -344,7 +348,7 @@ final class GuestAppState {
                         details: GuestDetailsReporter.collect, setupAction: action,
                         restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp,
                         shutdownSession: shutdownSession, shutdownResult: shutdownResult,
-                        administrator: administrator, sessionSettings: settings
+                        administrator: administrator, sessionSettings: settings, computerName: computerName
                     ) {
                         guard let shutdownSession, let build, build.identity == installed else { return nil }
                         return .init(
@@ -357,6 +361,10 @@ final class GuestAppState {
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
+                if let target = contact?.computerName, shutdownSession == self.shutdownSession {
+                    nameSync.apply(target)
+                }
+                namesToReview = reachedHost && shutdownSession != nil ? nameSync.needsReview : nil
                 if !reachedHost, connected { willOpenSessionSettings() }
                 installers.updateSession(reachedHost ? shutdownSession : nil)
                 connected = reachedHost
@@ -400,6 +408,22 @@ final class GuestAppState {
                     return
                 }
             }
+        }
+    }
+
+    func applyNames(_ target: GuestComputerName) async {
+        guard connected, !applyingNames, target == namesToReview, target == nameSync.needsReview,
+            let session = shutdownSession
+        else { return }
+        applyingNames = true
+        defer { applyingNames = false }
+        let accepted = await Task.detached(priority: .userInitiated) {
+            GuestNameSync.applyWithApproval(target)
+        }.value
+        guard shutdownSession == session, connected else { return }
+        namesToReview = nameSync.needsReview
+        if !accepted, namesToReview != nil {
+            problem = "macOS did not apply the names. Check General → About and Sharing in Guest."
         }
     }
 

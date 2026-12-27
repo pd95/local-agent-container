@@ -171,6 +171,15 @@ forces a disconnected start for that boot. Both `create --ipsw` and `create --ba
 accept `--network connected` or `--network disconnected` to set the preference.
 Clones inherit guest settings, including any enabled Remote Login service.
 
+On connection, the installed AgentVM-Guest checks the VM name against the
+guest Computer Name and local hostname. It tries to synchronize them once
+per session. The Bonjour name includes a VM-specific suffix so clones with
+similar names remain distinct. Rename a stopped VM and start it to check the
+new names. Manager and `agentctl vm status` display the guest’s actual values.
+If macOS requires approval, choose **Apply Names…** in Guest or check
+**General → About** and **General → Sharing**
+inside the guest. A displayed `.local` name does not establish network reachability.
+
 In Manager, select **Temporary VM** in **Clone…** to permanently delete the new
 clone and its files after a verified clean shutdown. Shared Mac folders stay
 in place. AgentVM forgets the clone’s saved credentials after removal.

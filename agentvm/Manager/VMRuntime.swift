@@ -54,6 +54,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuild: GuestBuild.Report?
     var guestBuildObservedAt: TimeInterval?
     var sessionSettings: GuestSessionSettings?
+    var computerName: GuestComputerName.Reading?
     var unattendedUse: GuestSetupPlan.UnattendedUse?
     var guestUpdateControl: String?
     var pendingInstallerJob: UUID?
@@ -187,6 +188,13 @@ struct VMBoot: Codable, Equatable, Sendable {
     func liveSessionSettings(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GuestSessionSettings? {
         guard liveGuestBuild(at: uptime) != nil, let sessionSettings, sessionSettings.isValid else { return nil }
         return sessionSettings
+    }
+
+    func liveComputerName(
+        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> GuestComputerName.Reading? {
+        guard liveGuestBuild(at: uptime) != nil, let computerName, computerName.isValid else { return nil }
+        return computerName
     }
 
     var guestStatus: String {
@@ -1032,6 +1040,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     guard let self, let commands = guestCommands else { return false }
                     return commands.readiness != .revoked && !checkStartupUpdate && boot.guestUpdate?.pending != true
                 },
+                computerName: runtime.record.temporaryTest == true
+                    ? nil : .init(vm: runtime.record.id, name: runtime.record.name),
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
             if relayAvailable && refreshRun == nil || installerStorage != nil, codexMigration == nil {
                 if let installerStorage {
@@ -1592,6 +1602,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         if contact.checkedSystem {
             boot.shutdownSession = contact.shutdownSession
             boot.sessionSettings = contact.sessionSettings
+            boot.computerName = contact.computerName
             boot.guestBuild = contact.guestBuild
             if boot.guestBuild?.offered != offeredGuest { boot.guestBuild?.offered = nil }
             boot.guestBuildObservedAt = boot.guestBuild == nil ? nil : uptime

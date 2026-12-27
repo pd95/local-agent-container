@@ -258,6 +258,17 @@ struct GuestSetupView: View {
                 }
                 Divider()
             }
+            if let names = state.namesToReview {
+                VMStatusSection(title: "Guest Names") {
+                    Text("Computer Name: \(names.computer)")
+                    Text("Bonjour: \(names.local).local")
+                    Text("macOS may ask for approval to apply these names in this VM.")
+                        .foregroundStyle(.secondary)
+                    Button("Apply Names…") { Task { await state.applyNames(names) } }
+                        .disabled(state.applyingNames)
+                }
+                Divider()
+            }
             if showOptionalStep, let plan {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Save Administrator Password on Mac").font(.headline)

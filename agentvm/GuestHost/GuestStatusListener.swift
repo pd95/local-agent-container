@@ -27,6 +27,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private let codexMigration: () -> GuestCodexMigration.Request?
     private let observesSystem: () -> Bool
     private let requestsExec: () -> Bool
+    private let computerName: GuestComputerName?
     private var requestsDetails: Bool
     private var prefersExec = true
     private var systemPolling = GuestSystemPolling()
@@ -46,6 +47,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         codexMigration: @escaping () -> GuestCodexMigration.Request? = { nil },
         observesSystem: @escaping () -> Bool = { false },
         requestsExec: @escaping () -> Bool = { false },
+        computerName: GuestComputerName? = nil,
         onContact: @escaping (GuestStatusWire.Contact) -> Void
     ) {
         self.onContact = onContact
@@ -54,6 +56,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         self.codexMigration = codexMigration
         self.observesSystem = observesSystem
         self.requestsExec = requestsExec
+        self.computerName = computerName
         super.init()
         listener.delegate = self
         device.setSocketListener(listener, forPort: GuestStatusWire.port)
@@ -73,6 +76,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
         let plan = setupPlan()
         let pending = shutdown
         let administrator = self.administrator
+        let computerName = self.computerName
         let update = self.update
         self.update = nil
         shutdown = nil
@@ -95,7 +99,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
                 return GuestStatusWire.checkGuest(
                     on: descriptor, requestDetails: request, setupPlan: plan,
                     codexMigration: migration, requestSystem: sample, requestExec: exec, shutdown: pending,
-                    administrator: administrator, update: update)
+                    administrator: administrator, update: update, computerName: computerName)
             }
             if let verified {
                 requestsDetails = false
