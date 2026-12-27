@@ -49,6 +49,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var administrator: GuestAdministratorVerification.Status?
     var administratorControl: String?
     var lastGuestContact: TimeInterval?
+    var waitingForFirstGuestUntil: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSystem: VMGuestSystem?
     var guestBuild: GuestBuild.Report?
@@ -198,7 +199,15 @@ struct VMBoot: Codable, Equatable, Sendable {
         return computerName
     }
 
+    func waitingForFirstGuest(at uptime: TimeInterval) -> Bool {
+        guard let deadline = waitingForFirstGuestUntil, lastGuestContact == nil, startupUpdateFailure == nil,
+            startupWarning == nil, shutdown == nil
+        else { return false }
+        return (0...45).contains(deadline - uptime)
+    }
+
     var guestStatus: String {
+        if waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime) { return "Connecting…" }
         guard guestIsConnected() else { return "Disconnected" }
         guard let report = liveGuestBuild() else { return "Connected · Version unavailable" }
         return "Connected · \(report.installed.label)"
@@ -217,6 +226,7 @@ struct VMBoot: Codable, Equatable, Sendable {
         guard shutdown == nil else { return nil }
         if guestUpdate == .launching { return "Updating AgentVM-Guest…" }
         if guestUpdate == .reconnecting { return "Waiting for AgentVM-Guest to reconnect…" }
+        if waitingForFirstGuest(at: uptime) { return "Waiting for AgentVM-Guest to connect…" }
         if !guestIsConnected(at: uptime) { return "Open Console, sign in if needed and open AgentVM-Guest." }
         let report = liveGuestBuild(at: uptime)
         if pendingInstallerJob != nil, report?.matchesInstallerBuild == false {
@@ -1041,6 +1051,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     })
                 boot.xcodeMCPControl = xcodeMCPController?.path
             }
+            if runtime.record.supportsAgentVMGuest, isOrdinarySession {
+                boot.waitingForFirstGuestUntil = ProcessInfo.processInfo.systemUptime + 45
+            }
             guestStatus = GuestStatusListener(
                 device: device, requestsDetails: runtime.record.temporaryTest == true,
                 setupPlan: { [weak self] in self?.guestSetupSnapshot },
@@ -1611,6 +1624,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let uptime = ProcessInfo.processInfo.systemUptime
         boot.observeClock(contact, at: uptime)
         boot.lastGuestContact = uptime
+        boot.waitingForFirstGuestUntil = nil
         if contact.checkedSystem, xcodeMCPController?.active != true {
             boot.xcodeMCP = contact.xcodeMCP
             boot.xcodeMCPObservedAt = contact.xcodeMCP == nil ? nil : boot.lastGuestContact

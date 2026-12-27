@@ -44,6 +44,21 @@ struct VMDeveloperToolsRunTests {
         #expect(observations.status(for: .xcode, session: nil) == .notDetected)
     }
 
+    @Test func startupGuidanceWaitsOnlyForTheFirstContact() {
+        var boot = VMBoot(id: UUID(), networkConnected: false)
+        boot.waitingForFirstGuestUntil = 145
+        #expect(boot.guestGuidance(at: 100) == "Waiting for AgentVM-Guest to connect…")
+        #expect(!boot.guestIsConnected(at: 100))
+        #expect(boot.guestGuidance(at: 146)?.contains("Open Console") == true)
+        boot.startupWarning = "Failed to prepare the installer"
+        #expect(boot.guestGuidance(at: 101)?.contains("Open Console") == true)
+        boot.startupWarning = nil
+        boot.waitingForFirstGuestUntil = nil
+        boot.lastGuestContact = 101
+        #expect(boot.guestGuidance(at: 108)?.contains("Open Console") == true)
+        #expect(!boot.guestIsConnected(at: 108))
+    }
+
     @Test func shutdownRetryIgnoresOnlyThePreviousFailure() {
         var boot = VMBoot(id: UUID(), networkConnected: false)
         let previous = UUID()

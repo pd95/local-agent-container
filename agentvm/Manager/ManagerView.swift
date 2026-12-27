@@ -1451,6 +1451,11 @@ struct ManagerView: View {
 
     private func guestStatusLabel(for boot: VMBoot, refreshing: Bool) -> String {
         if boot.guestIsConnected() { return boot.guestStatus }
+        if boot.waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime),
+            refreshing || boot.guestSetupCompleted == true
+        {
+            return "Connecting…"
+        }
         return refreshing || boot.guestSetupCompleted == true ? "Disconnected" : "Setup in progress"
     }
 
