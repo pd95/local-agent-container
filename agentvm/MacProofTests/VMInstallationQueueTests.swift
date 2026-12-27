@@ -42,8 +42,9 @@ struct VMInstallationQueueTests {
             let job = try #require(try store.read().jobs.first)
             #expect(job.state == .interrupted && job.progress?.mediaFailure == reason)
             #expect(job.title.contains(item.name) && job.title.contains(reason.message))
-            #expect(!((try store.read()).canReplace(job, with: item)))
-            _ = try service.editQueue(.check(job.id), revision: store.read().revision, session: session)
+            let original = try store.read()
+            #expect(!original.canReplace(job, with: item))
+            _ = try service.editQueue(.check(job.id), revision: original.revision, session: session)
             guard case .check(let id, let current, let token, _) = await service.handle(poll) else {
                 Issue.record("Expected readback")
                 return
@@ -59,6 +60,13 @@ struct VMInstallationQueueTests {
             } else {
                 let replacement = try #require(try storage.catalog.catalog().first)
                 #expect(replacement.id != item.id)
+                let stale = GuestInstallerWire.Operation.edit(
+                    .replaceInstaller(id, replacement), revision: original.revision)
+                guard case .failed = await service.handle(.init(session: session, operation: stale)) else {
+                    Issue.record("A stale replacement was accepted.")
+                    return
+                }
+                #expect(try store.read() == queue)
                 let changed = try service.editQueue(
                     .replaceInstaller(id, replacement), revision: queue.revision, session: session)
                 #expect(changed.jobs.count == 1 && changed.jobs.first?.id == id)

@@ -14,6 +14,7 @@ struct GuestInstallerPicker: View {
     let queue: GuestInstallationQueue?
     @Binding var replacement: UUID?
     var recovery: GuestInstallationQueue.Job?
+    var showRecoveryFeedback = true
 
     static func selected(
         in items: [GuestInstallerItem], product: GuestDeveloperTool?, id: String?
@@ -82,7 +83,7 @@ struct GuestInstallerPicker: View {
                 }
             }
             if let item = Self.selected(in: items, product: product, id: selection) {
-                if let recovery, queue?.canReplace(recovery, with: item) != true {
+                if showRecoveryFeedback, let recovery, queue?.canReplace(recovery, with: item) != true {
                     Text("This job changed. Close and review the queue again.").foregroundStyle(.secondary)
                 }
                 if recovery == nil, let queue, !queue.replacements(for: item).isEmpty {

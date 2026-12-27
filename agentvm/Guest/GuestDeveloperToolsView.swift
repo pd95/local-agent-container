@@ -104,7 +104,7 @@ struct GuestInstallerSheet: View {
             GuestInstallerPicker(
                 items: controller.items, product: $product, selection: $selection, source: $source,
                 latestCompatible: $latestCompatible, queue: controller.queue, replacement: $replacement,
-                recovery: recovery
+                recovery: recovery, showRecoveryFeedback: controller.showingPicker && !controller.editingQueue
             )
             .disabled(controller.editingQueue)
             if let queue = controller.queue {
@@ -131,12 +131,14 @@ struct GuestInstallerSheet: View {
                 if replacement == nil, recovery == nil {
                     GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
                 }
-                ScrollView {
-                    GuestInstallationQueueView(queue: queue) { edit in
-                        Task { await controller.editQueue(edit, session: session) }
+                if recovery == nil {
+                    ScrollView {
+                        GuestInstallationQueueView(queue: queue) { edit in
+                            Task { await controller.editQueue(edit, session: session) }
+                        }
                     }
+                    .frame(maxHeight: 240)
                 }
-                .frame(maxHeight: 240)
             }
             if let message = controller.message { Text(message) }
             if let problem = controller.problem { Text(problem).foregroundStyle(.red) }
