@@ -616,7 +616,8 @@ struct VMInstallationQueueTests {
         await service.stop()
     }
 
-    @Test func approvedXcodeWaitsForCompatibleGuestAndRetriesWithoutMedia() async throws {
+    @Test(arguments: ["retry", "recheck", "dismiss"])
+    func approvedXcodeWaitsForCompatibleGuestAndRetriesWithoutMedia(_ action: String) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let library = VMLibrary(root: root)
@@ -634,9 +635,13 @@ struct VMInstallationQueueTests {
         let parent = try #require(try store.read().jobs.first)
         try store.update { try $0.edit(.addPackage(package, after: parent.id), revision: $0.revision) }
         var compatible = false
+        var firstLaunch: UUID?
+        var progress: GuestInstallerWire.Progress?
         let service = VMInstallerService(
             storage: storage, current: { session }, queue: store, boot: UUID(),
-            xcodeSetupSupported: { compatible }, packagesSupported: { true }, report: { _ in })
+            xcodeSetupSupported: { compatible }, packagesSupported: { true },
+            firstLaunch: { firstLaunch = $0 }, report: { progress = $0 },
+            clearProgress: { if progress?.request == $0 { progress = nil } })
         let poll = GuestInstallerWire.Request(session: session, operation: .poll)
         guard case .failed = await service.handle(poll) else {
             Issue.record("The legacy Guest received a managed Xcode installation.")
@@ -661,9 +666,31 @@ struct VMInstallationQueueTests {
         _ = await service.handle(.init(session: session, operation: failed))
         let original = try #require(try store.read().jobs.first)
         #expect(original.state == .failed && original.needsFirstLaunch == true)
+        #expect(firstLaunch == original.id)
         #expect(try store.read().next == nil)
         try FileManager.default.removeItem(at: source)
-        try store.update { try $0.edit(.finishXcode(original.id), revision: $0.revision) }
+        let pending = try store.read()
+        #expect(progress?.setupProblem == "Components failed.")
+        if action == "dismiss" {
+            _ = try service.editQueue(.discard(original.id), revision: pending.revision, session: session)
+            #expect(firstLaunch == nil && progress == nil)
+            #expect(try store.read().next == nil)
+            return
+        }
+        if action == "recheck" {
+            _ = try service.editQueue(.checkXcode, revision: pending.revision, session: session)
+            guard case .checkXcode(let job, let attempt, let check, false, let expected) = await service.handle(poll)
+            else { throw AgentVMError("Expected a read-only Xcode check.") }
+            #expect(expected == installed)
+            let result = GuestInstallerWire.Operation.checked(
+                job: job, attempt: attempt, check: check, result: .signedXcode(installed, ready: true))
+            _ = await service.handle(.init(session: session, operation: result))
+            #expect(firstLaunch == nil && progress?.phase == .complete && progress?.setupProblem == nil)
+            #expect(try store.read().next?.package == package)
+            return
+        }
+        _ = try service.editQueue(.finishXcode(original.id), revision: pending.revision, session: session)
+        #expect(firstLaunch == original.id)
         guard case .install(let retry, _) = await service.handle(poll) else {
             Issue.record("The setup retry was not dispatched.")
             return
@@ -681,6 +708,7 @@ struct VMInstallationQueueTests {
         let ready = GuestInstallerWire.Operation.finish(
             request: retry, version: installed.version, build: installed.build, xcodeBuild: installed)
         _ = await service.handle(.init(session: session, operation: ready))
+        #expect(firstLaunch == nil)
         guard case .package(let work) = await service.handle(poll) else {
             Issue.record("The dependent package did not start after signed Xcode readiness.")
             return

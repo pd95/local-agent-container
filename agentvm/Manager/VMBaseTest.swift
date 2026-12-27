@@ -45,6 +45,11 @@ struct VMBaseTest: Codable, Equatable {
     var passedBeforeRetirement: Bool?
     var completedAt: Date?
     var guestDetails: GuestDetails?
+
+    func stoppedCleanly(in runtime: VMRuntime) -> Bool {
+        phase == .stopping && runtime.record.id == vmID && runtime.record.baseRevisionID == baseID
+            && !VMFileLock.isHeld(at: runtime.lock) && runtime.hasCleanShutdown(bootID: bootID)
+    }
 }
 
 extension VMBaseTest {

@@ -1069,7 +1069,6 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                         firstLaunch: { [weak self] job in
                             guard let self, !finishing, boot.xcodeFirstLaunch != job else { return }
                             boot.xcodeFirstLaunch = job
-                            if job == nil { boot.installer?.needsFirstLaunch = nil }
                             try? publish()
                         },
                         report: { [weak self] progress in
@@ -1079,6 +1078,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                                 boot.shutdownHint = nil
                                 consoleStatus.shutdownHint = nil
                             }
+                            try? publish()
+                        },
+                        clearProgress: { [weak self] request in
+                            guard let self, !finishing, boot.installer?.request == request else { return }
+                            boot.installer = nil
                             try? publish()
                         },
                         inventoryStatus: { [weak self] problem in

@@ -20,6 +20,7 @@ final class ManagerModel {
     private(set) var activeTests: Set<UUID> = []
     private(set) var baseTestLeases: Set<UUID> = []
     private(set) var busyTestVMs: Set<UUID> = []
+    private(set) var stoppedTests: Set<UUID> = []
     private(set) var testBoots: [UUID: VMBoot] = [:]
     private(set) var boots: [UUID: VMBoot] = [:]
     private(set) var starting: Set<UUID> = []
@@ -146,6 +147,7 @@ final class ManagerModel {
         let store = VMBaseTestStore(library: library)
         var observed: [UUID: VMBaseTest] = [:]
         var busyVMs: Set<UUID> = []
+        var stopped: Set<UUID> = []
         var leases: Set<UUID> = []
         var boots: [UUID: VMBoot] = [:]
         for base in bases {
@@ -155,6 +157,7 @@ final class ManagerModel {
                 observed[base.id] = test
                 if let runtime = try store.runtime(for: test) {
                     if VMFileLock.isHeld(at: runtime.lock) { busyVMs.insert(base.id) }
+                    if test.stoppedCleanly(in: runtime) { stopped.insert(test.vmID) }
                     boots[base.id] = runtime.status()
                 }
             } catch {
@@ -164,6 +167,7 @@ final class ManagerModel {
         baseTests = observed
         baseTestLeases = leases
         busyTestVMs = busyVMs
+        stoppedTests = stopped
         testBoots = boots
     }
 
@@ -617,6 +621,17 @@ final class ManagerModel {
             if request == .stop {
                 notice = "Shutdown requested."
             }
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    func checkFirstLaunch(_ record: VMRecord, boot: VMBoot, job: UUID) async {
+        let runtime = VMRuntime(library: library, record: record)
+        do {
+            let queue = try runtime.installationQueue.read()
+            guard queue.firstLaunchJob?.id == job else { return }
+            try await runtime.editQueue(.checkXcode, revision: queue.revision, boot: boot)
         } catch {
             notice = error.localizedDescription
         }

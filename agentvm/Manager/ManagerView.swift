@@ -535,6 +535,12 @@ struct ManagerView: View {
                     HStack {
                         Label(request.message, systemImage: "bell.badge")
                         Spacer()
+                        if request.id.workflow == boot.xcodeFirstLaunch, boot.liveGuestBuild()?.supportsQueue == true {
+                            Button("Check First Launch") {
+                                Task { await model.checkFirstLaunch(record, boot: boot, job: request.id.workflow) }
+                            }
+                            .help("Verify the installed Xcode in Guest without opening it or running setup.")
+                        }
                         Button(request.action) { model.request(.console, for: record, bootID: boot.id) }
                         if request.id.reason == .shutdown {
                             Button("Stop Waiting") { model.stopWaiting(record, id: request.id) }
@@ -1329,10 +1335,17 @@ struct ManagerView: View {
                 .foregroundStyle(.secondary)
             guestTestDetails(test.guestDetails)
         } else {
-            let waiting = test.message == nil && test.phase != .needsGuest
-            Text(waiting ? "Test interrupted" : test.phase.title).font(.headline)
-            Text(test.message ?? "AgentVM kept the temporary VM from the previous test.")
-                .foregroundStyle(.secondary)
+            if model.stoppedTests.contains(test.vmID) {
+                Text("Test VM shut down cleanly").font(.headline)
+                Text("Choose Check Again to finish cleanup and record the test result.")
+                    .foregroundStyle(.secondary)
+            } else {
+                let interrupted = test.message == nil && test.phase != .needsGuest
+                let title = test.phase == .stopping ? "Test shutdown incomplete" : test.phase.title
+                Text(interrupted ? "Test interrupted" : title).font(.headline)
+                Text(test.message ?? "AgentVM kept the temporary VM from the previous test.")
+                    .foregroundStyle(.secondary)
+            }
             HStack {
                 if model.testBoots[base.id] != nil {
                     Button("Open Console") { model.openTestConsole(test) }
