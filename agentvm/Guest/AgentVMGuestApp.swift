@@ -207,6 +207,7 @@ final class GuestAppState {
     private(set) var sessionSettings: GuestSessionSettings?
     private(set) var namesToReview: GuestComputerName?
     private(set) var needsLockReview = false
+    private(set) var permissions = GuestPermissionStatus()
     private(set) var applyingNames = false
     var passwordRequestPresentation = 0
     let installers = GuestInstallerController()
@@ -418,6 +419,10 @@ final class GuestAppState {
                 }
             }
         }
+    }
+
+    func recheckPermissions() {
+        permissions = GuestPermissionStatus()
     }
 
     func keepCurrentCloneLock() {

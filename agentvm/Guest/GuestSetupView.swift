@@ -52,6 +52,7 @@ struct GuestSetupView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             settingsRefresh += 1
+            state.recheckPermissions()
         }
         .sheet(isPresented: $showsAdministratorEnrollment) {
             if let plan = state.setupPlan {
@@ -59,7 +60,9 @@ struct GuestSetupView: View {
             }
         }
         .sheet(isPresented: $reviewingPermissions) {
-            GuestPermissionGuide(openSettings: { openSystemSettings(.privacy) })
+            GuestPermissionGuide(
+                openSettings: { openSystemSettings(.privacy) }, status: state.permissions,
+                recheck: state.recheckPermissions)
         }
         .sheet(
             isPresented: Binding(
@@ -264,7 +267,7 @@ struct GuestSetupView: View {
             if !deferredPermissions, reviewUnattendedUse || nextAction == .restart || plan == nil {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Optional Guest Permissions").font(.headline)
-                    Text("Review access for UI control, screen capture and protected files in this VM.")
+                    Text("Review Accessibility, Automation, Screen Recording and Full Disk Access in this VM.")
                         .foregroundStyle(.secondary)
                     HStack {
                         Button("Review Permissions…") { reviewingPermissions = true }

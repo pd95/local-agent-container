@@ -1,54 +1,64 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import CoreGraphics
 import SwiftUI
 
+struct GuestPermissionStatus {
+    let accessibility = AXIsProcessTrusted()
+    let screenCapture = CGPreflightScreenCaptureAccess()
+}
+
 struct GuestPermissionGuide: View {
     let openSettings: () -> Void
+    let status: GuestPermissionStatus
+    let recheck: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var accessibility = false
-    @State private var screenCapture = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Guest Permissions").font(.title2.bold())
-            Text("Choose only the access you need in this VM. Guest Commands and Remote Login are separate.")
+            Text("Running AgentVM-Guest.app · Guest Commands remain separate.")
             permission(
-                "Accessibility", status: accessibility ? "Allowed" : "Not allowed",
-                detail: "Controls other apps through their accessible controls.")
+                "Accessibility", status: status.accessibility ? "Allowed" : "Not allowed",
+                detail: "Control other apps. If Guest is missing from Settings, request access here.")
+            if !status.accessibility {
+                Button("Request Accessibility…") {
+                    let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                    _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+                    recheck()
+                }
+            }
             permission(
-                "Screen Recording", status: screenCapture ? "Allowed" : "Not allowed",
-                detail: "Captures the guest desktop and app windows.")
+                "Screen Recording", status: status.screenCapture ? "Allowed" : "Not allowed",
+                detail: "For screen capture. If macOS asks, reopen Guest when idle and recheck.")
+            if !status.screenCapture {
+                Button("Request Screen Recording…") {
+                    _ = CGRequestScreenCaptureAccess()
+                    recheck()
+                }
+            }
             permission(
                 "Full Disk Access", status: "Check in Settings",
-                detail: "Allows access to protected files. Enable it only for the app that needs those files.")
+                detail: "For protected files, check AgentVM-Guest or the specific helper in Privacy & Security.")
             permission(
                 "Automation", status: "Per app",
                 detail: "For shutdown and restart, check AgentVM-Guest → System Events.")
             Text(
-                "These checks cover AgentVM-Guest.app. Its command and installer workers run from the same app. "
-                    + "Check the actual command or helper separately. Access can differ."
+                "Command access: Not checked. A command or helper can have different permissions. "
+                    + "Check the app named in its prompt."
             )
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("Open Privacy & Security…", action: openSettings)
-                Button("Recheck", action: check)
+                Button("Recheck", action: recheck)
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)
         .frame(width: 400)
-        .onAppear(perform: check)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            check()
-        }
-    }
-
-    private func check() {
-        accessibility = AXIsProcessTrusted()
-        screenCapture = CGPreflightScreenCaptureAccess()
+        .onAppear(perform: recheck)
     }
 
     private func permission(_ title: String, status: String, detail: String) -> some View {
