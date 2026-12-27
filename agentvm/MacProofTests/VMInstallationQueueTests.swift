@@ -563,6 +563,33 @@ struct VMInstallationQueueTests {
         #expect(restarted?.launchForSetup == nil && restarted?.check != first?.check)
     }
 
+    @Test func queuePresentationPrioritizesActiveAndUnresolvedWorkWithoutReorderingJobs() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        try queue.edit(.add(item), revision: queue.revision)
+        let firstClaim = queue.claim(boot: boot, session: session)
+        let first = try #require(firstClaim)
+        let attempt = try #require(first.attempt)
+        queue.record(.init(request: attempt, item: item.id, phase: .complete, version: item.version), session: session)
+        try queue.edit(.add(other), revision: queue.revision)
+        let secondClaim = queue.claim(boot: boot, session: session)
+        let second = try #require(secondClaim)
+        let failed = try #require(second.attempt)
+        queue.record(.init(request: failed, item: other.id, phase: .failed), session: session)
+        try queue.edit(.add(item), revision: queue.revision)
+        let activeClaim = queue.claim(boot: boot, session: session)
+        let active = try #require(activeClaim)
+        try queue.edit(.installOnline(.commandLineTools, after: active.id), revision: queue.revision)
+        let waiting = try #require(queue.jobs.last)
+        let display = queue.display
+        #expect(display.jobs.map(\.id) == [active.id, second.id, waiting.id, first.id])
+        #expect(queue.jobs.map(\.id) == [first.id, second.id, active.id, waiting.id])
+        #expect(display.title == "Installation Queue · 1 active · 1 needs attention · 1 waiting · 1 past")
+        try queue.edit(.discard(second.id), revision: queue.revision)
+        #expect(queue.display.attention.isEmpty)
+        #expect(queue.display.jobs.map(\.id) == [active.id, waiting.id, first.id])
+    }
+
     @Test func keepsPauseAndChecksInterruptedWorkBeforeDispatchingAnotherJob() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()

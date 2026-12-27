@@ -13,6 +13,47 @@ struct XcodeAgreementNotice: View {
     }
 }
 
+extension GuestInstallationQueue {
+    struct Display {
+        var active: [Job] = []
+        var attention: [Job] = []
+        var waiting: [Job] = []
+        var history: [Job] = []
+
+        var jobs: [Job] { active + attention + waiting + history }
+        var title: String {
+            let counts = [
+                (active.count, "active"),
+                (attention.count, attention.count == 1 ? "needs attention" : "need attention"),
+                (waiting.count, "waiting"), (history.count, "past"),
+            ]
+            let summary = counts.compactMap { count, label in count > 0 ? "\(count) \(label)" : nil }
+            return (["Installation Queue"] + summary).joined(separator: " · ")
+        }
+    }
+
+    var display: Display {
+        var result = Display()
+        for job in visibleJobs {
+            switch job.state {
+            case .running where job.progress?.phase == .attention:
+                result.attention.append(job)
+            case .running, .checking, .downloading:
+                result.active.append(job)
+            case .waiting:
+                result.waiting.append(job)
+            case .verified where job.needsFirstLaunch != true && job.superseded != true,
+                .manual where job.manualConfirmed == true,
+                .canceled where job.update == nil || job.updateStarted == false:
+                result.history.append(job)
+            default:
+                result.attention.append(job)
+            }
+        }
+        return result
+    }
+}
+
 struct GuestInstallationQueueView: View {
     let queue: GuestInstallationQueue
     var stopped = false
@@ -22,59 +63,48 @@ struct GuestInstallationQueueView: View {
     @State private var expanded = false
 
     var body: some View {
-        DisclosureGroup("Installation Queue (\(queue.waiting.count))", isExpanded: $expanded) {
+        let display = queue.display
+        DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 8) {
                 if queue.paused {
                     Text(queue.running == nil ? "Paused" : "Pausing after the current job")
                         .foregroundStyle(.secondary)
                 }
                 if queue.visibleJobs.isEmpty { Text("No installations queued.").foregroundStyle(.secondary) }
-                ForEach(queue.visibleJobs) { job in
+                ForEach(display.jobs) { job in
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(job.target.title)
-                                if let update = job.update {
-                                    Text(update.summary).foregroundStyle(.secondary)
-                                    if job.state == .canceled && job.updateStarted != false {
-                                        Text("Canceled · Check for changes in Guest before reviewing again.")
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                if queue.setupJobs?.contains(job.id) == true {
-                                    Text("Required for setup").foregroundStyle(.secondary)
-                                }
-                                Text(status(job)).foregroundStyle(.secondary)
+                        Text(job.target.title)
+                        if let update = job.update {
+                            Text(update.summary).foregroundStyle(.secondary)
+                            if job.state == .canceled && job.updateStarted != false {
+                                Text("Canceled · Check for changes in Guest before reviewing again.")
+                                    .foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            controls(job)
                         }
+                        if queue.setupJobs?.contains(job.id) == true {
+                            Text("Required for setup").foregroundStyle(.secondary)
+                        }
+                        Text(status(job)).foregroundStyle(.secondary)
                         if let item = job.media, item.kind == .homebrew {
                             Text("Package: \(item.name)").foregroundStyle(.secondary)
                             if job.state == .waiting {
                                 Text(GuestInstallerItem.homebrewNotice).foregroundStyle(.secondary)
                             }
                         }
+                        ViewThatFits(in: .horizontal) {
+                            HStack { controls(job) }.fixedSize()
+                            VStack(alignment: .leading) { controls(job) }
+                        }
                     }
                 }
-                HStack {
-                    Button(queue.paused ? "Resume" : "Pause") { edit(.pause(!queue.paused)) }
-                    Button(stopped ? "Check First Launch on Next Startup" : "Check First Launch") { edit(.checkXcode) }
-                        .help("Check the installed Xcode in Guest without an installer.")
-                        .disabled(xcodeCheckPending)
-                    if queue.firstLaunchJob != nil {
-                        Button(stopped ? "Open Xcode on Next Startup" : "Open Xcode for Setup") {
-                            edit(.openXcodeForSetup)
-                        }
-                        .help("Finish setup in Guest, then check first launch.")
-                        .disabled(xcodeCheckPending)
-                    }
-                    Spacer()
-                    Button("Clear Completed") { edit(.clearCompleted) }
-                        .disabled(!queue.jobs.contains { $0.state == .verified || $0.state == .canceled })
+                ViewThatFits(in: .horizontal) {
+                    HStack { queueControls }.fixedSize()
+                    VStack(alignment: .leading) { queueControls }
                 }
             }
             .padding(.top, 6)
+        } label: {
+            Text(display.title).fixedSize(horizontal: false, vertical: true)
         }
         .onChange(of: queue.vm, initial: true) {
             expanded = queue.hasUnfinishedWork
@@ -96,6 +126,22 @@ struct GuestInstallationQueueView: View {
         } message: {
             Text("Check Guest first. The previous attempt may already have installed this software.")
         }
+    }
+
+    @ViewBuilder private var queueControls: some View {
+        Button(queue.paused ? "Resume" : "Pause") { edit(.pause(!queue.paused)) }
+        Button(stopped ? "Check First Launch on Next Startup" : "Check First Launch") { edit(.checkXcode) }
+            .help("Check the installed Xcode in Guest without an installer.")
+            .disabled(xcodeCheckPending)
+        if queue.firstLaunchJob != nil {
+            Button(stopped ? "Open Xcode on Next Startup" : "Open Xcode for Setup") {
+                edit(.openXcodeForSetup)
+            }
+            .help("Finish setup in Guest, then check first launch.")
+            .disabled(xcodeCheckPending)
+        }
+        Button("Clear Completed") { edit(.clearCompleted) }
+            .disabled(!queue.jobs.contains { $0.state == .verified || $0.state == .canceled })
     }
 
     private var xcodeCheckPending: Bool {
