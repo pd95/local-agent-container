@@ -208,6 +208,7 @@ final class GuestAppState {
     private(set) var namesToReview: GuestComputerName?
     private(set) var needsLockReview = false
     private(set) var permissions = GuestPermissionStatus()
+    var reviewingPermissions = false
     private(set) var applyingNames = false
     var passwordRequestPresentation = 0
     let installers = GuestInstallerController()
@@ -483,9 +484,14 @@ final class GuestAppState {
         }
         shutdownRequest = request
         defer { shutdownRequest = nil }
-        if installers.showingPicker {
+        if installers.showingPicker || reviewingPermissions {
             installers.showingPicker = false
+            reviewingPermissions = false
             try? await Task.sleep(for: .milliseconds(400))
+            guard shutdownSession == request.session else {
+                shutdownResult = .init(request: request, outcome: .failed)
+                return
+            }
         }
         let result = GuestShutdownAction.submit(.shutdown, session: request.session)
         shutdownResult = .init(request: request, outcome: result.outcome, canceled: result.canceled ? true : nil)

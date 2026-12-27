@@ -4,7 +4,7 @@ import SwiftUI
 struct GuestSetupView: View {
     private enum Section { case passwordRequest }
 
-    let state: GuestAppState
+    @Bindable var state: GuestAppState
     let close: () -> Void
     @State private var openAtLogin = false
     @State private var settingsRefresh = 0
@@ -13,7 +13,6 @@ struct GuestSetupView: View {
     @State private var showsAdministratorEnrollment = false
     @State private var updatingAdministrator: GuestAdministratorVerification.Status?
     @State private var confirmingUninstall = false
-    @State private var reviewingPermissions = false
     @AppStorage("guestSetup.deferredPermissions") private var deferredPermissions = false
     @AppStorage("guestSetup.administratorEnrollmentDeferred") private var deferredAdministratorPlan = ""
 
@@ -59,7 +58,7 @@ struct GuestSetupView: View {
                 GuestAdministratorEnrollmentSheet(enrollment: state.administratorEnrollment, plan: plan)
             }
         }
-        .sheet(isPresented: $reviewingPermissions) {
+        .sheet(isPresented: $state.reviewingPermissions) {
             GuestPermissionGuide(
                 openSettings: { openSystemSettings(.privacy) }, status: state.permissions,
                 recheck: state.recheckPermissions)
@@ -270,7 +269,7 @@ struct GuestSetupView: View {
                     Text("Review Accessibility, Automation, Screen Recording and Full Disk Access in this VM.")
                         .foregroundStyle(.secondary)
                     HStack {
-                        Button("Review Permissions…") { reviewingPermissions = true }
+                        Button("Review Permissions…") { state.reviewingPermissions = true }
                         Button("Skip for Now") { deferredPermissions = true }
                     }
                 }
@@ -326,7 +325,7 @@ struct GuestSetupView: View {
                 offersSettings: plan?.isComplete != false, guestBuild: state.builds.opened,
                 openSystemSettings: { openSystemSettings($0) }, recheck: { settingsRefresh += 1 })
             if deferredPermissions || (plan != nil && !reviewUnattendedUse && nextAction != .restart) {
-                Button("Review Guest Permissions…") { reviewingPermissions = true }
+                Button("Review Guest Permissions…") { state.reviewingPermissions = true }
                     .buttonStyle(.link)
             }
             if let status = state.administratorStatus, status.saved {
