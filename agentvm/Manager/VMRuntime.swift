@@ -6,7 +6,7 @@ import Virtualization
 
 struct VMAttention: Identifiable, Equatable, Sendable {
     enum Reason: String, Sendable {
-        case installation, shutdown
+        case installation, shutdown, unattendedUse
     }
 
     struct ID: Hashable, Sendable {
@@ -53,6 +53,8 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestSystem: VMGuestSystem?
     var guestBuild: GuestBuild.Report?
     var guestBuildObservedAt: TimeInterval?
+    var sessionSettings: GuestSessionSettings?
+    var unattendedUse: GuestSetupPlan.UnattendedUse?
     var guestUpdateControl: String?
     var pendingInstallerJob: UUID?
     var installer: GuestInstallerWire.Progress?
@@ -114,6 +116,18 @@ struct VMBoot: Codable, Equatable, Sendable {
                     id: .init(vm: vm, boot: id, workflow: xcodeFirstLaunch, reason: .installation),
                     message: "Open Xcode in Guest to finish setup.", actionable: true))
         }
+        if unattendedUse == .configured, let settings = liveSessionSettings(),
+            settings.unattendedReadiness != true, let session = shutdownSession
+        {
+            let message =
+                settings.automaticLogin == .thisUser
+                ? "Review Lock Screen Password in Guest. Current value: \(settings.idleLockPassword.text)."
+                : "Review Automatic Login and Lock Screen Password in Guest."
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: session.app, reason: .unattendedUse),
+                    message: message, actionable: true))
+        }
         if let shutdownID, let shutdownHint, shutdown == .waiting || shutdown == .forceAvailable {
             requests.append(
                 .init(
@@ -168,6 +182,11 @@ struct VMBoot: Codable, Equatable, Sendable {
             guestBuild.session == shutdownSession
         else { return nil }
         return guestBuild
+    }
+
+    func liveSessionSettings(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GuestSessionSettings? {
+        guard liveGuestBuild(at: uptime) != nil, let sessionSettings, sessionSettings.isValid else { return nil }
+        return sessionSettings
     }
 
     var guestStatus: String {
@@ -844,6 +863,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     ) {
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
+        boot.unattendedUse = try? runtime.unattendedChoice()
         self.showOnStart = showOnStart
         self.provisioning = provisioning
         self.privateNetworkProof = privateNetworkProof
@@ -1126,7 +1146,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             }
             advanceRelay()
             installerService?.observe(boot.shutdownSession)
-            if !boot.guestIsConnected(), consoleStatus.attention.contains(where: { $0.id.reason == .installation }) {
+            if !boot.guestIsConnected(), consoleStatus.attention.contains(where: { $0.id.reason != .shutdown }) {
                 clearGuestAttention()
                 try? publish()
             }
@@ -1547,6 +1567,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func clearGuestAttention() {
         boot.xcodeFirstLaunch = nil
         boot.packageAttention = nil
+        boot.sessionSettings = nil
     }
 
     private func recordGuestContact(_ contact: GuestStatusWire.Contact) {
@@ -1570,6 +1591,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if contact.checkedSystem {
             boot.shutdownSession = contact.shutdownSession
+            boot.sessionSettings = contact.sessionSettings
             boot.guestBuild = contact.guestBuild
             if boot.guestBuild?.offered != offeredGuest { boot.guestBuild?.offered = nil }
             boot.guestBuildObservedAt = boot.guestBuild == nil ? nil : uptime
@@ -1617,6 +1639,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 try runtime.recordSetupGuestContact(
                     contact.setupAction, restartEvidence: contact.restartEvidence,
                     supportsUnattendedUse: contact.supportsUnattendedUse, boot: boot)
+                boot.unattendedUse = try runtime.unattendedChoice()
             } catch {
                 NSLog("Could not save setup plan progress: %@", error.localizedDescription)
             }

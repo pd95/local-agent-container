@@ -650,6 +650,14 @@ struct ManagerView: View {
                         Text(guestStatusLabel(for: boot, refreshing: pendingRefresh))
                             .help(boot.liveGuestBuild()?.installed.details ?? "Build information unavailable")
                     }
+                    if let settings = boot.liveSessionSettings() {
+                        metadata("Automatic Login", settings.automaticLogin.text)
+                        metadata("Lock Screen Password", settings.idleLockPassword.text)
+                        metadata("Screen Saver Starts", settings.screenSaverText)
+                        metadata("Display Turns Off", settings.displayOffText)
+                    } else if boot.unattendedUse == .configured {
+                        metadata("Unattended Use", "Unverified · Check AgentVM-Guest")
+                    }
                     if let offered = boot.liveGuestBuild()?.offered {
                         GridRow {
                             Text("Guest in AgentVM Setup").foregroundStyle(.secondary)

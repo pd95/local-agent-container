@@ -39,6 +39,12 @@ installations and choose **Mark Files Done** after using additional files. Under
 **Unattended Use**, Guest checks automatic login and whether the idle lock
 requires a password. Use the links to open **Users & Groups** or **Lock Screen**,
 or choose **Keep Current Settings** if you want to keep your preferences.
+Manager and `agentctl vm status` show fresh readings for the signed-in guest
+account. A fresh clone can reset the lock delay to **Immediately** even if
+the source used **Never**. For a VM configured for unattended use, open its
+console, choose **Open Lock Screen Settings…** in Guest and review the delay.
+Changing it can require approval inside the guest. Use **Recheck Settings**
+to refresh the readings. Display sleep and the screen saver have separate timers.
 With a [Keychain-enabled build](#guest-administrator-passwords), Guest can
 validate a manually created administrator’s password locally. Choose **Save
 Password…** in Guest and approve **Authenticate and Save** on the Mac, or

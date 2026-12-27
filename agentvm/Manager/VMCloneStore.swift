@@ -103,7 +103,8 @@ struct VMCloneStore: Sendable {
             id: id, name: name, release: source.release, build: source.build, diskGiB: source.diskGiB,
             cpuCount: options.cpuCount, memoryGiB: options.memoryGiB, minimumResources: minimum,
             baseRevisionID: source.baseRevisionID, networkOnStart: options.networkOnStart, sharedFolders: shares,
-            guestSystem: runtime.lastObservedShutdownSystem() ?? source.guestSystem)
+            guestSystem: runtime.lastObservedShutdownSystem() ?? source.guestSystem,
+            unattendedUse: try runtime.unattendedChoice())
         return try library.publish(record, from: stage, credentialSource: .init(vm: source), warn: warn)
     }
 
@@ -185,7 +186,7 @@ struct VMCloneStore: Sendable {
             sharedFolders: shares, upgradeSourceVMID: upgradeSource?.id,
             copyCodexOnUpgrade: upgradeSource != nil && options.copyCodexOnUpgrade ? true : nil,
             temporaryClone: temporary ? true : nil, deleteOnCleanShutdown: temporary ? true : nil,
-            guestSystem: base.guestSystem)
+            guestSystem: base.guestSystem, unattendedUse: testRunID == nil ? base.unattendedUse : nil)
         return try library.publish(record, from: stage, credentialSource: .init(base: base), warn: warn)
     }
 

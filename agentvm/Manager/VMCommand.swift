@@ -114,6 +114,12 @@ enum VMCommand {
                         print("Shutdown: \(hint)")
                     }
                     print("AgentVM-Guest: \(boot.guestStatus)")
+                    if let settings = boot.liveSessionSettings() {
+                        print("Automatic login: \(settings.automaticLogin.text)")
+                        print("Lock screen password: \(settings.idleLockPassword.text)")
+                        print("Screen saver: \(settings.screenSaverText)")
+                        print("Display off: \(settings.displayOffText)")
+                    }
                     if let report = boot.liveGuestBuild() {
                         if let offered = report.offered { print("Guest in AgentVM Setup: \(offered.label)") }
                         if showDetails {

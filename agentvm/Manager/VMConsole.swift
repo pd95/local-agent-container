@@ -14,7 +14,7 @@ final class VMConsoleStatus {
     }
     var noticesHidden = false
     var noticeCount: Int {
-        attention.filter { $0.id.reason == .installation }.count
+        attention.filter { $0.id.reason != .shutdown }.count
             + [shutdownHint != nil, networkHint != nil, administratorEnrollment != nil].filter { $0 }.count
     }
     var shutdownHint: String?
@@ -71,8 +71,8 @@ struct VMConsoleContent<Display: View>: View {
     }
 
     @ViewBuilder private var noticeRows: some View {
-        ForEach(status.attention.filter { $0.id.reason == .installation }) { request in
-            notice(request.message, image: "shippingbox")
+        ForEach(status.attention.filter { $0.id.reason != .shutdown }) { request in
+            notice(request.message, image: request.id.reason == .installation ? "shippingbox" : "lock")
         }
         if let hint = status.shutdownHint {
             HStack(spacing: 12) {

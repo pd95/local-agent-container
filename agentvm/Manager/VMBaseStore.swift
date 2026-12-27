@@ -22,6 +22,7 @@ struct VMBaseRevision: Codable, Equatable, Identifiable, Sendable {
     var originRevisionID: UUID?
     var guestSystem: VMGuestSystem?
     var software: GuestSoftwareInventory?
+    var unattendedUse: GuestSetupPlan.UnattendedUse?
 
     var familyID: UUID { lineage?.familyID ?? id }
     var number: Int { lineage?.number ?? 1 }
@@ -262,7 +263,8 @@ struct VMBaseStore: Sendable {
             lineage: predecessor.map { .init(familyID: $0.familyID, predecessorID: $0.id, number: $0.number + 1) },
             originRevisionID: predecessor == nil ? source.refreshSourceRevisionID : nil,
             guestSystem: runtime.lastObservedShutdownSystem() ?? source.guestSystem,
-            software: GuestSoftwareInventory.read(from: runtime.directory))
+            software: GuestSoftwareInventory.read(from: runtime.directory),
+            unattendedUse: try runtime.unattendedChoice())
         try library.write(saved, to: stage.appending(path: "base.json"))
 
         let publish = try VMFileLock(at: library.root.appending(path: "publish.lock"), wait: true)

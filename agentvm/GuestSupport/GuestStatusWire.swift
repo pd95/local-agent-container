@@ -18,6 +18,7 @@ enum GuestStatusWire {
         var shutdownSession: GuestShutdown.Session?
         var shutdownResult: GuestShutdown.Result?
         var administrator: GuestAdministratorVerification.Account?
+        var sessionSettings: GuestSessionSettings?
     }
 
     // Keep release and build at the top level for older Manager versions.
@@ -30,11 +31,13 @@ enum GuestStatusWire {
         let shutdownResult: GuestShutdown.Result?
         let administrator: GuestAdministratorVerification.Account?
         let guestBuild: GuestBuild.Report?
+        let sessionSettings: GuestSessionSettings?
 
         init(
             release: String, build: String?, xcodeMCP: GuestXcodeMCP?,
             shutdownSession: GuestShutdown.Session?, shutdownResult: GuestShutdown.Result?,
-            administrator: GuestAdministratorVerification.Account?, guestBuild: GuestBuild.Report?
+            administrator: GuestAdministratorVerification.Account?, guestBuild: GuestBuild.Report?,
+            sessionSettings: GuestSessionSettings?
         ) {
             self.release = release
             guestUTC = Date().timeIntervalSince1970
@@ -44,6 +47,7 @@ enum GuestStatusWire {
             self.shutdownResult = shutdownResult
             self.administrator = administrator
             self.guestBuild = guestBuild
+            self.sessionSettings = sessionSettings
         }
 
         init(from decoder: Decoder) throws {
@@ -56,6 +60,7 @@ enum GuestStatusWire {
             shutdownResult = try? values.decode(GuestShutdown.Result.self, forKey: .shutdownResult)
             administrator = try? values.decode(GuestAdministratorVerification.Account.self, forKey: .administrator)
             guestBuild = try? values.decode(GuestBuild.Report.self, forKey: .guestBuild)
+            sessionSettings = try? values.decode(GuestSessionSettings.self, forKey: .sessionSettings)
         }
     }
 
@@ -125,7 +130,7 @@ enum GuestStatusWire {
         refreshAction: GuestRefreshPlan.Action? = nil, execSession: GuestExecWire.Session? = nil,
         xcodeMCP: GuestXcodeMCP? = nil, shutdownSession: GuestShutdown.Session? = nil,
         shutdownResult: GuestShutdown.Result? = nil, administrator: GuestAdministratorVerification.Account? = nil,
-        guestBuild: () -> GuestBuild.Report? = { nil }
+        sessionSettings: GuestSessionSettings? = nil, guestBuild: () -> GuestBuild.Report? = { nil }
     ) -> HostContact? {
         let descriptor = socket(AF_VSOCK, SOCK_STREAM, 0)
         guard descriptor >= 0 else { return nil }
@@ -138,7 +143,7 @@ enum GuestStatusWire {
             setupAction: setupAction, restartEvidence: restartEvidence,
             refreshAction: refreshAction, execSession: execSession, xcodeMCP: xcodeMCP,
             shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator,
-            guestBuild: guestBuild)
+            sessionSettings: sessionSettings, guestBuild: guestBuild)
     }
 
     static func checkGuest(
@@ -182,6 +187,9 @@ enum GuestStatusWire {
                         contact.shutdownSession = session
                         if let report = response.guestBuild, report.isValid, report.session == session {
                             contact.guestBuild = report
+                            if response.sessionSettings?.isValid == true {
+                                contact.sessionSettings = response.sessionSettings
+                            }
                         }
                         if response.shutdownResult?.request.session == session {
                             contact.shutdownResult = response.shutdownResult
@@ -256,7 +264,8 @@ enum GuestStatusWire {
         restartEvidence: GuestSetupPlan.RestartEvidence? = nil, refreshAction: GuestRefreshPlan.Action? = nil,
         execSession: GuestExecWire.Session? = nil, xcodeMCP: GuestXcodeMCP? = nil,
         shutdownSession: GuestShutdown.Session? = nil, shutdownResult: GuestShutdown.Result? = nil,
-        administrator: GuestAdministratorVerification.Account? = nil, guestBuild: () -> GuestBuild.Report? = { nil }
+        administrator: GuestAdministratorVerification.Account? = nil,
+        sessionSettings: GuestSessionSettings? = nil, guestBuild: () -> GuestBuild.Report? = { nil }
     ) -> HostContact? {
         guard let nonce = handshake(on: descriptor, deadline: deadline) else { return nil }
         let responseDeadline = ContinuousClock.now + .seconds(1)
@@ -280,7 +289,7 @@ enum GuestStatusWire {
             let response = SystemResponse(
                 release: system.release, build: system.build, xcodeMCP: sample,
                 shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator,
-                guestBuild: guestBuild())
+                guestBuild: guestBuild(), sessionSettings: sessionSettings)
             _ = sendSetup(response, kind: .systemResponse, on: descriptor, nonce: nonce, deadline: responseDeadline)
             if administrator != nil || response.guestBuild?.supportsUpdate == true {
                 var contact = HostContact(checkedAdministrator: administrator != nil)

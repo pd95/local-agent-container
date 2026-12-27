@@ -310,10 +310,13 @@ struct GuestStatusTests {
                         macOSVersion: "27.3", macOSBuild: nil, availableBytes: nil, xcode: .unavailable,
                         commandLineTools: .unavailable, homebrew: .unavailable)
                 },
-                restartEvidence: evidence, shutdownSession: session, guestBuild: { report })
+                restartEvidence: evidence, shutdownSession: session,
+                sessionSettings: .init(automaticLogin: .thisUser, idleLockPassword: .never),
+                guestBuild: { report })
         }
         let (contact, _) = await (host, guest)
         #expect(contact?.guestBuild == (matching ? report : nil))
+        #expect(contact?.sessionSettings?.unattendedReadiness == (matching ? true : nil))
         #expect(contact?.exec == nil)
     }
 

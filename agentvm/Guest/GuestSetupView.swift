@@ -46,7 +46,7 @@ struct GuestSetupView: View {
         .ignoresSafeArea(.container, edges: .top)
         .task(id: settingsRefresh) {
             guard state.isInstalled else { return }
-            await state.refreshSessionSettings()
+            state.refreshSessionSettings()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             settingsRefresh += 1
@@ -276,10 +276,8 @@ struct GuestSetupView: View {
             Divider()
             GuestStatusOverview(
                 settings: sessionSettings, showUnattendedUse: !reviewUnattendedUse && !showLegacyUnattendedUse,
-                offersSettings: plan?.isComplete != false, guestBuild: state.builds.opened
-            ) { pane in
-                openSystemSettings(pane)
-            }
+                offersSettings: plan?.isComplete != false, guestBuild: state.builds.opened,
+                openSystemSettings: { openSystemSettings($0) }, recheck: { settingsRefresh += 1 })
             if let status = state.administratorStatus, status.saved {
                 let enrollment = state.administratorEnrollment
                 let message = enrollment.checking?.matchesEntry(status) == true ? enrollment.checkMessage : nil

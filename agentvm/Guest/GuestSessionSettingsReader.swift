@@ -10,14 +10,8 @@ enum GuestSessionSettingsReader {
         let loginDomain = "com.apple.loginwindow" as CFString
         let login = CFPreferencesCopyAppValue("autoLoginUser" as CFString, loginDomain) as? String
         let screenDomain = "com.apple.screensaver" as CFString
-        let password = CFPreferencesCopyAppValue("askForPassword" as CFString, screenDomain) as? NSNumber
-        let requiresPassword = password.flatMap { value -> Bool? in
-            guard value == 0 || value == 1 else { return nil }
-            return value.boolValue
-        }
-        let passwordStatus =
-            readScreenLockStatus()
-            ?? .init(requiresPassword: requiresPassword, delaySeconds: seconds("askForPasswordDelay", in: screenDomain))
+        // Preference values may survive a change to the effective lock policy.
+        let passwordStatus = readScreenLockStatus() ?? .unavailable
         return .init(
             automaticLogin: .init(configuredUser: login, currentUser: NSUserName()),
             idleLockPassword: passwordStatus,
