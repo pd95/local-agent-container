@@ -7,12 +7,19 @@ struct VMSoftwareReview {
     let offers: [GuestSoftwareUpdate]
     let issues: [String]
     let media: [GuestInstallerItem]
+    var connected = true
 
     var automatic: [GuestSoftwareUpdate] {
         var seen = Set<String>()
         return offers.filter {
-            $0.id != "macOS" && queue.pinnedUpdates?.contains($0.id) != true && seen.insert($0.id).inserted
+            $0.id != "macOS" && $0.allowed(pins: queue.pinnedUpdates) && (connected || !$0.needsNetwork)
+                && seen.insert($0.id).inserted
         }
+    }
+
+    func addingAll(to selected: [GuestSoftwareUpdate]) -> [GuestSoftwareUpdate] {
+        let existing = Set(selected.map(\.id))
+        return selected + automatic.filter { !existing.contains($0.id) }
     }
 
     static func offers(
@@ -105,6 +112,6 @@ extension VMRuntime {
         let offers = VMSoftwareReview.offers(inventory: inventory, local: items, remote: remote, homebrew: homebrew)
         return .init(
             inventory: inventory, check: check, queue: try installationQueue.read(), offers: offers,
-            issues: issues, media: items)
+            issues: issues, media: items, connected: boot.networkConnected)
     }
 }

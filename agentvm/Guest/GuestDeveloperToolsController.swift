@@ -213,15 +213,20 @@ enum GuestPackageProcess {
             posix_spawnattr_setpgroup(&attributes, 0) == 0,
             posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
             posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO) == 0,
-            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0
+            (executable.path == "/usr/sbin/softwareupdate"
+                ? posix_spawn_file_actions_adddup2(&actions, output, STDERR_FILENO)
+                : posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)) == 0
         else { throw failure }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let environment =
+        var environment =
             [
                 "HOME=\(home)", "PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C",
                 "PIP_CONFIG_FILE=/dev/null", "PIP_REQUIRE_VIRTUALENV=1", "HOMEBREW_NO_AUTO_UPDATE=1",
                 "HOMEBREW_NO_INSTALL_CLEANUP=1", "HOMEBREW_NO_ANALYTICS=1",
             ] + GuestHomebrewPackage.toolchainEnvironment
+        if arguments.first == "upgrade" {
+            environment.append("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1")
+        }
         var child: pid_t = 0
         let status = try GuestExecProcess.withArguments(environment) { variables in
             try GuestExecProcess.withArguments([executable.path] + arguments) { argv in

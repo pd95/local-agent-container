@@ -17,6 +17,10 @@ struct VMSoftwareUpdateSheet: View {
             if let review {
                 Text("Updates run in order. Finish any required Guest steps before the next update starts.")
                     .foregroundStyle(.secondary)
+                if selected.contains(where: { if case .formula = $0.source { true } else { false } }) {
+                    Text("Homebrew may also install or upgrade dependencies of the selected formulae.")
+                        .foregroundStyle(.orange)
+                }
                 if review.queue.hasUnfinishedWork {
                     Text("Finish the current queue before adding updates.").foregroundStyle(.secondary)
                 } else if review.queue.jobs.count + selected.count > 40 {
@@ -29,6 +33,10 @@ struct VMSoftwareUpdateSheet: View {
                             Text(review.issues.isEmpty ? "No automatic offers available." : "Check incomplete.")
                         }
                         let pins = review.queue.pinnedUpdates ?? []
+                        if pins.contains(where: { $0.hasPrefix("homebrew:default:") }) {
+                            Text("Unpin Homebrew formulae to allow upgrades that may change their dependencies.")
+                                .foregroundStyle(.secondary)
+                        }
                         ForEach(pins.sorted(), id: \.self) { id in
                             HStack {
                                 Text("Pinned · \(id)")
@@ -55,12 +63,9 @@ struct VMSoftwareUpdateSheet: View {
                 Button("Check Again") { Task { await check() } }.disabled(busy)
                 Spacer()
                 if let review {
-                    Button("Update All…") {
-                        let existing = Set(selected.map(\.id))
-                        selected += review.automatic.filter { !existing.contains($0.id) }
-                    }
-                    .disabled(busy || review.automatic.isEmpty || review.queue.hasUnfinishedWork)
-                    .help("Select available unpinned offers for review. Excludes manually entered versions.")
+                    Button("Update All…") { selected = review.addingAll(to: selected) }
+                        .disabled(busy || review.automatic.isEmpty || review.queue.hasUnfinishedWork)
+                        .help("Select available unpinned offers for review. Excludes manually entered versions.")
                     Button(selected.count == 1 ? "Queue Update" : "Queue \(selected.count) Updates") {
                         Task { await submit(review) }
                     }
@@ -95,11 +100,14 @@ struct VMSoftwareUpdateSheet: View {
                 VStack(alignment: .leading) {
                     Text("\(name(update)) · \(update.summary)")
                     Text(source(update)).foregroundStyle(.secondary)
+                    if update.needsNetwork && !review.connected {
+                        Text("Connect Guest to update.").foregroundStyle(.secondary)
+                    }
                 }
             }
-            .disabled(pinned)
+            .disabled(!update.allowed(pins: review.queue.pinnedUpdates) || (update.needsNetwork && !review.connected))
             Spacer()
-            if !pinned { pinControl(update) }
+            if !pinned && !selected.contains(where: { $0.id == update.id }) { pinControl(update) }
         }
     }
 
@@ -118,7 +126,8 @@ struct VMSoftwareUpdateSheet: View {
         case .download(let offer): "Download on Mac · \(offer.label)"
         case .python(_, let interpreter): "Guest network · Python \(interpreter) · No dependency upgrades"
         case .macOS: "Guest Software Update · Approval and restart required"
-        case .formula, .tool: update.instructions ?? "Finish in Guest"
+        case .formula: "Upgrade in Guest · Homebrew may also upgrade dependencies"
+        case .tool: update.instructions ?? "Finish in Guest"
         }
     }
 
@@ -203,7 +212,6 @@ struct VMSoftwareUpdateSheet: View {
 
     private func select(_ update: GuestSoftwareUpdate, review: VMSoftwareReview) -> some View {
         let included = selected.contains(update)
-        let needsNetwork = if case .python = update.source { true } else { false }
         return HStack {
             Button(included ? "Remove" : "Update") {
                 selected.removeAll { $0.id == update.id }
@@ -211,7 +219,7 @@ struct VMSoftwareUpdateSheet: View {
             }
             .disabled(
                 !update.matches(review.inventory) || review.queue.pinnedUpdates?.contains(update.id) == true
-                    || (needsNetwork && !boot.networkConnected))
+                    || (update.needsNetwork && !boot.networkConnected))
             if review.queue.pinnedUpdates?.contains(update.id) != true { pinControl(update) }
         }
     }
@@ -269,7 +277,7 @@ struct VMSoftwareUpdateSheet: View {
         do {
             try await runtime.editQueue(.pinUpdate(id, pinned), revision: review.queue.revision, boot: boot)
             self.review?.queue = try runtime.installationQueue.read()
-            selected.removeAll { $0.id == id }
+            selected.removeAll { !$0.allowed(pins: self.review?.queue.pinnedUpdates) }
             problem = nil
         } catch {
             problem = error.localizedDescription

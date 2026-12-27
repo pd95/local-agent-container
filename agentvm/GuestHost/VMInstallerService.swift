@@ -158,8 +158,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             review?.id == check, review?.session == session, review?.approved == true,
             let inventory = GuestSoftwareInventory.read(from: directory),
             inventory.check?.id == check, inventory.check?.session == session,
-            packagesSupported() || !updates.contains(where: { if case .python = $0.source { true } else { false } }),
-            networkConnected() || !updates.contains(where: { if case .python = $0.source { true } else { false } })
+            (packagesSupported() && networkConnected()) || !updates.contains(where: \.needsNetwork)
         else { throw AgentVMError("The review expired. Check for updates again.") }
         for update in updates {
             if case .formula(let request, let version) = update.source {
@@ -406,6 +405,15 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             guard packagesSupported() else { return .accepted }
         }
         let awaiting = state.awaitingApproval
+        if let next, let user = next.updateUser, user != session.user {
+            let updated = try queue.update {
+                guard $0.revision == state.revision else { return $0 }
+                $0.failSelection(next, message: "Sign in to the original Guest account to continue this update.")
+                return $0
+            }
+            updateAttention(updated)
+            return .accepted
+        }
         if let awaiting, awaiting.lastUpdateCheck == session.guestBoot { return .accepted }
         if let selected = awaiting ?? next, let update = selected.update {
             if preflight?.revision != state.revision || preflight?.session != session {

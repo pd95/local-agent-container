@@ -40,10 +40,23 @@ struct GuestSoftwareUpdate: Codable, Equatable, Sendable {
             "Install Command Line Tools in Guest Software Update, then check again."
         case .tool(.homebrew, _):
             "Run brew update in Guest Terminal, then check again."
-        case .formula(let request, _):
-            "Review dependencies in Guest Terminal before running brew upgrade --formula \(request.identity.name)."
         default: nil
         }
+    }
+
+    var needsNetwork: Bool {
+        switch source {
+        case .python, .formula: true
+        default: false
+        }
+    }
+
+    func allowed(pins: Set<String>?) -> Bool {
+        guard pins?.contains(id) != true else { return false }
+        if case .formula = source {
+            return pins?.contains(where: { $0.hasPrefix("homebrew:default:") }) != true
+        }
+        return true
     }
 
     var summary: String {
@@ -104,8 +117,6 @@ struct GuestSoftwareUpdate: Codable, Equatable, Sendable {
                 && target.build != nil && check.system.build == target.build
         case .tool:
             return inventory.entries.contains { $0.id == id && $0.version == offered }
-        case .formula(let request, _):
-            return inventory.packages?.installed[request.identity] == offered
         default: return false
         }
     }

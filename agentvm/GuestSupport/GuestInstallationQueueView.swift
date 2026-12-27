@@ -115,6 +115,8 @@ struct GuestInstallationQueueView: View {
         case .canceled where job.update != nil:
             if job.session != nil, job.update?.instructions != nil {
                 Button("Check Again") { edit(.check(job.id)) }.disabled(stopped || queue.running != nil)
+            } else if job.canRecheckUpdate {
+                Button("Check Installation") { edit(.check(job.id)) }.disabled(stopped || queue.running != nil)
             } else {
                 Button("Retry") { edit(.retry(job.id)) }.disabled(stopped || queue.running != nil)
             }
@@ -156,6 +158,9 @@ struct GuestInstallationQueueView: View {
             }
             if job.update != nil { Button("Cancel") { edit(.cancel(job.id)) } }
         case .failed:
+            if job.canRecheckUpdate {
+                Button("Check Installation") { edit(.check(job.id)) }.disabled(stopped || queue.running != nil)
+            }
             if let installed = job.expectedXcode, job.superseded != true, job.xcodeAgreement != nil {
                 Button("Check Installation") { edit(.check(job.id)) }
                     .disabled(queue.running != nil || stopped)

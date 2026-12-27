@@ -43,6 +43,62 @@ struct VMInstallationQueueTests {
         #expect(VMSoftwareReview.offers(inventory: unmanaged, local: [item], remote: [remote], homebrew: nil).isEmpty)
     }
 
+    @Test func updateAllPreservesManualChoicesAndSkipsPinnedOrOfflineFormulae() throws {
+        let system = VMGuestSystem(release: "26.1", build: "25B1")
+        let target = VMGuestSystem(release: "26.2", build: "25C2")
+        let check = GuestSoftwareInventory.Check(id: UUID(), session: session, system: system, systemOffers: [target])
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "demo")
+        var packages = GuestPackageTools.Snapshot(homebrew: true)
+        packages.installed[request.identity] = "1.0"
+        let inventory = GuestSoftwareInventory(
+            observedAt: Date(), entries: [.init(id: "codex", name: "Codex", version: "1.0.0", managed: true)],
+            packages: packages, check: check)
+        let catalog = VMHomebrewCatalog.Snapshot(
+            updated: Date(), entries: [.init(kind: .formula, name: "demo", version: "2.0", summary: "")])
+        let offers = VMSoftwareReview.offers(inventory: inventory, local: [item], remote: [], homebrew: catalog)
+        var review = VMSoftwareReview(
+            inventory: inventory, check: check, queue: .init(vm: UUID()), offers: offers, issues: [], media: [item])
+        let os = try #require(offers.first { $0.id == "macOS" })
+        #expect(review.automatic.map(\.id) == ["codex", request.identity.id])
+        #expect(review.addingAll(to: [os]).map(\.id) == ["macOS", "codex", request.identity.id])
+        review.connected = false
+        #expect(review.automatic.map(\.id) == ["codex"])
+        review.connected = true
+        try review.queue.edit(.pinUpdate("homebrew:default:dependency", true), revision: review.queue.revision)
+        #expect(review.automatic.map(\.id) == ["codex"])
+        try review.queue.edit(.pinUpdate("homebrew:default:dependency", false), revision: review.queue.revision)
+        let formula = try #require(review.automatic.last)
+        try review.queue.enqueueUpdates([formula], inventory: inventory, revision: review.queue.revision)
+        #expect(review.queue.next(connected: false) == nil)
+        var otherUser = review.queue
+        let other = GuestShutdown.Session(guestBoot: session.guestBoot, user: 502, app: UUID())
+        let wrongAccount = otherUser.claim(boot: UUID(), session: other)
+        #expect(wrongAccount == nil && otherUser.jobs.first?.state == .failed)
+        let claimed = review.queue.claim(boot: UUID(), session: session)
+        let job = try #require(claimed)
+        let attempt = try #require(job.attempt)
+        var failed = review.queue
+        try failed.finishPackage(
+            job: job.id, attempt: attempt, check: nil, session: session, result: .problem(.failed))
+        try failed.edit(.check(job.id), revision: failed.revision)
+        let checking = failed.claim(boot: UUID(), session: session)
+        let checkID = try #require(checking?.check)
+        #expect(checking?.state == .checking && checking?.attempt == attempt)
+        try failed.finishPackage(
+            job: job.id, attempt: attempt, check: checkID, session: session, result: .installed("2.0"))
+        #expect(failed.jobs.first?.state == .verified && !failed.hasUnverifiedUpdates)
+        var canceled = review.queue
+        try canceled.edit(.cancel(job.id), revision: canceled.revision)
+        try canceled.finishPackage(
+            job: job.id, attempt: attempt, check: nil, session: session, result: .problem(.canceled))
+        try canceled.edit(.check(job.id), revision: canceled.revision)
+        let rejected = canceled.claim(boot: UUID(), session: other)
+        #expect(rejected == nil && canceled.hasUnverifiedUpdates)
+        try review.queue.finishPackage(
+            job: job.id, attempt: attempt, check: nil, session: session, result: .installed("2.1"))
+        #expect(review.queue.jobs.first?.state == .interrupted)
+    }
+
     @Test func reviewsOnlyNewerExactUpdatesAsOneBatch() throws {
         let offer = GuestCodexOffer(version: "1.10.0", bytes: 50, digest: item.id)
         let update = GuestSoftwareUpdate(installed: "1.9.0", source: .download(offer))

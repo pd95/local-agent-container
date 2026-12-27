@@ -714,8 +714,10 @@ made changes. Use **Check Installation** before retrying.
 - **Python packages** require a connected Guest and a manually entered exact
   version in an existing named environment. AgentVM checks the interpreter and
   installed version before installing a wheel without changing dependencies.
-- **Homebrew formulae** can use a fresh catalog version as a target. Check
-  dependencies and upgrade the named formula in Guest Terminal. For Homebrew
+- **Homebrew formulae** use a fresh core catalog offer and require networking
+  in Guest. AgentVM rechecks the named formula with Homebrew before upgrading.
+  Homebrew may also upgrade dependencies. Pinned, versioned, ambiguous or
+  changed formulae require review. For Homebrew
   itself or Command Line Tools, enter the target and complete the guided steps
   in Guest. **Check Again** verifies the result. These steps never run a bulk
   upgrade. Casks remain manual.
