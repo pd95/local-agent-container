@@ -719,8 +719,9 @@ made changes. Use **Check Installation** before retrying.
   itself or Command Line Tools, enter the target and complete the guided steps
   in Guest. **Check Again** verifies the result. These steps never run a bulk
   upgrade. Casks remain manual.
-- **macOS** uses Guest Software Update. Enter the newer release and its build
-  from the offer. Approve the update in Guest and restart there. AgentVM checks
+- **macOS** uses Guest Software Update. On a connected VM, an explicit check
+  reads the available releases in Guest. If no complete offer is available,
+  enter the release and build manually. Approve and restart in Guest. AgentVM checks
   the same account, a new Guest boot, the release and exact build, and fresh
   inventory before continuing. If the result is unclear, use **Check Again**.
   AgentVM does not change networking or install updates on the host.

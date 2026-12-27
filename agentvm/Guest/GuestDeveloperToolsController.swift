@@ -153,7 +153,19 @@ enum GuestPackageProcess {
             brew: files.isExecutableFile(atPath: brew) ? URL(filePath: brew) : nil, run: run)
     }
 
+    static func systemUpdateOffers() async -> [VMGuestSystem]? {
+        await Task.detached(priority: .utility) {
+            let executable = URL(filePath: "/usr/sbin/softwareupdate")
+            guard let data = try? run(executable, ["--list"], timeout: .seconds(25)) else { return nil }
+            return GuestSoftwareInventory.Check.softwareUpdateList(data)
+        }.value
+    }
+
     private static func run(_ executable: URL, _ arguments: [String]) throws -> Data {
+        try run(executable, arguments, timeout: .seconds(600))
+    }
+
+    private static func run(_ executable: URL, _ arguments: [String], timeout: Duration) throws -> Data {
         try Task.checkCancellation()
         let work = FileManager.default.temporaryDirectory.appending(path: "avm-package-\(UUID())")
         try FileManager.default.createDirectory(
@@ -165,7 +177,7 @@ enum GuestPackageProcess {
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? file.close() }
         let child = try spawn(executable, arguments: arguments, output: descriptor)
-        let deadline = ContinuousClock.now + .seconds(600)
+        let deadline = ContinuousClock.now + timeout
         var status: Int32 = 0
         while true {
             let result = waitpid(child, &status, WNOHANG)
@@ -283,7 +295,9 @@ final class GuestInstallerController {
         }
     }
 
-    private func publishInventory(session: GuestShutdown.Session, checkID: UUID? = nil) async {
+    private func publishInventory(
+        session: GuestShutdown.Session, checkID: UUID? = nil, discoverSystem: Bool = false
+    ) async {
         inventoryDue = false
         watchApplications()
         let directories = applicationFolders
@@ -323,6 +337,7 @@ final class GuestInstallerController {
                 evidence.guestBoot == session.guestBoot, evidence.consoleUser == session.user
             {
                 check = .init(id: checkID, session: session, system: system)
+                if discoverSystem { check?.systemOffers = await GuestPackageProcess.systemUpdateOffers() }
             }
             let report = GuestInstallerWire.Operation.inventory(applications, packages: snapshot, check: check)
             _ = try await GuestInstallerWire.send(report, session: session)
@@ -361,6 +376,10 @@ final class GuestInstallerController {
             if case .refreshInventory = result { refreshInventory() }
             if case .checkInventory(let id) = result {
                 await publishInventory(session: session, checkID: id)
+                return
+            }
+            if case .checkSystemUpdates(let id) = result {
+                await publishInventory(session: session, checkID: id, discoverSystem: true)
                 return
             }
             if case .package(let work) = result {

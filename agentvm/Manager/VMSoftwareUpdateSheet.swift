@@ -82,7 +82,13 @@ struct VMSoftwareUpdateSheet: View {
             get: { selected.contains(update) },
             set: { value in
                 selected.removeAll { $0.id == update.id }
-                if value { selected.append(update) }
+                if value {
+                    if update.id == "macOS" {
+                        versions["macOS"] = nil
+                        systemBuild = ""
+                    }
+                    selected.append(update)
+                }
             })
         return HStack {
             Toggle(isOn: choice) {
@@ -111,21 +117,26 @@ struct VMSoftwareUpdateSheet: View {
         case .library(let item): "Installer Library · \(item.name)"
         case .download(let offer): "Download on Mac · \(offer.label)"
         case .python(_, let interpreter): "Guest network · Python \(interpreter) · No dependency upgrades"
-        case .macOS, .formula, .tool: update.instructions ?? "Finish in Guest"
+        case .macOS: "Guest Software Update · Approval and restart required"
+        case .formula, .tool: update.instructions ?? "Finish in Guest"
         }
     }
 
     @ViewBuilder private func manualChoices(_ review: VMSoftwareReview) -> some View {
         let system = review.check.system
         Text("macOS · \(system.summary)").font(.headline)
+        if !boot.networkConnected {
+            Text("Connect Guest to check for macOS offers.").foregroundStyle(.secondary)
+        } else if review.check.systemOffers?.isEmpty == true {
+            Text("Guest Software Update reported no new software.").foregroundStyle(.secondary)
+        }
         Text("Check Software Update in Guest. Enter the offered release and build to track it through restart.")
             .foregroundStyle(.secondary)
         Text("Only newer macOS releases with a different build are supported. Approve and restart in Guest.")
             .foregroundStyle(.secondary)
         HStack {
             TextField("Release", text: version("macOS"))
-            TextField("Build", text: $systemBuild)
-                .onChange(of: systemBuild) { selected.removeAll { $0.id == "macOS" } }
+            TextField("Build", text: build)
             let target = VMGuestSystem(release: versions["macOS"] ?? "", build: systemBuild)
             let update = GuestSoftwareUpdate(installed: system.release, source: .macOS(from: system, to: target))
             select(update, review: review)
@@ -178,6 +189,15 @@ struct VMSoftwareUpdateSheet: View {
             set: { value in
                 versions[id] = value
                 selected.removeAll { $0.id == id }
+            })
+    }
+
+    private var build: Binding<String> {
+        Binding(
+            get: { systemBuild },
+            set: { value in
+                systemBuild = value
+                selected.removeAll { $0.id == "macOS" }
             })
     }
 

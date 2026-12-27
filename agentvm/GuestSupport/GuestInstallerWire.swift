@@ -87,6 +87,7 @@ enum GuestInstallerWire {
         case online(job: UUID, attempt: UUID, tool: GuestDeveloperTool)
         case refreshInventory
         case checkInventory(UUID)
+        case checkSystemUpdates(UUID)
         case ready(Media)
         case accepted
         case failed(String)

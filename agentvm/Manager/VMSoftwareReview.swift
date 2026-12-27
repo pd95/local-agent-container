@@ -10,7 +10,9 @@ struct VMSoftwareReview {
 
     var automatic: [GuestSoftwareUpdate] {
         var seen = Set<String>()
-        return offers.filter { queue.pinnedUpdates?.contains($0.id) != true && seen.insert($0.id).inserted }
+        return offers.filter {
+            $0.id != "macOS" && queue.pinnedUpdates?.contains($0.id) != true && seen.insert($0.id).inserted
+        }
     }
 
     static func offers(
@@ -18,6 +20,11 @@ struct VMSoftwareReview {
         homebrew: VMHomebrewCatalog.Snapshot?
     ) -> [GuestSoftwareUpdate] {
         var offers: [GuestSoftwareUpdate] = []
+        if let check = inventory.check, let systemOffers = check.systemOffers {
+            offers += systemOffers.map {
+                .init(installed: check.system.release, source: .macOS(from: check.system, to: $0))
+            }
+        }
         if let codex = inventory.entries.first(where: { $0.id == "codex" }), let version = codex.version {
             let candidates = local.filter { $0.kind == .codex }
             let byVersion = Dictionary(grouping: candidates, by: \.version)
@@ -67,6 +74,9 @@ extension VMRuntime {
         let inventory = try await reviewInventory(boot: boot)
         guard let check = inventory.check else { throw AgentVMError("Check for updates again.") }
         var issues: [String] = []
+        if boot.networkConnected, check.systemOffers == nil {
+            issues.append("Couldn’t verify macOS offers. Check Software Update in Guest.")
+        }
         let library = VMInstallerLibrary(library: self.library)
         var items: [GuestInstallerItem] = []
         do {
@@ -93,7 +103,6 @@ extension VMRuntime {
             throw AgentVMError("Guest changed. Check for updates again.")
         }
         let offers = VMSoftwareReview.offers(inventory: inventory, local: items, remote: remote, homebrew: homebrew)
-        if offers.count > 40 { issues.append("Select up to 40 updates, including other jobs already in the queue.") }
         return .init(
             inventory: inventory, check: check, queue: try installationQueue.read(), offers: offers,
             issues: issues, media: items)

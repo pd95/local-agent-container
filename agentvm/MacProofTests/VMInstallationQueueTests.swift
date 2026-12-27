@@ -107,7 +107,7 @@ struct VMInstallationQueueTests {
         #expect(!service.requestInventory(session: session, check: review))
         supported = true
         #expect(service.requestInventory(session: session, check: review))
-        guard case .checkInventory(review) = await service.handle(poll) else {
+        guard case .checkSystemUpdates(review) = await service.handle(poll) else {
             Issue.record("Missing review")
             return
         }
@@ -169,7 +169,7 @@ struct VMInstallationQueueTests {
         let replacement = GuestSoftwareUpdate(installed: "1.1", source: update.source)
         let newCheck = UUID()
         #expect(service.requestInventory(session: session, check: newCheck))
-        guard case .checkInventory(newCheck) = await service.handle(poll) else {
+        guard case .checkSystemUpdates(newCheck) = await service.handle(poll) else {
             Issue.record("Missing replacement review")
             return
         }

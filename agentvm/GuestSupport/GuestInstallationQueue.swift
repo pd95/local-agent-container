@@ -508,7 +508,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         case .check(let id):
             let guided = jobs.lastIndex { $0.id == id && $0.update?.instructions != nil && $0.session != nil }
             if let index = guided {
-                let latest = jobs.last { $0.update?.id == jobs[index].update?.id }
+                let latest = jobs.last {
+                    $0.update?.id == jobs[index].update?.id && ($0.state != .canceled || $0.updateStarted != false)
+                }
                 let canceled = jobs[index].state == .canceled && latest?.id == id && awaitingApproval == nil
                 guard running == nil, jobs[index].state == .awaitingApproval || canceled else { throw unavailable }
                 jobs[index].state = .awaitingApproval

@@ -760,6 +760,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     issuedCheck?.id != review.id
                 {
                     issuedCheck = (review.id, request.session)
+                    if networkConnected() { return .checkSystemUpdates(review.id) }
                     return .checkInventory(review.id)
                 }
                 if refreshInventory {

@@ -197,6 +197,8 @@ struct VMRefreshRunTests {
         try queue.edit(.cancel(neverStarted.id), revision: queue.revision)
         run.progress.observeQueue(queue)
         #expect(!run.progress.matchesQueue(queue))
+        try queue.edit(.check(later.id), revision: queue.revision)
+        #expect(queue.awaitingApproval?.id == later.id)
     }
 
     @Test func canceledUpdatesCannotPublishOrBeClearedAsSuccess() throws {
