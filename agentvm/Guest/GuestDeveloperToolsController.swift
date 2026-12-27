@@ -153,7 +153,19 @@ enum GuestPackageProcess {
             brew: files.isExecutableFile(atPath: brew) ? URL(filePath: brew) : nil, run: run)
     }
 
+    static func systemUpdateOffers() async -> [VMGuestSystem]? {
+        await Task.detached(priority: .utility) {
+            let executable = URL(filePath: "/usr/sbin/softwareupdate")
+            guard let data = try? run(executable, ["--list"], timeout: .seconds(25)) else { return nil }
+            return GuestSoftwareInventory.Check.softwareUpdateList(data)
+        }.value
+    }
+
     private static func run(_ executable: URL, _ arguments: [String]) throws -> Data {
+        try run(executable, arguments, timeout: .seconds(600))
+    }
+
+    private static func run(_ executable: URL, _ arguments: [String], timeout: Duration) throws -> Data {
         try Task.checkCancellation()
         let work = FileManager.default.temporaryDirectory.appending(path: "avm-package-\(UUID())")
         try FileManager.default.createDirectory(
@@ -165,7 +177,7 @@ enum GuestPackageProcess {
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? file.close() }
         let child = try spawn(executable, arguments: arguments, output: descriptor)
-        let deadline = ContinuousClock.now + .seconds(600)
+        let deadline = ContinuousClock.now + timeout
         var status: Int32 = 0
         while true {
             let result = waitpid(child, &status, WNOHANG)
@@ -201,15 +213,20 @@ enum GuestPackageProcess {
             posix_spawnattr_setpgroup(&attributes, 0) == 0,
             posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
             posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO) == 0,
-            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0
+            (executable.path == "/usr/sbin/softwareupdate"
+                ? posix_spawn_file_actions_adddup2(&actions, output, STDERR_FILENO)
+                : posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)) == 0
         else { throw failure }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let environment =
+        var environment =
             [
                 "HOME=\(home)", "PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C",
                 "PIP_CONFIG_FILE=/dev/null", "PIP_REQUIRE_VIRTUALENV=1", "HOMEBREW_NO_AUTO_UPDATE=1",
                 "HOMEBREW_NO_INSTALL_CLEANUP=1", "HOMEBREW_NO_ANALYTICS=1",
             ] + GuestHomebrewPackage.toolchainEnvironment
+        if arguments.first == "upgrade" {
+            environment.append("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1")
+        }
         var child: pid_t = 0
         let status = try GuestExecProcess.withArguments(environment) { variables in
             try GuestExecProcess.withArguments([executable.path] + arguments) { argv in
@@ -283,13 +300,15 @@ final class GuestInstallerController {
         }
     }
 
-    private func publishInventory(session: GuestShutdown.Session) async {
+    private func publishInventory(
+        session: GuestShutdown.Session, checkID: UUID? = nil, discoverSystem: Bool = false
+    ) async {
         inventoryDue = false
         watchApplications()
         let directories = applicationFolders
         var statuses: [GuestDeveloperTool: GuestToolInstallation] = [:]
         for tool in GuestDeveloperTool.installationOrder {
-            statuses[tool] = await check(tool, session: session)
+            statuses[tool] = await check(tool, session: session, requireRuntime: checkID != nil)
         }
         let snapshot = await Task.detached(priority: .utility) {
             try? GuestPackageProcess.tools.snapshot()
@@ -303,14 +322,14 @@ final class GuestInstallerController {
             for tool in GuestDeveloperTool.installationOrder {
                 let status = statuses[tool]
                 guard status != .unavailable else { throw GuestDeveloperToolsError("Could not verify \(tool.title).") }
-                guard case .installed(let version, _, _) = status else { continue }
+                guard case .installed(let version, let build, _) = status else { continue }
                 let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
                 let managed =
                     tool == .codex && verifiedCodex?.version == version
                     && (try? verifiedCodex?.file.checkedURL()) == executable
                 if tool == .codex && !managed { verifiedCodex = nil }
                 let entry = GuestSoftwareInventory.Entry(
-                    id: tool.rawValue, name: tool.title, version: version, managed: managed ? true : nil)
+                    id: tool.rawValue, name: tool.title, version: version, managed: managed ? true : nil, build: build)
                 entries.append(entry)
             }
             applications = entries
@@ -318,7 +337,15 @@ final class GuestInstallerController {
             applications = nil
         }
         do {
-            _ = try await GuestInstallerWire.send(.inventory(applications, packages: snapshot), session: session)
+            var check: GuestSoftwareInventory.Check?
+            if let checkID, let evidence = GuestBoot.restartEvidence(), let system = evidence.guestSystem,
+                evidence.guestBoot == session.guestBoot, evidence.consoleUser == session.user
+            {
+                check = .init(id: checkID, session: session, system: system)
+                if discoverSystem { check?.systemOffers = await GuestPackageProcess.systemUpdateOffers() }
+            }
+            let report = GuestInstallerWire.Operation.inventory(applications, packages: snapshot, check: check)
+            _ = try await GuestInstallerWire.send(report, session: session)
         } catch {
             _ = try? await GuestInstallerWire.send(.inventoryFailed, session: session)
         }
@@ -352,6 +379,14 @@ final class GuestInstallerController {
                 refreshInventory()
             }
             if case .refreshInventory = result { refreshInventory() }
+            if case .checkInventory(let id) = result {
+                await publishInventory(session: session, checkID: id)
+                return
+            }
+            if case .checkSystemUpdates(let id) = result {
+                await publishInventory(session: session, checkID: id, discoverSystem: true)
+                return
+            }
             if case .package(let work) = result {
                 runPackage(work, session: session)
                 return
@@ -429,7 +464,8 @@ final class GuestInstallerController {
         busy = true
         let task = Task.detached(priority: .utility) {
             GuestPackageProcess.tools.perform(
-                work.request, install: work.check == nil, network: work.network, job: work.job, retry: work.retry)
+                work.request, install: work.check == nil, network: work.network, job: work.job,
+                retry: work.retry, update: work.update)
         }
         packageTask = task
         Task {
@@ -578,6 +614,13 @@ final class GuestInstallerController {
             if item.kind != .codex {
                 try await installSoftware(media, request: request, session: session)
                 return
+            }
+            if let update = media.update {
+                let installed = await check(.codex, session: session)
+                let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
+                guard case .installed(let version, _, true) = installed, version == update.installed,
+                    verifiedCodex?.version == version, (try? verifiedCodex?.file.checkedURL()) == executable
+                else { throw GuestDeveloperToolsError("Codex changed. Check for updates again.") }
             }
             let version = try await Task.detached(priority: .userInitiated) {
                 try await Self.installCodex(media, request: request, expectedVersion: item.version)

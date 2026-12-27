@@ -25,11 +25,21 @@ struct VMRefreshProgress: Codable, Equatable, Sendable {
         if queueRevision == nil && queue.revision == vmID && queue.jobs.isEmpty { return }
         prepareForChanges()
         queueRevision = queue.revision
-        softwarePending = queue.hasUnfinishedWork
+        softwarePending = queue.hasUnfinishedWork || queue.hasUnverifiedUpdates
+        if softwarePending == false, let last = queue.jobs.last, let result = last.updateResult,
+            case .macOS = last.update?.source, let original = last.session
+        {
+            restart.observe(.init(guestBoot: original.guestBoot, consoleUser: original.user))
+            let evidence = GuestSetupPlan.RestartEvidence(
+                guestBoot: result.session.guestBoot, consoleUser: result.session.user, guestSystem: result.system)
+            observeRestart(evidence)
+        }
     }
 
     func matchesQueue(_ queue: GuestInstallationQueue) -> Bool {
-        guard queue.vm == vmID, !queue.hasUnfinishedWork, unresolvedTools.isEmpty, pendingXcode == nil else {
+        guard queue.vm == vmID, !queue.hasUnfinishedWork, !queue.hasUnverifiedUpdates,
+            unresolvedTools.isEmpty, pendingXcode == nil
+        else {
             return false
         }
         if let queueRevision { return queueRevision == queue.revision && softwarePending != true }

@@ -6,6 +6,23 @@ import Testing
 @testable import AgentVM
 
 struct GuestStatusTests {
+    @Test func readsOnlyCompleteGuestSystemOffers() {
+        let output = """
+            Software Update found the following new or updated software:
+            * Label: macOS Tahoe 26.5-25F71
+                Title: macOS Tahoe 26.5, Version: 26.5, Size: 7137522KiB, Recommended: YES, Action: restart
+            """
+        let parse = GuestSoftwareInventory.Check.softwareUpdateList
+        #expect(parse(Data(output.utf8)) == [.init(release: "26.5", build: "25F71")])
+        #expect(parse(Data("No new software available.".utf8)) == [])
+        #expect(parse(Data((output + "\nNo new software available.").utf8)) == nil)
+        #expect(parse(Data((output + ", Version: 26.6").utf8)) == nil)
+        #expect(parse(Data("No connection".utf8)) == nil)
+        #expect(parse(Data(output.replacingOccurrences(of: "25F71", with: "").utf8)) == nil)
+        #expect(parse(Data(output.replacingOccurrences(of: "Version: 26.5", with: "Version: 26.6").utf8)) == nil)
+        #expect(parse(Data(output.replacingOccurrences(of: "Action: restart", with: "Action: install").utf8)) == nil)
+        #expect(parse(Data((output + "\n" + output).utf8)) == nil)
+    }
     @Test(arguments: [false, true])
     func shutdownOnlyReachesTheSelectedGuestSession(changed: Bool) async throws {
         let sockets = try makeSocketPair()

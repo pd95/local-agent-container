@@ -16,6 +16,7 @@ struct XcodeAgreementNotice: View {
 struct GuestInstallationQueueView: View {
     let queue: GuestInstallationQueue
     var stopped = false
+    var openSoftwareUpdate: (() -> Void)?
     let edit: (GuestInstallationQueue.Edit) -> Void
     @State private var retryUnverified: GuestInstallationQueue.Job?
     @State private var expanded = false
@@ -33,6 +34,13 @@ struct GuestInstallationQueueView: View {
                         HStack(alignment: .firstTextBaseline) {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(job.target.title)
+                                if let update = job.update {
+                                    Text(update.summary).foregroundStyle(.secondary)
+                                    if job.state == .canceled && job.updateStarted != false {
+                                        Text("Canceled · Check for changes in Guest before reviewing again.")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                                 if queue.setupJobs?.contains(job.id) == true {
                                     Text("Required for setup").foregroundStyle(.secondary)
                                 }
@@ -104,6 +112,24 @@ struct GuestInstallationQueueView: View {
 
     @ViewBuilder private func controls(_ job: GuestInstallationQueue.Job) -> some View {
         switch job.state {
+        case .canceled where job.update != nil:
+            if job.session != nil, job.update?.instructions != nil {
+                Button("Check Again") { edit(.check(job.id)) }.disabled(stopped || queue.running != nil)
+            } else if job.canRecheckUpdate {
+                Button("Check Installation") { edit(.check(job.id)) }.disabled(stopped || queue.running != nil)
+            } else {
+                Button("Retry") { edit(.retry(job.id)) }.disabled(stopped || queue.running != nil)
+            }
+        case .awaitingApproval:
+            if let openSoftwareUpdate, let source = job.update?.source {
+                switch source {
+                case .macOS, .tool(.commandLineTools, _):
+                    Button("Open Software Update…", action: openSoftwareUpdate)
+                default: EmptyView()
+                }
+            }
+            Button("Check Again") { edit(.check(job.id)) }.disabled(stopped)
+            Button("Cancel") { edit(.cancel(job.id)) }
         case .waiting:
             Button("Move Earlier", systemImage: "arrow.up") { edit(.move(job.id, earlier: true)) }
                 .disabled(queue.waiting.first?.id == job.id)
@@ -127,8 +153,14 @@ struct GuestInstallationQueueView: View {
                 Text("Choose an installer in Install Software and select this job to retry.")
                     .foregroundStyle(.secondary)
             }
-            if queue.setupJobs?.contains(job.id) != true { Button("Dismiss") { edit(.discard(job.id)) } }
+            if queue.setupJobs?.contains(job.id) != true, job.update == nil {
+                Button("Dismiss") { edit(.discard(job.id)) }
+            }
+            if job.update != nil { Button("Cancel") { edit(.cancel(job.id)) } }
         case .failed:
+            if job.canRecheckUpdate {
+                Button("Check Installation") { edit(.check(job.id)) }.disabled(stopped || queue.running != nil)
+            }
             if let installed = job.expectedXcode, job.superseded != true, job.xcodeAgreement != nil {
                 Button("Check Installation") { edit(.check(job.id)) }
                     .disabled(queue.running != nil || stopped)
@@ -137,7 +169,10 @@ struct GuestInstallationQueueView: View {
             } else if job.needsDownloadApproval != true && job.expectedXcode == nil {
                 Button("Retry") { edit(.retry(job.id)) }
             }
-            if queue.setupJobs?.contains(job.id) != true { Button("Dismiss") { edit(.discard(job.id)) } }
+            if queue.setupJobs?.contains(job.id) != true, job.update == nil {
+                Button("Dismiss") { edit(.discard(job.id)) }
+            }
+            if job.update != nil { Button("Cancel") { edit(.cancel(job.id)) } }
         case .manual:
             if job.manualConfirmed != true {
                 Button("Mark Done") { edit(.confirmManual(job.id)) }

@@ -35,12 +35,24 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             bundleID = nil
         }
 
+        init(guided update: GuestSoftwareUpdate) {
+            switch update.source {
+            case .tool(let tool, _): product = tool.title
+            case .formula(let request, _): product = request.title
+            default: product = "macOS"
+            }
+            version = nil
+            tool = nil
+            bundleID = nil
+        }
+
         var title: String { [product, version].compactMap { $0 }.joined(separator: " ") }
     }
 
     struct Job: Codable, Equatable, Identifiable, Sendable {
         enum State: String, Codable, Sendable {
             case waiting, downloading, running, interrupted, checking, verified, failed, manual, canceled
+            case awaitingApproval
         }
 
         let id: UUID
@@ -76,17 +88,32 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         var onlineTool: GuestDeveloperTool?
         var onlineProblem: String?
         var manualConfirmed: Bool?
+        var update: GuestSoftwareUpdate?
+        var updateStarted: Bool?
+        var updateUser: UInt32?
+        var updateResult: GuestSoftwareInventory.Check?
+        var lastUpdateCheck: UUID?
 
         var firstLaunchCheck: Bool { target.tool == .xcode && media == nil }
+        var canRecheckUpdate: Bool {
+            updateStarted == true && update != nil && package != nil
+        }
         var needsInstallerBuild: Bool {
             onlineTool != nil || (media?.kind.tool != nil && media?.kind != .codex)
         }
 
         var title: String {
-            switch state {
+            if let update, let problem = downloadProblem, state == .failed {
+                return "\(update.installed) → \(update.offered ?? "?") · \(problem)"
+            }
+            return switch state {
+            case .awaitingApproval:
+                downloadProblem ?? update?.instructions ?? "Check the update in Guest."
             case .waiting:
                 if packageProblem == .network {
                     "Waiting for Guest networking"
+                } else if update?.needsNetwork == true {
+                    "Queued · Requires Guest networking"
                 } else if onlineTool != nil {
                     "Queued · Requires Guest networking"
                 } else if let offer, media == nil {
@@ -162,6 +189,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         case discard(UUID)
         case confirmManual(UUID)
         case clearCompleted
+        case pinUpdate(String, Bool)
 
         static func install(_ item: GuestInstallerItem, after: UUID? = nil) -> Self {
             item.kind == .xcode ? .installXcode(item, after: after) : .add(item, after: after)
@@ -192,6 +220,83 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     private(set) var paused = false
     private(set) var shutdown: Shutdown?
     private(set) var setupJobs: Set<UUID>?
+    private(set) var pinnedUpdates: Set<String>?
+
+    mutating func enqueueUpdates(
+        _ updates: [GuestSoftwareUpdate], inventory: GuestSoftwareInventory, revision expected: UUID
+    ) throws {
+        guard revision == expected, !updates.isEmpty, updates.count <= 40 - jobs.count,
+            !hasUnfinishedWork, setupJobs == nil, shutdown == nil, inventory.isValid, inventory.complete,
+            Set(updates.map(\.id)).count == updates.count,
+            updates.allSatisfy({ $0.allowed(pins: pinnedUpdates) && $0.matches(inventory) })
+        else { throw GuestDeveloperToolsError("Check for updates again after finishing the current queue.") }
+        var copy = self
+        var after: UUID?
+        for update in updates {
+            let edit: Edit
+            switch update.source {
+            case .library(let item): edit = .add(item, after: after)
+            case .download(let offer): edit = .downloadCodex(offer, latest: false, after: after)
+            case .python(let request, _), .formula(let request, _): edit = .addPackage(request, after: after)
+            case .macOS, .tool:
+                let job = Job(
+                    id: UUID(), target: .init(guided: update), prerequisite: after, update: update,
+                    updateStarted: false, updateUser: inventory.check?.session.user)
+                copy.jobs.append(job)
+                copy.revision = UUID()
+                after = job.id
+                continue
+            }
+            try copy.edit(edit, revision: copy.revision)
+            copy.jobs[copy.jobs.count - 1].update = update
+            copy.jobs[copy.jobs.count - 1].updateStarted = false
+            copy.jobs[copy.jobs.count - 1].updateUser = inventory.check?.session.user
+            after = copy.jobs.last?.id
+        }
+        self = copy
+    }
+
+    mutating func beginGuidedUpdate(_ job: Job, session: GuestShutdown.Session) throws {
+        guard next?.id == job.id, job.update?.instructions != nil, job.updateUser == session.user,
+            let index = jobs.firstIndex(where: { $0.id == job.id })
+        else { throw unavailable }
+        jobs[index].state = .awaitingApproval
+        jobs[index].updateStarted = true
+        jobs[index].session = session
+        jobs[index].lastUpdateCheck = session.guestBoot
+        revision = UUID()
+    }
+
+    mutating func verifyGuidedUpdate(session: GuestShutdown.Session, inventory: GuestSoftwareInventory?) throws {
+        guard let job = awaitingApproval, let original = job.session, let update = job.update,
+            let index = jobs.firstIndex(where: { $0.id == job.id })
+        else { throw unavailable }
+        jobs[index].lastUpdateCheck = session.guestBoot
+        if let inventory, let check = inventory.check, check.session == session,
+            update.verified(in: inventory, after: original)
+        {
+            jobs[index].state = .verified
+            jobs[index].updateResult = check
+            jobs[index].observedVersion = update.offered
+            if case .macOS = update.source {
+                jobs[index].observedVersion = check.system.release
+                jobs[index].observedBuild = check.system.build
+            }
+            jobs[index].downloadProblem = nil
+        } else {
+            let reason: String
+            if session.user != original.user {
+                reason = "Sign in to the original Guest account."
+            } else if let inventory, inventory.complete, case .macOS = update.source {
+                let current = inventory.check?.system.summary ?? "Unknown"
+                reason = "Observed macOS \(current). Verify the target and restart."
+            } else {
+                reason = "The requested version is unverified."
+            }
+            jobs[index].downloadProblem = "\(reason) Check again after updating in Guest."
+        }
+        revision = UUID()
+    }
 
     struct Shutdown: Codable, Equatable, Sendable {
         let boot: UUID
@@ -245,6 +350,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     }
 
     var running: Job? { jobs.first { $0.state == .running || $0.state == .checking || $0.state == .downloading } }
+    var awaitingApproval: Job? { jobs.first { $0.state == .awaitingApproval } }
     var waiting: [Job] { jobs.filter { $0.state == .waiting } }
     var visibleJobs: [Job] { jobs.filter { $0.dismissed != true } }
     var canStartNow: Bool { !paused && running == nil && waiting.isEmpty }
@@ -254,11 +360,23 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 || $0.needsFirstLaunch == true || $0.superseded == true
         }
     }
+
+    var hasUnverifiedUpdates: Bool {
+        var checked = Set<String>()
+        for job in jobs.reversed() {
+            if job.state == .canceled && job.updateStarted == false { continue }
+            if let update = job.update, checked.insert(update.id).inserted, job.state != .verified {
+                return true
+            }
+        }
+        return false
+    }
     var next: Job? { next(connected: true) }
     private func eligible(connected: Bool) -> [Job] {
         guard canDispatch else { return [] }
         return waiting.filter {
-            blocker(for: $0) == nil && (connected || ($0.onlineTool == nil && $0.packageProblem != .network))
+            let needsNetwork = $0.onlineTool != nil || $0.packageProblem == .network || $0.update?.needsNetwork == true
+            return blocker(for: $0) == nil && (connected || !needsNetwork)
         }
     }
 
@@ -270,7 +388,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         eligible(connected: connected).first { workerAvailable || !$0.needsInstallerBuild }
     }
     var firstLaunchJob: Job? { jobs.first { $0.needsFirstLaunch == true && $0.superseded != true } }
-    private var canDispatch: Bool { !paused && running == nil }
+    private var canDispatch: Bool { !paused && running == nil && awaitingApproval == nil }
 
     func blocker(for job: Job) -> Job? {
         guard let id = job.prerequisite else { return nil }
@@ -282,7 +400,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
     func replacements(for item: GuestInstallerItem) -> [Job] {
         jobs.filter {
-            $0.media?.kind == item.kind && $0.offer == nil
+            $0.media?.kind == item.kind && $0.offer == nil && $0.update == nil
                 && ($0.state == .failed && $0.expectedXcode == nil
                     || $0.state == .interrupted && $0.checkInconclusive == true)
         }
@@ -291,6 +409,16 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     mutating func edit(_ edit: Edit, revision expected: UUID) throws {
         guard expected == revision else { throw GuestDeveloperToolsError("The queue changed. Refresh and try again.") }
         switch edit {
+        case .pinUpdate(let id, let pinned):
+            guard !id.isEmpty, id.utf8.count <= 255, !hasUnfinishedWork else { throw unavailable }
+            var pins = pinnedUpdates ?? []
+            if pinned {
+                pins.insert(id)
+            } else {
+                pins.remove(id)
+            }
+            guard pins.count <= 256 else { throw unavailable }
+            pinnedUpdates = pins
         case .installOnline(let tool, let after):
             guard tool.supportsOnlineInstallation, jobs.count < 40,
                 after == nil || jobs.contains(where: { $0.id == after }),
@@ -347,7 +475,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                     downloadPinned: !latest, prerequisite: after))
         case .approveDownload(let id, let offer):
             let match = jobs.firstIndex { $0.id == id && $0.needsDownloadApproval == true }
-            guard offer.isValid, let index = match, let previous = jobs[index].offer,
+            guard offer.isValid, let index = match, jobs[index].update == nil, let previous = jobs[index].offer,
                 offer.version.compare(previous.version, options: .numeric) != .orderedAscending
             else { throw unavailable }
             reset(index)
@@ -380,11 +508,39 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 break
             }
             let match = jobs.firstIndex {
-                $0.id == id && ($0.state == .waiting || $0.state == .downloading)
+                let unresolved = $0.update != nil && ($0.state == .failed || $0.state == .interrupted)
+                let pending = $0.state == .waiting || $0.state == .downloading || $0.state == .awaitingApproval
+                return $0.id == id && (unresolved || pending)
             }
             guard let index = match else { throw unavailable }
             jobs[index].state = .canceled
         case .check(let id):
+            if let index = jobs.firstIndex(where: { $0.id == id && $0.canRecheckUpdate }),
+                jobs[index].state == .canceled || jobs[index].state == .failed
+            {
+                let latest = jobs.last {
+                    $0.update?.id == jobs[index].update?.id && ($0.state != .canceled || $0.updateStarted != false)
+                }
+                guard running == nil, awaitingApproval == nil, latest?.id == id else { throw unavailable }
+                jobs[index].state = .checking
+                if jobs[index].attempt == nil { jobs[index].attempt = UUID() }
+                jobs[index].packageProblem = nil
+                jobs[index].session = nil
+                jobs[index].checkInconclusive = nil
+                break
+            }
+            let guided = jobs.lastIndex { $0.id == id && $0.update?.instructions != nil && $0.session != nil }
+            if let index = guided {
+                let latest = jobs.last {
+                    $0.update?.id == jobs[index].update?.id && ($0.state != .canceled || $0.updateStarted != false)
+                }
+                let canceled = jobs[index].state == .canceled && latest?.id == id && awaitingApproval == nil
+                guard running == nil, jobs[index].state == .awaitingApproval || canceled else { throw unavailable }
+                jobs[index].state = .awaitingApproval
+                jobs[index].lastUpdateCheck = nil
+                jobs[index].downloadProblem = nil
+                break
+            }
             let match = jobs.firstIndex {
                 $0.id == id && ($0.state == .interrupted || ($0.state == .failed && $0.expectedXcode != nil))
             }
@@ -393,10 +549,17 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             jobs[index].session = nil
             jobs[index].checkInconclusive = nil
         case .retry(let id):
-            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .failed }),
+            guard let index = jobs.firstIndex(where: { $0.id == id && ($0.state == .failed || $0.state == .canceled) }),
                 jobs[index].needsDownloadApproval != true, jobs[index].expectedXcode == nil
             else {
                 throw unavailable
+            }
+            if jobs[index].state == .canceled {
+                guard let update = jobs[index].update, update.allowed(pins: pinnedUpdates),
+                    jobs.last(where: { $0.update?.id == update.id })?.id == id, running == nil,
+                    awaitingApproval == nil
+                else { throw unavailable }
+                jobs[index].dismissed = nil
             }
             reset(index)
         case .retryUnverified(let id):
@@ -406,6 +569,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             guard let index = match else { throw unavailable }
             reset(index)
         case .replaceInstaller(let id, let item):
+            guard jobs.first(where: { $0.id == id })?.update == nil else { throw unavailable }
             guard item.isValid, replacements(for: item).contains(where: { $0.id == id }),
                 let index = jobs.firstIndex(where: { $0.id == id })
             else { throw unavailable }
@@ -417,7 +581,8 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             jobs[index].superseded = nil
             jobs[index].xcodeAgreement = item.kind == .xcode ? item.id : nil
         case .confirmManual(let id):
-            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .manual }) else { throw unavailable }
+            guard let index = jobs.firstIndex(where: { $0.id == id && $0.state == .manual && $0.update == nil })
+            else { throw unavailable }
             jobs[index].manualConfirmed = true
         case .discard(let id):
             guard setupJobs?.contains(id) != true else {
@@ -437,10 +602,11 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             jobs[index].superseded = nil
         case .clearCompleted:
             let required = Set(jobs.compactMap(\.prerequisite)).union(setupJobs ?? [])
+            let pendingUpdates = hasUnverifiedUpdates
             jobs.removeAll {
                 ($0.state == .verified || $0.state == .canceled) && $0.needsFirstLaunch != true
                     && $0.superseded != true
-                    && !required.contains($0.id)
+                    && !required.contains($0.id) && ($0.update == nil || !pendingUpdates)
             }
         }
         shutdown = nil
@@ -577,7 +743,15 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         workerAvailable: Bool = true
     ) -> Job? {
         if let shutdown, shutdown.boot != boot { disarmShutdown(boot: shutdown.boot) }
+        guard awaitingApproval == nil else { return nil }
         if let active = running {
+            if let user = active.updateUser, user != session.user {
+                guard let index = jobs.firstIndex(where: { $0.id == active.id }) else { return nil }
+                jobs[index].state = .interrupted
+                jobs[index].onlineProblem = "Sign in to the original Guest account to check this update."
+                revision = UUID()
+                return nil
+            }
             if active.state == .downloading {
                 if recovering || active.boot != boot || active.session != session {
                     finishDownload(active, item: nil, error: "Download interrupted. Retry the selected version.")
@@ -604,7 +778,15 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             failSelection(next, message: "Guest changed after the download. Retry the selected version.")
             return nil
         }
+        if let user = next.updateUser, user != session.user {
+            failSelection(next, message: "Sign in to the original Guest account to continue this update.")
+            return nil
+        }
         jobs[index].state = next.firstLaunchCheck ? .checking : .running
+        if next.update != nil {
+            jobs[index].updateStarted = true
+            jobs[index].updateUser = session.user
+        }
         jobs[index].packageProblem = nil
         if next.firstLaunchCheck { jobs[index].check = UUID() }
         jobs[index].boot = boot
@@ -626,6 +808,11 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         jobs[index].progress = progress
         switch progress.phase {
         case .complete:
+            if let update = jobs[index].update, progress.version != update.offered {
+                jobs[index].state = .interrupted
+                shutdown = nil
+                break
+            }
             if jobs[index].xcodeAgreement != nil,
                 progress.needsFirstLaunch != false || progress.xcodeBuild?.isValid != true
                     || progress.version != progress.xcodeBuild?.version || progress.build != progress.xcodeBuild?.build
@@ -685,8 +872,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                 && $0.state == (check == nil ? .running : .checking)
         }
         guard let index = match, let package = jobs[index].package else { throw unavailable }
+        let expected = jobs[index].update?.offered
         switch result {
-        case .installed(let version) where package.accepts(version):
+        case .installed(let version) where package.accepts(version) && (expected == nil || version == expected):
             jobs[index].state = .verified
             jobs[index].observedVersion = version
         case .problem(.canceled) where jobs[index].cancelRequested == true,

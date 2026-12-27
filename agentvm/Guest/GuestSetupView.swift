@@ -296,7 +296,8 @@ struct GuestSetupView: View {
             if plan?.isComplete != false || plan?[.software] != nil || plan?.refresh != nil {
                 if plan != nil { Divider() }
                 GuestDeveloperToolsSection(
-                    installers: state.installers, session: state.connected ? state.shutdownSession : nil)
+                    installers: state.installers, session: state.connected ? state.shutdownSession : nil,
+                    openSoftwareUpdate: { openSystemSettings(.softwareUpdate) })
             }
             if state.additionalFilesAvailable, nextAction != .additionalFiles {
                 Button("Open Additional Files", systemImage: "folder", action: state.openAdditionalFiles)

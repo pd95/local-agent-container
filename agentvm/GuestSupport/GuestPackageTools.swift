@@ -47,7 +47,7 @@ struct GuestPackageTools: Sendable {
 
     enum Problem: String, Codable, Sendable, Error {
         case homebrewMissing, pythonMissing, environmentMissing, environmentExists, environmentInvalid
-        case network, failed, unverified, canceled, caskFailed
+        case network, failed, unverified, canceled, caskFailed, formulaChanged
 
         var message: String {
             switch self {
@@ -61,6 +61,7 @@ struct GuestPackageTools: Sendable {
             case .caskFailed: "Check the cask in Guest. It may require an interactive install in Guest Terminal."
             case .unverified: "Couldn’t verify this package in its destination. Check in Guest before retrying."
             case .canceled: "Canceled. Check the destination before retrying."
+            case .formulaChanged: "Check the formula, pins and available version in Guest. Review updates again."
             }
         }
     }
@@ -207,7 +208,8 @@ struct GuestPackageTools: Sendable {
     }
 
     func perform(
-        _ request: GuestPackageRequest, install: Bool, network: Bool, job: UUID = UUID(), retry: Bool = false
+        _ request: GuestPackageRequest, install: Bool, network: Bool, job: UUID = UUID(), retry: Bool = false,
+        update: GuestSoftwareUpdate? = nil
     ) -> Result {
         guard request.isValid else { return .problem(.unverified) }
         let id = request.identity
@@ -229,6 +231,14 @@ struct GuestPackageTools: Sendable {
                 guard let brew else { return .problem(.homebrewMissing) }
                 executable = brew
             }
+            if let update, case .formula(let selected, let version) = update.source {
+                guard request == selected, id.ecosystem == .homebrew, id.kind == .formula,
+                    !id.name.contains("@"), GuestSoftwareUpdate.newer(version, than: update.installed)
+                else { return .problem(.formulaChanged) }
+                return try upgradeFormula(
+                    executable, name: id.name, installed: update.installed, target: version,
+                    install: install, network: network)
+            }
             let before: String?
             do {
                 before = try observed(id)
@@ -236,12 +246,20 @@ struct GuestPackageTools: Sendable {
                 // A fresh Homebrew installation may need to fetch its runtime before it can list packages.
                 return .problem(.network)
             }
+            if let update {
+                guard case .python(let reviewed, let interpreter) = update.source, reviewed == request,
+                    let name = id.environment, try environment(name).1.python == interpreter,
+                    !install || before == update.installed
+                else { return .problem(.unverified) }
+            }
             if let before, request.accepts(before) { return .installed(before) }
             guard install else { return .absent }
             guard network else { return .problem(.network) }
             try Task.checkCancellation()
             do {
-                _ = try run(executable, request.installArguments)
+                var arguments = request.installArguments
+                if update != nil { arguments.insert("--no-deps", at: arguments.count - 1) }
+                _ = try run(executable, arguments)
             } catch Problem.failed where id.kind == .cask {
                 return .problem(.caskFailed)
             }
@@ -267,5 +285,53 @@ struct GuestPackageTools: Sendable {
         }
         guard !result.ambiguous.contains(id) else { throw Problem.unverified }
         return result.installed[id]
+    }
+
+    private struct FormulaInfo: Decodable {
+        struct Formula: Decodable {
+            struct Versions: Decodable { let stable: String? }
+            struct Installation: Decodable { let version: String }
+            let name: String
+            let tap: String
+            let versions: Versions
+            let revision: Int
+            let pinned: Bool
+            let linkedKeg: String?
+            let installed: [Installation]
+        }
+        let formulae: [Formula]
+    }
+
+    private func formula(_ brew: URL, name: String) throws -> FormulaInfo.Formula {
+        let data = try run(brew, ["info", "--json=v2", "--formula", name])
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let info = try decoder.decode(FormulaInfo.self, from: data)
+        guard info.formulae.count == 1, let formula = info.formulae.first,
+            formula.name == name, formula.tap == "homebrew/core"
+        else { throw Problem.formulaChanged }
+        return formula
+    }
+
+    private func upgradeFormula(
+        _ brew: URL, name: String, installed: String, target: String, install: Bool, network: Bool
+    ) throws -> Result {
+        guard network || !install else { return .problem(.network) }
+        let current = try formula(brew, name: name)
+        guard install else {
+            return current.linkedKeg == target && current.installed.contains(where: { $0.version == target })
+                ? .installed(target) : .problem(.unverified)
+        }
+        guard !current.pinned, current.revision == 0, current.versions.stable == target,
+            current.installed.count == 1, current.installed.first?.version == installed,
+            current.linkedKeg == installed
+        else { return .problem(.formulaChanged) }
+        try Task.checkCancellation()
+        _ = try run(brew, ["upgrade", "--formula", name])
+        try Task.checkCancellation()
+        let result = try formula(brew, name: name)
+        guard result.linkedKeg == target, result.installed.contains(where: { $0.version == target })
+        else { return .problem(.unverified) }
+        return .installed(target)
     }
 }

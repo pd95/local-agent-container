@@ -3,6 +3,7 @@ import SwiftUI
 struct GuestDeveloperToolsSection: View {
     let installers: GuestInstallerController
     let session: GuestShutdown.Session?
+    let openSoftwareUpdate: () -> Void
     @State private var installingPackage = false
 
     var body: some View {
@@ -48,7 +49,7 @@ struct GuestDeveloperToolsSection: View {
                 if let active = queue.running, active.package != nil {
                     Text("\(active.target.title) · \(active.title)").foregroundStyle(.secondary)
                 }
-                GuestInstallationQueueView(queue: queue) { edit in
+                GuestInstallationQueueView(queue: queue, openSoftwareUpdate: openSoftwareUpdate) { edit in
                     Task { await installers.editQueue(edit, session: session) }
                 }
                 .disabled(installers.editingQueue)

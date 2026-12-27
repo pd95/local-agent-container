@@ -95,6 +95,95 @@ struct GuestPackageTests {
         #expect(installs.withLock { $0 } == ["two"])
     }
 
+    @Test func upgradesOnlyTheReviewedUnpinnedCoreFormula() throws {
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "demo")
+        let update = GuestSoftwareUpdate(installed: "1.0", source: .formula(request, version: "2.0"))
+        let brew = URL(filePath: GuestHomebrewPackage.executable)
+        let upgrades = Mutex<[[String]]>([])
+        let state = Mutex("1.0")
+        let tools = GuestPackageTools(root: brew, python: nil, brew: brew) { _, arguments in
+            if arguments.first == "upgrade" {
+                upgrades.withLock { $0.append(arguments) }
+                state.withLock { $0 = "2.0" }
+                return Data()
+            }
+            #expect(arguments == ["info", "--json=v2", "--formula", "demo"])
+            let linked = state.withLock { $0 }
+            let installed = linked == "1.0" ? ["1.0"] : ["1.0", "2.0"]
+            let formula: [String: Any] = [
+                "name": "demo", "tap": "homebrew/core", "versions": ["stable": "2.0"], "revision": 0,
+                "pinned": false, "linked_keg": linked, "installed": installed.map { ["version": $0] },
+            ]
+            return try JSONSerialization.data(withJSONObject: ["formulae": [formula]])
+        }
+        #expect(tools.perform(request, install: true, network: false, update: update) == .problem(.network))
+        #expect(tools.perform(request, install: true, network: true, update: update) == .installed("2.0"))
+        #expect(tools.perform(request, install: false, network: false, update: update) == .installed("2.0"))
+        #expect(tools.perform(request, install: true, network: true, update: update) == .problem(.formulaChanged))
+        #expect(upgrades.withLock { $0 } == [["upgrade", "--formula", "demo"]])
+    }
+
+    @Test func rejectsAChangedOrPinnedFormulaAndUnverifiedUpgrade() {
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "demo")
+        let update = GuestSoftwareUpdate(installed: "1.0", source: .formula(request, version: "2.0"))
+        let brew = URL(filePath: GuestHomebrewPackage.executable)
+        for change in ["pinned", "version", "revision", "tap", "ambiguous", "missing", "failure", "canceled"] {
+            let upgrades = Mutex(0)
+            let tools = GuestPackageTools(root: brew, python: nil, brew: brew) { _, arguments in
+                if arguments.first == "upgrade" {
+                    upgrades.withLock { $0 += 1 }
+                    if change == "failure" { throw GuestPackageTools.Problem.failed }
+                    if change == "canceled" { throw CancellationError() }
+                    return Data()
+                }
+                let versions = change == "ambiguous" ? ["1.0", "1.1"] : ["1.0"]
+                let formula: [String: Any] = [
+                    "name": "demo", "tap": change == "tap" ? "other/core" : "homebrew/core",
+                    "versions": ["stable": change == "version" ? "2.1" : "2.0"],
+                    "revision": change == "revision" ? 1 : 0, "pinned": change == "pinned",
+                    "linked_keg": "1.0", "installed": versions.map { ["version": $0] },
+                ]
+                return try JSONSerialization.data(withJSONObject: ["formulae": [formula]])
+            }
+            let result = tools.perform(request, install: true, network: true, update: update)
+            switch change {
+            case "missing": #expect(result == .problem(.unverified))
+            case "failure": #expect(result == .problem(.failed))
+            case "canceled": #expect(result == .problem(.canceled))
+            default:
+                #expect(result == .problem(.formulaChanged))
+                #expect(upgrades.withLock { $0 } == 0)
+            }
+        }
+    }
+
+    @Test func updatesOnlyTheReviewedPythonPackageAndInterpreter() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try makeEnvironment(root.appending(path: "one"))
+        let version = Mutex("1.0")
+        let installs = Mutex<[[String]]>([])
+        let tools = GuestPackageTools(root: root, python: nil, brew: nil) { executable, arguments in
+            let folder = executable.deletingLastPathComponent().deletingLastPathComponent()
+            if arguments.contains("-c") { return try probe(executable, folder: folder) }
+            if arguments.contains("install") {
+                installs.withLock { $0.append(arguments) }
+                version.withLock { $0 = "2.0" }
+                return Data()
+            }
+            return try JSONSerialization.data(withJSONObject: [["name": "demo", "version": version.withLock { $0 }]])
+        }
+        let request = GuestPackageRequest(ecosystem: .python, name: "demo", environment: "one", version: "2.0")
+        let update = GuestSoftwareUpdate(installed: "1.0", source: .python(request, interpreter: "3.13.2"))
+        let stale = GuestSoftwareUpdate(installed: "1.0", source: .python(request, interpreter: "3.12"))
+        #expect(tools.perform(request, install: true, network: true, update: stale) == .problem(.unverified))
+        #expect(tools.perform(request, install: true, network: true, update: update) == .installed("2.0"))
+        #expect(tools.perform(request, install: false, network: false, update: stale) == .problem(.unverified))
+        #expect(tools.perform(request, install: false, network: false, update: update) == .installed("2.0"))
+        #expect(tools.perform(request, install: true, network: true, update: update) == .problem(.unverified))
+        #expect(installs.withLock { $0.count == 1 && $0[0].contains("--no-deps") && $0[0].last == "demo==2.0" })
+    }
+
     @Test func distinguishesMissingBrewFromAnOfflineFormulaRequest() {
         let brew = URL(filePath: GuestHomebrewPackage.executable)
         let request = GuestPackageRequest(ecosystem: .homebrew, name: "jq")

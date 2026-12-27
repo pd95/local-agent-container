@@ -11,6 +11,293 @@ struct VMInstallationQueueTests {
     private let other = GuestInstallerItem(
         id: String(repeating: "b", count: 64), name: "Demo.app", version: "2.0", bytes: 50, kind: .app)
 
+    @Test func updateAllRespectsPinsAndExcludesAmbiguousAndUnmanagedOffers() throws {
+        let check = GuestSoftwareInventory.Check(
+            id: UUID(), session: session, system: .init(release: "26.1", build: "25B1"))
+        let inventory = GuestSoftwareInventory(
+            observedAt: Date(), entries: [.init(id: "codex", name: "Codex", version: "1.0.0", managed: true)],
+            packages: .init(), check: check)
+        let remote = GuestCodexOffer(version: "1.10.0", bytes: 50, digest: item.id)
+        let ambiguous = VMSoftwareReview.offers(
+            inventory: inventory, local: [item, item], remote: [], homebrew: nil)
+        #expect(ambiguous.isEmpty)
+        let offers = VMSoftwareReview.offers(
+            inventory: inventory, local: [item], remote: [remote], homebrew: nil)
+        #expect(offers.map(\.offered) == ["1.10.0", "1.2.3"])
+        var review = VMSoftwareReview(
+            inventory: inventory, check: check, queue: .init(vm: UUID()), offers: offers, issues: [], media: [item])
+        #expect(review.automatic == Array(offers.prefix(1)))
+        try review.queue.edit(.pinUpdate("codex", true), revision: review.queue.revision)
+        #expect(review.automatic.isEmpty)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try review.queue.enqueueUpdates([offers[0]], inventory: inventory, revision: review.queue.revision)
+        }
+        try review.queue.edit(.pinUpdate("codex", false), revision: review.queue.revision)
+        try review.queue.enqueueUpdates(review.automatic, inventory: inventory, revision: review.queue.revision)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try review.queue.edit(.pinUpdate("codex", true), revision: review.queue.revision)
+        }
+        let unmanaged = GuestSoftwareInventory(
+            observedAt: Date(), entries: [.init(id: "codex", name: "Codex", version: "1.0.0")],
+            packages: .init(), check: check)
+        #expect(VMSoftwareReview.offers(inventory: unmanaged, local: [item], remote: [remote], homebrew: nil).isEmpty)
+    }
+
+    @Test func updateAllPreservesManualChoicesAndSkipsPinnedOrOfflineFormulae() throws {
+        let system = VMGuestSystem(release: "26.1", build: "25B1")
+        let target = VMGuestSystem(release: "26.2", build: "25C2")
+        let check = GuestSoftwareInventory.Check(id: UUID(), session: session, system: system, systemOffers: [target])
+        let request = GuestPackageRequest(ecosystem: .homebrew, name: "demo")
+        var packages = GuestPackageTools.Snapshot(homebrew: true)
+        packages.installed[request.identity] = "1.0"
+        let inventory = GuestSoftwareInventory(
+            observedAt: Date(), entries: [.init(id: "codex", name: "Codex", version: "1.0.0", managed: true)],
+            packages: packages, check: check)
+        let catalog = VMHomebrewCatalog.Snapshot(
+            updated: Date(), entries: [.init(kind: .formula, name: "demo", version: "2.0", summary: "")])
+        let offers = VMSoftwareReview.offers(inventory: inventory, local: [item], remote: [], homebrew: catalog)
+        var review = VMSoftwareReview(
+            inventory: inventory, check: check, queue: .init(vm: UUID()), offers: offers, issues: [], media: [item])
+        let os = try #require(offers.first { $0.id == "macOS" })
+        #expect(review.automatic.map(\.id) == ["codex", request.identity.id])
+        #expect(review.addingAll(to: [os]).map(\.id) == ["macOS", "codex", request.identity.id])
+        review.connected = false
+        #expect(review.automatic.map(\.id) == ["codex"])
+        review.connected = true
+        try review.queue.edit(.pinUpdate("homebrew:default:dependency", true), revision: review.queue.revision)
+        #expect(review.automatic.map(\.id) == ["codex"])
+        try review.queue.edit(.pinUpdate("homebrew:default:dependency", false), revision: review.queue.revision)
+        let formula = try #require(review.automatic.last)
+        try review.queue.enqueueUpdates([formula], inventory: inventory, revision: review.queue.revision)
+        #expect(review.queue.next(connected: false) == nil)
+        var otherUser = review.queue
+        let other = GuestShutdown.Session(guestBoot: session.guestBoot, user: 502, app: UUID())
+        let wrongAccount = otherUser.claim(boot: UUID(), session: other)
+        #expect(wrongAccount == nil && otherUser.jobs.first?.state == .failed)
+        let claimed = review.queue.claim(boot: UUID(), session: session)
+        let job = try #require(claimed)
+        let attempt = try #require(job.attempt)
+        var failed = review.queue
+        try failed.finishPackage(
+            job: job.id, attempt: attempt, check: nil, session: session, result: .problem(.failed))
+        try failed.edit(.check(job.id), revision: failed.revision)
+        let checking = failed.claim(boot: UUID(), session: session)
+        let checkID = try #require(checking?.check)
+        #expect(checking?.state == .checking && checking?.attempt == attempt)
+        try failed.finishPackage(
+            job: job.id, attempt: attempt, check: checkID, session: session, result: .installed("2.0"))
+        #expect(failed.jobs.first?.state == .verified && !failed.hasUnverifiedUpdates)
+        var canceled = review.queue
+        try canceled.edit(.cancel(job.id), revision: canceled.revision)
+        try canceled.finishPackage(
+            job: job.id, attempt: attempt, check: nil, session: session, result: .problem(.canceled))
+        try canceled.edit(.check(job.id), revision: canceled.revision)
+        let rejected = canceled.claim(boot: UUID(), session: other)
+        #expect(rejected == nil && canceled.hasUnverifiedUpdates)
+        try review.queue.finishPackage(
+            job: job.id, attempt: attempt, check: nil, session: session, result: .installed("2.1"))
+        #expect(review.queue.jobs.first?.state == .interrupted)
+    }
+
+    @Test func reviewsOnlyNewerExactUpdatesAsOneBatch() throws {
+        let offer = GuestCodexOffer(version: "1.10.0", bytes: 50, digest: item.id)
+        let update = GuestSoftwareUpdate(installed: "1.9.0", source: .download(offer))
+        let request = GuestPackageRequest(ecosystem: .python, name: "demo", environment: "one", version: "2.0")
+        let python = GuestSoftwareUpdate(installed: "1.0", source: .python(request, interpreter: "3.13"))
+        var packages = GuestPackageTools.Snapshot()
+        packages.environments = [.init(name: "one", python: "3.13")]
+        packages.installed[request.identity] = "1.0"
+        var inventory = GuestSoftwareInventory(
+            observedAt: Date(), entries: [.init(id: "codex", name: "Codex", version: "1.9.0", managed: true)],
+            packages: packages,
+            check: .init(id: UUID(), session: session, system: .init(release: "26.1", build: "25B1")))
+        var queue = GuestInstallationQueue(vm: UUID())
+        let revision = queue.revision
+        #expect(!GuestSoftwareUpdate.newer("1.0.0", than: "1"))
+        #expect(!GuestSoftwareUpdate.newer("2.0-beta", than: "1"))
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.enqueueUpdates([update, update], inventory: inventory, revision: revision)
+        }
+        inventory.packages?.incomplete = true
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.enqueueUpdates([update, python], inventory: inventory, revision: revision)
+        }
+        inventory.packages = packages
+        inventory.packages?.installed[request.identity] = "1.1"
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.enqueueUpdates([update, python], inventory: inventory, revision: revision)
+        }
+        #expect(queue.jobs.isEmpty && queue.revision == revision)
+        inventory.packages = packages
+        try queue.enqueueUpdates([update, python], inventory: inventory, revision: revision)
+        #expect(queue.jobs.first?.downloadPinned == true && queue.jobs.first?.offer == offer)
+        #expect(queue.jobs.last?.prerequisite == queue.jobs.first?.id)
+        #expect(queue.next?.update == update)
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try queue.enqueueUpdates([python], inventory: inventory, revision: revision)
+        }
+    }
+
+    @Test func runnerRequiresFreshUpdateEvidenceBeforeDispatch() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        let directory = library.instance(store.vm)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(
+            catalog: .init(library: library), session: directory.appending(path: "session"))
+        try storage.prepare()
+        var supported = false
+        let service = VMInstallerService(
+            storage: storage, current: { session }, queue: store, boot: UUID(),
+            packagesSupported: { true }, updatesSupported: { supported }, networkConnected: { true }, report: { _ in })
+        let request = GuestPackageRequest(ecosystem: .python, name: "demo", environment: "one", version: "2.0")
+        let update = GuestSoftwareUpdate(installed: "1.0", source: .python(request, interpreter: "3.13"))
+        var packages = GuestPackageTools.Snapshot()
+        packages.environments = [.init(name: "one", python: "3.13")]
+        packages.installed[request.identity] = "1.0"
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        let review = UUID()
+        #expect(!service.requestInventory(session: session, check: review))
+        supported = true
+        #expect(service.requestInventory(session: session, check: review))
+        guard case .checkSystemUpdates(review) = await service.handle(poll) else {
+            Issue.record("Missing review")
+            return
+        }
+        let system = VMGuestSystem(release: "26.1", build: "25B1")
+        let report = GuestInstallerWire.Operation.inventory(
+            [], packages: packages, check: .init(id: review, session: session, system: system))
+        let first = GuestInstallerWire.Request(session: session, operation: report)
+        guard case .accepted = await service.handle(first) else {
+            Issue.record("Missing inventory")
+            return
+        }
+        let revision = try store.read().revision
+        #expect(throws: AgentVMError.self) {
+            try service.enqueueUpdates([update], session: session, check: UUID(), revision: revision)
+        }
+        try service.enqueueUpdates([update], session: session, check: review, revision: revision)
+        #expect(throws: AgentVMError.self) {
+            try service.enqueueUpdates([update], session: session, check: review, revision: revision)
+        }
+        supported = false
+        guard case .failed = await service.handle(poll) else {
+            Issue.record("An older Guest could claim the update")
+            return
+        }
+        supported = true
+        guard case .checkInventory(let challenge) = await service.handle(poll), challenge != review else {
+            Issue.record("Missing dispatch check")
+            return
+        }
+        guard case .failed = await service.handle(first) else {
+            Issue.record("Replayed check accepted")
+            return
+        }
+        packages.installed[request.identity] = "1.1"
+        let changed = GuestInstallerWire.Operation.inventory(
+            [], packages: packages, check: .init(id: challenge, session: session, system: system))
+        _ = await service.handle(.init(session: session, operation: changed))
+        guard case .accepted = await service.handle(poll) else {
+            Issue.record("Dispatched a stale update")
+            return
+        }
+        #expect(try store.read().jobs.first?.state == .failed)
+        let failed = try store.read()
+        let id = try #require(failed.jobs.first?.id)
+        _ = try service.editQueue(.retry(id), revision: failed.revision, session: session)
+        guard case .checkInventory = await service.handle(poll) else {
+            Issue.record("Retry did not request a fresh check")
+            return
+        }
+        _ = await service.handle(.init(session: session, operation: .inventoryFailed))
+        guard case .accepted = await service.handle(poll) else {
+            Issue.record("Failed check repeated or dispatched")
+            return
+        }
+        #expect(try store.read().jobs.first?.state == .failed)
+        _ = try service.editQueue(.cancel(id), revision: store.read().revision, session: session)
+        let canceled = try store.read()
+        #expect(!canceled.hasUnfinishedWork && !canceled.hasUnverifiedUpdates)
+        let replacement = GuestSoftwareUpdate(installed: "1.1", source: update.source)
+        let newCheck = UUID()
+        #expect(service.requestInventory(session: session, check: newCheck))
+        guard case .checkSystemUpdates(newCheck) = await service.handle(poll) else {
+            Issue.record("Missing replacement review")
+            return
+        }
+        let current = GuestInstallerWire.Operation.inventory(
+            [], packages: packages, check: .init(id: newCheck, session: session, system: system))
+        _ = await service.handle(.init(session: session, operation: current))
+        try service.enqueueUpdates([replacement], session: session, check: newCheck, revision: canceled.revision)
+        #expect(try store.read().next?.update == replacement)
+    }
+
+    @Test func runnerResumesGuidedUpdateOnceAfterGuestRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        let directory = library.instance(store.vm)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(
+            catalog: .init(library: library), session: directory.appending(path: "session"))
+        try storage.prepare()
+        var current = session
+        let service = VMInstallerService(
+            storage: storage, current: { current }, queue: store, boot: UUID(),
+            updatesSupported: { true }, report: { _ in })
+        let before = VMGuestSystem(release: "26.1", build: "25B1")
+        let target = VMGuestSystem(release: "26.2", build: "25C2")
+        let update = GuestSoftwareUpdate(installed: before.release, source: .macOS(from: before, to: target))
+        let initial = GuestSoftwareInventory(
+            observedAt: Date(), entries: [], packages: .init(),
+            check: .init(id: UUID(), session: current, system: before))
+        try store.update { try $0.enqueueUpdates([update], inventory: initial, revision: $0.revision) }
+        let poll = GuestInstallerWire.Request(session: current, operation: .poll)
+        guard case .checkInventory(let first) = await service.handle(poll) else {
+            Issue.record("Missing preflight")
+            return
+        }
+        let report = GuestInstallerWire.Operation.inventory(
+            [], packages: .init(), check: .init(id: first, session: current, system: before))
+        _ = await service.handle(.init(session: current, operation: report))
+        _ = await service.handle(poll)
+        #expect(try store.read().awaitingApproval != nil && !service.busy)
+        current = .init(guestBoot: UUID(), user: current.user, app: UUID())
+        service.observe(current)
+        let resumed = GuestInstallerWire.Request(session: current, operation: .poll)
+        guard case .checkInventory(let second) = await service.handle(resumed), second != first else {
+            Issue.record("Missing restart check")
+            return
+        }
+        let stale = GuestInstallerWire.Operation.inventory(
+            [], packages: .init(), check: .init(id: second, session: current, system: before))
+        _ = await service.handle(.init(session: current, operation: stale))
+        _ = await service.handle(resumed)
+        guard case .accepted = await service.handle(resumed) else {
+            Issue.record("Repeated the restart check")
+            return
+        }
+        let pending = try store.read()
+        let id = try #require(pending.awaitingApproval?.id)
+        _ = try service.editQueue(.check(id), revision: pending.revision, session: current)
+        guard case .checkInventory(let third) = await service.handle(resumed), third != second else {
+            Issue.record("Missing explicit recheck")
+            return
+        }
+        let result = GuestInstallerWire.Operation.inventory(
+            [], packages: .init(), check: .init(id: third, session: current, system: target))
+        _ = await service.handle(.init(session: current, operation: result))
+        _ = await service.handle(resumed)
+        let final = try store.read()
+        #expect(final.jobs.count == 1 && final.jobs.first?.state == .verified && !final.hasUnverifiedUpdates)
+    }
+
     @Test func expiredPickerUsesCurrentCapabilityOnlyForTheSameGuestSession() {
         var selected = VMBoot(id: UUID(), networkConnected: false)
         let build = GuestBuild(identity: Data(repeating: 1, count: 20))
