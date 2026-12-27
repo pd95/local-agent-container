@@ -129,6 +129,10 @@ struct ManagerView: View {
                         let requests = model.boots[record.id]?.attention(for: record.id) ?? []
                         HStack {
                             Label(record.name, systemImage: "macwindow")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(record.name)
+                                .accessibilityLabel(record.name)
                             if !requests.isEmpty {
                                 Spacer()
                                 Image(systemName: "bell.badge.fill")
@@ -539,7 +543,7 @@ struct ManagerView: View {
         let plan = model.setupPlans[record.id]
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
-                Text(record.name).font(.title2.bold()).lineLimit(1).help(record.name)
+                Text(record.name).font(.title2.bold()).lineLimit(1).truncationMode(.middle).help(record.name)
                 if !state.setupActive {
                     Text(state.starting ? "Starting…" : (boot == nil ? "Stopped" : "Running"))
                         .foregroundStyle(.secondary)
@@ -560,7 +564,8 @@ struct ManagerView: View {
                             get: { temporaryInfo == record.id }, set: { temporaryInfo = $0 ? record.id : nil })
                     ) {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Temporary VM").font(.headline)
+                            Text(record.name).font(.headline).fixedSize(horizontal: false, vertical: true)
+                            Text("Temporary VM").foregroundStyle(.secondary)
                             Text(record.temporaryDisposalNotice)
                             Text(
                                 VMAdministratorKeychain.accessGroup == nil
