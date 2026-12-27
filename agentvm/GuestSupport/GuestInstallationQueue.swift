@@ -103,6 +103,9 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         }
 
         var title: String {
+            if let reason = progress?.mediaFailure, let media, state == .failed || state == .interrupted {
+                return "\(media.name) · \(reason.message)"
+            }
             if let update, let problem = downloadProblem, state == .failed {
                 return "\(update.installed) → \(update.offered ?? "?") · \(problem)"
             }
@@ -400,10 +403,14 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
     func replacements(for item: GuestInstallerItem) -> [Job] {
         jobs.filter {
-            $0.media?.kind == item.kind && $0.offer == nil && $0.update == nil
+            $0.dismissed != true && $0.media?.kind == item.kind && $0.offer == nil && $0.update == nil
                 && ($0.state == .failed && $0.expectedXcode == nil
                     || $0.state == .interrupted && $0.checkInconclusive == true)
         }
+    }
+
+    func canReplace(_ job: Job, with item: GuestInstallerItem) -> Bool {
+        replacements(for: item).contains(job)
     }
 
     mutating func edit(_ edit: Edit, revision expected: UUID) throws {

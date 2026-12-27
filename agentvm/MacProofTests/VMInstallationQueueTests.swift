@@ -11,6 +11,120 @@ struct VMInstallationQueueTests {
     private let other = GuestInstallerItem(
         id: String(repeating: "b", count: 64), name: "Demo.app", version: "2.0", bytes: 50, kind: .app)
 
+    @Test func missingAndChangedInstallersKeepTheSameRecoveryTarget() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        try storage.prepare()
+        let source = root.appending(path: "Proof.zip")
+        try Data([0x50, 0x4b, 0x03, 0x04]).write(to: source)
+        let item = try storage.catalog.importInstaller(source)
+        let entry = try #require(try storage.catalog.entries().first)
+        try FileManager.default.removeItem(at: entry.url)
+        let service = VMInstallerService(
+            storage: storage, current: { session }, queue: store, boot: UUID(), report: { _ in })
+        _ = try service.editQueue(.install(item), revision: store.read().revision, session: session)
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        for reason in [GuestInstallerWire.Progress.MediaFailure.unavailable, .changed] {
+            guard case .install(let attempt, _) = await service.handle(poll) else {
+                Issue.record("Expected installation")
+                return
+            }
+            let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: item.id)
+            guard case .failed = await service.handle(.init(session: session, operation: prepare)) else {
+                Issue.record("Expected staging failure")
+                return
+            }
+            let job = try #require(try store.read().jobs.first)
+            #expect(job.state == .interrupted && job.progress?.mediaFailure == reason)
+            #expect(job.title.contains(item.name) && job.title.contains(reason.message))
+            let original = try store.read()
+            #expect(!original.canReplace(job, with: item))
+            _ = try service.editQueue(.check(job.id), revision: original.revision, session: session)
+            guard case .check(let id, let current, let token, _) = await service.handle(poll) else {
+                Issue.record("Expected readback")
+                return
+            }
+            let result = GuestInstallerWire.Operation.checked(job: id, attempt: current, check: token, result: .unknown)
+            _ = await service.handle(.init(session: session, operation: result))
+            let queue = try store.read()
+            let retry = try #require(queue.jobs.first)
+            #expect(queue.canReplace(retry, with: item) && !queue.canReplace(job, with: item))
+            if reason == .unavailable {
+                try Data([0x50, 0x4b, 0x03, 0x04, 0x01]).write(to: entry.url)
+                _ = try service.editQueue(.retryUnverified(id), revision: queue.revision, session: session)
+            } else {
+                let replacement = try #require(try storage.catalog.catalog().first)
+                #expect(replacement.id != item.id)
+                let stale = GuestInstallerWire.Operation.edit(
+                    .replaceInstaller(id, replacement), revision: original.revision)
+                guard case .failed = await service.handle(.init(session: session, operation: stale)) else {
+                    Issue.record("A stale replacement was accepted.")
+                    return
+                }
+                #expect(try store.read() == queue)
+                let changed = try service.editQueue(
+                    .replaceInstaller(id, replacement), revision: queue.revision, session: session)
+                #expect(changed.jobs.count == 1 && changed.jobs.first?.id == id)
+                #expect(changed.jobs.first?.media == replacement && changed.jobs.first?.progress == nil)
+            }
+        }
+        await service.stop()
+    }
+
+    @Test func expiredOrReplacedChooserCannotResumeInstallation() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        try storage.prepare()
+        let source = root.appending(path: "Proof.zip")
+        try Data([0x50, 0x4b, 0x03, 0x04]).write(to: source)
+        let item = try storage.catalog.importInstaller(source)
+        var current = session
+        let service = VMInstallerService(
+            storage: storage, current: { current }, queue: store, boot: UUID(), report: { _ in })
+        _ = try service.editQueue(.install(item), revision: store.read().revision, session: session)
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        guard case .install(let attempt, _) = await service.handle(poll) else {
+            Issue.record("Expected installation")
+            return
+        }
+        let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: item.id)
+        guard case .ready = await service.handle(.init(session: session, operation: prepare)) else {
+            Issue.record("Expected staged installer")
+            return
+        }
+        for operation in [GuestInstallerWire.Operation.release(request: attempt), .attention(request: attempt)] {
+            guard case .accepted = await service.handle(.init(session: session, operation: operation)) else {
+                Issue.record("Expected active chooser")
+                return
+            }
+        }
+        let continuation = GuestInstallerWire.Operation.continuing(request: attempt)
+        let stale = GuestInstallerWire.Request(session: session, operation: continuation)
+        let wrong = GuestInstallerWire.Operation.continuing(request: UUID())
+        guard case .failed = await service.handle(.init(session: session, operation: wrong)) else {
+            Issue.record("Accepted another request")
+            return
+        }
+        current = .init(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        service.observe(current)
+        guard case .failed = await service.handle(stale) else {
+            Issue.record("Accepted a stale chooser")
+            return
+        }
+        #expect(try store.read().jobs.first?.state == .interrupted)
+        await service.stop()
+    }
+
     @Test func updateAllRespectsPinsAndExcludesAmbiguousAndUnmanagedOffers() throws {
         let check = GuestSoftwareInventory.Check(
             id: UUID(), session: session, system: .init(release: "26.1", build: "25B1"))
@@ -512,6 +626,33 @@ struct VMInstallationQueueTests {
         #expect(repeated?.launchForSetup == nil && repeated?.check == first?.check)
         let restarted = queue.claim(boot: UUID(), session: session)
         #expect(restarted?.launchForSetup == nil && restarted?.check != first?.check)
+    }
+
+    @Test func queuePresentationPrioritizesActiveAndUnresolvedWorkWithoutReorderingJobs() throws {
+        var queue = GuestInstallationQueue(vm: UUID())
+        let boot = UUID()
+        try queue.edit(.add(item), revision: queue.revision)
+        let firstClaim = queue.claim(boot: boot, session: session)
+        let first = try #require(firstClaim)
+        let attempt = try #require(first.attempt)
+        queue.record(.init(request: attempt, item: item.id, phase: .complete, version: item.version), session: session)
+        try queue.edit(.add(other), revision: queue.revision)
+        let secondClaim = queue.claim(boot: boot, session: session)
+        let second = try #require(secondClaim)
+        let failed = try #require(second.attempt)
+        queue.record(.init(request: failed, item: other.id, phase: .failed), session: session)
+        try queue.edit(.add(item), revision: queue.revision)
+        let activeClaim = queue.claim(boot: boot, session: session)
+        let active = try #require(activeClaim)
+        try queue.edit(.installOnline(.commandLineTools, after: active.id), revision: queue.revision)
+        let waiting = try #require(queue.jobs.last)
+        let display = queue.display
+        #expect(display.jobs.map(\.id) == [active.id, second.id, waiting.id, first.id])
+        #expect(queue.jobs.map(\.id) == [first.id, second.id, active.id, waiting.id])
+        #expect(display.title == "Installation Queue · 1 active · 1 needs attention · 1 waiting · 1 past")
+        try queue.edit(.discard(second.id), revision: queue.revision)
+        #expect(queue.display.attention.isEmpty)
+        #expect(queue.display.jobs.map(\.id) == [active.id, waiting.id, first.id])
     }
 
     @Test func keepsPauseAndChecksInterruptedWorkBeforeDispatchingAnotherJob() throws {

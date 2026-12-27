@@ -24,9 +24,13 @@ struct GuestPermissionGuide: View {
                 detail: "Allows access to protected files. Enable it only for the app that needs those files.")
             permission(
                 "Automation", status: "Per app",
-                detail: "Review the specific target app. Guest uses System Events for shutdown and restart.")
-            Text("Checks apply to AgentVM-Guest. A command or helper may need its own permission.")
-                .foregroundStyle(.secondary)
+                detail: "For shutdown and restart, check AgentVM-Guest → System Events.")
+            Text(
+                "These checks cover AgentVM-Guest.app. Its command and installer workers run from the same app. "
+                    + "Check the actual command or helper separately. Access can differ."
+            )
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("Open Privacy & Security…", action: openSettings)
                 Button("Recheck", action: check)

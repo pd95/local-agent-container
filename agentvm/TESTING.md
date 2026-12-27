@@ -384,9 +384,11 @@ workspace. Use both Codex archives listed above for the first two tests.
   latest and exact versions, clean shutdown of the dedicated installation
   boot and a clone with an empty queue.
 - `VMGuestCommandProofTests/routesClosedConsoleInstallationApproval()`
-  sends a synthetic ZIP with two apps to the first VM. When its console
-  opens, choose **Cancel** in Guest. Check that the pending request clears
-  and the other VM stays headless. This test invokes the same routing
+  sends a synthetic ZIP with two apps to each VM. Both consoles stay closed
+  across multiple heartbeat intervals. Choose **Cancel** when the first
+  console opens. The second VM stays headless until its own request opens
+  the console. Select **Second.app** and choose **Install**. The test
+  checks the two outcomes, inventory and stale actions. It invokes the same routing
   path as the notification action. To test macOS delivery separately,
   enable VM notifications in Manager and click the background alert.
 

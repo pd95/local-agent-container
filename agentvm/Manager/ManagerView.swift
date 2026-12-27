@@ -129,6 +129,11 @@ struct ManagerView: View {
                         let requests = model.boots[record.id]?.attention(for: record.id) ?? []
                         HStack {
                             Label(record.name, systemImage: "macwindow")
+                                .lineLimit(2)
+                                .truncationMode(.head)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .help(record.name)
+                                .accessibilityLabel(record.name)
                             if !requests.isEmpty {
                                 Spacer()
                                 Image(systemName: "bell.badge.fill")
@@ -539,7 +544,7 @@ struct ManagerView: View {
         let plan = model.setupPlans[record.id]
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
-                Text(record.name).font(.title2.bold()).lineLimit(1).help(record.name)
+                Text(record.name).font(.title2.bold()).lineLimit(1).truncationMode(.middle).help(record.name)
                 if !state.setupActive {
                     Text(state.starting ? "Starting…" : (boot == nil ? "Stopped" : "Running"))
                         .foregroundStyle(.secondary)
@@ -560,7 +565,8 @@ struct ManagerView: View {
                             get: { temporaryInfo == record.id }, set: { temporaryInfo = $0 ? record.id : nil })
                     ) {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Temporary VM").font(.headline)
+                            Text(record.name).font(.headline).fixedSize(horizontal: false, vertical: true)
+                            Text("Temporary VM").foregroundStyle(.secondary)
                             Text(record.temporaryDisposalNotice)
                             Text(
                                 VMAdministratorKeychain.accessGroup == nil
@@ -651,12 +657,19 @@ struct ManagerView: View {
                             .help(boot.liveGuestBuild()?.installed.details ?? "Build information unavailable")
                     }
                     if let reading = boot.liveComputerName() {
-                        metadata("Guest Computer Name", reading.computer ?? "Unavailable")
-                        metadata("Bonjour Hostname", reading.local.map { $0 + ".local" } ?? "Unavailable")
-                        if let guidance = reading.guidance(for: .init(vm: record.id, name: record.name)) {
+                        let target = GuestComputerName(vm: record.id, name: record.name)
+                        let showRequested = target.isValid && !reading.matches(target)
+                        nameComparison(
+                            "Guest Computer Name", current: reading.computer,
+                            requested: showRequested ? target.computer : nil)
+                        nameComparison(
+                            "Bonjour Hostname", current: reading.local.map { $0 + ".local" },
+                            requested: showRequested ? target.local + ".local" : nil)
+                        if let guidance = reading.guidance(for: target) {
                             HStack {
                                 Text(guidance).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 Button("Open Console") { model.request(.console, for: record, bootID: boot.id) }
+                                    .help("Choose Apply Names in AgentVM-Guest.")
                             }
                         }
                     }
@@ -786,7 +799,10 @@ struct ManagerView: View {
                         if state.automatic {
                             Text("Guest setup complete. Temporary SSH is off.")
                                 .foregroundStyle(.secondary)
-                        } else if record.setupPlan == nil, boot.guestSetupCompleted != true, !pendingRefresh {
+                        } else if record.setupPlan == nil, boot.guestSetupCompleted != true, !pendingRefresh,
+                            !boot.guestIsConnected(),
+                            !boot.waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime)
+                        {
                             Text(
                                 """
                                 After signing in to macOS, open AgentVM-Guest from \
@@ -1160,6 +1176,9 @@ struct ManagerView: View {
             if boot.guestIsConnected() {
                 return "Use the Refresh checklist in AgentVM-Guest or shut down normally to save your changes."
             }
+            if boot.waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime) {
+                return "Waiting for AgentVM-Guest to connect before continuing the refresh."
+            }
             if ((boot.guestSystem?.version ?? record.guestVersion)?.major ?? 0) >= 15 {
                 return "Sign in and open AgentVM-Guest to continue the refresh."
             }
@@ -1451,7 +1470,23 @@ struct ManagerView: View {
 
     private func guestStatusLabel(for boot: VMBoot, refreshing: Bool) -> String {
         if boot.guestIsConnected() { return boot.guestStatus }
+        if boot.waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime) {
+            return "Connecting…"
+        }
         return refreshing || boot.guestSetupCompleted == true ? "Disconnected" : "Setup in progress"
+    }
+
+    private func nameComparison(_ label: String, current: String?, requested: String?) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text((requested == nil ? "" : "Current · ") + (current ?? "Unavailable"))
+                if let requested {
+                    Text("Requested · \(requested)").foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func metadata(_ label: String, _ value: String) -> some View {

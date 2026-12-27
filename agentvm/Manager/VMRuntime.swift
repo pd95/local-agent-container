@@ -49,6 +49,8 @@ struct VMBoot: Codable, Equatable, Sendable {
     var administrator: GuestAdministratorVerification.Status?
     var administratorControl: String?
     var lastGuestContact: TimeInterval?
+    var waitingForFirstGuestUntil: TimeInterval?
+    var waitingForFirstBuildUntil: TimeInterval?
     var guestDetails: GuestDetails?
     var guestSystem: VMGuestSystem?
     var guestBuild: GuestBuild.Report?
@@ -121,10 +123,16 @@ struct VMBoot: Codable, Equatable, Sendable {
         if unattendedUse == .configured, let settings = liveSessionSettings(),
             settings.unattendedReadiness != true, let session = shutdownSession
         {
-            let message =
-                settings.automaticLogin == .thisUser
-                ? "Review Lock Screen Password in Guest. Current value: \(settings.idleLockPassword.text)."
-                : "Review Automatic Login and Lock Screen Password in Guest."
+            let message: String
+            if settings.automaticLogin != .thisUser {
+                message = "Review Automatic Login and Lock Screen Password in AgentVM-Guest."
+            } else if settings.idleLockPassword == .unavailable {
+                message = "Lock Screen Password unavailable. Check System Settings → Lock Screen in Guest."
+            } else {
+                message =
+                    "Lock Screen Password: expected Never, now \(settings.idleLockPassword.text). "
+                    + "Wake may require a password. Open System Settings → Lock Screen in Guest."
+            }
             requests.append(
                 .init(
                     id: .init(vm: vm, boot: id, workflow: session.app, reason: .unattendedUse),
@@ -198,7 +206,15 @@ struct VMBoot: Codable, Equatable, Sendable {
         return computerName
     }
 
+    func waitingForFirstGuest(at uptime: TimeInterval) -> Bool {
+        guard let deadline = waitingForFirstGuestUntil, lastGuestContact == nil, startupUpdateFailure == nil,
+            startupWarning == nil, shutdown == nil
+        else { return false }
+        return (0...45).contains(deadline - uptime)
+    }
+
     var guestStatus: String {
+        if waitingForFirstGuest(at: ProcessInfo.processInfo.systemUptime) { return "Connecting…" }
         guard guestIsConnected() else { return "Disconnected" }
         guard let report = liveGuestBuild() else { return "Connected · Version unavailable" }
         return "Connected · \(report.installed.label)"
@@ -217,8 +233,14 @@ struct VMBoot: Codable, Equatable, Sendable {
         guard shutdown == nil else { return nil }
         if guestUpdate == .launching { return "Updating AgentVM-Guest…" }
         if guestUpdate == .reconnecting { return "Waiting for AgentVM-Guest to reconnect…" }
+        if waitingForFirstGuest(at: uptime) { return "Waiting for AgentVM-Guest to connect…" }
         if !guestIsConnected(at: uptime) { return "Open Console, sign in if needed and open AgentVM-Guest." }
         let report = liveGuestBuild(at: uptime)
+        if report == nil, let deadline = waitingForFirstBuildUntil, (0...5).contains(deadline - uptime),
+            startupWarning == nil, startupUpdateFailure == nil
+        {
+            return "Waiting for AgentVM-Guest version information…"
+        }
         if pendingInstallerJob != nil, report?.matchesInstallerBuild == false {
             if canUpdateGuest(at: uptime) {
                 return "Installation is waiting for a matching signed build. Choose Update Guest… in Manager."
@@ -1041,6 +1063,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     })
                 boot.xcodeMCPControl = xcodeMCPController?.path
             }
+            if runtime.record.supportsAgentVMGuest, isOrdinarySession {
+                boot.waitingForFirstGuestUntil = ProcessInfo.processInfo.systemUptime + 45
+            }
             guestStatus = GuestStatusListener(
                 device: device, requestsDetails: runtime.record.temporaryTest == true,
                 setupPlan: { [weak self] in self?.guestSetupSnapshot },
@@ -1611,6 +1636,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         let uptime = ProcessInfo.processInfo.systemUptime
         boot.observeClock(contact, at: uptime)
         boot.lastGuestContact = uptime
+        if boot.waitingForFirstGuestUntil != nil { boot.waitingForFirstBuildUntil = uptime + 5 }
+        boot.waitingForFirstGuestUntil = nil
         if contact.checkedSystem, xcodeMCPController?.active != true {
             boot.xcodeMCP = contact.xcodeMCP
             boot.xcodeMCPObservedAt = contact.xcodeMCP == nil ? nil : boot.lastGuestContact
@@ -1621,6 +1648,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.computerName = contact.computerName
             boot.guestBuild = contact.guestBuild
             if boot.guestBuild?.offered != offeredGuest { boot.guestBuild?.offered = nil }
+            if boot.guestBuild != nil { boot.waitingForFirstBuildUntil = nil }
             boot.guestBuildObservedAt = boot.guestBuild == nil ? nil : uptime
             checkInstallerBuild()
             if let report = boot.liveGuestBuild(), report.session != boot.guestUpdateSession {

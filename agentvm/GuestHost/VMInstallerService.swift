@@ -39,7 +39,8 @@ struct VMInstallerStorage: Sendable {
             media = .init(item: selected, digest: item, fileName: "Xcode.app", resumeXcode: installed)
         } else {
             media = try catalog.stage(
-                item, at: work, request: request, xcodeAgreement: job?.xcodeAgreement, nativeSession: job?.session)
+                item, at: work, request: request, xcodeAgreement: job?.xcodeAgreement, nativeSession: job?.session,
+                expectedName: job?.media?.name)
         }
         try publish(work, request: request)
         return media
@@ -612,7 +613,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         }
     }
 
-    func abandon(_ id: UUID) {
+    func abandon(_ id: UUID, mediaFailure: GuestInstallerWire.Progress.MediaFailure? = nil) {
         guard var active, active.progress.request == id, active.progress.busy else { return }
         worker?.cancel()
         pending = nil
@@ -620,6 +621,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         try? storage.release(id)
         installerLease = nil
         active.progress.phase = .failed
+        active.progress.mediaFailure = mediaFailure
         self.active = active
         deadline = nil
         publish(active.progress)
@@ -864,7 +866,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 return .accepted
             case .continuing(let id):
                 guard var active, active.session == request.session, active.progress.request == id,
-                    active.progress.phase == .attention
+                    active.progress.phase == .attention, let deadline, .now < deadline
                 else { return .failed("The installer request ended.") }
                 active.progress.phase = .verifying
                 self.active = active
@@ -917,7 +919,11 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             if case .poll = request.operation, let error = error as? AgentVMError {
                 return .failed(error.localizedDescription)
             }
-            if case .prepare(let id, _) = request.operation { abandon(id) }
+            if case .prepare(let id, _) = request.operation, active?.progress.phase == .preparing {
+                let reason = error as? Wire.Progress.MediaFailure ?? .copyFailed
+                abandon(id, mediaFailure: reason)
+                return .failed(reason.message)
+            }
             if case .inventory = request.operation {
                 finishCheck(session: request.session)
                 inventoryStatus("Could not save Installed Software. Try Refresh again.")

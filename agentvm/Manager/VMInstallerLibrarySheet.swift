@@ -69,6 +69,7 @@ struct VMInstallerLibrarySheet: View {
     let library: VMLibrary
     var target: (VMRecord, VMBoot?)?
     var draft: Binding<GuestInstallationQueue>?
+    var recovery: GuestInstallationQueue.Job?
     private var selectingSoftware: Bool { target != nil || draft != nil }
     @Environment(\.dismiss) private var dismiss
     @State private var items: [GuestInstallerItem] = []
@@ -106,7 +107,7 @@ struct VMInstallerLibrarySheet: View {
             if selectingSoftware {
                 GuestInstallerPicker(
                     items: items, product: $product, selection: $selected, source: $source,
-                    latestCompatible: $latestCompatible, queue: queue, replacement: $replacement)
+                    latestCompatible: $latestCompatible, queue: queue, replacement: $replacement, recovery: recovery)
             } else {
                 if items.isEmpty && !busy {
                     Text("Import an installer or copy it into the Software folder in Finder.")
@@ -128,7 +129,7 @@ struct VMInstallerLibrarySheet: View {
                         download = Task { await downloadCodex(offer, latest: latest, reapprove: reapprove) }
                     })
             }
-            if let queue, replacement == nil {
+            if let queue, replacement == nil, recovery == nil {
                 GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
                 if source == .library && product == .codex && selected != nil {
                     versionOptions
@@ -164,15 +165,16 @@ struct VMInstallerLibrarySheet: View {
                 if selectingSoftware, source == .library,
                     let item = GuestInstallerPicker.selected(in: items, product: product, id: selected)
                 {
-                    Button(replacement != nil ? "Retry with Selected Installer" : installTitle(item, boot: target?.1)) {
+                    let retry = recovery?.id ?? replacement
+                    Button(retry != nil ? "Retry with Selected Installer" : installTitle(item, boot: target?.1)) {
                         let edit: GuestInstallationQueue.Edit =
-                            replacement.map { .replaceInstaller($0, item) }
+                            retry.map { .replaceInstaller($0, item) }
                             ?? (item.kind == .codex && latestCompatible
                                 ? .latestCodex(after: prerequisite) : .install(item, after: prerequisite))
                         Task { await submit(edit) }
                     }
                     .disabled(
-                        queue == nil
+                        queue == nil || (recovery.map { queue?.canReplace($0, with: item) != true } ?? false)
                             || (item.kind == .xcode && target?.1 != nil
                                 && target?.1?.liveGuestBuild()?.supportsXcodeSetup != true)
                     )
@@ -202,6 +204,7 @@ struct VMInstallerLibrarySheet: View {
             }
         }
         .task {
+            if let recovery { product = recovery.media?.kind.tool }
             if let (record, _) = target {
                 connected = record.connectsNetworkOnStart
                 guestCommands = record.allowsGuestCommandsOnStart
@@ -321,12 +324,16 @@ struct VMInstallerLibrarySheet: View {
             items = result.0
             if let imported = result.1 {
                 if selectingSoftware {
-                    product = imported.kind.tool
+                    if recovery == nil { product = imported.kind.tool }
                     latestCompatible = false
                 }
                 selected = imported.id
             } else if !items.contains(where: { $0.id == selected }) {
-                selected = selectingSoftware ? items.first(where: { $0.kind.tool == product })?.id : items.first?.id
+                if recovery != nil {
+                    selected = nil
+                } else {
+                    selected = selectingSoftware ? items.first(where: { $0.kind.tool == product })?.id : items.first?.id
+                }
             }
         } catch {
             problem = error.localizedDescription
@@ -386,6 +393,7 @@ struct VMInstallationQueueView: View {
     @State private var problem: String?
     @State private var editing = false
     @State private var installingPackage = false
+    @State private var recovery: GuestInstallationQueue.Job?
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -406,7 +414,7 @@ struct VMInstallationQueueView: View {
                             }
                         }
                 }
-                GuestInstallationQueueView(queue: queue, stopped: boot == nil) { edit in
+                GuestInstallationQueueView(queue: queue, stopped: boot == nil, replace: { recovery = $0 }) { edit in
                     Task {
                         editing = true
                         defer { editing = false }
@@ -424,6 +432,9 @@ struct VMInstallationQueueView: View {
                     }
                 }
                 .disabled(editing || (boot != nil && boot?.liveGuestBuild()?.supportsQueue != true))
+                .sheet(item: $recovery) { job in
+                    VMInstallerLibrarySheet(library: runtime.library, target: (runtime.record, boot), recovery: job)
+                }
             }
             if let problem { Text(problem).foregroundStyle(.red) }
         }

@@ -95,6 +95,18 @@ enum GuestInstallerWire {
     }
 
     struct Progress: Codable, Equatable, Sendable {
+        enum MediaFailure: String, Codable, Error, Sendable {
+            case unavailable, changed, copyFailed
+
+            var message: String {
+                switch self {
+                case .unavailable: "The installer is missing or unreadable."
+                case .changed: "The library has a different file with this name."
+                case .copyFailed: "Couldn’t prepare or verify the installer copy."
+                }
+            }
+        }
+
         enum Phase: String, Codable, Sendable {
             case waiting, preparing, installing, attention, verifying, complete, manual, failed
         }
@@ -107,6 +119,7 @@ enum GuestInstallerWire {
         var needsFirstLaunch: Bool?
         var xcodeBuild: GuestXcodeBuild?
         var setupProblem: String?
+        var mediaFailure: MediaFailure?
         var approvalTool: GuestDeveloperTool?
 
         var busy: Bool { phase != .complete && phase != .failed && phase != .manual }
@@ -124,7 +137,8 @@ enum GuestInstallerWire {
                 if needsFirstLaunch == true { return "Open Xcode to finish setup." }
                 return version.map { "Installed \($0)" } ?? "Installed"
             case .manual: return "Finish in Guest. Installation unverified."
-            case .failed: return setupProblem ?? "Installation unconfirmed. Check Guest before retrying."
+            case .failed:
+                return mediaFailure?.message ?? setupProblem ?? "Installation unconfirmed. Check Guest before retrying."
             }
         }
     }
