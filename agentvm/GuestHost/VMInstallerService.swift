@@ -33,11 +33,13 @@ struct VMInstallerStorage: Sendable {
             guard let selected = job.media, selected.kind == .xcode, selected.id == item,
                 job.xcodeAgreement == item, job.attempt == request, installed.isValid
             else { throw AgentVMError("Choose the installed Xcode again.") }
-            let manifest = GuestDeveloperToolsJob(id: request, media: [], resumeXcode: installed)
+            let manifest = GuestDeveloperToolsJob(
+                id: request, media: [], resumeXcode: installed, nativeSession: job.session)
             try catalog.library.write(manifest, to: work.appending(path: GuestDeveloperToolsJob.filename))
             media = .init(item: selected, digest: item, fileName: "Xcode.app", resumeXcode: installed)
         } else {
-            media = try catalog.stage(item, at: work, request: request, xcodeAgreement: job?.xcodeAgreement)
+            media = try catalog.stage(
+                item, at: work, request: request, xcodeAgreement: job?.xcodeAgreement, nativeSession: job?.session)
         }
         try publish(work, request: request)
         return media
@@ -87,6 +89,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
     private var stopping = false
     private var connections = 0
     private var pending: GuestInstallerItem?
+    private var nativeManifest: (id: UUID, digest: String)?
     private var installerLease: VMFileLock?
     private var refreshInventory = false
     private var review: (id: UUID, session: GuestShutdown.Session, approved: Bool)?
@@ -613,6 +616,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
         guard var active, active.progress.request == id, active.progress.busy else { return }
         worker?.cancel()
         pending = nil
+        nativeManifest = nil
         try? storage.release(id)
         installerLease = nil
         active.progress.phase = .failed
@@ -810,6 +814,15 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     try storage.release(id)
                     throw AgentVMError("The Guest session ended.")
                 }
+                if job.needsInstallerBuild {
+                    let folder = storage.setup.appending(path: "installers/\(id.uuidString)")
+                    let manifest = try GuestDeveloperToolsJob.read(from: folder, id: id)
+                    guard manifest.job.nativeSession == request.session, media.matches(manifest.job),
+                        job.media == media.item, job.resumeXcode == media.resumeXcode
+                    else { throw AgentVMError("The selected installer changed. Review it again in Manager.") }
+                    nativeManifest = (id, manifest.digest)
+                    progress.approvalTool = media.item.kind.tool
+                }
                 progress.phase = .installing
                 self.deadline = .now + .seconds(300)
                 self.active = (request.session, progress)
@@ -821,11 +834,24 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                 else { return .failed("This installer request is no longer active.") }
                 try storage.release(id)
                 installerLease = nil
+                nativeManifest = nil
                 if active.progress.phase == .installing || active.progress.phase == .attention {
                     active.progress.phase = .verifying
                     self.active = active
                     publish(active.progress)
                 }
+                return .accepted
+            case .checkNativeInstall(let id, let manifest):
+                // A VM socket identifies the VM, not the calling process. Return status only.
+                guard let active, active.session == request.session, active.progress.request == id,
+                    active.progress.phase == .attention, let deadline, .now < deadline,
+                    queueSupported(), workerAvailable(), let job = try queue?.read().running,
+                    job.state == .running, job.attempt == id, job.boot == boot, job.session == request.session,
+                    job.needsInstallerBuild, job.media?.id == active.progress.item,
+                    job.media?.kind.tool == active.progress.approvalTool,
+                    job.resumeXcode != nil || installerLease != nil,
+                    nativeManifest?.id == id, nativeManifest?.digest == manifest
+                else { return .failed("This installation is no longer current. Review it again in Manager.") }
                 return .accepted
             case .attention(let id):
                 guard var active, active.session == request.session, active.progress.request == id,

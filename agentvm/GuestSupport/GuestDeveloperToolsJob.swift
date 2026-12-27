@@ -82,6 +82,7 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     var xcodeAgreement: String?
     var resumeXcode: GuestXcodeBuild?
     var onlineJobID: UUID?
+    var nativeSession: GuestShutdown.Session?
 
     var includesHomebrew: Bool { media.contains { $0.tool == .homebrew } }
     var administratorMedia: [Media] { media.filter { $0.tool != .codex } }
@@ -94,6 +95,9 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     var needsNetwork: Bool { !requestedOnlineTools.isEmpty }
 
     var isValid: Bool {
+        if let nativeSession {
+            guard nativeSession.user != 0, needsAdministrator, onlineJobID == nil else { return false }
+        }
         if onlineJobID != nil {
             return media.isEmpty && requestedOnlineTools.count == 1
                 && requestedOnlineTools.allSatisfy(\.supportsOnlineInstallation)

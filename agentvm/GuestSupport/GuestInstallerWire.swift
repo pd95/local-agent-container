@@ -28,6 +28,7 @@ enum GuestInstallerWire {
             needsFirstLaunch: Bool = false, build: String? = nil, xcodeBuild: GuestXcodeBuild? = nil,
             setupProblem: String? = nil)
         case attention(request: UUID)
+        case checkNativeInstall(request: UUID, manifest: String)
         case continuing(request: UUID)
         case xcodeInstalled(request: UUID, build: GuestXcodeBuild)
     }
@@ -106,6 +107,7 @@ enum GuestInstallerWire {
         var needsFirstLaunch: Bool?
         var xcodeBuild: GuestXcodeBuild?
         var setupProblem: String?
+        var approvalTool: GuestDeveloperTool?
 
         var busy: Bool { phase != .complete && phase != .failed && phase != .manual }
 
@@ -114,7 +116,9 @@ enum GuestInstallerWire {
             case .waiting: return "Waiting for Guest…"
             case .preparing: return "Preparing installer…"
             case .installing: return "Installing in Guest…"
-            case .attention: return "Open Console to continue in Guest."
+            case .attention:
+                if let approvalTool { return "Approve \(approvalTool.title) in Guest." }
+                return "Open Console to continue in Guest."
             case .verifying: return "Verifying installation…"
             case .complete:
                 if needsFirstLaunch == true { return "Open Xcode to finish setup." }
@@ -125,19 +129,28 @@ enum GuestInstallerWire {
         }
     }
 
+    private static func exchange(_ request: Request, timeout: Duration) -> Reply? {
+        let socketFD = socket(AF_VSOCK, SOCK_STREAM, 0)
+        guard socketFD >= 0 else { return nil }
+        defer { close(socketFD) }
+        let deadline = ContinuousClock.now + timeout
+        guard GuestSocketIO.prepare(socketFD),
+            GuestSocketIO.connectToHost(socketFD, port: port, deadline: deadline),
+            GuestSocketIO.writeMessage(request, on: socketFD, deadline: deadline, limit: responseLimit)
+        else { return nil }
+        return GuestSocketIO.readMessage(Reply.self, on: socketFD, deadline: deadline, limit: responseLimit)
+    }
+
+    // This checks whether the request is still current. Only macOS authorizes the privileged operation.
+    static func nativeInstallIsCurrent(_ id: UUID, manifest: String, session: GuestShutdown.Session) -> Bool {
+        let request = Request(session: session, operation: .checkNativeInstall(request: id, manifest: manifest))
+        if case .accepted = exchange(request, timeout: .seconds(3)) { return true }
+        return false
+    }
+
     static func send(_ operation: Operation, session: GuestShutdown.Session) async throws -> Reply {
         let request = Request(session: session, operation: operation)
-        let response = await GuestSocketIO.perform {
-            let socketFD = socket(AF_VSOCK, SOCK_STREAM, 0)
-            guard socketFD >= 0 else { return nil as Reply? }
-            defer { close(socketFD) }
-            let deadline = ContinuousClock.now + .seconds(90)
-            guard GuestSocketIO.prepare(socketFD),
-                GuestSocketIO.connectToHost(socketFD, port: port, deadline: deadline),
-                GuestSocketIO.writeMessage(request, on: socketFD, deadline: deadline, limit: responseLimit)
-            else { return nil }
-            return GuestSocketIO.readMessage(Reply.self, on: socketFD, deadline: deadline, limit: responseLimit)
-        }
+        let response = await GuestSocketIO.perform { exchange(request, timeout: .seconds(90)) }
         guard let response else { throw GuestDeveloperToolsError("The Mac installer library is unavailable.") }
         if case .failed(let message) = response { throw GuestDeveloperToolsError(message) }
         return response

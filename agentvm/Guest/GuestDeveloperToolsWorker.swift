@@ -164,6 +164,7 @@ enum GuestDeveloperToolsWorker {
                 xcodeFailure = describe(error)
             }
         }
+        try requireCurrentInstall(request, boot: boot, user: uid)
         try publish(.init(jobID: id, phase: .approval), savingToGuest: true)
         let candidate = shellQuote(xcode?.path.path ?? "-")
         let xcodeHash = xcode?.codeHash ?? "-"
@@ -235,6 +236,8 @@ enum GuestDeveloperToolsWorker {
         guard request.digest == planDigest, request.job.needsAdministrator else {
             throw GuestDeveloperToolsError("The approved installer request changed.")
         }
+        _ = try pinnedExecutable()
+        try requireCurrentInstall(request, boot: boot, user: uid)
         let lease = try claimJob(id, boot: boot)
         defer {
             try? FileManager.default.removeItem(at: progressFile(id))
@@ -391,6 +394,15 @@ enum GuestDeveloperToolsWorker {
         let arguments = ["-isysroot", GuestToolInstallation.cltSDK, source.path, "-o", binary.path]
         _ = try commands.run(GuestToolInstallation.cltCompiler, arguments)
         _ = try commands.run(binary.path, [])
+    }
+
+    private static func requireCurrentInstall(
+        _ request: (job: GuestDeveloperToolsJob, digest: String), boot: UUID, user: uid_t
+    ) throws {
+        guard let session = request.job.nativeSession, session.guestBoot == boot, session.user == user,
+            consoleUser(matches: user),
+            GuestInstallerWire.nativeInstallIsCurrent(request.job.id, manifest: request.digest, session: session)
+        else { throw GuestDeveloperToolsError("The installation changed or ended. Review it again in Manager.") }
     }
 
     private static func claimJob(_ id: UUID, boot: UUID) throws -> Int32 {

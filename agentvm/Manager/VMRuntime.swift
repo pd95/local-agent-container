@@ -109,7 +109,8 @@ struct VMBoot: Codable, Equatable, Sendable {
             requests.append(
                 .init(
                     id: .init(vm: vm, boot: id, workflow: installer.request, reason: .installation),
-                    message: "Continue the installation in Guest.", actionable: true))
+                    message: installer.approvalTool == nil ? "Continue the installation in Guest." : installer.title,
+                    actionable: true))
         }
         if let xcodeFirstLaunch, guestIsConnected() {
             requests.append(

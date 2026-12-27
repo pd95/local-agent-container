@@ -918,6 +918,12 @@ existing Homebrew installation. Codex CLI sign-in happens after installation.
 For local Command Line Tools or an official Homebrew `.pkg` (7.0.4 or later),
 choose **Installer Library**. Both work when connected or disconnected.
 Approve the native prompt in Guest. Homebrew requires developer tools.
+For these local installers and Xcode, the signed Guest worker checks the live
+request before showing the prompt and again after approval. If the Guest session,
+installer or worker changes, review the installation again in Manager. A saved
+administrator password cannot replace this approval. The VM socket identifies
+the VM, so it cannot prove which Guest process requested access. A request that
+has already started may still finish after a disconnect.
 When connected, the Homebrew package can fetch a newer stable release.
 AgentVM checks the selected package and its receipt, then reports the
 installed version from `brew --version`. Use a disconnected VM to install
