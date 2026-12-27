@@ -117,7 +117,12 @@ enum VMCommand {
                     if let reading = boot.liveComputerName() {
                         print("Guest computer name: \(reading.computer ?? "Unavailable")")
                         print("Bonjour hostname: \(reading.local.map { $0 + ".local" } ?? "Unavailable")")
-                        if let guidance = reading.guidance(for: .init(vm: record.id, name: record.name)) {
+                        let target = GuestComputerName(vm: record.id, name: record.name)
+                        if target.isValid, !reading.matches(target) {
+                            print("Requested computer name: \(target.computer)")
+                            print("Requested Bonjour hostname: \(target.local).local")
+                        }
+                        if let guidance = reading.guidance(for: target) {
                             print(guidance)
                         }
                     }

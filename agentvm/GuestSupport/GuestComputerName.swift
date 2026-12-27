@@ -50,8 +50,7 @@ struct GuestComputerName: Codable, Equatable, Sendable {
         func guidance(for target: GuestComputerName) -> String? {
             guard attempted == target, !matches(target) else { return nil }
             let message = rejected == true ? "macOS did not apply the requested names." : "Names not yet verified."
-            return message + " Choose Apply Names… in AgentVM-Guest or check About and Sharing in guest Settings. "
-                + "Expected: \(target.computer) · \(target.local)."
+            return message + " Choose Apply Names… in AgentVM-Guest or check About and Sharing in guest Settings."
         }
     }
 }

@@ -651,12 +651,19 @@ struct ManagerView: View {
                             .help(boot.liveGuestBuild()?.installed.details ?? "Build information unavailable")
                     }
                     if let reading = boot.liveComputerName() {
-                        metadata("Guest Computer Name", reading.computer ?? "Unavailable")
-                        metadata("Bonjour Hostname", reading.local.map { $0 + ".local" } ?? "Unavailable")
-                        if let guidance = reading.guidance(for: .init(vm: record.id, name: record.name)) {
+                        let target = GuestComputerName(vm: record.id, name: record.name)
+                        let showRequested = target.isValid && !reading.matches(target)
+                        nameComparison(
+                            "Guest Computer Name", current: reading.computer,
+                            requested: showRequested ? target.computer : nil)
+                        nameComparison(
+                            "Bonjour Hostname", current: reading.local.map { $0 + ".local" },
+                            requested: showRequested ? target.local + ".local" : nil)
+                        if let guidance = reading.guidance(for: target) {
                             HStack {
                                 Text(guidance).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 Button("Open Console") { model.request(.console, for: record, bootID: boot.id) }
+                                    .help("Choose Apply Names in AgentVM-Guest.")
                             }
                         }
                     }
@@ -1461,6 +1468,19 @@ struct ManagerView: View {
             return "Connecting…"
         }
         return refreshing || boot.guestSetupCompleted == true ? "Disconnected" : "Setup in progress"
+    }
+
+    private func nameComparison(_ label: String, current: String?, requested: String?) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text((requested == nil ? "" : "Current · ") + (current ?? "Unavailable"))
+                if let requested {
+                    Text("Requested · \(requested)").foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func metadata(_ label: String, _ value: String) -> some View {
