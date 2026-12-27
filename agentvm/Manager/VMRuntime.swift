@@ -122,10 +122,16 @@ struct VMBoot: Codable, Equatable, Sendable {
         if unattendedUse == .configured, let settings = liveSessionSettings(),
             settings.unattendedReadiness != true, let session = shutdownSession
         {
-            let message =
-                settings.automaticLogin == .thisUser
-                ? "Review Lock Screen Password in Guest. Current value: \(settings.idleLockPassword.text)."
-                : "Review Automatic Login and Lock Screen Password in Guest."
+            let message: String
+            if settings.automaticLogin != .thisUser {
+                message = "Review Automatic Login and Lock Screen Password in AgentVM-Guest."
+            } else if settings.idleLockPassword == .unavailable {
+                message = "Lock Screen Password unavailable. Check System Settings → Lock Screen in Guest."
+            } else {
+                message =
+                    "Lock Screen Password: expected Never, now \(settings.idleLockPassword.text). "
+                    + "Wake may require a password. Open System Settings → Lock Screen in Guest."
+            }
             requests.append(
                 .init(
                     id: .init(vm: vm, boot: id, workflow: session.app, reason: .unattendedUse),

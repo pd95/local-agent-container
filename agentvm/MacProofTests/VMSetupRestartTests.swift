@@ -18,10 +18,14 @@ struct VMSetupRestartTests {
         #expect(boot.attention(for: vm).isEmpty)
         boot.unattendedUse = .configured
         #expect(boot.attention(for: vm).first?.id.reason == .unattendedUse)
+        let notice = boot.attention(for: vm).first
+        #expect(notice?.message.contains("expected Never, now Immediately") == true)
+        #expect(notice?.message.contains("System Settings → Lock Screen") == true)
         boot.sessionSettings?.idleLockPassword = .never
         #expect(boot.attention(for: vm).isEmpty)
         boot.sessionSettings?.idleLockPassword = .unavailable
         #expect(boot.attention(for: vm).first?.id.reason == .unattendedUse)
+        #expect(boot.attention(for: vm).first?.message.contains("System Settings → Lock Screen") == true)
         boot.shutdownSession = .init(guestBoot: session.guestBoot, user: 502, app: UUID())
         #expect(boot.liveSessionSettings() == nil && boot.attention(for: vm).isEmpty)
         boot.shutdownSession = session
