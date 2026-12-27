@@ -511,8 +511,8 @@ final class GuestInstallerController {
         problem = nil
     }
 
-    func editQueue(_ edit: GuestInstallationQueue.Edit, session: GuestShutdown.Session) async {
-        guard let queue, !editingQueue else {
+    func editQueue(_ edit: GuestInstallationQueue.Edit, session: GuestShutdown.Session, revision: UUID? = nil) async {
+        guard let queue, !editingQueue, revision == nil || revision == queue.revision else {
             problem = "Refresh the installation queue and try again."
             return
         }

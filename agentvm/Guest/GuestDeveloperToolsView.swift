@@ -5,6 +5,7 @@ struct GuestDeveloperToolsSection: View {
     let session: GuestShutdown.Session?
     let openSoftwareUpdate: () -> Void
     @State private var installingPackage = false
+    @State private var recovery: GuestInstallationQueue.Job?
 
     var body: some View {
         VMStatusSection(title: "Developer Tools") {
@@ -49,16 +50,26 @@ struct GuestDeveloperToolsSection: View {
                 if let active = queue.running, active.package != nil {
                     Text("\(active.target.title) · \(active.title)").foregroundStyle(.secondary)
                 }
-                GuestInstallationQueueView(queue: queue, openSoftwareUpdate: openSoftwareUpdate) { edit in
-                    Task { await installers.editQueue(edit, session: session) }
-                }
+                GuestInstallationQueueView(
+                    queue: queue, openSoftwareUpdate: openSoftwareUpdate,
+                    replace: { job in
+                        recovery = job
+                        installers.showingPicker = true
+                    },
+                    edit: { edit in
+                        Task { await installers.editQueue(edit, session: session) }
+                    }
+                )
                 .disabled(installers.editingQueue)
             }
         }
         .sheet(
             isPresented: Binding(get: { installers.showingPicker }, set: { installers.showingPicker = $0 })
         ) {
-            if let session { GuestInstallerSheet(controller: installers, session: session) }
+            if let session { GuestInstallerSheet(controller: installers, session: session, recovery: recovery) }
+        }
+        .onChange(of: installers.showingPicker) { _, visible in
+            if !visible { recovery = nil }
         }
     }
 
@@ -75,6 +86,7 @@ struct GuestDeveloperToolsSection: View {
 struct GuestInstallerSheet: View {
     let controller: GuestInstallerController
     let session: GuestShutdown.Session
+    let recovery: GuestInstallationQueue.Job?
     @Environment(\.dismiss) private var dismiss
     @State private var selection: String?
     @State private var product: GuestDeveloperTool? = .codex
@@ -91,7 +103,8 @@ struct GuestInstallerSheet: View {
             }
             GuestInstallerPicker(
                 items: controller.items, product: $product, selection: $selection, source: $source,
-                latestCompatible: $latestCompatible, queue: controller.queue, replacement: $replacement
+                latestCompatible: $latestCompatible, queue: controller.queue, replacement: $replacement,
+                recovery: recovery
             )
             .disabled(controller.editingQueue)
             if let queue = controller.queue {
@@ -109,13 +122,13 @@ struct GuestInstallerSheet: View {
                                 await controller.editQueue(edit, session: session)
                             }
                         })
-                } else if source == .library, product == .codex, selection != nil, replacement == nil {
+                } else if recovery == nil, source == .library, product == .codex, selection != nil, replacement == nil {
                     Picker("Version", selection: $latestCompatible) {
                         Text("Selected Version").tag(false)
                         Text("Latest Compatible in Library").tag(true)
                     }
                 }
-                if replacement == nil {
+                if replacement == nil, recovery == nil {
                     GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
                 }
                 ScrollView {
@@ -147,15 +160,17 @@ struct GuestInstallerSheet: View {
                 {
                     let queued = !queue.canStartNow || prerequisite != nil || controller.busy
                     let action = item.kind == .manual ? "Open in Finder" : "Install"
-                    Button(replacement != nil ? "Retry with Selected Installer" : (queued ? "Add to Queue" : action)) {
+                    let retry = recovery?.id ?? replacement
+                    Button(retry != nil ? "Retry with Selected Installer" : (queued ? "Add to Queue" : action)) {
                         Task {
                             let edit: GuestInstallationQueue.Edit =
-                                replacement.map { .replaceInstaller($0, item) }
+                                retry.map { .replaceInstaller($0, item) }
                                 ?? (item.kind == .codex && latestCompatible
                                     ? .latestCodex(after: prerequisite) : .install(item, after: prerequisite))
-                            await controller.editQueue(edit, session: session)
+                            await controller.editQueue(edit, session: session, revision: queue.revision)
                         }
                     }
+                    .disabled(recovery.map { !queue.canReplace($0, with: item) } ?? false)
                     .keyboardShortcut(.defaultAction)
                 }
             }
@@ -164,13 +179,16 @@ struct GuestInstallerSheet: View {
         .padding(24)
         .frame(width: 540)
         .interactiveDismissDisabled(controller.editingQueue)
-        .task { await refresh() }
+        .task {
+            if let recovery { product = recovery.media?.kind.tool }
+            await refresh()
+        }
     }
 
     private func refresh() async {
         await controller.refresh(session: session)
         if !controller.items.contains(where: { $0.id == selection }) {
-            selection = controller.items.first(where: { $0.kind.tool == product })?.id
+            selection = recovery == nil ? controller.items.first(where: { $0.kind.tool == product })?.id : nil
         }
     }
 }

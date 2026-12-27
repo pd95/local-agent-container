@@ -58,6 +58,7 @@ struct GuestInstallationQueueView: View {
     let queue: GuestInstallationQueue
     var stopped = false
     var openSoftwareUpdate: (() -> Void)?
+    var replace: ((GuestInstallationQueue.Job) -> Void)?
     let edit: (GuestInstallationQueue.Edit) -> Void
     @State private var retryUnverified: GuestInstallationQueue.Job?
     @State private var expanded = false
@@ -196,8 +197,7 @@ struct GuestInstallationQueueView: View {
                 Button("Retry…") { retryUnverified = job }
             }
             if job.checkInconclusive == true, job.media != nil, job.offer == nil {
-                Text("Choose an installer in Install Software and select this job to retry.")
-                    .foregroundStyle(.secondary)
+                replacementAction(job)
             }
             if queue.setupJobs?.contains(job.id) != true, job.update == nil {
                 Button("Dismiss") { edit(.discard(job.id)) }
@@ -212,6 +212,8 @@ struct GuestInstallationQueueView: View {
                     .disabled(queue.running != nil || stopped)
                 Button(stopped ? "Finish Setup on Next Startup" : "Finish Setup") { edit(.finishXcode(job.id)) }
                     .help("Verify Xcode \(installed.version) (\(installed.build)) and finish setup in Guest.")
+            } else if job.progress?.mediaFailure != nil, job.offer == nil, job.update == nil, replace != nil {
+                replacementAction(job)
             } else if job.needsDownloadApproval != true && job.expectedXcode == nil {
                 Button("Retry") { edit(.retry(job.id)) }
             }
@@ -229,6 +231,14 @@ struct GuestInstallationQueueView: View {
                 Button("Dismiss") { edit(.discard(job.id)) }
             }
         default: EmptyView()
+        }
+    }
+    @ViewBuilder private func replacementAction(_ job: GuestInstallationQueue.Job) -> some View {
+        if let replace, let item = job.media, queue.canReplace(job, with: item) {
+            Button("Choose Replacement…") { replace(job) }
+        } else {
+            Text("Choose an installer in Install Software and select this job to retry.")
+                .foregroundStyle(.secondary)
         }
     }
 }

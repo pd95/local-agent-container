@@ -11,6 +11,63 @@ struct VMInstallationQueueTests {
     private let other = GuestInstallerItem(
         id: String(repeating: "b", count: 64), name: "Demo.app", version: "2.0", bytes: 50, kind: .app)
 
+    @Test func missingAndChangedInstallersKeepTheSameRecoveryTarget() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VMLibrary(root: root)
+        try library.prepare()
+        let store = VMInstallationQueueStore(library: library, vm: UUID())
+        try FileManager.default.createDirectory(at: library.instance(store.vm), withIntermediateDirectories: false)
+        let storage = VMInstallerStorage(catalog: .init(library: library), session: root.appending(path: "session"))
+        try storage.prepare()
+        let source = root.appending(path: "Proof.zip")
+        try Data([0x50, 0x4b, 0x03, 0x04]).write(to: source)
+        let item = try storage.catalog.importInstaller(source)
+        let entry = try #require(try storage.catalog.entries().first)
+        try FileManager.default.removeItem(at: entry.url)
+        let service = VMInstallerService(
+            storage: storage, current: { session }, queue: store, boot: UUID(), report: { _ in })
+        _ = try service.editQueue(.install(item), revision: store.read().revision, session: session)
+        let poll = GuestInstallerWire.Request(session: session, operation: .poll)
+        for reason in [GuestInstallerWire.Progress.MediaFailure.unavailable, .changed] {
+            guard case .install(let attempt, _) = await service.handle(poll) else {
+                Issue.record("Expected installation")
+                return
+            }
+            let prepare = GuestInstallerWire.Operation.prepare(request: attempt, item: item.id)
+            guard case .failed = await service.handle(.init(session: session, operation: prepare)) else {
+                Issue.record("Expected staging failure")
+                return
+            }
+            let job = try #require(try store.read().jobs.first)
+            #expect(job.state == .interrupted && job.progress?.mediaFailure == reason)
+            #expect(job.title.contains(item.name) && job.title.contains(reason.message))
+            #expect(!((try store.read()).canReplace(job, with: item)))
+            _ = try service.editQueue(.check(job.id), revision: store.read().revision, session: session)
+            guard case .check(let id, let current, let token, _) = await service.handle(poll) else {
+                Issue.record("Expected readback")
+                return
+            }
+            let result = GuestInstallerWire.Operation.checked(job: id, attempt: current, check: token, result: .unknown)
+            _ = await service.handle(.init(session: session, operation: result))
+            let queue = try store.read()
+            let retry = try #require(queue.jobs.first)
+            #expect(queue.canReplace(retry, with: item) && !queue.canReplace(job, with: item))
+            if reason == .unavailable {
+                try Data([0x50, 0x4b, 0x03, 0x04, 0x01]).write(to: entry.url)
+                _ = try service.editQueue(.retryUnverified(id), revision: queue.revision, session: session)
+            } else {
+                let replacement = try #require(try storage.catalog.catalog().first)
+                #expect(replacement.id != item.id)
+                let changed = try service.editQueue(
+                    .replaceInstaller(id, replacement), revision: queue.revision, session: session)
+                #expect(changed.jobs.count == 1 && changed.jobs.first?.id == id)
+                #expect(changed.jobs.first?.media == replacement && changed.jobs.first?.progress == nil)
+            }
+        }
+        await service.stop()
+    }
+
     @Test func expiredOrReplacedChooserCannotResumeInstallation() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

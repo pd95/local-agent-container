@@ -13,6 +13,7 @@ struct GuestInstallerPicker: View {
     @Binding var latestCompatible: Bool
     let queue: GuestInstallationQueue?
     @Binding var replacement: UUID?
+    var recovery: GuestInstallationQueue.Job?
 
     static func selected(
         in items: [GuestInstallerItem], product: GuestDeveloperTool?, id: String?
@@ -21,7 +22,8 @@ struct GuestInstallerPicker: View {
     }
 
     private var choices: [GuestInstallerItem] {
-        items.filter { $0.kind.tool == product }
+        if let recovery { return items.filter { $0.kind == recovery.media?.kind } }
+        return items.filter { $0.kind.tool == product }
     }
 
     var body: some View {
@@ -34,15 +36,20 @@ struct GuestInstallerPicker: View {
                 replacement = nil
                 selection = items.first { $0.kind.tool == value }?.id
             })
-        Picker("Product", selection: choice) {
-            ForEach(GuestDeveloperTool.installationOrder) { tool in
-                Text(tool.title).tag(Optional(tool))
+        if let recovery {
+            Text("Replace \(recovery.media?.name ?? recovery.target.title) for this job.")
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Picker("Product", selection: choice) {
+                ForEach(GuestDeveloperTool.installationOrder) { tool in
+                    Text(tool.title).tag(Optional(tool))
+                }
+                Text("Apps, Packages & Files").tag(nil as GuestDeveloperTool?)
             }
-            Text("Apps, Packages & Files").tag(nil as GuestDeveloperTool?)
+            .onChange(of: selection) { replacement = nil }
+            .onChange(of: source) { replacement = nil }
         }
-        .onChange(of: selection) { replacement = nil }
-        .onChange(of: source) { replacement = nil }
-        if let product, product.supportsOnlineInstallation {
+        if recovery == nil, let product, product.supportsOnlineInstallation {
             Picker("Source", selection: $source) {
                 Text("Installer Library").tag(Source.library)
                 if product == .codex { Text("Download on Mac").tag(Source.download) }
@@ -75,7 +82,10 @@ struct GuestInstallerPicker: View {
                 }
             }
             if let item = Self.selected(in: items, product: product, id: selection) {
-                if let queue, !queue.replacements(for: item).isEmpty {
+                if let recovery, queue?.canReplace(recovery, with: item) != true {
+                    Text("This job changed. Close and review the queue again.").foregroundStyle(.secondary)
+                }
+                if recovery == nil, let queue, !queue.replacements(for: item).isEmpty {
                     Picker("Installation", selection: $replacement) {
                         Text("New job").tag(nil as UUID?)
                         ForEach(queue.replacements(for: item)) { job in

@@ -151,10 +151,19 @@ struct VMInstallerLibrary: Sendable {
 
     func stage(
         _ id: String, at destination: URL, request: UUID? = nil, xcodeAgreement: String? = nil,
-        nativeSession: GuestShutdown.Session? = nil
+        nativeSession: GuestShutdown.Session? = nil, expectedName: String? = nil
     ) throws -> GuestInstallerWire.Media {
-        guard GuestDeveloperToolsJob.isDigest(id), let selected = try entries().first(where: { $0.item.id == id })
-        else { throw AgentVMError("This installer changed or disappeared. Refresh and choose again.") }
+        let available = try entries()
+        guard GuestDeveloperToolsJob.isDigest(id), let selected = available.first(where: { $0.item.id == id })
+        else {
+            if let expectedName {
+                if available.contains(where: { $0.item.name == expectedName }) {
+                    throw GuestInstallerWire.Progress.MediaFailure.changed
+                }
+                throw GuestInstallerWire.Progress.MediaFailure.unavailable
+            }
+            throw AgentVMError("This installer changed or disappeared. Refresh and choose again.")
+        }
         let item = selected.item
         guard xcodeAgreement == nil || (item.kind == .xcode && xcodeAgreement == item.id && request != nil) else {
             throw AgentVMError("Choose the Xcode archive again before accepting its agreement.")
