@@ -1,6 +1,12 @@
 import Foundation
 
 struct GuestSessionSettings: Codable, Equatable, Sendable {
+    struct Login: Codable, Equatable, Sendable {
+        let user: UInt32
+        let accountID: UUID
+    }
+
+    var login: Login?
     var automaticLogin = AutomaticLogin.unavailable
     var idleLockPassword = IdleLockPassword.unavailable
     var screenSaverStarts: Int?

@@ -5,6 +5,27 @@ import Testing
 @testable import AgentVM
 
 struct BaseStoreTests {
+    @Test func onlyVerifiedNeverOnTheExactCleanSourceReachesTheBase() throws {
+        try withSource { source in
+            var record = source.record
+            record.unattendedUse = .configured
+            try source.library.write(record, to: source.directory.appending(path: "vm.json"))
+            let runtime = VMRuntime(library: source.library, record: record)
+            let store = VMBaseStore(library: source.library)
+            let login = GuestSessionSettings.Login(user: 501, accountID: UUID())
+            try runtime.recordCleanShutdown(bootID: UUID())
+            #expect(try store.save(source: record, name: "Unknown").verifiedNever == nil)
+            try runtime.recordCleanShutdown(bootID: UUID(), verifiedNever: login)
+            let base = try store.save(source: record, name: "Verified")
+            #expect(try store.snapshot(base.id).verifiedNever == login)
+            record.unattendedUse = .keptCurrent
+            try source.library.write(record, to: source.directory.appending(path: "vm.json"))
+            #expect(try store.save(source: record, name: "Kept").verifiedNever == nil)
+            try runtime.clearCleanShutdown()
+            #expect(runtime.verifiedNeverAtShutdown() == nil)
+        }
+    }
+
     @Test func waitsForTheSelectedBootsCleanReceipt() async throws {
         let runtime = try makeSource()
         defer { try? FileManager.default.removeItem(at: runtime.library.root) }

@@ -65,7 +65,11 @@ enum GuestSessionSettingsReader {
         let screenDomain = "com.apple.screensaver" as CFString
         // Preference values may survive a change to the effective lock policy.
         let passwordStatus = readScreenLockStatus() ?? .unavailable
+        let user = geteuid()
+        let account = GuestLocalAdministrator.accountID(username: NSUserName(), uid: user)
+        let owner = account.map { GuestSessionSettings.Login(user: user, accountID: $0) }
         return .init(
+            login: owner,
             automaticLogin: .init(configuredUser: login, currentUser: NSUserName()),
             idleLockPassword: passwordStatus,
             screenSaverStarts: seconds("idleTime", in: screenDomain), displayTurnsOff: displayOffSeconds())

@@ -888,6 +888,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var forceStopWork: Task<Void, Never>?
     private var forceStopDeadline: ContinuousClock.Instant?
     private var desktopShutdown: GuestShutdown.Request?
+    private var verifiedNever: GuestSessionSettings.Login?
     private var shutdownProbeDeadline: ContinuousClock.Instant?
     private var forceStopAttempted = false
     private var bootNetworkAttachment: VZNATNetworkDeviceAttachment?
@@ -1623,6 +1624,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private func recordGuestContact(_ contact: GuestStatusWire.Contact) {
         guard !finishing, machine?.state == .running else { return }
+        if let verifiedNever, contact.checkedSystem,
+            contact.shutdownSession != desktopShutdown?.session
+                || contact.sessionSettings?.unattendedReadiness != true
+                || contact.sessionSettings?.login != verifiedNever
+        {
+            self.verifiedNever = nil
+        }
         if !boot.guestIsConnected() || (contact.checkedSystem && contact.shutdownSession != boot.shutdownSession) {
             clearGuestAttention()
         }
@@ -1864,6 +1872,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             return false
         }
         boot.shutdownID = UUID()
+        verifiedNever = nil
         let ordinary =
             isOrdinarySession && privateNetworkProof == nil && refreshRun == nil
             && runtime.canStartGuestCommands()
@@ -1899,6 +1908,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 return
             }
             let request = GuestShutdown.Request(id: boot.shutdownID ?? UUID(), hostBoot: boot.id, session: session)
+            if boot.unattendedUse == .configured, contact.guestBuild?.session == session,
+                contact.sessionSettings?.unattendedReadiness == true, let login = contact.sessionSettings?.login,
+                login.user == session.user, login.user != 0
+            {
+                verifiedNever = login
+            }
             desktopShutdown = request
             guestStatus.shutdown = request
             trackShutdownRequest()
@@ -1907,6 +1922,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         guard let request = desktopShutdown else { return }
         guard contact.shutdownSession == request.session else {
+            verifiedNever = nil
             guestStatus.checkingShutdown = false
             updateShutdown(.waiting, hint: "Guest session changed. Open Console to check shutdown progress.")
             return
@@ -1925,6 +1941,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
             }
         case .busy:
+            verifiedNever = nil
             refreshRun?.cancelFinalization()
             boot.shutdown = nil
             boot.shutdownFailure = "Finish the installation in Guest, then request shutdown again."
@@ -1934,6 +1951,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             forceStopDeadline = nil
             try? publish()
         case .unconfirmed:
+            verifiedNever = nil
             updateShutdown(.waiting, hint: "Shutdown unconfirmed. Open Console to check macOS.")
         }
     }
@@ -2013,6 +2031,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func endShutdownWait(_ message: String) {
+        verifiedNever = nil
         refreshRun?.cancelFinalization()
         shutdownProbeDeadline = nil
         forceStopDeadline = nil
@@ -2033,6 +2052,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.shutdown = state
         boot.shutdownHint = hint
         if state != .waiting {
+            verifiedNever = nil
             refreshRun?.cancelFinalization()
             shutdownProbeDeadline = nil
             guestStatus?.shutdown = nil
@@ -2480,7 +2500,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     do {
                         try runtime.recordCleanShutdown(
                             bootID: boot.id, guestSystem: boot.guestSystem,
-                            previousGuestSystem: boot.previousGuestSystem)
+                            previousGuestSystem: boot.previousGuestSystem, verifiedNever: verifiedNever)
                     } catch {
                         NSLog("Could not record the clean VM shutdown: %@", error.localizedDescription)
                     }
