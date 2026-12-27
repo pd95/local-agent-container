@@ -373,9 +373,10 @@ struct VMLibraryTrashTests {
         }
     }
 
-    @Test func makingARunningTemporaryClonePermanentPreservesItsFilesAndSettings() throws {
+    @Test(arguments: [false, true])
+    func makingARunningTemporaryClonePermanentPreservesItsFilesAndSettings(_ delete: Bool) throws {
         try withFixture { library, trash, base, _ in
-            let runtime = try temporaryClone(of: base, in: library)
+            let runtime = try temporaryClone(of: base, in: library, delete: delete)
             let candidate = try trash.candidate(for: .vm(runtime.record))
             let lease = try VMFileLock(at: runtime.lock)
             defer { lease.release() }
@@ -386,6 +387,7 @@ struct VMLibraryTrashTests {
             let saved = try library.read(VMRecord.self, from: runtime.directory.appending(path: "vm.json"))
             var expected = runtime.record
             expected.temporaryClone = nil
+            expected.deleteOnCleanShutdown = nil
             #expect(saved == expected)
             let boot = UUID()
             try runtime.recordCleanShutdown(bootID: boot)
@@ -394,6 +396,41 @@ struct VMLibraryTrashTests {
             }
             #expect(retired == nil)
             #expect(try VMFileIdentity(of: disk) == identity)
+        }
+    }
+
+    @Test func permanentlyDisposesOnlyTheOptedInCloneAfterItsOwnCleanShutdown() throws {
+        try withFixture { library, trash, base, source in
+            let runtime = try temporaryClone(of: base, in: library, delete: true)
+            let folder = library.root.appending(path: "external-share")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let file = folder.appending(path: "keep.txt")
+            try Data("keep".utf8).write(to: file)
+            var clone = runtime.record
+            clone.sharedFolders = [try VMSharedFolder(directory: folder)]
+            try library.write(clone, to: runtime.directory.appending(path: "vm.json"))
+            let candidate = try trash.candidate(for: .vm(clone))
+            let target = try VMAdministratorKeychain.Subject(vm: clone).target(in: library)
+            let lease = try VMFileLock(at: runtime.lock)
+            defer { lease.release() }
+            let boot = UUID()
+            try runtime.recordCleanShutdown(bootID: UUID())
+            #expect(throws: AgentVMError.self) {
+                try trash.retireTemporaryClone(candidate, after: boot, holding: lease) { _ in
+                    Issue.record("Forgot credentials for an unverified stop")
+                }
+            }
+            try runtime.recordCleanShutdown(bootID: boot)
+            var forgotten: VMAdministratorKeychain.Target?
+            let retired = try trash.retireTemporaryClone(candidate, after: boot, holding: lease) {
+                #expect(!FileManager.default.fileExists(atPath: runtime.directory.path))
+                forgotten = $0
+            }
+            #expect(retired?.credentialFailures.isEmpty == true && forgotten == target)
+            #expect(!FileManager.default.fileExists(atPath: trashedPath(clone.id, in: library).path))
+            #expect(try library.records() == [source])
+            #expect(try VMBaseStore(library: library).revision(base.id) == base)
+            #expect(try Data(contentsOf: file) == Data("keep".utf8))
         }
     }
 
@@ -468,9 +505,10 @@ struct VMLibraryTrashTests {
         }
     }
 
-    @Test func temporaryCloneRetirementKeepsAFolderSharedWithAnotherVM() throws {
+    @Test(arguments: [false, true])
+    func temporaryCloneRetirementKeepsAFolderSharedWithAnotherVM(_ delete: Bool) throws {
         try withFixture { library, trash, base, source in
-            let runtime = try temporaryClone(of: base, in: library)
+            let runtime = try temporaryClone(of: base, in: library, delete: delete)
             let folder = runtime.directory.appending(path: "Shared with another VM")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
             var updated = source
@@ -608,9 +646,12 @@ struct VMLibraryTrashTests {
             from: stage)
     }
 
-    private func temporaryClone(of base: VMBaseRevision, in library: VMLibrary) throws -> VMRuntime {
+    private func temporaryClone(
+        of base: VMBaseRevision, in library: VMLibrary, delete: Bool = false
+    ) throws -> VMRuntime {
         var clone = try publishVM("Temporary clone", base: base.id, in: library)
         clone.temporaryClone = true
+        clone.deleteOnCleanShutdown = delete ? true : nil
         let runtime = VMRuntime(library: library, record: clone)
         try VMHardware.newIdentity().write(to: runtime.directory)
         for file in ["hardware", "auxiliary", "disk.asif"] {

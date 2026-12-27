@@ -159,10 +159,12 @@ forces a disconnected start for that boot. Both `create --ipsw` and `create --ba
 accept `--network connected` or `--network disconnected` to set the preference.
 Clones inherit guest settings, including any enabled Remote Login service.
 
-In Manager, select **Temporary VM** in **Clone…** to move the clone to Finder
-Trash after a clean guest shutdown. AgentVM then forgets any saved credentials
-for that clone. Use **Make Permanent** while the VM is running or stopped to
-keep it. A guest restart or Force Stop keeps the temporary clone in the library.
+In Manager, select **Temporary VM** in **Clone…** to permanently delete the new
+clone and its files after a verified clean shutdown. Shared Mac folders stay
+in place. AgentVM forgets the clone’s saved credentials after removal.
+Choose **Make Permanent** before shutdown to keep the VM. Restart, Force Stop
+and unverified stops keep the clone. Existing temporary clones retain their
+Finder Trash policy. Use the info button beside **Temporary** to check the policy.
 
 ### Refresh a base
 
@@ -254,8 +256,8 @@ verify SSH retirement, the guest stays isolated.
 Use \`agentctl vm stop --name NAME\` to request shutdown and \`agentctl vm status
 --name NAME\` to check progress. Add \`--wait\` to wait up to 90 seconds for a
 clean shutdown of the selected boot. If the VM is already stopped, this checks
-its last clean shutdown record. Temporary VMs move to Trash after a clean stop
-and only support the request without \`--wait\`.
+its last clean shutdown record. Temporary VMs support the request without
+\`--wait\` because a clean stop removes the VM from the library.
 
 In Manager, enable **Allow commands from this Mac** on a stopped VM to run
 commands as its signed-in guest user. Existing VMs and new clones default to

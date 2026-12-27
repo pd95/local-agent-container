@@ -561,8 +561,11 @@ struct ManagerView: View {
                     ) {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Temporary VM").font(.headline)
-                            Text("After a clean shutdown, AgentVM moves this VM to Finder Trash.")
-                            Text("AgentVM forgets this clone’s saved administrator credentials after removal.")
+                            Text(record.temporaryDisposalNotice)
+                            Text(
+                                VMAdministratorKeychain.accessGroup == nil
+                                    ? "This build cannot remove saved credentials."
+                                    : "AgentVM forgets this clone’s saved administrator credentials after removal.")
                             Text("Restart, Force Stop and unconfirmed shutdowns keep the VM.")
                             Text("Choose Make Permanent before shutdown to keep this VM.")
                         }
@@ -750,7 +753,7 @@ struct ManagerView: View {
                 }
                 if record.temporaryClone == true {
                     HStack {
-                        Text(temporaryCloneStatus(state)).foregroundStyle(.secondary)
+                        Text(temporaryCloneStatus(record, state: state)).foregroundStyle(.secondary)
                         makePermanentButton(record, state: state)
                     }
                 }
@@ -1094,11 +1097,11 @@ struct ManagerView: View {
         vmMoreActions(record, state: state)
     }
 
-    private func temporaryCloneStatus(_ state: VMActionState) -> String {
+    private func temporaryCloneStatus(_ record: VMRecord, state: VMActionState) -> String {
         if state.boot == nil && state.clean && !state.starting {
             return "Still in the library after shutdown"
         }
-        return "A clean shutdown moves this VM to Finder Trash."
+        return record.temporaryDisposalNotice
     }
 
     private func makePermanentButton(_ record: VMRecord, state: VMActionState) -> some View {
