@@ -24,6 +24,7 @@ struct GuestBuild: Codable, Equatable, Sendable {
         var supportsOnlineTools: Bool?
         var supportsInstallerUpdate: Bool?
         var supportsHomebrewSearch: Bool?
+        var supportsSoftwareUpdates: Bool?
 
         var matchesInstallerBuild: Bool { installed.identity == offered?.identity }
 

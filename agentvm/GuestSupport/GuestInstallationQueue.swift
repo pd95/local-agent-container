@@ -76,6 +76,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         var onlineTool: GuestDeveloperTool?
         var onlineProblem: String?
         var manualConfirmed: Bool?
+        var update: GuestSoftwareUpdate?
 
         var firstLaunchCheck: Bool { target.tool == .xcode && media == nil }
         var needsInstallerBuild: Bool {
@@ -83,7 +84,10 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         }
 
         var title: String {
-            switch state {
+            if let update, let problem = downloadProblem, state == .failed {
+                return "\(update.installed) → \(update.offered ?? "?") · \(problem)"
+            }
+            return switch state {
             case .waiting:
                 if packageProblem == .network {
                     "Waiting for Guest networking"
@@ -193,6 +197,29 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
     private(set) var shutdown: Shutdown?
     private(set) var setupJobs: Set<UUID>?
 
+    mutating func enqueueUpdates(
+        _ updates: [GuestSoftwareUpdate], inventory: GuestSoftwareInventory, revision expected: UUID
+    ) throws {
+        guard revision == expected, !updates.isEmpty, updates.count <= 40 - jobs.count,
+            !hasUnfinishedWork, setupJobs == nil, shutdown == nil, inventory.isValid, inventory.complete,
+            Set(updates.map(\.id)).count == updates.count, updates.allSatisfy({ $0.matches(inventory) })
+        else { throw GuestDeveloperToolsError("Check for updates again after finishing the current queue.") }
+        var copy = self
+        var after: UUID?
+        for update in updates {
+            let edit: Edit
+            switch update.source {
+            case .library(let item): edit = .add(item, after: after)
+            case .download(let offer): edit = .downloadCodex(offer, latest: false, after: after)
+            case .python(let request, _): edit = .addPackage(request, after: after)
+            }
+            try copy.edit(edit, revision: copy.revision)
+            copy.jobs[copy.jobs.count - 1].update = update
+            after = copy.jobs.last?.id
+        }
+        self = copy
+    }
+
     struct Shutdown: Codable, Equatable, Sendable {
         let boot: UUID
         let job: UUID
@@ -282,7 +309,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
 
     func replacements(for item: GuestInstallerItem) -> [Job] {
         jobs.filter {
-            $0.media?.kind == item.kind && $0.offer == nil
+            $0.media?.kind == item.kind && $0.offer == nil && $0.update == nil
                 && ($0.state == .failed && $0.expectedXcode == nil
                     || $0.state == .interrupted && $0.checkInconclusive == true)
         }
@@ -347,7 +374,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
                     downloadPinned: !latest, prerequisite: after))
         case .approveDownload(let id, let offer):
             let match = jobs.firstIndex { $0.id == id && $0.needsDownloadApproval == true }
-            guard offer.isValid, let index = match, let previous = jobs[index].offer,
+            guard offer.isValid, let index = match, jobs[index].update == nil, let previous = jobs[index].offer,
                 offer.version.compare(previous.version, options: .numeric) != .orderedAscending
             else { throw unavailable }
             reset(index)
@@ -406,6 +433,7 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
             guard let index = match else { throw unavailable }
             reset(index)
         case .replaceInstaller(let id, let item):
+            guard jobs.first(where: { $0.id == id })?.update == nil else { throw unavailable }
             guard item.isValid, replacements(for: item).contains(where: { $0.id == id }),
                 let index = jobs.firstIndex(where: { $0.id == id })
             else { throw unavailable }
@@ -626,6 +654,11 @@ struct GuestInstallationQueue: Codable, Equatable, Sendable {
         jobs[index].progress = progress
         switch progress.phase {
         case .complete:
+            if let update = jobs[index].update, progress.version != update.offered {
+                jobs[index].state = .interrupted
+                shutdown = nil
+                break
+            }
             if jobs[index].xcodeAgreement != nil,
                 progress.needsFirstLaunch != false || progress.xcodeBuild?.isValid != true
                     || progress.version != progress.xcodeBuild?.version || progress.build != progress.xcodeBuild?.build

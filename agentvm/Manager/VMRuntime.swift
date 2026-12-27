@@ -427,12 +427,24 @@ struct VMRuntime {
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
     }
 
-    func refreshInventory(boot: VMBoot) async throws {
+    func refreshInventory(boot: VMBoot, check: UUID? = nil) async throws {
         guard let current = status(), current.id == boot.id, let path = current.guestUpdateControl,
             let report = current.liveGuestBuild(), report.supportsInstallers == true,
             report.session == boot.guestBuild?.session
         else { throw AgentVMError("Reconnect the selected Guest and try again.") }
-        let action = VMGuestUpdateController.Approval.Action.inventory(boot: boot.id, session: report.session)
+        let action = VMGuestUpdateController.Approval.Action.inventory(
+            boot: boot.id, session: report.session, check: check)
+        try await sendGuestAction(.init(vm: record.id, action: action), path: path)
+    }
+
+    func enqueueUpdates(
+        _ updates: [GuestSoftwareUpdate], check: GuestSoftwareInventory.Check, revision: UUID, boot: VMBoot
+    ) async throws {
+        guard let current = status(), let path = current.guestUpdateControl,
+            current.installerReport(matching: boot)?.session == check.session
+        else { throw AgentVMError("Guest changed. Check for updates again.") }
+        let action = VMGuestUpdateController.Approval.Action.updates(
+            boot: boot.id, session: check.session, check: check.id, revision: revision, updates: updates)
         try await sendGuestAction(.init(vm: record.id, action: action), path: path)
     }
 
@@ -1060,6 +1072,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                             self?.boot.liveGuestBuild()?.supportsXcodeSetup == true
                         },
                         packagesSupported: { [weak self] in self?.boot.liveGuestBuild()?.supportsPackages == true },
+                        updatesSupported: { [weak self] in
+                            self?.boot.liveGuestBuild()?.supportsSoftwareUpdates == true
+                        },
                         homebrewSearchSupported: { [weak self] in
                             self?.boot.liveGuestBuild()?.supportsHomebrewSearch == true
                         },
@@ -1708,9 +1723,19 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         guard approval.vm == runtime.record.id else { return false }
         switch approval.action {
         case .update(let request): return approveUpdate(request)
-        case .inventory(let id, let session):
+        case .inventory(let id, let session, let check):
             guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
-            return installerService?.requestInventory(session: session) == true
+            return installerService?.requestInventory(session: session, check: check) == true
+        case .updates(let id, let session, let check, let revision, let updates):
+            guard id == boot.id, boot.liveGuestBuild()?.supportsQueue == true, let installerService else {
+                return false
+            }
+            do {
+                try installerService.enqueueUpdates(updates, session: session, check: check, revision: revision)
+                return true
+            } catch {
+                return false
+            }
         case .editQueue(let id, let session, let edit, let revision):
             guard id == boot.id, boot.liveGuestBuild()?.supportsQueue == true, let installerService else {
                 return false

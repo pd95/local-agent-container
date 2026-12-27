@@ -95,6 +95,31 @@ struct GuestPackageTests {
         #expect(installs.withLock { $0 } == ["two"])
     }
 
+    @Test func updatesOnlyTheReviewedPythonPackageAndInterpreter() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try makeEnvironment(root.appending(path: "one"))
+        let version = Mutex("1.0")
+        let installs = Mutex<[[String]]>([])
+        let tools = GuestPackageTools(root: root, python: nil, brew: nil) { executable, arguments in
+            let folder = executable.deletingLastPathComponent().deletingLastPathComponent()
+            if arguments.contains("-c") { return try probe(executable, folder: folder) }
+            if arguments.contains("install") {
+                installs.withLock { $0.append(arguments) }
+                version.withLock { $0 = "2.0" }
+                return Data()
+            }
+            return try JSONSerialization.data(withJSONObject: [["name": "demo", "version": version.withLock { $0 }]])
+        }
+        let request = GuestPackageRequest(ecosystem: .python, name: "demo", environment: "one", version: "2.0")
+        let update = GuestSoftwareUpdate(installed: "1.0", source: .python(request, interpreter: "3.13.2"))
+        let stale = GuestSoftwareUpdate(installed: "1.0", source: .python(request, interpreter: "3.12"))
+        #expect(tools.perform(request, install: true, network: true, update: stale) == .problem(.unverified))
+        #expect(tools.perform(request, install: true, network: true, update: update) == .installed("2.0"))
+        #expect(tools.perform(request, install: true, network: true, update: update) == .problem(.unverified))
+        #expect(installs.withLock { $0.count == 1 && $0[0].contains("--no-deps") && $0[0].last == "demo==2.0" })
+    }
+
     @Test func distinguishesMissingBrewFromAnOfflineFormulaRequest() {
         let brew = URL(filePath: GuestHomebrewPackage.executable)
         let request = GuestPackageRequest(ecosystem: .homebrew, name: "jq")

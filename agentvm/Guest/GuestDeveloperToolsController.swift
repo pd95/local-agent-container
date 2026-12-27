@@ -283,7 +283,7 @@ final class GuestInstallerController {
         }
     }
 
-    private func publishInventory(session: GuestShutdown.Session) async {
+    private func publishInventory(session: GuestShutdown.Session, checkID: UUID? = nil) async {
         inventoryDue = false
         watchApplications()
         let directories = applicationFolders
@@ -318,7 +318,14 @@ final class GuestInstallerController {
             applications = nil
         }
         do {
-            _ = try await GuestInstallerWire.send(.inventory(applications, packages: snapshot), session: session)
+            var check: GuestSoftwareInventory.Check?
+            if let checkID, let evidence = GuestBoot.restartEvidence(), let system = evidence.guestSystem,
+                evidence.guestBoot == session.guestBoot, evidence.consoleUser == session.user
+            {
+                check = .init(id: checkID, session: session, system: system)
+            }
+            let report = GuestInstallerWire.Operation.inventory(applications, packages: snapshot, check: check)
+            _ = try await GuestInstallerWire.send(report, session: session)
         } catch {
             _ = try? await GuestInstallerWire.send(.inventoryFailed, session: session)
         }
@@ -352,6 +359,10 @@ final class GuestInstallerController {
                 refreshInventory()
             }
             if case .refreshInventory = result { refreshInventory() }
+            if case .checkInventory(let id) = result {
+                await publishInventory(session: session, checkID: id)
+                return
+            }
             if case .package(let work) = result {
                 runPackage(work, session: session)
                 return
@@ -429,7 +440,8 @@ final class GuestInstallerController {
         busy = true
         let task = Task.detached(priority: .utility) {
             GuestPackageProcess.tools.perform(
-                work.request, install: work.check == nil, network: work.network, job: work.job, retry: work.retry)
+                work.request, install: work.check == nil, network: work.network, job: work.job,
+                retry: work.retry, update: work.update)
         }
         packageTask = task
         Task {
@@ -578,6 +590,13 @@ final class GuestInstallerController {
             if item.kind != .codex {
                 try await installSoftware(media, request: request, session: session)
                 return
+            }
+            if let update = media.update {
+                let installed = await check(.codex, session: session)
+                let executable = GuestToolInstallation.codexExecutable.resolvingSymlinksInPath()
+                guard case .installed(let version, _, true) = installed, version == update.installed,
+                    verifiedCodex?.version == version, (try? verifiedCodex?.file.checkedURL()) == executable
+                else { throw GuestDeveloperToolsError("Codex changed. Check for updates again.") }
             }
             let version = try await Task.detached(priority: .userInitiated) {
                 try await Self.installCodex(media, request: request, expectedVersion: item.version)

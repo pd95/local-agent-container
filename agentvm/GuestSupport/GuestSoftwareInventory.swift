@@ -20,6 +20,17 @@ struct GuestSoftwareInventory: Codable, Equatable, Sendable {
     let entries: [Entry]
     var packages: GuestPackageTools.Snapshot?
     var packagesObservedAt: Date?
+    var check: Check?
+
+    struct Check: Codable, Equatable, Sendable {
+        let id: UUID
+        let session: GuestShutdown.Session
+        let system: VMGuestSystem
+    }
+
+    var complete: Bool {
+        packages?.incomplete == false && packagesObservedAt == nil && check?.system.version != nil
+    }
 
     var packageDate: Date? { packages == nil ? nil : packagesObservedAt ?? observedAt }
 

@@ -10,7 +10,9 @@ final class VMGuestUpdateController: NSObject, @preconcurrency VZVirtioSocketLis
             case update(GuestUpdate.Request)
             case editQueue(
                 boot: UUID, session: GuestShutdown.Session, edit: GuestInstallationQueue.Edit, revision: UUID)
-            case inventory(boot: UUID, session: GuestShutdown.Session)
+            case inventory(boot: UUID, session: GuestShutdown.Session, check: UUID? = nil)
+            case updates(
+                boot: UUID, session: GuestShutdown.Session, check: UUID, revision: UUID, updates: [GuestSoftwareUpdate])
         }
 
         let vm: UUID

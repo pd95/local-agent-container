@@ -207,7 +207,8 @@ struct GuestPackageTools: Sendable {
     }
 
     func perform(
-        _ request: GuestPackageRequest, install: Bool, network: Bool, job: UUID = UUID(), retry: Bool = false
+        _ request: GuestPackageRequest, install: Bool, network: Bool, job: UUID = UUID(), retry: Bool = false,
+        update: GuestSoftwareUpdate? = nil
     ) -> Result {
         guard request.isValid else { return .problem(.unverified) }
         let id = request.identity
@@ -236,12 +237,20 @@ struct GuestPackageTools: Sendable {
                 // A fresh Homebrew installation may need to fetch its runtime before it can list packages.
                 return .problem(.network)
             }
+            if let update, install {
+                guard case .python(let reviewed, let interpreter) = update.source, reviewed == request,
+                    let name = id.environment, try environment(name).1.python == interpreter,
+                    before == update.installed
+                else { return .problem(.unverified) }
+            }
             if let before, request.accepts(before) { return .installed(before) }
             guard install else { return .absent }
             guard network else { return .problem(.network) }
             try Task.checkCancellation()
             do {
-                _ = try run(executable, request.installArguments)
+                var arguments = request.installArguments
+                if update != nil { arguments.insert("--no-deps", at: arguments.count - 1) }
+                _ = try run(executable, arguments)
             } catch Problem.failed where id.kind == .cask {
                 return .problem(.caskFailed)
             }
