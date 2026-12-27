@@ -1,4 +1,63 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
 import SwiftUI
+
+struct GuestPermissionGuide: View {
+    let openSettings: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var accessibility = false
+    @State private var screenCapture = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Guest Permissions").font(.title2.bold())
+            Text("Choose only the access you need in this VM. Guest Commands and Remote Login are separate.")
+            permission(
+                "Accessibility", status: accessibility ? "Allowed" : "Not allowed",
+                detail: "Controls other apps through their accessible controls.")
+            permission(
+                "Screen Recording", status: screenCapture ? "Allowed" : "Not allowed",
+                detail: "Captures the guest desktop and app windows.")
+            permission(
+                "Full Disk Access", status: "Check in Settings",
+                detail: "Allows access to protected files. Enable it only for the app that needs those files.")
+            permission(
+                "Automation", status: "Per app",
+                detail: "Review the specific target app. Guest uses System Events for shutdown and restart.")
+            Text("Checks apply to AgentVM-Guest. A command or helper may need its own permission.")
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("Open Privacy & Security…", action: openSettings)
+                Button("Recheck", action: check)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
+        .onAppear(perform: check)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            check()
+        }
+    }
+
+    private func check() {
+        accessibility = AXIsProcessTrusted()
+        screenCapture = CGPreflightScreenCaptureAccess()
+    }
+
+    private func permission(_ title: String, status: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).font(.headline)
+                Spacer()
+                Text(status).foregroundStyle(.secondary)
+            }
+            Text(detail)
+        }
+    }
+}
 
 struct GuestUnattendedUseView: View {
     let settings: GuestSessionSettings

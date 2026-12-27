@@ -45,6 +45,12 @@ the source used **Never**. For a VM configured for unattended use, open its
 console, choose **Open Lock Screen Settings…** in Guest and review the delay.
 Changing it can require approval inside the guest. Use **Recheck Settings**
 to refresh the readings. Display sleep and the screen saver have separate timers.
+
+Use **Review Permissions…** during setup or **Review Guest Permissions…**
+later. Access is optional. Guest checks its own Accessibility and Screen
+Recording status. Review Full Disk Access in guest Privacy & Security and
+Automation for the specific app requesting control. A command or helper can
+have different permissions. Choose **Skip for Now** to continue without grants.
 With a [Keychain-enabled build](#guest-administrator-passwords), Guest can
 validate a manually created administrator’s password locally. Choose **Save
 Password…** in Guest and approve **Authenticate and Save** on the Mac, or

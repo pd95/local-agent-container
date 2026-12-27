@@ -1851,7 +1851,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         switch result.outcome {
         case .submitted: break
         case .denied:
-            shutdownFailed("Automation unavailable. Open Console to shut down macOS.")
+            shutdownFailed(
+                "Guest could not control System Events. Review Automation in Guest or shut down from the Apple menu.")
         case .failed:
             if result.canceled == true {
                 endShutdownWait("Shutdown canceled in macOS.")

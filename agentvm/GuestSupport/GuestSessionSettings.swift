@@ -31,6 +31,7 @@ struct GuestSessionSettings: Codable, Equatable, Sendable {
         case usersAndGroups = "com.apple.Users-Groups-Settings.extension"
         case lockScreen = "com.apple.Lock-Screen-Settings.extension"
         case softwareUpdate = "com.apple.Software-Update-Settings.extension"
+        case privacy = "com.apple.settings.PrivacySecurity.extension"
 
         var url: URL? { URL(string: "x-apple.systempreferences:\(rawValue)") }
 
@@ -39,6 +40,7 @@ struct GuestSessionSettings: Codable, Equatable, Sendable {
             case .usersAndGroups: "Open Users & Groups…"
             case .lockScreen: "Open Lock Screen Settings…"
             case .softwareUpdate: "Open Software Update…"
+            case .privacy: "Open Privacy & Security…"
             }
         }
     }
