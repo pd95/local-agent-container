@@ -217,7 +217,7 @@ enum GuestStatusWire {
                     let status = administrator?.account == contact.administrator ? administrator : nil
                     if update == nil,
                         let computerName, computerName.isValid, let reading = contact.computerName,
-                        reading.attempted != computerName, !reading.matches(computerName)
+                        reading.needsRequest(computerName)
                     {
                         _ = sendSetup(
                             NameReply(target: computerName, administrator: status),

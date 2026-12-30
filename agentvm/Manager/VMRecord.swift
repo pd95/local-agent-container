@@ -25,6 +25,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var deleteOnCleanShutdown: Bool?
     var guestSystem: VMGuestSystem?
     var unattendedUse: GuestSetupPlan.UnattendedUse?
+    var verifiedNever: GuestSessionSettings.Login?
 
     var temporaryDisposalNotice: String {
         deleteOnCleanShutdown == true

@@ -4,7 +4,7 @@ import SwiftUI
 struct GuestSetupView: View {
     private enum Section { case passwordRequest }
 
-    let state: GuestAppState
+    @Bindable var state: GuestAppState
     let close: () -> Void
     @State private var openAtLogin = false
     @State private var settingsRefresh = 0
@@ -13,7 +13,6 @@ struct GuestSetupView: View {
     @State private var showsAdministratorEnrollment = false
     @State private var updatingAdministrator: GuestAdministratorVerification.Status?
     @State private var confirmingUninstall = false
-    @State private var reviewingPermissions = false
     @AppStorage("guestSetup.deferredPermissions") private var deferredPermissions = false
     @AppStorage("guestSetup.administratorEnrollmentDeferred") private var deferredAdministratorPlan = ""
 
@@ -52,14 +51,17 @@ struct GuestSetupView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             settingsRefresh += 1
+            state.recheckPermissions()
         }
         .sheet(isPresented: $showsAdministratorEnrollment) {
             if let plan = state.setupPlan {
                 GuestAdministratorEnrollmentSheet(enrollment: state.administratorEnrollment, plan: plan)
             }
         }
-        .sheet(isPresented: $reviewingPermissions) {
-            GuestPermissionGuide(openSettings: { openSystemSettings(.privacy) })
+        .sheet(isPresented: $state.reviewingPermissions) {
+            GuestPermissionGuide(
+                openSettings: { openSystemSettings(.privacy) }, status: state.permissions,
+                recheck: state.recheckPermissions)
         }
         .sheet(
             isPresented: Binding(
@@ -242,6 +244,21 @@ struct GuestSetupView: View {
         let reviewUnattendedUse = nextAction == .unattendedUse || state.needsUnattendedReviewAfterRestart
         let showLegacyUnattendedUse = nextAction == .restart && plan?.refresh == nil && plan?.unattendedUse == nil
         return Group {
+            if state.needsLockReview {
+                VMStatusSection(title: "Lock Screen Password") {
+                    Text("The source used Never. This clone requires a password immediately.")
+                    Text(
+                        "Choose Never in Lock Screen, enter your Guest account password and confirm. "
+                            + "The VM may then wake without a password."
+                    )
+                    .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Open Lock Screen…") { openSystemSettings(.lockScreen) }
+                        Button("Keep Current Settings") { state.keepCurrentCloneLock() }
+                    }
+                }
+                Divider()
+            }
             if reviewUnattendedUse || showLegacyUnattendedUse {
                 unattendedUse(settings: sessionSettings, canKeepCurrentSettings: reviewUnattendedUse)
                 Divider()
@@ -249,10 +266,10 @@ struct GuestSetupView: View {
             if !deferredPermissions, reviewUnattendedUse || nextAction == .restart || plan == nil {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Optional Guest Permissions").font(.headline)
-                    Text("Review access for UI control, screen capture and protected files in this VM.")
+                    Text("Review Accessibility, Automation, Screen Recording and Full Disk Access in this VM.")
                         .foregroundStyle(.secondary)
                     HStack {
-                        Button("Review Permissions…") { reviewingPermissions = true }
+                        Button("Review Permissions…") { state.reviewingPermissions = true }
                         Button("Skip for Now") { deferredPermissions = true }
                     }
                 }
@@ -308,7 +325,7 @@ struct GuestSetupView: View {
                 offersSettings: plan?.isComplete != false, guestBuild: state.builds.opened,
                 openSystemSettings: { openSystemSettings($0) }, recheck: { settingsRefresh += 1 })
             if deferredPermissions || (plan != nil && !reviewUnattendedUse && nextAction != .restart) {
-                Button("Review Guest Permissions…") { reviewingPermissions = true }
+                Button("Review Guest Permissions…") { state.reviewingPermissions = true }
                     .buttonStyle(.link)
             }
             if let status = state.administratorStatus, status.saved {

@@ -10,6 +10,7 @@ struct VMCleanShutdown: Codable, Equatable, Sendable {
     let auxiliary: VMFileIdentity
     var guestSystem: VMGuestSystem?
     var previousGuestSystem: VMGuestSystem?
+    var verifiedNever: GuestSessionSettings.Login?
 }
 
 extension VMCleanShutdown {
@@ -23,6 +24,7 @@ extension VMCleanShutdown {
         auxiliary = try values.decode(VMFileIdentity.self, forKey: .auxiliary)
         guestSystem = try? values.decode(VMGuestSystem.self, forKey: .guestSystem)
         previousGuestSystem = try? values.decode(VMGuestSystem.self, forKey: .previousGuestSystem)
+        verifiedNever = try? values.decode(GuestSessionSettings.Login.self, forKey: .verifiedNever)
     }
 }
 
@@ -68,16 +70,24 @@ extension VMRuntime {
     }
 
     func recordCleanShutdown(
-        bootID: UUID, guestSystem: VMGuestSystem? = nil, previousGuestSystem: VMGuestSystem? = nil
+        bootID: UUID, guestSystem: VMGuestSystem? = nil, previousGuestSystem: VMGuestSystem? = nil,
+        verifiedNever: GuestSessionSettings.Login? = nil
     ) throws {
         let receipt = try shutdownSnapshot(
             bootID: bootID, guestSystem: guestSystem,
-            previousGuestSystem: guestSystem == nil ? previousGuestSystem : nil)
+            previousGuestSystem: guestSystem == nil ? previousGuestSystem : nil, verifiedNever: verifiedNever)
         try library.write(receipt, to: shutdownReceipt)
     }
 
     func hasCleanShutdown(bootID: UUID? = nil) -> Bool {
         cleanShutdown(bootID: bootID) != nil
+    }
+
+    func verifiedNeverAtShutdown() -> GuestSessionSettings.Login? {
+        guard (try? unattendedChoice()) == .configured, let login = cleanShutdown(bootID: nil)?.verifiedNever,
+            login.user != 0
+        else { return nil }
+        return login
     }
 
     func verifiedShutdownSystem(bootID: UUID? = nil) -> VMGuestSystem? {
@@ -95,14 +105,15 @@ extension VMRuntime {
             bootID == nil || receipt.bootID == bootID,
             (try? shutdownSnapshot(
                 bootID: receipt.bootID, guestSystem: receipt.guestSystem,
-                previousGuestSystem: receipt.previousGuestSystem
+                previousGuestSystem: receipt.previousGuestSystem, verifiedNever: receipt.verifiedNever
             )) == receipt
         else { return nil }
         return receipt
     }
 
     private func shutdownSnapshot(
-        bootID: UUID, guestSystem: VMGuestSystem?, previousGuestSystem: VMGuestSystem?
+        bootID: UUID, guestSystem: VMGuestSystem?, previousGuestSystem: VMGuestSystem?,
+        verifiedNever: GuestSessionSettings.Login?
     ) throws -> VMCleanShutdown {
         let identity = try Data(contentsOf: directory.appending(path: "identity"))
         guard !identity.isEmpty else { throw AgentVMError("The VM is missing its machine identity.") }
@@ -111,6 +122,6 @@ extension VMRuntime {
             vmID: record.id, bootID: bootID, machineIdentifier: identity, disk: disk,
             hardware: try VMFileIdentity(of: directory.appending(path: "hardware")),
             auxiliary: try VMFileIdentity(of: directory.appending(path: "auxiliary")), guestSystem: guestSystem,
-            previousGuestSystem: previousGuestSystem)
+            previousGuestSystem: previousGuestSystem, verifiedNever: verifiedNever)
     }
 }

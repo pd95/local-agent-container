@@ -41,14 +41,20 @@ requires a password. Use the links to open **Users & Groups** or **Lock Screen**
 or choose **Keep Current Settings** if you want to keep your preferences.
 Manager and `agentctl vm status` show fresh readings for the signed-in guest
 account. A fresh clone can reset the lock delay to **Immediately** even if
-the source used **Never**. For a VM configured for unattended use, open its
-console, choose **Open Lock Screen Settings…** in Guest and review the delay.
-Changing it can require approval inside the guest. Use **Recheck Settings**
-to refresh the readings. Display sleep and the screen saver have separate timers.
+the source used **Never**. When a clean Guest shutdown confirms **Never** and
+automatic login for the same account, a new direct or base clone can show the
+repair once at first login. **Open Lock Screen…** opens Lock Screen in the guest.
+Choose **Never**, enter the signed-in user's password and confirm the change.
+**Keep Current Settings** keeps the clone's lock delay without dismissing other
+issues. A saved administrator password does not authorize this change. If the
+source reading was unavailable, review the current setting with **Recheck
+Settings**. Display sleep and the screen saver have separate timers.
 
 Use **Review Permissions…** during setup or **Review Guest Permissions…**
 later. Access is optional. Guest checks its own Accessibility and Screen
-Recording status. Review Full Disk Access in guest Privacy & Security and
+Recording status. Choose a request only for the access you need. If macOS
+asks to reopen Guest, do so when idle and recheck. Review Full Disk Access in
+guest Privacy & Security and
 Automation for the specific app requesting control. Check **AgentVM-Guest →
 System Events** for shutdown and restart. Command and installer workers run
 from AgentVM-Guest.app. Check the actual command or helper separately when it
@@ -175,7 +181,7 @@ Clones inherit guest settings, including any enabled Remote Login service.
 
 On connection, the installed AgentVM-Guest checks the VM name against the
 guest Computer Name and local hostname. It tries to synchronize them once
-per session. The Bonjour name includes a VM-specific suffix so clones with
+per requested name. The Bonjour name includes a VM-specific suffix so clones with
 similar names remain distinct. Rename a stopped VM and start it to check the
 new names. Manager and `agentctl vm status` display the guest’s actual values.
 If macOS requires approval, choose **Apply Names…** in Guest or check

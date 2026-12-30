@@ -6,7 +6,7 @@ import Virtualization
 
 struct VMAttention: Identifiable, Equatable, Sendable {
     enum Reason: String, Sendable {
-        case installation, shutdown, unattendedUse
+        case installation, shutdown, unattendedUse, names
     }
 
     struct ID: Hashable, Sendable {
@@ -58,6 +58,7 @@ struct VMBoot: Codable, Equatable, Sendable {
     var sessionSettings: GuestSessionSettings?
     var computerName: GuestComputerName.Reading?
     var unattendedUse: GuestSetupPlan.UnattendedUse?
+    var lockReview: GuestComputerName.LockReview?
     var guestUpdateControl: String?
     var pendingInstallerJob: UUID?
     var installer: GuestInstallerWire.Progress?
@@ -120,7 +121,16 @@ struct VMBoot: Codable, Equatable, Sendable {
                     id: .init(vm: vm, boot: id, workflow: xcodeFirstLaunch, reason: .installation),
                     message: "Open Xcode in Guest to finish setup.", actionable: true))
         }
+        if let reading = liveComputerName(), let target = reading.attempted, !reading.matches(target),
+            let session = shutdownSession
+        {
+            requests.append(
+                .init(
+                    id: .init(vm: vm, boot: id, workflow: session.app, reason: .names),
+                    message: "Guest names differ. Choose Apply Names in AgentVM-Guest.", actionable: true))
+        }
         if unattendedUse == .configured, let settings = liveSessionSettings(),
+            computerName?.keepsCurrent(lockReview, settings: settings) != true,
             settings.unattendedReadiness != true, let session = shutdownSession
         {
             let message: String
@@ -888,6 +898,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var forceStopWork: Task<Void, Never>?
     private var forceStopDeadline: ContinuousClock.Instant?
     private var desktopShutdown: GuestShutdown.Request?
+    private var verifiedNever: GuestSessionSettings.Login?
     private var shutdownProbeDeadline: ContinuousClock.Instant?
     private var forceStopAttempted = false
     private var bootNetworkAttachment: VZNATNetworkDeviceAttachment?
@@ -907,6 +918,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         self.runtime = runtime
         boot = VMBoot(id: bootID, networkConnected: connected && runtime.record.temporaryTest != true)
         boot.unattendedUse = try? runtime.unattendedChoice()
+        if boot.unattendedUse == .configured, let login = runtime.record.verifiedNever {
+            boot.lockReview = .init(vm: runtime.record.id, login: login)
+        }
         self.showOnStart = showOnStart
         self.provisioning = provisioning
         self.privateNetworkProof = privateNetworkProof
@@ -1079,7 +1093,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     return commands.readiness != .revoked && !checkStartupUpdate && boot.guestUpdate?.pending != true
                 },
                 computerName: runtime.record.temporaryTest == true
-                    ? nil : .init(vm: runtime.record.id, name: runtime.record.name),
+                    ? nil : guestNameTarget,
                 onContact: { [weak self] contact in self?.recordGuestContact(contact) })
             if relayAvailable && refreshRun == nil || installerStorage != nil, codexMigration == nil {
                 if let installerStorage {
@@ -1621,8 +1635,21 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.sessionSettings = nil
     }
 
+    private var guestNameTarget: GuestComputerName {
+        var target = GuestComputerName(vm: runtime.record.id, name: runtime.record.name)
+        target.lockReview = boot.lockReview
+        return target
+    }
+
     private func recordGuestContact(_ contact: GuestStatusWire.Contact) {
         guard !finishing, machine?.state == .running else { return }
+        if let verifiedNever, contact.checkedSystem,
+            contact.shutdownSession != desktopShutdown?.session
+                || contact.sessionSettings?.unattendedReadiness != true
+                || contact.sessionSettings?.login != verifiedNever
+        {
+            self.verifiedNever = nil
+        }
         if !boot.guestIsConnected() || (contact.checkedSystem && contact.shutdownSession != boot.shutdownSession) {
             clearGuestAttention()
         }
@@ -1864,6 +1891,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             return false
         }
         boot.shutdownID = UUID()
+        verifiedNever = nil
         let ordinary =
             isOrdinarySession && privateNetworkProof == nil && refreshRun == nil
             && runtime.canStartGuestCommands()
@@ -1899,6 +1927,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 return
             }
             let request = GuestShutdown.Request(id: boot.shutdownID ?? UUID(), hostBoot: boot.id, session: session)
+            if boot.unattendedUse == .configured, contact.guestBuild?.session == session,
+                contact.sessionSettings?.unattendedReadiness == true, let login = contact.sessionSettings?.login,
+                login.user == session.user, login.user != 0
+            {
+                verifiedNever = login
+            }
             desktopShutdown = request
             guestStatus.shutdown = request
             trackShutdownRequest()
@@ -1907,6 +1941,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         guard let request = desktopShutdown else { return }
         guard contact.shutdownSession == request.session else {
+            verifiedNever = nil
             guestStatus.checkingShutdown = false
             updateShutdown(.waiting, hint: "Guest session changed. Open Console to check shutdown progress.")
             return
@@ -1925,6 +1960,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 shutdownFailed("macOS declined shutdown. Open Console to check the guest.")
             }
         case .busy:
+            verifiedNever = nil
             refreshRun?.cancelFinalization()
             boot.shutdown = nil
             boot.shutdownFailure = "Finish the installation in Guest, then request shutdown again."
@@ -1934,6 +1970,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             forceStopDeadline = nil
             try? publish()
         case .unconfirmed:
+            verifiedNever = nil
             updateShutdown(.waiting, hint: "Shutdown unconfirmed. Open Console to check macOS.")
         }
     }
@@ -2013,6 +2050,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     }
 
     private func endShutdownWait(_ message: String) {
+        verifiedNever = nil
         refreshRun?.cancelFinalization()
         shutdownProbeDeadline = nil
         forceStopDeadline = nil
@@ -2033,6 +2071,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.shutdown = state
         boot.shutdownHint = hint
         if state != .waiting {
+            verifiedNever = nil
             refreshRun?.cancelFinalization()
             shutdownProbeDeadline = nil
             guestStatus?.shutdown = nil
@@ -2480,7 +2519,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     do {
                         try runtime.recordCleanShutdown(
                             bootID: boot.id, guestSystem: boot.guestSystem,
-                            previousGuestSystem: boot.previousGuestSystem)
+                            previousGuestSystem: boot.previousGuestSystem, verifiedNever: verifiedNever)
                     } catch {
                         NSLog("Could not record the clean VM shutdown: %@", error.localizedDescription)
                     }

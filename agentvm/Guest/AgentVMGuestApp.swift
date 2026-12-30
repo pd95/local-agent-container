@@ -206,6 +206,9 @@ final class GuestAppState {
     private(set) var requestingRestart = false
     private(set) var sessionSettings: GuestSessionSettings?
     private(set) var namesToReview: GuestComputerName?
+    private(set) var needsLockReview = false
+    private(set) var permissions = GuestPermissionStatus()
+    var reviewingPermissions = false
     private(set) var applyingNames = false
     var passwordRequestPresentation = 0
     let installers = GuestInstallerController()
@@ -222,6 +225,7 @@ final class GuestAppState {
     @ObservationIgnored private var sessionSettingsCheck: Task<Void, Never>?
     @ObservationIgnored private var nameSync = GuestNameSync()
     @ObservationIgnored private var sessionSettingsValid = false
+    @ObservationIgnored private var sessionSettingsReadAt: ContinuousClock.Instant?
     @ObservationIgnored private var nextSessionSettingsCheck = ContinuousClock.now
     @ObservationIgnored private var unknownSessionSettingsReads = 0
     @ObservationIgnored private var mcpCheck: Task<Void, Never>?
@@ -329,7 +333,7 @@ final class GuestAppState {
             while !Task.isCancelled {
                 let action = self?.setupAction
                 let refresh = self?.refreshAction
-                let settings = self?.sessionSettingsValid == true ? self?.sessionSettings : nil
+                let settings = self?.settingsForContact
                 let unattendedReadiness = settings?.unattendedReadiness
                 let session = execSession()
                 self?.refreshMCP(session)
@@ -366,6 +370,12 @@ final class GuestAppState {
                     nameSync.apply(target)
                 }
                 namesToReview = reachedHost && shutdownSession != nil ? nameSync.needsReview : nil
+                needsLockReview = reachedHost && shutdownSession != nil && nameSync.needsLockReview(settingsForContact)
+                if let shutdownSession, reachedHost,
+                    nameSync.shouldPresentReview(session: shutdownSession, needsLock: needsLockReview)
+                {
+                    showJob()
+                }
                 if !reachedHost, connected { willOpenSessionSettings() }
                 installers.updateSession(reachedHost ? shutdownSession : nil)
                 connected = reachedHost
@@ -410,6 +420,16 @@ final class GuestAppState {
                 }
             }
         }
+    }
+
+    func recheckPermissions() {
+        permissions = GuestPermissionStatus()
+    }
+
+    func keepCurrentCloneLock() {
+        guard connected, shutdownSession != nil else { return }
+        nameSync.keepCurrentLock(settingsForContact)
+        needsLockReview = nameSync.needsLockReview(settingsForContact)
     }
 
     func applyNames(_ target: GuestComputerName) async {
@@ -464,9 +484,14 @@ final class GuestAppState {
         }
         shutdownRequest = request
         defer { shutdownRequest = nil }
-        if installers.showingPicker {
+        if installers.showingPicker || reviewingPermissions {
             installers.showingPicker = false
+            reviewingPermissions = false
             try? await Task.sleep(for: .milliseconds(400))
+            guard shutdownSession == request.session else {
+                shutdownResult = .init(request: request, outcome: .failed)
+                return
+            }
         }
         let result = GuestShutdownAction.submit(.shutdown, session: request.session)
         shutdownResult = .init(request: request, outcome: result.outcome, canceled: result.canceled ? true : nil)
@@ -554,6 +579,14 @@ final class GuestAppState {
         setupAction = .init(planID: setupPlan.id, bootID: bootID, kind: .additionalFilesDone)
     }
 
+    private var settingsForContact: GuestSessionSettings? {
+        guard sessionSettingsValid, var settings = sessionSettings else { return nil }
+        if let readAt = sessionSettingsReadAt, ContinuousClock.now - readAt > .seconds(6) {
+            settings.login = nil
+        }
+        return settings
+    }
+
     func refreshSessionSettings() {
         guard sessionSettingsCheck == nil else { return }
         sessionSettingsGeneration += 1
@@ -565,6 +598,7 @@ final class GuestAppState {
             sessionSettingsCheck = nil
             guard !Task.isCancelled, generation == sessionSettingsGeneration else { return }
             sessionSettings = settings
+            sessionSettingsReadAt = .now
             sessionSettingsValid = true
             unknownSessionSettingsReads = settings.unattendedReadiness == nil ? unknownSessionSettingsReads + 1 : 0
         }
