@@ -24,7 +24,7 @@ enum GuestSetupShare {
         } else {
             let folders = try VMSharedFolder.resolveAll(sharedFolders, reserveInstallers: developerTools != nil)
             for (folder, url) in folders {
-                directories[folder.name] = VZSharedDirectory(url: url, readOnly: folder.readOnly)
+                directories[folder.mountName] = VZSharedDirectory(url: url, readOnly: folder.readOnly)
             }
             if let developerTools {
                 directories[GuestDeveloperToolsJob.shareName] = VZSharedDirectory(url: developerTools, readOnly: true)

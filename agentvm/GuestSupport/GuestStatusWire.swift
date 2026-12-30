@@ -20,6 +20,8 @@ enum GuestStatusWire {
         var administrator: GuestAdministratorVerification.Account?
         var sessionSettings: GuestSessionSettings?
         var computerName: GuestComputerName.Reading?
+        var workspace: GuestWorkspace.Report?
+        var checkedWorkspace = false
     }
 
     // Keep release and build at the top level for older Manager versions.
@@ -84,6 +86,7 @@ enum GuestStatusWire {
     }
 
     struct HostContact: Sendable {
+        var workspace: GuestWorkspace.Request?
         var update: GuestUpdate.Request?
         var computerName: GuestComputerName?
         var setupPlan: GuestSetupPlan?
@@ -129,6 +132,8 @@ enum GuestStatusWire {
         case administratorStatus
         case updateRequest
         case computerNameRequest
+        case workspaceRequest
+        case workspaceResponse
     }
 
     static func withSocketIO(_ operation: @escaping @Sendable () -> Bool) async -> Bool {
@@ -136,6 +141,7 @@ enum GuestStatusWire {
     }
 
     static func probeHost(
+        workspace: GuestWorkspace.Report? = nil,
         details: @escaping () -> GuestDetails,
         setupAction: GuestSetupPlan.Action? = nil, restartEvidence: GuestSetupPlan.RestartEvidence? = nil,
         refreshAction: GuestRefreshPlan.Action? = nil, execSession: GuestExecWire.Session? = nil,
@@ -151,7 +157,7 @@ enum GuestStatusWire {
         guard GuestSocketIO.prepare(descriptor), GuestSocketIO.connectToHost(descriptor, port: port, deadline: deadline)
         else { return nil }
         return respondToHost(
-            on: descriptor, deadline: deadline, details: details,
+            on: descriptor, deadline: deadline, details: details, workspace: workspace,
             setupAction: setupAction, restartEvidence: restartEvidence,
             refreshAction: refreshAction, execSession: execSession, xcodeMCP: xcodeMCP,
             shutdownSession: shutdownSession, shutdownResult: shutdownResult, administrator: administrator,
@@ -163,7 +169,7 @@ enum GuestStatusWire {
         codexMigration: GuestCodexMigration.Request? = nil,
         requestSystem: Bool = false, requestExec: Bool = false, shutdown: GuestShutdown.Request? = nil,
         administrator: GuestAdministratorVerification.Status? = nil, update: GuestUpdate.Request? = nil,
-        computerName: GuestComputerName? = nil, nonce: UUID = UUID()
+        computerName: GuestComputerName? = nil, workspace: GuestWorkspace.Request? = nil, nonce: UUID = UUID()
     ) -> Contact? {
         let deadline = ContinuousClock.now + .seconds(1)
         var uuid = nonce.uuid
@@ -230,6 +236,21 @@ enum GuestStatusWire {
             }
             return contact
         }
+        if let workspace {
+            contact.checkedWorkspace = true
+            let deadline = ContinuousClock.now + .seconds(1)
+            let limit = GuestWorkspace.maximumBytes
+            if GuestSocketIO.write(message(.workspaceRequest, bytes), on: descriptor, deadline: deadline),
+                GuestSocketIO.writeMessage(workspace, on: descriptor, deadline: deadline, limit: limit),
+                GuestSocketIO.read(count: 20, on: descriptor, deadline: deadline) == message(.workspaceResponse, bytes),
+                let report = GuestSocketIO.readMessage(
+                    GuestWorkspace.Report.self, on: descriptor, deadline: deadline, limit: limit),
+                report.matches(workspace)
+            {
+                contact.workspace = report
+            }
+            return contact
+        }
         if requestExec {
             contact.checkedExec = true
             let deadline = ContinuousClock.now + .seconds(1)
@@ -280,6 +301,7 @@ enum GuestStatusWire {
 
     static func respondToHost(
         on descriptor: Int32, deadline: ContinuousClock.Instant, details: () -> GuestDetails,
+        workspace: GuestWorkspace.Report? = nil,
         setupAction: GuestSetupPlan.Action? = nil,
         restartEvidence: GuestSetupPlan.RestartEvidence? = nil, refreshAction: GuestRefreshPlan.Action? = nil,
         execSession: GuestExecWire.Session? = nil, xcodeMCP: GuestXcodeMCP? = nil,
@@ -294,6 +316,19 @@ enum GuestStatusWire {
         let setupRequests: [Message] = [.setupRequest, .refreshRequest]
         if next == message(.detailsRequest, nonce) {
             sendDetails(on: descriptor, nonce: nonce, collect: details)
+        } else if next == message(.workspaceRequest, nonce), let shutdownSession,
+            let request = GuestSocketIO.readMessage(
+                GuestWorkspace.Request.self, on: descriptor, deadline: responseDeadline,
+                limit: GuestWorkspace.maximumBytes),
+            request.session == shutdownSession, request.valid
+        {
+            if let workspace, workspace.matches(request),
+                GuestSocketIO.write(message(.workspaceResponse, nonce), on: descriptor, deadline: responseDeadline)
+            {
+                _ = GuestSocketIO.writeMessage(
+                    workspace, on: descriptor, deadline: responseDeadline, limit: GuestWorkspace.maximumBytes)
+            }
+            return HostContact(workspace: request)
         } else if next == message(.execRequest, nonce) {
             _ = sendSetup(
                 GuestExecWire.Capability(session: execSession), kind: .execResponse, on: descriptor, nonce: nonce,

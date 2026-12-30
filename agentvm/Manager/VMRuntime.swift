@@ -56,6 +56,9 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuild: GuestBuild.Report?
     var guestBuildObservedAt: TimeInterval?
     var sessionSettings: GuestSessionSettings?
+    var workspace: GuestWorkspace.Request?
+    var projectReport: GuestWorkspace.Report?
+    var projectReportTime: TimeInterval?
     var computerName: GuestComputerName.Reading?
     var unattendedUse: GuestSetupPlan.UnattendedUse?
     var lockReview: GuestComputerName.LockReview?
@@ -194,6 +197,14 @@ struct VMBoot: Codable, Equatable, Sendable {
             (0...20).contains(uptime - observed), let xcodeMCP, xcodeMCP.isValid
         else { return nil }
         return xcodeMCP
+    }
+
+    func liveProjects(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GuestWorkspace.Report? {
+        guard let workspace, let projectReport, let projectReportTime, (0...10).contains(uptime - projectReportTime),
+            shutdown == nil, guestIsConnected(at: uptime), workspace.boot == id, workspace.session == shutdownSession,
+            projectReport.matches(workspace)
+        else { return nil }
+        return projectReport
     }
 
     func liveGuestBuild(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GuestBuild.Report? {
@@ -853,6 +864,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var temporaryCloneToRetire: VMLibraryTrash.Candidate?
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
+    private var projectFolders: [VMSharedFolder] = []
     private var guestUpdateController: VMGuestUpdateController?
     private var installerStorage: VMInstallerStorage?
     private var installerService: VMInstallerService?
@@ -1008,6 +1020,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             if privateNetworkProof != nil, boot.privateSetupEnded != true { detachPrivateProofNetwork() }
         }
         let vm = try await startVirtualMachine()
+        projectFolders = runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil)
         guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
         machine = vm
         vm.delegate = self
@@ -1665,12 +1678,17 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.lastGuestContact = uptime
         if boot.waitingForFirstGuestUntil != nil { boot.waitingForFirstBuildUntil = uptime + 5 }
         boot.waitingForFirstGuestUntil = nil
+        if contact.checkedWorkspace {
+            boot.projectReport = contact.workspace
+            boot.projectReportTime = contact.workspace == nil ? nil : uptime
+        }
         if contact.checkedSystem, xcodeMCPController?.active != true {
             boot.xcodeMCP = contact.xcodeMCP
             boot.xcodeMCPObservedAt = contact.xcodeMCP == nil ? nil : boot.lastGuestContact
         }
         if contact.checkedSystem {
             boot.shutdownSession = contact.shutdownSession
+            refreshWorkspace(contact.guestBuild)
             boot.sessionSettings = contact.sessionSettings
             boot.computerName = contact.computerName
             boot.guestBuild = contact.guestBuild
@@ -1748,6 +1766,25 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             return
         }
         boot.pendingInstallerJob = try? runtime.installationQueue.read().installerJob(connected: boot.networkConnected)
+    }
+
+    private func refreshWorkspace(_ report: GuestBuild.Report?) {
+        guard runtime.record.isCloneSource, privateNetworkProof == nil, refreshRun == nil,
+            let report, report.supportsWorkspace == true, report.session == boot.shutdownSession,
+            boot.shutdown == nil, !finishing
+        else {
+            boot.workspace = nil
+            guestStatus?.workspace = nil
+            return
+        }
+        let projects = projectFolders.compactMap(\.project)
+        if boot.workspace?.session == report.session, boot.workspace?.projects == projects { return }
+        let request = GuestWorkspace.Request(
+            boot: boot.id, session: report.session, revision: UUID(), projects: projects)
+        boot.workspace = request
+        boot.projectReport = nil
+        boot.projectReportTime = nil
+        guestStatus?.workspace = request
     }
 
     private func startAutomaticUpdate() {

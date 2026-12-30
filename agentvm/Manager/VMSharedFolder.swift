@@ -15,6 +15,13 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     let bookmark: Data
     var name: String
     var readOnly: Bool
+    var workspace: Bool?
+
+    var project: GuestWorkspace.Project? {
+        workspace == true ? .init(id: id, name: name) : nil
+    }
+
+    var mountName: String { project?.mountName ?? name }
 
     init(directory: URL, name: String? = nil, readOnly: Bool = true, id: UUID = UUID()) throws {
         guard directory.isFileURL, let physical = Self.physicalDirectory(directory) else {
@@ -41,10 +48,17 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     static func validateNames(_ folders: [Self], reserveInstallers: Bool = true) throws {
         if reserveInstallers { try requireInstallerShareNameAvailable(in: folders) }
         var names = Set([setupName, GuestSSHBootstrapRequest.shareName].map(nameKey))
+        guard folders.compactMap(\.project).count <= GuestWorkspace.limit else {
+            throw AgentVMError("Use at most \(GuestWorkspace.limit) workspace projects per VM.")
+        }
         var paths: Set<String> = []
         var ids: Set<UUID> = []
+        var mounts: Set<String> = []
         for folder in folders {
             let name = folder.name
+            guard folder.project?.valid != false, mounts.insert(nameKey(folder.mountName)).inserted else {
+                throw AgentVMError("Choose another project name for “\(folder.path)”.")
+            }
             guard !name.isEmpty, name == name.trimmingCharacters(in: .whitespacesAndNewlines),
                 name != ".", name != "..", name.rangeOfCharacter(from: .controlCharacters) == nil,
                 !name.contains("/"), !name.contains(":"),

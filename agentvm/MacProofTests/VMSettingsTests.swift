@@ -74,6 +74,19 @@ struct VMSettingsTests {
         }
     }
 
+    @Test func preservesLegacyShareNamesAndReservesOnlyActualWorkspaceMounts() throws {
+        try withLibrary { library in
+            var legacy = try makeFolder("AgentVM Project Notes", in: library)
+            var project = try makeFolder("Widget", in: library)
+            project.workspace = true
+            try VMSharedFolder.validateNames([legacy, project])
+            #expect(legacy.mountName == legacy.name)
+            #expect(project.mountName != project.name)
+            legacy.name = project.mountName.lowercased()
+            #expect(throws: AgentVMError.self) { try VMSharedFolder.validateNames([legacy, project]) }
+        }
+    }
+
     @Test func refusesToEditUntilAutomaticSetupHasFinished() throws {
         try withLibrary { library in
             var record = try addVM(to: library)
