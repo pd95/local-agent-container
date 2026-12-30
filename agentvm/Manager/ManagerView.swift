@@ -107,6 +107,10 @@ struct ManagerView: View {
             .task(id: model.library.root) {
                 if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                     VMAttentionNotifications.shared.register(in: model.library)
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(10))
+                        if !Task.isCancelled { await VMAttentionNotifications.shared.removeStaleAlerts() }
+                    }
                 }
             }
     }

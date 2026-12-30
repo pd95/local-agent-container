@@ -831,7 +831,13 @@ struct VMRuntime {
         }
         process.standardOutput = log
         process.standardError = log
-        process.environment = runnerEnvironment()
+        var environment = runnerEnvironment()
+        #if DEBUG
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+                environment["AGENTVM_PROOF_RUNNER"] = "1"
+            }
+        #endif
+        process.environment = environment
         defer { try? input?.fileHandleForReading.close() }
         try process.run()
         return process
@@ -1234,6 +1240,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         }
         if showOnStart || statusWarning != nil { showConsole() }
         if let statusWarning { present(AgentVMError(statusWarning)) }
+        // Registration can run before the new boot snapshot exists.
+        await VMAttentionNotifications.shared.removeStaleAlerts()
 
         let networkProbe = privateNetworkProof == nil ? nil : Task { await observePrivateNetworkProof() }
         defer { networkProbe?.cancel() }

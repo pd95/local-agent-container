@@ -389,8 +389,17 @@ workspace. Use both Codex archives listed above for the first two tests.
   console opens. The second VM stays headless until its own request opens
   the console. Select **Second.app** and choose **Install**. The test
   checks the two outcomes, inventory and stale actions. It invokes the same routing
-  path as the notification action. To test macOS delivery separately,
-  enable VM notifications in Manager and click the background alert.
+  path as the notification action. Routine proofs suppress macOS alerts.
+- `VMGuestCommandProofTests/verifiesNativeAttentionAcrossRunnerLoss()`
+  requires existing macOS notification authorization and Notification Center.
+  Run it individually on a fresh disposable pair prepared as above. The test
+  explicitly enables delivery only for its proof runners. It creates a two-app
+  chooser in each VM and checks the delivered IDs. Leave the alerts untouched.
+  The test terminates one disposable runner while its chooser is waiting,
+  restarts that VM, and checks that the old alert disappears while the other
+  VM’s request stays visible. When the Disabled console opens, cancel the
+  synthetic chooser. Both VMs must then shut down cleanly. Never run this
+  check on a user VM.
 
 In **AgentVM Mac Proofs**, run `VMInstallationQueueTests`,
 `VMConsoleToolbarTests`, `ConsolePlacementTests` and

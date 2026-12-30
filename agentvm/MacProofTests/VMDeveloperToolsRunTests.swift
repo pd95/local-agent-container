@@ -1,12 +1,101 @@
 import Darwin
 import Foundation
 import Testing
+import UserNotifications
 import Virtualization
 
 @testable import AgentVM
 
 @MainActor
 struct VMDeveloperToolsRunTests {
+    @Test func scopesAlertsToTheirOriginalLibraryAndCurrentRequest() throws {
+        try withRuntime { vm in
+            try withRuntime { other in
+                let duplicate = VMRuntime(library: other.library, record: vm.record)
+                try FileManager.default.createDirectory(at: duplicate.directory, withIntermediateDirectories: false)
+                var boot = VMBoot(id: UUID(), networkConnected: false)
+                boot.lastGuestContact = ProcessInfo.processInfo.systemUptime
+                boot.installer = .init(request: UUID(), item: "proof", phase: .attention)
+                let id = try #require(boot.attention(for: vm.record.id).first?.id)
+                let alert = VMAttentionAlert(id: id, library: vm.library)
+                let sibling = VMAttentionAlert(id: id, library: other.library)
+                #expect(alert.identifier != sibling.identifier)
+                let content = UNMutableNotificationContent()
+                content.categoryIdentifier = VMAttentionAlert.category
+                content.userInfo = alert.userInfo
+                let request = UNNotificationRequest(identifier: alert.identifier, content: content, trigger: nil)
+                let origin = try #require(VMAttentionAlert(.init(request), fallback: other.library))
+                #expect(origin.library.root.path == vm.library.root.path)
+                content.userInfo = sibling.userInfo
+                let changed = UNNotificationRequest(identifier: alert.identifier, content: content, trigger: nil)
+                #expect(VMAttentionAlert(.init(changed), fallback: other.library) == nil)
+                let missingLibrary = VMLibrary(root: vm.directory.appending(path: "missing"))
+                let missing = VMAttentionAlert(id: id, library: missingLibrary)
+                guard case .unknown = missing.state() else {
+                    Issue.record("Missing library was treated as stale")
+                    return
+                }
+                try vm.library.write(vm.record, to: vm.directory.appending(path: "vm.json"))
+                try other.library.write(vm.record, to: duplicate.directory.appending(path: "vm.json"))
+                let runner = try VMFileLock(at: vm.lock)
+                let otherRunner = try VMFileLock(at: duplicate.lock)
+                var sessions: [VMFileLock] = []
+                for runtime in [vm, duplicate] {
+                    let directory = runtime.session(boot.id)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+                    sessions.append(try VMFileLock(at: directory.appending(path: "session.lock")))
+                    try runtime.library.write(boot, to: runtime.statusFile)
+                    try VMFileLock(at: runtime.stateLock).release()
+                }
+                defer {
+                    for lock in sessions { lock.release() }
+                    runner.release()
+                    otherRunner.release()
+                }
+                guard case .active = origin.state(opening: true) else {
+                    Issue.record("Live alert missing")
+                    return
+                }
+                #expect(FileManager.default.fileExists(atPath: vm.attentionFile(id).path))
+                #expect(!FileManager.default.fileExists(atPath: duplicate.attentionFile(id).path))
+                let lock = try VMFileLock(at: vm.stateLock)
+                guard case .unknown = origin.state() else {
+                    Issue.record("Busy state was treated as stale")
+                    return
+                }
+                lock.release()
+                boot.installer?.phase = .verifying
+                try vm.library.write(boot, to: vm.statusFile)
+                guard case .stale = origin.state(), case .active = sibling.state() else {
+                    Issue.record("Completed workflow affected the other library")
+                    return
+                }
+                runner.release()
+                guard case .stale = origin.state() else {
+                    Issue.record("Stopped VM left a live alert")
+                    return
+                }
+                try FileManager.default.removeItem(at: vm.directory)
+                guard case .stale = origin.state(), case .active = sibling.state() else {
+                    Issue.record("Retirement affected the other library")
+                    return
+                }
+            }
+        }
+    }
+
+    @Test func limitsProofNotificationsToExplicitDeliveryChecks() {
+        #if DEBUG
+            #expect(!VMAttentionNotifications.allowsAlerts(["AGENTVM_PROOF_RUNNER": "1"]))
+            #expect(!VMAttentionNotifications.allowsAlerts(["AGENTVM_ASSISTED_PROOF": "console-free"]))
+            #expect(
+                VMAttentionNotifications.allowsAlerts([
+                    "AGENTVM_PROOF_RUNNER": "1", "AGENTVM_PROOF_NOTIFICATIONS": "1",
+                ]))
+        #endif
+        #expect(VMAttentionNotifications.allowsAlerts([:]))
+    }
+
     @Test func toolRowsIgnoreStaleProbesAndTrackTheCurrentSession() throws {
         let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
         let replacement = GuestShutdown.Session(guestBoot: session.guestBoot, user: 501, app: UUID())
