@@ -1,9 +1,62 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import AgentVM
 
 extension VMGuestCommandProofTests {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func reviewsLiveShareInManager() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let library = work.library
+        let records = try library.records()
+        let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library Disabled" })
+        try #require(record.sharedFolders?.isEmpty != false)
+        let vm = VMRuntime(library: library, record: record)
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let folder = root.appending(path: "Manager Project")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cue = checkout.appending(path: "tmp/avm-144-manager.json")
+        do {
+            let boot = try await readyForWorkspace(vm, commands: false)
+            let model = ManagerModel(library: library)
+            model.reload()
+            model.selection = record.id
+            let window = NSWindow(contentViewController: NSHostingController(rootView: ManagerView(model: model)))
+            window.title = "AgentVM — Workspace Proof"
+            window.setContentSize(.init(width: 950, height: 880))
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            defer { window.close() }
+            let data = try JSONEncoder().encode(["folder": folder.path, "pid": String(getpid())])
+            try data.write(to: cue, options: .withoutOverwriting)
+            defer { try? FileManager.default.removeItem(at: cue) }
+            let until = ContinuousClock.now + .seconds(145)
+            while .now < until {
+                if let current = vm.status(), let share = current.activeShares?.first,
+                    current.liveProjects()?.states[share.id] == .ready
+                {
+                    try #require(share.path == VMSharedFolder.physicalDirectory(folder)?.path && share.readOnly)
+                    try #require(current.id == boot.id && current.guestCommandSocket == nil)
+                    try #require(try library.records().first(where: { $0.id == record.id }) == record)
+                    try await Task.sleep(for: .seconds(30))
+                    try vm.request(.stop, boot: boot)
+                    try await vm.waitForCleanShutdown(bootID: boot.id)
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            throw AgentVMError("The live Manager share was not verified.")
+        } catch {
+            try await retireUnavailableGuest(vm)
+            throw error
+        }
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func sharesProjectsAcrossAnOfflineRestart() async throws {
         let seed = try AssistedRestoreCheckpoint()

@@ -56,12 +56,14 @@ extension VMRuntime {
             try updateSharedFolders(saved + [folder], replacing: saved)
             return
         }
-        guard let workspace = selected.workspace, let path = selected.guestUpdateControl else {
+        guard let workspace = selected.workspace, let current = status(), current.id == selected.id,
+            let path = current.guestUpdateControl
+        else {
             throw AgentVMError("Wait for Guest to connect or update AgentVM-Guest. You can also share after shutdown.")
         }
         let request = VMShareRequest(
             boot: selected.id, revision: workspace.revision, session: workspace.session, folder: folder, save: save)
-        try request.validate(against: selected, in: library)
+        try request.validate(against: current, in: library)
         let approval = VMGuestUpdateController.Approval(vm: record.id, action: .addShare(request))
         let reply = try await GuestSocketIO.perform {
             Result {
@@ -78,8 +80,8 @@ extension VMRuntime {
         }.get()
         if let problem = reply?.problem { throw AgentVMError(problem) }
         guard let running = status(), running.id == selected.id, running.activeShares?.contains(folder) == true else {
-            let current = try? library.read(VMRecord.self, from: directory.appending(path: "vm.json"))
-            if current?.sharedFolders?.contains(folder) == true {
+            let savedRecord = try? library.read(VMRecord.self, from: directory.appending(path: "vm.json"))
+            if savedRecord?.sharedFolders?.contains(folder) == true {
                 throw AgentVMError("Saved for future starts. Check Shared Folders for this boot before trying again.")
             }
             throw AgentVMError("Could not confirm sharing. Check Shared Folders before trying again.")

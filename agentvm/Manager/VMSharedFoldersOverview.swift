@@ -54,11 +54,13 @@ struct VMSharedFoldersOverview: View {
                 }
             }
         } else {
-            savedFolders
-                .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder], onCompletion: choose)
-                .sheet(item: $selection) { selected in
-                    LiveShareReview(selected: selected, reload: reload)
-                }
+            ScrollViewReader { proxy in
+                savedFolders
+                    .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder], onCompletion: choose)
+                    .onChange(of: selection?.id) { _, id in
+                        if let id { proxy.scrollTo(id, anchor: .center) }
+                    }
+            }
         }
     }
 
@@ -69,10 +71,14 @@ struct VMSharedFoldersOverview: View {
                 Spacer()
                 if boot != nil, record.supportsAgentVMGuest {
                     Button("Add Folder…", systemImage: "plus") { choosing = true }
-                        .disabled(!canAddLive)
+                        .disabled(!canAddLive || selection != nil)
                 }
             }
             .fileDropTarget(enabled: canAddLive && !choosing && selection == nil, accept: choose)
+            if let selection {
+                LiveShareReview(selected: selection, reload: reload, dismiss: { self.selection = nil })
+                    .id(selection.id)
+            }
             if let problem { Text(problem).foregroundStyle(.red) }
             if boot != nil, record.supportsAgentVMGuest, !canAddLive, record.temporaryClone != true {
                 Text("To share now, connect or update AgentVM-Guest and finish setup.").foregroundStyle(.secondary)
@@ -139,7 +145,7 @@ struct VMSharedFoldersOverview: View {
     private struct LiveShareReview: View {
         let selected: LiveSelection
         let reload: () -> Void
-        @Environment(\.dismiss) private var dismiss
+        let dismiss: () -> Void
         @State private var name = ""
         @State private var readOnly = true
         @State private var save = true
@@ -186,8 +192,8 @@ struct VMSharedFoldersOverview: View {
                         .disabled(issue != nil)
                 }
             }
-            .padding(20).frame(width: 460)
-            .disabled(busy).interactiveDismissDisabled(busy)
+            .padding(12).background(.quaternary, in: .rect(cornerRadius: 8))
+            .disabled(busy)
             .onAppear { name = selected.folder.name }
         }
 
