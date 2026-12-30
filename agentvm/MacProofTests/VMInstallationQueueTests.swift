@@ -433,6 +433,57 @@ struct VMInstallationQueueTests {
         #expect(current.installerReport(matching: selected) == nil)
     }
 
+    @Test func runningPickerRevalidatesTheSelectedSessionAndSignedWorker() throws {
+        let build = GuestBuild(identity: Data(repeating: 1, count: 20), fingerprint: String(repeating: "a", count: 64))
+        var selected = VMBoot(id: UUID(), networkConnected: false)
+        selected.guestBuild = .init(
+            session: session, installed: build, offered: build, supportsUpdate: true, supportsInstallers: true,
+            supportsQueue: true, supportsXcodeSetup: true, supportsInstallerUpdate: true)
+        selected.shutdownSession = session
+        selected.guestUpdateControl = "proof"
+        selected.lastGuestContact = -1
+        selected.guestBuildObservedAt = -1
+        var current = selected
+        current.lastGuestContact = ProcessInfo.processInfo.systemUptime
+        current.guestBuildObservedAt = current.lastGuestContact
+        func check(_ boot: VMBoot?, product: GuestDeveloperTool? = .xcode) -> VMInstallerAvailability {
+            .check(selected: selected, current: boot, product: product, online: false)
+        }
+        #expect(check(current) == .ready)
+        #expect(check(nil).blocked)
+        #expect(check(VMBoot(id: UUID(), networkConnected: false)).blocked)
+        #expect(check(selected).message?.contains("reconnect") == true)
+        current.guestBuildObservedAt = -1
+        #expect(check(current).message?.contains("version unavailable") == true)
+        current.guestBuildObservedAt = current.lastGuestContact
+        var changed = current
+        let replacement = GuestShutdown.Session(guestBoot: session.guestBoot, user: session.user, app: UUID())
+        changed.guestBuild = .init(
+            session: replacement, installed: build, offered: build, supportsInstallers: true, supportsQueue: true,
+            supportsXcodeSetup: true)
+        changed.shutdownSession = replacement
+        #expect(check(changed).message?.contains("session changed") == true)
+        current.guestBuild?.offered = .init(identity: Data(repeating: 2, count: 20), fingerprint: build.fingerprint)
+        #expect(!current.canUpdateGuest)
+        #expect(check(current).message?.contains("eligible") == true)
+        #expect(!check(current).blocked)
+        current.guestBuild?.supportsOnlineTools = true
+        let offline = VMInstallerAvailability.check(selected: selected, current: current, product: .codex, online: true)
+        #expect(offline.message?.contains("Start connected") == true)
+        #expect(!offline.blocked)
+        #expect(check(current, product: .codex) == .ready)
+        #expect(check(current, product: nil) == .ready)
+        current.guestBuild?.supportsInstallerUpdate = false
+        #expect(check(current).blocked)
+        current.guestBuild?.supportsXcodeSetup = false
+        #expect(check(current).message?.contains("AgentVM Setup") == true)
+        current.guestBuild?.offered?.fingerprint = String(repeating: "b", count: 64)
+        #expect(current.canUpdateGuest)
+        #expect(check(current).message?.contains("Update Guest") == true)
+        current.guestUpdate = .reconnecting
+        #expect(check(current).blocked)
+    }
+
     @Test func pinsLatestSelectionAndOnlyShutsDownTheOriginalSuccessfulInstallationBoot() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()
