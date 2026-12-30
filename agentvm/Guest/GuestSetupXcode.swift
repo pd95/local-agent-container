@@ -3,6 +3,7 @@ import Foundation
 
 enum GuestSetupXcode {
     static let application = URL(filePath: "/Applications/Xcode.app", directoryHint: .isDirectory)
+    static let executable = application.appending(path: GuestXcodeSetup.executablePath)
 
     static func checkFirstLaunch(expected: GuestXcodeBuild? = nil) async -> GuestInstallationQueue.Observation {
         await Task.detached(priority: .utility) {
@@ -20,9 +21,8 @@ enum GuestSetupXcode {
                 let (version, build) = try installer.verifyXcode(application, codeHash: expected?.codeHash)
                 guard let build else { return .unknown }
                 if let expected, expected.version != version || expected.build != build { return .unknown }
-                let xcodebuild = application.appending(path: "Contents/Developer/usr/bin/xcodebuild")
                 let result = try commands.run(
-                    xcodebuild.path, ["-checkFirstLaunchStatus"], timeout: .seconds(5), acceptFailure: true)
+                    executable.path, ["-checkFirstLaunchStatus"], timeout: .seconds(180), acceptFailure: true)
                 guard result.status == 0 || result.status == 69 else { return .unknown }
                 return .xcode(version: version, build: build, ready: result.status == 0)
             } catch {

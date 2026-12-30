@@ -15,11 +15,91 @@ struct GuestXcodeBuild: Codable, Equatable, Sendable {
 }
 
 enum GuestXcodeSetup {
+    static let executablePath = "Contents/Developer/usr/bin/xcodebuild"
+    private static let unsafeCopy = GuestDeveloperToolsError("Check the ownership of Xcode.app in Applications.")
+
+    // APFS clones can retain the extracting user's ownership on individual files.
+    // Only the root worker's private, freshly copied tree may be changed.
+    static func protectCopy(_ app: URL) throws {
+        try checkEntry(app, directory: true, protect: true)
+        var traversalFailed = false
+        guard
+            let entries = FileManager.default.enumerator(
+                at: app, includingPropertiesForKeys: nil,
+                errorHandler: { _, _ in
+                    traversalFailed = true
+                    return false
+                })
+        else { throw unsafeCopy }
+        while let entry = entries.nextObject() as? URL {
+            try checkEntry(entry, protect: true)
+        }
+        guard !traversalFailed else { throw unsafeCopy }
+        try verifyExecutablePath(app)
+    }
+
+    static func place(_ protected: URL, at destination: URL, authorize: () throws -> Void) throws {
+        try verifyExecutablePath(protected)
+        try authorize()
+        guard renamex_np(protected.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw GuestDeveloperToolsError("Could not place Xcode in Applications without replacing another copy.")
+        }
+    }
+
+    static func verifyExecutablePath(_ app: URL) throws {
+        var path = app
+        try checkEntry(path, directory: true)
+        for component in executablePath.split(separator: "/") {
+            path.append(path: String(component))
+            try checkEntry(path, directory: component != "xcodebuild")
+        }
+    }
+
+    private static func checkEntry(_ path: URL, directory: Bool? = nil, protect: Bool = false) throws {
+        var info = stat()
+        guard lstat(path.path, &info) == 0 else { throw unsafeCopy }
+        let type = info.st_mode & S_IFMT
+        if let directory, type != (directory ? S_IFDIR : S_IFREG) { throw unsafeCopy }
+        guard type == S_IFDIR || (info.st_nlink == 1 && (type == S_IFLNK || type == S_IFREG))
+        else { throw GuestDeveloperToolsError("Xcode contains a hard link or unsupported file type.") }
+        guard type == S_IFLNK || info.st_mode & 0o6000 == 0 else {
+            throw GuestDeveloperToolsError("Xcode contains an executable with elevated permissions.")
+        }
+        if protect, info.st_uid != geteuid() {
+            guard geteuid() == 0, lchown(path.path, 0, 0) == 0, lstat(path.path, &info) == 0
+            else { throw GuestDeveloperToolsError("Could not secure ownership of the private Xcode copy.") }
+        }
+        guard info.st_uid == geteuid() else { throw unsafeCopy }
+        if type != S_IFLNK {
+            if protect, info.st_mode & 0o022 != 0 {
+                guard chmod(path.path, info.st_mode & 0o755) == 0, lstat(path.path, &info) == 0
+                else { throw GuestDeveloperToolsError("Could not secure the private Xcode copy’s write permissions.") }
+            }
+            guard info.st_mode & 0o022 == 0 else { throw unsafeCopy }
+            if try hasAccessList(path) {
+                guard protect, let empty = acl_init(1) else { throw unsafeCopy }
+                defer { acl_free(UnsafeMutableRawPointer(empty)) }
+                guard acl_set_link_np(path.path, ACL_TYPE_EXTENDED, empty) == 0, try !hasAccessList(path)
+                else { throw GuestDeveloperToolsError("Could not secure the private Xcode copy’s access list.") }
+            }
+        }
+    }
+
+    private static func hasAccessList(_ path: URL) throws -> Bool {
+        if let acl = acl_get_link_np(path.path, ACL_TYPE_EXTENDED) {
+            acl_free(UnsafeMutableRawPointer(acl))
+            return true
+        }
+        guard errno == ENOENT else { throw GuestDeveloperToolsError("Could not inspect Xcode access permissions.") }
+        return false
+    }
+
     enum Step: String, Codable, Sendable {
-        case agreement, components, verifying
+        case checking, agreement, components, verifying
 
         var title: String {
             switch self {
+            case .checking: "Verifying the signed Xcode build…"
             case .agreement: "Accepting the Xcode agreement…"
             case .components: "Installing required Xcode components…"
             case .verifying: "Verifying Xcode first launch…"
@@ -29,25 +109,34 @@ enum GuestXcodeSetup {
 
     static func complete(
         _ build: GuestXcodeBuild, verify: () throws -> GuestXcodeBuild,
-        progress: (Step) throws -> Void, run: ([String]) throws -> Void
+        progress: (Step) throws -> Void, authorize: () throws -> Void = {},
+        runtimeVersion: () throws -> String, run: ([String]) throws -> Void
     ) throws {
         guard build.isValid, try verify() == build else {
             throw GuestDeveloperToolsError("Xcode changed. Check the installed build before continuing.")
         }
+        // Let macOS finish its first execution checks on a read-only command before accepting the agreement.
+        try authorize()
+        let lines = try runtimeVersion().split(whereSeparator: \.isNewline)
+        guard lines == ["Xcode \(build.version)", "Build version \(build.build)"] else {
+            throw GuestDeveloperToolsError("xcodebuild reported a different version or build. Check Xcode in Guest.")
+        }
         try progress(.agreement)
+        try authorize()
         do {
             try run(["-license", "accept"])
         } catch {
-            throw GuestDeveloperToolsError("Could not accept the Xcode agreement. Open Xcode or retry setup.")
+            throw GuestDeveloperToolsError("Could not accept the Xcode agreement. \(error.localizedDescription)")
         }
         guard try verify() == build else {
             throw GuestDeveloperToolsError("Xcode changed. Check the installed build before continuing.")
         }
         try progress(.components)
+        try authorize()
         do {
             try run(["-runFirstLaunch"])
         } catch {
-            throw GuestDeveloperToolsError("Xcode components could not finish. Check free space and retry setup.")
+            throw GuestDeveloperToolsError("Xcode components could not finish. \(error.localizedDescription)")
         }
         try progress(.verifying)
     }

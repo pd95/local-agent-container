@@ -204,28 +204,103 @@ struct VMDeveloperToolsRunTests {
         }
     }
 
+    @Test func protectsOnlyThePrivateXcodeCopyBeforePlacement() throws {
+        try withRuntime { runtime in
+            let files = FileManager.default
+            let app = runtime.directory.appending(path: "Verified-Xcode.app")
+            let executable = app.appending(path: GuestXcodeSetup.executablePath)
+            let outside = runtime.directory.appending(path: "outside")
+            let link = app.appending(path: "link")
+            try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: executable)
+            try Data().write(to: outside)
+            try files.setAttributes([.posixPermissions: 0o775], ofItemAtPath: executable.path)
+            try files.setAttributes([.posixPermissions: 0o666], ofItemAtPath: outside.path)
+            try files.createSymbolicLink(at: link, withDestinationURL: outside)
+            let grant = Process()
+            grant.executableURL = URL(filePath: "/bin/chmod")
+            grant.arguments = ["+a", "everyone allow write", executable.path]
+            try grant.run()
+            grant.waitUntilExit()
+            try #require(grant.terminationStatus == 0)
+            #expect(throws: GuestDeveloperToolsError.self) { try GuestXcodeSetup.verifyExecutablePath(app) }
+            try GuestXcodeSetup.protectCopy(app)
+            #expect(try files.destinationOfSymbolicLink(atPath: link.path) == outside.path)
+            let attributes = try files.attributesOfItem(atPath: executable.path)
+            #expect(attributes[.posixPermissions] as? Int == 0o755)
+            let original = try files.attributesOfItem(atPath: outside.path)
+            #expect(original[.posixPermissions] as? Int == 0o666)
+            try files.setAttributes([.posixPermissions: 0o4755], ofItemAtPath: executable.path)
+            #expect(throws: GuestDeveloperToolsError.self) { try GuestXcodeSetup.protectCopy(app) }
+            try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+            let destination = runtime.directory.appending(path: "Xcode.app")
+            #expect(throws: GuestDeveloperToolsError.self) {
+                try GuestXcodeSetup.place(app, at: destination) { throw GuestDeveloperToolsError("Expired request") }
+            }
+            #expect(!files.fileExists(atPath: destination.path) && files.fileExists(atPath: app.path))
+            #expect(throws: GuestDeveloperToolsError.self) {
+                try GuestXcodeSetup.place(app, at: outside) {}
+            }
+            #expect(try Data(contentsOf: outside).isEmpty)
+            try files.linkItem(at: outside, to: app.appending(path: "hardlink"))
+            #expect(throws: GuestDeveloperToolsError.self) { try GuestXcodeSetup.protectCopy(app) }
+            try files.removeItem(at: executable)
+            try files.createSymbolicLink(at: executable, withDestinationURL: outside)
+            #expect(throws: GuestDeveloperToolsError.self) { try GuestXcodeSetup.verifyExecutablePath(app) }
+            try files.removeItem(at: executable)
+            try Data().write(to: executable)
+            try files.setAttributes([.posixPermissions: 0o666], ofItemAtPath: executable.path)
+            #expect(throws: GuestDeveloperToolsError.self) { try GuestXcodeSetup.verifyExecutablePath(app) }
+        }
+    }
+
     @Test func xcodeSetupRequiresTheSameSignedBuildBeforeEachStep() throws {
         let build = GuestXcodeBuild(version: "27.3", build: "27C47", codeHash: String(repeating: "e", count: 40))
         var steps: [GuestXcodeSetup.Step] = []
         var commands: [[String]] = []
+        let version = "Xcode 27.3\nBuild version 27C47\n"
         try GuestXcodeSetup.complete(
-            build, verify: { build }, progress: { steps.append($0) }, run: { commands.append($0) })
+            build, verify: { build }, progress: { steps.append($0) },
+            runtimeVersion: { version }, run: { commands.append($0) })
         #expect(steps == [.agreement, .components, .verifying])
         #expect(commands == [["-license", "accept"], ["-runFirstLaunch"]])
         let other = GuestXcodeBuild(version: build.version, build: "27C48", codeHash: build.codeHash)
         commands.removeAll()
         #expect(throws: GuestDeveloperToolsError.self) {
             try GuestXcodeSetup.complete(
-                build, verify: { commands.isEmpty ? build : other }, progress: { _ in }, run: { commands.append($0) })
+                build, verify: { commands.isEmpty ? build : other }, progress: { _ in },
+                runtimeVersion: { version }, run: { commands.append($0) })
         }
         #expect(commands == [["-license", "accept"]])
         steps.removeAll()
         #expect(throws: GuestDeveloperToolsError.self) {
             try GuestXcodeSetup.complete(
-                build, verify: { build }, progress: { steps.append($0) },
+                build, verify: { build }, progress: { steps.append($0) }, runtimeVersion: { version },
                 run: { _ in throw GuestDeveloperToolsError("Canceled") })
         }
         #expect(steps == [.agreement])
+        commands.removeAll()
+        let revoked = GuestDeveloperToolsError("The Guest session ended.")
+        do {
+            try GuestXcodeSetup.complete(
+                build, verify: { build }, progress: { _ in }, authorize: { throw revoked },
+                runtimeVersion: { version }, run: { commands.append($0) })
+            Issue.record("An expired authorization started Xcode setup.")
+        } catch {
+            #expect(error.localizedDescription == revoked.localizedDescription)
+        }
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try GuestXcodeSetup.complete(
+                build, verify: { build }, progress: { _ in }, runtimeVersion: { "Xcode 27.3\nBuild version 27C48" },
+                run: { commands.append($0) })
+        }
+        #expect(throws: GuestDeveloperToolsError.self) {
+            try GuestXcodeSetup.complete(
+                build, verify: { build }, progress: { _ in },
+                runtimeVersion: { throw GuestDeveloperToolsError("Native verification timed out.") },
+                run: { commands.append($0) })
+        }
+        #expect(commands.isEmpty)
     }
 
     @Test func localFormatsPreserveToolRequestsAndExcludeRestoreImages() throws {

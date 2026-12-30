@@ -108,7 +108,7 @@ struct VMBoot: Codable, Equatable, Sendable {
                     id: .init(vm: vm, boot: id, workflow: job, reason: .installation),
                     message: message, actionable: true))
         }
-        if let installer, installer.phase == .attention, guestIsConnected() {
+        if let installer, installer.phase == .attention, installer.preparingXcode != true, guestIsConnected() {
             requests.append(
                 .init(
                     id: .init(vm: vm, boot: id, workflow: installer.request, reason: .installation),

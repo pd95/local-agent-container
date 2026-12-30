@@ -43,7 +43,7 @@ struct GuestSoftwareInventory: Codable, Equatable, Sendable {
             var offers: [VMGuestSystem] = []
             for index in labels {
                 let label = lines[index].dropFirst("* Label: ".count)
-                let pattern = /macOS [A-Za-z ]+ ([0-9]+(?:\.[0-9]+){1,2})-([0-9]+[A-Z][0-9]+[a-z]?)/
+                let pattern = /macOS (?:[A-Za-z]+(?: [A-Za-z]+)* )?([0-9]+(?:\.[0-9]+){1,2})-([0-9]+[A-Z][0-9]+[a-z]?)/
                 guard let match = label.wholeMatch(of: pattern),
                     index + 1 < lines.count
                 else { return nil }

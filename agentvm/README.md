@@ -881,12 +881,16 @@ administrator. AgentVM checks the signed build and verifies first-launch readine
 from the guest account. Optional platforms, UI automation and Xcode MCP access
 remain separate.
 
-For an incomplete queue installation, **Finish Setup** checks the same build
-and can retry the required steps without copying the archive again.
-**Check First Launch** checks the installed Xcode in Guest without staging
-an installer. If setup is required, choose **Open Xcode for Setup**, finish
-the native prompts and check again. Only a matching signed version and build
-can clear the pending setup step.
+The queue shows archive preparation, the native approval request, signed
+verification and first-launch progress. Verification can take several minutes.
+If an installation is interrupted, use **Check First Launch** on that job.
+AgentVM checks the signed build and readiness in Guest without staging the
+archive or running setup again. A matching ready build completes the original
+job. If setup is still pending, **Finish Setup** can retry the required steps
+for that build. You can also choose **Open Xcode for Setup**, finish the native
+prompts and check again. If the installation stopped before AgentVM recorded
+the signed build, inspect Xcode in Guest and explicitly choose an installer
+to recover the job.
 
 ### VM attention and notifications
 

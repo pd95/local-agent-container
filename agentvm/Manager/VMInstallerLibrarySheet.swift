@@ -65,6 +65,66 @@ struct VMSoftwareInventoryView: View {
     }
 }
 
+enum VMInstallerAvailability: Equatable {
+    case ready
+    case waitingForWorker(String)
+    case blocked(String)
+
+    var message: String? {
+        switch self {
+        case .ready: nil
+        case .waitingForWorker(let message), .blocked(let message): message
+        }
+    }
+
+    var blocked: Bool {
+        if case .blocked = self { return true }
+        return false
+    }
+
+    static func check(
+        selected: VMBoot, current: VMBoot?, product: GuestDeveloperTool?, online: Bool
+    ) -> Self {
+        guard let current, current.id == selected.id, current.shutdown == nil else {
+            return .blocked("The VM stopped or restarted. Reopen Install Software.")
+        }
+        if current.guestUpdate?.pending == true {
+            return .blocked("Waiting for AgentVM-Guest to reconnect after updating…")
+        }
+        guard current.guestIsConnected() else {
+            return .blocked("Waiting for Guest to reconnect. Check AgentVM-Guest in Console.")
+        }
+        guard let report = current.liveGuestBuild() else {
+            return .blocked("Guest version unavailable. Check AgentVM-Guest in Console.")
+        }
+        guard report.session == selected.guestBuild?.session else {
+            return .blocked("The Guest session changed. Reopen Install Software and review your selection.")
+        }
+        guard report.supportsInstallers == true, report.supportsQueue == true,
+            product != .xcode || report.supportsXcodeSetup == true,
+            !online || report.supportsOnlineTools == true
+        else {
+            return .blocked(
+                current.canUpdateGuest
+                    ? "Choose Update Guest… in Manager before installing this software."
+                    : "This Guest doesn’t support this installation. Check AgentVM Setup in Console.")
+        }
+        guard current.guestUpdateControl != nil else {
+            return .blocked("Installation controls are unavailable. Reopen Install Software after Guest reconnects.")
+        }
+        guard let product, product != .codex || online, !report.matchesInstallerBuild else { return .ready }
+        guard report.supportsInstallerUpdate == true, report.supportsUpdate, report.offered != nil else {
+            return .blocked("A matching signed Guest is required. Check AgentVM Setup in Console.")
+        }
+        if online && !current.networkConnected {
+            return .waitingForWorker(
+                "This job needs Guest networking and a matching signed Guest. Start connected to continue.")
+        }
+        return .waitingForWorker(
+            "Installation needs a matching signed Guest. When the job is eligible, choose Update Guest… in Manager.")
+    }
+}
+
 struct VMInstallerLibrarySheet: View {
     let library: VMLibrary
     var target: (VMRecord, VMBoot?)?
@@ -91,6 +151,12 @@ struct VMInstallerLibrarySheet: View {
     @State private var managingStorage = false
     @State private var busy = false
     @State private var problem: String?
+    @State private var currentBoot: VMBoot?
+
+    private var availability: VMInstallerAvailability {
+        guard let selected = target?.1 else { return .ready }
+        return .check(selected: selected, current: currentBoot, product: product, online: source == .online)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -127,7 +193,9 @@ struct VMInstallerLibrarySheet: View {
                     browse: { version in Task { await browseCodex(version) } },
                     select: { offer, latest, reapprove in
                         download = Task { await downloadCodex(offer, latest: latest, reapprove: reapprove) }
-                    })
+                    }
+                )
+                .disabled(availability.blocked)
             }
             if let queue, replacement == nil, recovery == nil {
                 GuestInstallationPrerequisitePicker(queue: queue, selected: $prerequisite)
@@ -138,8 +206,8 @@ struct VMInstallerLibrarySheet: View {
                     schedulingOptions(queue)
                 }
             }
-            if let (_, boot) = target, let boot, product == .xcode, boot.liveGuestBuild()?.supportsXcodeSetup != true {
-                Text("Update Guest before installing Xcode.").foregroundStyle(.secondary)
+            if let message = availability.message {
+                Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let problem { Text(problem).foregroundStyle(.red) }
             if let downloadProgress, let expected = downloadProgress.expected {
@@ -159,7 +227,7 @@ struct VMInstallerLibrarySheet: View {
                     Button(startNow ? "Start VM and Install Now" : "Queue Online Installation") {
                         Task { await submit(.installOnline(product, after: prerequisite)) }
                     }
-                    .disabled(queue == nil || (startNow && !connected))
+                    .disabled(availability.blocked || queue == nil || (startNow && !connected))
                     .keyboardShortcut(.defaultAction)
                 }
                 if selectingSoftware, source == .library,
@@ -174,9 +242,8 @@ struct VMInstallerLibrarySheet: View {
                         Task { await submit(edit) }
                     }
                     .disabled(
-                        queue == nil || (recovery.map { queue?.canReplace($0, with: item) != true } ?? false)
-                            || (item.kind == .xcode && target?.1 != nil
-                                && target?.1?.liveGuestBuild()?.supportsXcodeSetup != true)
+                        availability.blocked || queue == nil
+                            || (recovery.map { queue?.canReplace($0, with: item) != true } ?? false)
                     )
                     .keyboardShortcut(.defaultAction)
                 }
@@ -210,6 +277,18 @@ struct VMInstallerLibrarySheet: View {
                 guestCommands = record.allowsGuestCommandsOnStart
             }
             await refresh()
+        }
+        .task(id: target?.1?.id) {
+            guard let (record, boot) = target, boot != nil else { return }
+            let runtime = VMRuntime(library: library, record: record)
+            while !Task.isCancelled {
+                let fresh = runtime.status()
+                if fresh != currentBoot { currentBoot = fresh }
+                if queue == nil, !busy, !availability.blocked {
+                    queue = try? runtime.installationQueue.read()
+                }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
         }
     }
 
@@ -296,6 +375,7 @@ struct VMInstallerLibrarySheet: View {
     private func installTitle(_ item: GuestInstallerItem, boot: VMBoot?) -> String {
         if draft != nil { return "Add to Queue" }
         guard boot != nil else { return startNow ? "Start VM and Install Now" : "Install on Next Startup" }
+        if case .waitingForWorker = availability { return "Add to Queue" }
         if queue?.canStartNow == false || prerequisite != nil { return "Add to Queue" }
         return item.kind == .manual ? "Open in Guest" : "Install"
     }
@@ -309,11 +389,7 @@ struct VMInstallerLibrarySheet: View {
         do {
             if let draft {
                 queue = draft.wrappedValue
-            } else if let (record, boot) = target {
-                guard boot == nil || boot?.liveGuestBuild()?.supportsQueue == true else {
-                    queue = nil
-                    throw AgentVMError("Reconnect or update Guest to use the installation queue.")
-                }
+            } else if let (record, _) = target {
                 queue = try VMInstallationQueueStore(library: library, vm: record.id).read()
             }
             let tool = selectingSoftware ? product : nil
@@ -372,6 +448,10 @@ struct VMInstallerLibrarySheet: View {
         } else if let (record, boot) = target {
             let runtime = VMRuntime(library: library, record: record)
             if let boot {
+                let fresh = runtime.status()
+                let state = VMInstallerAvailability.check(
+                    selected: boot, current: fresh, product: product, online: source == .online)
+                if case .blocked(let message) = state { throw AgentVMError(message) }
                 try await runtime.editQueue(edit, revision: queue.revision, boot: boot)
             } else if start {
                 let scheduled = VMRuntime.ScheduledInstallation(
@@ -387,13 +467,20 @@ struct VMInstallerLibrarySheet: View {
 }
 
 struct VMInstallationQueueView: View {
+    private struct Recovery: Identifiable {
+        let record: VMRecord
+        let boot: VMBoot?
+        let job: GuestInstallationQueue.Job
+        var id: UUID { job.id }
+    }
+
     let runtime: VMRuntime
     let boot: VMBoot?
     @State private var queue: GuestInstallationQueue?
     @State private var problem: String?
     @State private var editing = false
     @State private var installingPackage = false
-    @State private var recovery: GuestInstallationQueue.Job?
+    @State private var recovery: Recovery?
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -414,7 +501,10 @@ struct VMInstallationQueueView: View {
                             }
                         }
                 }
-                GuestInstallationQueueView(queue: queue, stopped: boot == nil, replace: { recovery = $0 }) { edit in
+                GuestInstallationQueueView(
+                    queue: queue, stopped: boot == nil,
+                    replace: { recovery = Recovery(record: runtime.record, boot: boot, job: $0) }
+                ) { edit in
                     Task {
                         editing = true
                         defer { editing = false }
@@ -432,8 +522,9 @@ struct VMInstallationQueueView: View {
                     }
                 }
                 .disabled(editing || (boot != nil && boot?.liveGuestBuild()?.supportsQueue != true))
-                .sheet(item: $recovery) { job in
-                    VMInstallerLibrarySheet(library: runtime.library, target: (runtime.record, boot), recovery: job)
+                .sheet(item: $recovery) { selection in
+                    VMInstallerLibrarySheet(
+                        library: runtime.library, target: (selection.record, selection.boot), recovery: selection.job)
                 }
             }
             if let problem { Text(problem).foregroundStyle(.red) }
