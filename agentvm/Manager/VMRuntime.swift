@@ -1706,8 +1706,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             boot.projectReportTime = contact.workspace == nil ? nil : uptime
             if let report = boot.liveProjects(), let cleaned = report.cleaned {
                 boot.retiredProjects?.removeAll { cleaned.contains($0.backing) }
+                let remaining = Set((boot.retiredProjects ?? []).map(\.id))
                 boot.disconnectedShares?.removeAll { folder in
-                    !((boot.retiredProjects ?? []).contains { $0.id == folder.id })
+                    !remaining.contains(folder.id)
                 }
             }
         }

@@ -360,8 +360,18 @@ duration. **Read Only** is the default. **Read & Write** lets Guest change or
 delete the real Mac files. **This Boot Only** lasts until shutdown, even if you
 close Manager or reopen AgentVM-Guest. **Save & Share Now** also saves the
 project for later starts. While stopped, use **Apply** for changes to saved
-folders. Shut down before removing, renaming or changing access. Removing a
-mapping with a file open can invalidate the file handle and lose writes.
+folders. Shut down to rename, change access or remove a traditional share.
+
+**Save and close open files first.** Live disconnection removes the mapping
+immediately. Open handles can fail and writes can be lost. AgentVM cannot
+check for open files. The Mac folder stays in place.
+
+For a workspace project, choose **Disconnect Project…** to end access for
+this boot. A saved project returns on the next start, or choose **Reconnect
+Project…** to restore access now. Wait for the new verified link and reopen
+the project. For a boot-only project, use **Add Folder…** to share it again.
+**Remove…** also forgets the saved project. If link cleanup is pending, check
+the status again when Guest is connected. A local replacement stays in place.
 
 Workspace links require macOS 15 or later and the current installed
 AgentVM-Guest. The signed-in user's `~/workspace` is a writable local
@@ -380,10 +390,12 @@ replacements. A linked Git worktree can build while Git fails if its
 ./agentctl vm share add --name "$vm" --folder "$PWD" --share-name Widget
 ./agentctl vm share add --name "$vm" --folder "$other" --share-name Demo --read-write --this-boot
 ./agentctl vm share list --name "$vm"
-./agentctl vm share remove --name "$vm" --share-name Widget
+./agentctl vm share disconnect --name "$vm" --share-name Widget --confirm
+./agentctl vm share reconnect --name "$vm" --share-name Widget --confirm
+./agentctl vm share remove --name "$vm" --share-name Widget --confirm
 ```
 
-Run the last command after shutdown. Sharing works without enabling Guest
+Use `remove` without `--confirm` when stopped. Sharing works without enabling Guest
 Commands or networking. With Guest Commands already enabled, compare a
 saved file up to 16 MiB using a path relative to that project.
 

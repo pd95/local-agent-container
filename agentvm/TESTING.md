@@ -552,8 +552,23 @@ to choose the folder in the ignored `tmp/avm-144-manager.json` cue. Leave
 the review open for more than five seconds. Check **Read Only**, choose
 **This Boot Only** and click **Share Now**. Look for the verified Guest path
 and **Copy Guest Path**. The test checks the selected folder, unchanged
-command policy, unsaved lifetime and clean shutdown. Retire the stopped
-proof library with `VMGuestCommandProofTests/retiresWorkspaceProofVMs()`.
+command policy, unsaved lifetime and clean shutdown.
+
+Run `VMGuestCommandProofTests/disconnectsAndReusesWorkspaceNamesWithoutLosingOtherWrites()`
+individually. The CLI proof refuses unconfirmed changes, holds two writable
+descriptors across disconnect, checks that only the disconnected write fails,
+and reuses a temporary name for different contents. It checks saved reconnect,
+restoration on reboot and permanent removal across another boot.
+
+Run `VMGuestCommandProofTests/reviewsProjectDisconnectInManager()` individually.
+In **AgentVM — Workspace Proof**, click **Disconnect Project…** for
+**Manager Project**. Check the warning about lost writes and click **Cancel**.
+Check the link remains verified. Confirm **Disconnect Project…**, wait for
+cleanup, then confirm **Reconnect Project…**. Once the link is verified again,
+confirm **Remove…**. The test checks the same boot, saved state, fresh backing,
+link cleanup and intact Mac folder with commands disabled.
+
+Retire the stopped proof library with `VMGuestCommandProofTests/retiresWorkspaceProofVMs()`.
 
 ### Verify guest Xcode MCP approval and restoration
 

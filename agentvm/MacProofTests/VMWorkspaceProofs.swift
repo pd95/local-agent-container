@@ -7,6 +7,162 @@ import Testing
 
 extension VMGuestCommandProofTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func disconnectsAndReusesWorkspaceNamesWithoutLosingOtherWrites() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let library = work.library
+        let records = try library.records()
+        let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library Enabled" })
+        try #require(record.sharedFolders?.isEmpty != false)
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for name in ["Saved", "Other", "New"] {
+            let folder = root.appending(path: name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(name.utf8).write(to: folder.appending(path: "marker"))
+        }
+        let add = ["share", "add", "--name", record.name, "--folder"]
+        let saved = try await command(add + [root.appending(path: "Saved").path, "--read-write"], in: library)
+        try #require(saved.status == 0, "\(saved.diagnostics)")
+        let stored = try #require(try library.records().first { $0.id == record.id })
+        let runtime = VMRuntime(library: library, record: stored)
+        do {
+            let boot = try await readyForWorkspace(runtime, commands: true)
+            let other = try await command(
+                add + [root.appending(path: "Other").path, "--read-write", "--this-boot"], in: library, seconds: 25)
+            try #require(other.status == 0 && other.text.contains("Workspace link verified"), "\(other.diagnostics)")
+            try await disconnectOpenProject(runtime, boot: boot, root: root)
+            try runtime.request(.stop, boot: boot)
+            try await runtime.waitForCleanShutdown(bootID: boot.id)
+            try #require(try library.records().first { $0.id == record.id } == stored)
+            let next = try await readyForWorkspace(runtime, commands: true)
+            let restored = try await verifiedShare(runtime, name: "Saved")
+            let access = try await command(
+                ["exec", "--name", record.name, "--", "/bin/cat", restored + "/marker"], in: library)
+            try #require(access.status == 0 && access.text == "Saved")
+            let remove = ["share", "remove", "--name", record.name, "--share-name", "Saved"]
+            let refused = try await command(remove, in: library)
+            try #require(refused.status != 0 && refused.diagnostics.contains("--confirm"))
+            let removed = try await command(remove + ["--confirm"], in: library)
+            try #require(removed.status == 0, "\(removed.diagnostics)")
+            try #require(runtime.status()?.activeShares?.isEmpty == true)
+            try runtime.request(.stop, boot: next)
+            try await runtime.waitForCleanShutdown(bootID: next.id)
+            let clean = try #require(try library.records().first { $0.id == record.id })
+            try #require(clean.sharedFolders?.isEmpty != false)
+            let after = VMRuntime(library: library, record: clean)
+            let third = try await readyForWorkspace(after, commands: false)
+            try #require(third.activeShares?.isEmpty == true && third.guestCommandSocket == nil)
+            try after.request(.stop, boot: third)
+            try await after.waitForCleanShutdown(bootID: third.id)
+            try #require(try Data(contentsOf: root.appending(path: "Saved/marker")) == Data("Saved".utf8))
+        } catch {
+            try await retireUnavailableGuest(runtime)
+            let latest = try #require(try library.records().first { $0.id == record.id })
+            if let project = stored.sharedFolders?.first, let saved = latest.sharedFolders, saved.contains(project) {
+                let remaining = saved.filter { $0 != project }
+                try VMRuntime(library: library, record: latest).updateSharedFolders(remaining, replacing: saved)
+            }
+            throw error
+        }
+    }
+
+    private func verifiedShare(_ vm: VMRuntime, name: String) async throws -> String {
+        let deadline = ContinuousClock.now + .seconds(25)
+        while .now < deadline {
+            if let current = vm.status(), let folder = current.activeShares?.first(where: { $0.name == name }),
+                let path = VMShareStatus(folder: folder, saved: false, boot: current).path
+            {
+                return path
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("Guest did not verify the link for \(name).")
+    }
+
+    private func disconnectOpenProject(_ vm: VMRuntime, boot: VMBoot, root: URL) async throws {
+        let library = vm.library
+        let name = vm.record.name
+        let commandPrefix = ["share", "disconnect", "--name", name, "--share-name"]
+        let selected = try #require(vm.status())
+        let saved = try #require(selected.activeShares?.first { $0.name == "Saved" })
+        let previous = selected.mountName(for: saved)
+        let held = """
+            cd "$HOME/workspace" || exit 1
+            exec 3>>Saved/held && exec 4>>Other/held || exit 2
+            echo before >&3
+            echo before >&4
+            echo ready
+            i=0
+            while test ! -e "/tmp/$2"; do
+                i=$((i + 1))
+                test "$i" -lt 400 || exit 5
+                sleep .1
+            done
+            echo after >&4 || exit 3
+            if /bin/echo after >&3; then echo old-write; else echo revoked; fi
+            rm "/tmp/$2"
+            test ! -L Saved && test ! -e "/Volumes/My Shared Files/$1" || exit 4
+            cat Other/marker
+            """
+        let exec = ["exec", "--name", name, "--", "/bin/sh", "-c"]
+        let signal = UUID().uuidString
+        let result = try await command(
+            exec + [held, "proof", previous, signal], in: library, seconds: 35
+        ) { process, output in
+            try await waitForOutput(at: output)
+            try #require(try Data(contentsOf: output) == Data("ready\n".utf8))
+            let start = ContinuousClock.now
+            let refused = try await command(commandPrefix + ["Saved"], in: library)
+            try #require(refused.status != 0 && refused.diagnostics.contains("Open writes may fail"))
+            try #require(vm.status()?.workspace?.revision == selected.workspace?.revision)
+            try #require(process.isRunning, "The command ended before disconnect.")
+            let disconnected = try await command(commandPrefix + ["Saved", "--confirm"], in: library)
+            try #require(disconnected.status == 0, "\(disconnected.diagnostics)")
+            let deadline = ContinuousClock.now + .seconds(25)
+            while .now < deadline, vm.status()?.disconnectedShares?.contains(saved) == true {
+                try #require(process.isRunning, "The command ended during disconnect.")
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            let status = try #require(vm.status())
+            try #require(status.disconnectedShares?.contains(saved) != true, "The retired link was not cleared.")
+            let elapsed = start.duration(to: .now)
+            try #require(
+                status.guestCommandReadiness == .ready && status.shutdownSession == selected.shutdownSession,
+                "Guest changed after \(elapsed). \(String(describing: status.guestCommandReadiness))")
+            let release = try await command(
+                ["exec", "--name", name, "--", "/usr/bin/touch", "/tmp/" + signal], in: library)
+            try #require(release.status == 0, "\(release.diagnostics)")
+        }
+        let old = try String(contentsOf: root.appending(path: "Saved/held"), encoding: .utf8)
+        let other = try String(contentsOf: root.appending(path: "Other/held"), encoding: .utf8)
+        try #require(
+            result.status == 0 && result.text.hasSuffix("\nrevoked\nOther") && old == "before\n"
+                && other == "before\nafter\n",
+            "\(result.status) \(result.text) \(result.diagnostics) old: \(old) other: \(other)")
+        let reconnect = ["share", "reconnect", "--name", name, "--share-name", "Saved", "--confirm"]
+        let resumed = try await command(reconnect, in: library, seconds: 30)
+        try #require(resumed.status == 0, "\(resumed.diagnostics)")
+        let current = try #require(vm.status())
+        try #require(current.id == boot.id && current.shutdownSession == boot.shutdownSession)
+        try #require(current.guestCommandSocket == boot.guestCommandSocket)
+        try #require(current.mountName(for: saved) != previous)
+        let check = try await command(exec + ["cat \"$HOME/workspace/Saved/marker\""], in: library)
+        try #require(check.text == "Saved")
+        let temporary = try await command(commandPrefix + ["Other", "--confirm"], in: library)
+        try #require(temporary.status == 0, "\(temporary.diagnostics)")
+        let add = ["share", "add", "--name", name, "--folder", root.appending(path: "New").path]
+        let changed = try await command(add + ["--share-name", "Other", "--this-boot"], in: library, seconds: 30)
+        try #require(changed.status == 0, "\(changed.diagnostics)")
+        let fresh = try await verifiedShare(vm, name: "Other")
+        let readback = try await command(["exec", "--name", name, "--", "/bin/cat", fresh + "/marker"], in: library)
+        try #require(readback.status == 0 && readback.text == "New")
+        let end = try await command(commandPrefix + ["Saved", "--confirm"], in: library)
+        try #require(end.status == 0 && vm.status()?.activeShares?.count == 1)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func retiresWorkspaceProofVMs() throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
@@ -25,6 +181,15 @@ extension VMGuestCommandProofTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func reviewsLiveShareInManager() async throws {
+        try await reviewWorkspaceInManager(disconnecting: false)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func reviewsProjectDisconnectInManager() async throws {
+        try await reviewWorkspaceInManager(disconnecting: true)
+    }
+
+    private func reviewWorkspaceInManager(disconnecting: Bool) async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }
         let work = try seed.openOwnedWorkspace(.installerLibrary)
@@ -32,14 +197,20 @@ extension VMGuestCommandProofTests {
         let records = try library.records()
         let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library Disabled" })
         try #require(record.sharedFolders?.isEmpty != false)
-        let vm = VMRuntime(library: library, record: record)
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let folder = root.appending(path: "Manager Project")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        var project = try VMSharedFolder(directory: folder)
+        project.workspace = true
+        let vm = VMRuntime(library: library, record: record)
+        if disconnecting { try vm.updateSharedFolders([project], replacing: []) }
+        let current = try #require(try library.records().first { $0.id == record.id })
+        let runtime = VMRuntime(library: library, record: current)
         let cue = checkout.appending(path: "tmp/avm-144-manager.json")
         do {
-            let boot = try await readyForWorkspace(vm, commands: false)
+            let boot = try await readyForWorkspace(runtime, commands: false)
+            if disconnecting { _ = try await verifiedShare(runtime, name: project.name) }
             let model = ManagerModel(library: library)
             model.reload()
             model.selection = record.id
@@ -52,6 +223,12 @@ extension VMGuestCommandProofTests {
             let data = try JSONEncoder().encode(["folder": folder.path, "pid": String(getpid())])
             try data.write(to: cue, options: .withoutOverwriting)
             defer { try? FileManager.default.removeItem(at: cue) }
+            if disconnecting {
+                try await checkManagerDisconnect(runtime, boot: boot, project: project)
+                try runtime.request(.stop, boot: boot)
+                try await runtime.waitForCleanShutdown(bootID: boot.id)
+                return
+            }
             let until = ContinuousClock.now + .seconds(145)
             while .now < until {
                 if let current = vm.status(), let share = current.activeShares?.first,
@@ -70,8 +247,40 @@ extension VMGuestCommandProofTests {
             throw AgentVMError("The live Manager share was not verified.")
         } catch {
             try await retireUnavailableGuest(vm)
+            if disconnecting {
+                let latest = try #require(try library.records().first { $0.id == record.id })
+                if latest.sharedFolders == [project] {
+                    try VMRuntime(library: library, record: latest).updateSharedFolders([], replacing: [project])
+                }
+            }
             throw error
         }
+    }
+
+    private func checkManagerDisconnect(_ vm: VMRuntime, boot: VMBoot, project: VMSharedFolder) async throws {
+        let deadline = ContinuousClock.now + .seconds(180)
+        var disconnected = false
+        var reconnected = false
+        while .now < deadline {
+            let current = try #require(vm.status())
+            try #require(current.id == boot.id && current.guestCommandSocket == nil)
+            let saved = try #require(try vm.library.records().first { $0.id == vm.record.id })
+            if current.activeShares?.isEmpty == true && current.disconnectedShares?.isEmpty != false {
+                if saved.sharedFolders?.isEmpty != false {
+                    let backing = try #require(current.project(for: project)?.backing)
+                    try #require(reconnected && current.liveProjects()?.cleaned?.contains(backing) == true)
+                    try #require(FileManager.default.fileExists(atPath: project.path))
+                    return
+                }
+                try #require(saved.sharedFolders == [project])
+                disconnected = true
+            } else if disconnected && current.liveProjects()?.states[project.id] == .ready {
+                try #require(current.mountName(for: project) != boot.mountName(for: project))
+                reconnected = true
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("Manager proof timed out. Disconnected: \(disconnected), reconnected: \(reconnected).")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))

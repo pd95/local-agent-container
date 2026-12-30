@@ -18,6 +18,24 @@ struct VMSharedFoldersOverview: View {
     @State private var problem: String?
     @State private var choosing = false
     @State private var selection: LiveSelection?
+    @State private var confirmation: LiveAction?
+    @State private var busy = false
+
+    private struct LiveAction {
+        let runtime: VMRuntime
+        let share: VMShareStatus
+        let action: VMShareRequest.Action
+
+        var title: String {
+            let name = share.folder.name
+            switch action {
+            case .disconnect: return "Disconnect “\(name)” for this boot?"
+            case .remove: return "Remove “\(name)” from this VM?"
+            case .reconnect: return "Reconnect “\(name)”?"
+            case .add: return "Share “\(name)”?"
+            }
+        }
+    }
 
     private struct LiveSelection: Identifiable {
         let folder: VMSharedFolder
@@ -30,7 +48,7 @@ struct VMSharedFoldersOverview: View {
         guard let boot, boot.shutdown == nil, boot.unconfirmedShare == nil, boot.workspace != nil,
             boot.liveGuestBuild()?.supportsWorkspace == true, boot.guestUpdateControl != nil
         else { return false }
-        return record.temporaryClone != true && record.isCloneSource && record.supportsAgentVMGuest
+        return !busy && record.temporaryClone != true && record.isCloneSource && record.supportsAgentVMGuest
     }
 
     private var saved: [VMSharedFolder] { record.sharedFolders ?? [] }
@@ -61,6 +79,23 @@ struct VMSharedFoldersOverview: View {
                         if let id { proxy.scrollTo(id, anchor: .center) }
                     }
             }
+            .alert(
+                confirmation?.title ?? "Shared Folders",
+                isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+                presenting: confirmation
+            ) { choice in
+                Button("Cancel", role: .cancel) {}
+                    .keyboardShortcut(.defaultAction)
+                if choice.action == .reconnect {
+                    Button("Reconnect") { submit(choice) }
+                } else {
+                    Button(choice.action == .remove ? "Remove" : "Disconnect", role: .destructive) { submit(choice) }
+                }
+            } message: { choice in
+                Text(
+                    "\(choice.runtime.record.name)\n\(choice.share.folder.path)\n\n"
+                        + choice.share.explanation(for: choice.action))
+            }
         }
     }
 
@@ -85,7 +120,7 @@ struct VMSharedFoldersOverview: View {
             }
             if !record.supportsSharedFolders {
                 Text("Requires macOS 13 or later").foregroundStyle(.secondary)
-            } else if saved.isEmpty && boot?.activeShares?.isEmpty != false && boot?.unconfirmedShare == nil {
+            } else if VMShareStatus.all(for: record, boot: boot).isEmpty {
                 Text("None").foregroundStyle(.secondary)
             } else {
                 ForEach(VMShareStatus.all(for: record, boot: boot), id: \.folder.id) { share in
@@ -111,19 +146,53 @@ struct VMSharedFoldersOverview: View {
                                 .labelStyle(.iconOnly)
                                 .help("Copy Guest Path")
                             }
-                        } else if folder.project != nil {
+                        } else if folder.project != nil && share.attached && boot?.unconfirmedShare != folder {
                             Text("~/workspace/\(folder.name)").font(.caption)
                         }
-                        if folder.project != nil {
+                        if folder.project != nil && share.attached && boot?.unconfirmedShare != folder {
                             Text(share.mountPath).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                        if !share.actions.isEmpty {
+                            HStack {
+                                if share.attached {
+                                    Button("Disconnect Project…") { review(share, .disconnect) }
+                                } else {
+                                    Button("Reconnect Project…") { review(share, .reconnect) }
+                                }
+                                if share.saved {
+                                    Button("Remove…") { review(share, .remove) }
+                                }
+                            }
+                            .disabled(!canAddLive || selection != nil)
                         }
                     }
                 }
                 VMSharedLibraryWarning(library: library, folders: saved)
                 if boot != nil {
-                    Text("Shut down to remove, rename or change access. Open files can lose writes on removal.")
+                    Text("Save and close files before disconnecting. Shut down to rename or change access.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+            }
+        }
+    }
+
+    private func review(_ share: VMShareStatus, _ action: VMShareRequest.Action) {
+        confirmation = .init(runtime: VMRuntime(library: library, record: record), share: share, action: action)
+    }
+
+    private func submit(_ choice: LiveAction) {
+        guard let selected = choice.share.boot else { return }
+        busy = true
+        problem = nil
+        Task {
+            defer {
+                busy = false
+                reload()
+            }
+            do {
+                try await choice.runtime.changeShare(choice.share.folder, action: choice.action, selected: selected)
+            } catch {
+                problem = error.localizedDescription
             }
         }
     }
@@ -160,7 +229,9 @@ struct VMSharedFoldersOverview: View {
         }
 
         private var issue: String? {
-            failure ?? VMSharedFolder.nameError(in: (selected.boot.activeShares ?? []) + [folder])
+            let known = VMShareStatus.all(for: selected.runtime.record, boot: selected.boot)
+            let folders = known.filter { $0.saved || $0.attached }.map(\.folder)
+            return failure ?? VMSharedFolder.nameError(in: folders + [folder])
         }
 
         var body: some View {

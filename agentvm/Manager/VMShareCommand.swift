@@ -5,6 +5,32 @@ struct VMShareStatus {
     let saved: Bool
     let boot: VMBoot?
 
+    var attached: Bool { boot?.activeShares?.contains(folder) == true }
+
+    var actions: [VMShareRequest.Action] {
+        guard folder.project != nil, let boot, boot.workspace != nil, boot.unconfirmedShare == nil,
+            boot.liveGuestBuild()?.supportsWorkspace == true, boot.shutdown == nil
+        else { return [] }
+        if attached { return saved ? [.disconnect, .remove] : [.disconnect] }
+        return saved ? [.reconnect, .remove] : []
+    }
+
+    func explanation(for action: VMShareRequest.Action) -> String {
+        let warning =
+            "The project mapping is removed immediately. Save and close files first. Open writes may fail. "
+            + "The Mac folder stays in place."
+        switch action {
+        case .disconnect:
+            return warning + (saved ? " The project will return on the next start." : " This share ends now.")
+        case .remove:
+            let detail = attached ? warning : "The Mac folder stays in place."
+            return detail + " Future starts will omit this project."
+        case .reconnect:
+            return "Grant \(access) again for this boot. Reopen the project in Guest to use the new connection."
+        case .add: return ""
+        }
+    }
+
     static func all(for record: VMRecord, boot: VMBoot?) -> [Self] {
         let saved = record.sharedFolders ?? []
         var shares = saved.map { Self(folder: $0, saved: true, boot: boot) }
@@ -26,7 +52,10 @@ struct VMShareStatus {
     var mountPath: String {
         GuestDeveloperToolsJob.guestVolume.path + "/" + (boot?.mountName(for: folder) ?? folder.mountName)
     }
-    var lifetime: String { saved ? "Saved" : "This boot only" }
+    var lifetime: String {
+        if saved { return "Saved" }
+        return attached ? "This boot only" : "Not saved"
+    }
     var access: String { folder.readOnly ? "Read Only" : "Read & Write" }
 
     var status: String {
@@ -56,10 +85,10 @@ struct VMShareStatus {
         print("\(folder.name) · \(access) · \(lifetime) · \(status)")
         print("  Mac: \(folder.path)")
         if let path { print("  Guest: \(path)") }
-        if folder.project != nil && path == nil && (boot == nil || boot?.activeShares?.contains(folder) == true) {
+        if folder.project != nil && path == nil && (boot == nil || (attached && boot?.unconfirmedShare != folder)) {
             print("  Planned link: ~/workspace/\(folder.name)")
         }
-        if folder.project != nil && boot?.activeShares?.contains(folder) == true {
+        if folder.project != nil && attached && boot?.unconfirmedShare != folder {
             print("  My Shared Files: \(mountPath)")
         }
     }
@@ -69,7 +98,7 @@ struct VMShareStatus {
 enum VMShareCommand {
     static func run(_ args: [String], library: VMLibrary) async throws {
         guard args.count >= 3, args[1] == "--name" else {
-            throw AgentVMError("Use vm share add, list or remove with --name NAME. See agentctl vm --help.")
+            throw AgentVMError("Specify the VM with --name NAME. See agentctl vm --help for share commands.")
         }
         let record = try VMCommand.findVM(named: args[2], in: library.records(), library: library)
         let runtime = VMRuntime(library: library, record: record)
@@ -89,15 +118,53 @@ enum VMShareCommand {
             } else {
                 VMShareStatus(folder: selection.folder, saved: true, boot: nil).printStatus()
             }
-        case "remove" where options.count == 2 && options[0] == "--share-name":
-            let saved = record.sharedFolders ?? []
-            guard let folder = saved.first(where: { $0.name == options[1] }) else {
+        case "disconnect", "remove", "reconnect":
+            try await change(args[0], options: options, in: runtime)
+        default:
+            throw AgentVMError("See agentctl vm --help for share commands.")
+        }
+    }
+
+    private static func change(_ command: String, options: [String], in runtime: VMRuntime) async throws {
+        guard options.count >= 2, options[0] == "--share-name",
+            options.count == 2 || (options.count == 3 && options[2] == "--confirm")
+        else { throw AgentVMError("Use vm share \(command) --name NAME --share-name NAME. See vm --help.") }
+        let name = options[1]
+        let saved = runtime.record.sharedFolders ?? []
+        guard let boot = runtime.status() else {
+            guard command == "remove", options.count == 2 else {
+                throw AgentVMError("This operation requires a running VM. Use remove without --confirm when stopped.")
+            }
+            guard let folder = saved.first(where: { $0.name == name }) else {
                 throw AgentVMError("Choose a saved folder from vm share list. This-boot shares end at shutdown.")
             }
             try runtime.updateSharedFolders(saved.filter { $0.id != folder.id }, replacing: saved)
             print("Removed “\(folder.name)” from future starts. Mac files are intact.")
-        default:
-            throw AgentVMError("See agentctl vm --help for share commands.")
+            return
+        }
+        let rows = VMShareStatus.all(for: runtime.record, boot: boot)
+        let action: VMShareRequest.Action
+        switch command {
+        case "disconnect": action = .disconnect
+        case "reconnect": action = .reconnect
+        default: action = .remove
+        }
+        guard let share = rows.first(where: { $0.folder.name == name && $0.actions.contains(action) }) else {
+            throw AgentVMError("Check vm share list. Live changes require a connected Guest and an eligible project.")
+        }
+        guard options.count == 3 else {
+            throw AgentVMError(share.explanation(for: action) + " Repeat with --confirm to \(command) “\(name)”.")
+        }
+        try await runtime.changeShare(share.folder, action: action, selected: boot)
+        if action == .reconnect {
+            try await showLiveResult(runtime, boot: boot, selection: (folder: share.folder, save: true))
+        } else {
+            let saved = share.saved ? "Saved for next start." : ""
+            let future = action == .remove ? "Removed from future starts." : saved
+            print("Disconnected “\(name)”. \(future) Mac files are intact.")
+            if runtime.status()?.disconnectedShares?.contains(share.folder) == true {
+                print("Workspace link cleanup pending. Check vm share list.")
+            }
         }
     }
 
