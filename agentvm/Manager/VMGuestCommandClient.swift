@@ -148,6 +148,44 @@ enum VMGuestCommandClient {
         return try result.get()
     }
 
+    static func readSharedFile(
+        _ path: String, in runtime: VMRuntime, boot: VMBoot, deadline: ContinuousClock.Instant
+    ) async throws -> Data? {
+        let socketPath = try socket(from: boot)
+        let selected = selection(runtime, boot: boot)
+        let name = runtime.record.name
+        return try await GuestSocketIO.perform {
+            Result {
+                let (descriptor, reply) = try VMGuestCommandLocal.connect(
+                    path: socketPath, selecting: selected, deadline: deadline)
+                defer { close(descriptor) }
+                guard reply == .ready else { throw failure(reply, vm: name) }
+                let command = GuestExecWire.Command(arguments: ["/bin/cat", path], terminal: nil, terminalType: nil)
+                guard command.isValid,
+                    GuestSocketIO.writeMessage(
+                        command, on: descriptor, deadline: deadline, limit: GuestExecWire.chunkSize)
+                else { throw AgentVMError("Could not ask Guest to read the selected file.") }
+                let open = { ContinuousClock.now < deadline }
+                try GuestExecWire.send(.inputEnd, to: descriptor, isOpen: open)
+                var data = Data()
+                while open() {
+                    let (kind, bytes) = try GuestExecWire.receive(from: descriptor, isOpen: open)
+                    switch kind {
+                    case .output:
+                        guard data.count + bytes.count <= VMShareVerification.limit else {
+                            throw AgentVMError("The Guest file exceeds the 16 MiB comparison limit.")
+                        }
+                        data.append(contentsOf: bytes)
+                    case .errorOutput: continue
+                    case .exit where bytes.count == 1: return bytes[0] == 0 ? data : nil
+                    default: throw AgentVMError("Could not finish the Guest file check. Check the connection.")
+                    }
+                }
+                throw AgentVMError("The Guest read timed out. Check the connection and try again.")
+            }
+        }.get()
+    }
+
     private static func socket(from boot: VMBoot) throws -> String {
         guard boot.shutdown == nil else { throw AgentVMError("The selected VM is shutting down.") }
         if boot.guestCommandReadiness == .revoked { throw AgentVMError(VMGuestCommandReadiness.recovery) }

@@ -26,6 +26,7 @@ Usage: agentctl vm <command> [options]
   status --name NAME [--details]
   share add --name NAME --folder PATH [--share-name NAME] [--read-write] [--this-boot]
   share list --name NAME
+  share verify --name NAME --share-name NAME --file RELATIVE_PATH
   share remove --name NAME --share-name NAME
   xcode-mcp --name NAME --approval ordinary
   xcode-mcp --name NAME --approval all-agents --confirm-all-agents
@@ -41,6 +42,7 @@ Set AGENTVM_STATE_DIR to select a library, or AGENTVM_RUNNER to select a built A
 --no-guest-update skips automatic Guest replacement for this startup.
 Shares are saved and read-only by default. --this-boot requires a running VM.
 Shut down before removing a saved share. Sharing does not enable Guest Commands.
+share verify requires enabled Guest Commands and compares one saved file up to 16 MiB.
 With --approval all-agents, every agent in the guest can open projects without
 client or workspace approval, including projects in writable shared folders.
 This guest-wide Xcode policy can persist after restart. Check each clone separately.

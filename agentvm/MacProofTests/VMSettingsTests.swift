@@ -134,6 +134,37 @@ struct VMSettingsTests {
         }
     }
 
+    @Test func confinesSavedByteChecksToRegularFilesInTheSelectedFolder() throws {
+        try withLibrary { library in
+            let folder = try makeFolder("Widget", in: library)
+            let root = try folder.resolve()
+            let file = root.appending(path: "File.swift")
+            let bytes = Data([0, 1, 0, 255])
+            try bytes.write(to: file)
+            #expect(try VMShareVerification.read(folder, relative: "File.swift") == bytes)
+            try FileManager.default.createSymbolicLink(at: root.appending(path: "Alias"), withDestinationURL: file)
+            try FileManager.default.createSymbolicLink(at: root.appending(path: "Directory"), withDestinationURL: root)
+            for path in ["../Other", "/file", "Alias", "Directory/File.swift", "a//b", "a/./b", "missing"] {
+                #expect(throws: AgentVMError.self) { try VMShareVerification.read(folder, relative: path) }
+            }
+            let directory = root.appending(path: "Folder")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            #expect(throws: AgentVMError.self) { try VMShareVerification.read(folder, relative: "Folder") }
+            let large = root.appending(path: "Large File")
+            try Data().write(to: large)
+            let handle = try FileHandle(forWritingTo: large)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: UInt64(VMShareVerification.limit + 1))
+            #expect(throws: AgentVMError.self) { try VMShareVerification.read(folder, relative: "Large File") }
+            let empty = Data()
+            #expect(try VMShareVerification.matches(expected: empty, saved: empty, guest: empty))
+            #expect(try !VMShareVerification.matches(expected: empty, saved: empty, guest: nil))
+            #expect(throws: AgentVMError.self) {
+                try VMShareVerification.matches(expected: bytes, saved: empty, guest: bytes)
+            }
+        }
+    }
+
     @Test func rejectsStaleOrOverlappingLiveShares() throws {
         try withLibrary { library in
             let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

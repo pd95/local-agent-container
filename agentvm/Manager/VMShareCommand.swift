@@ -64,6 +64,9 @@ enum VMShareCommand {
         switch args[0] {
         case "list" where options.isEmpty:
             list(runtime)
+        case "verify" where options.count == 4 && options[0] == "--share-name" && options[2] == "--file":
+            let count = try await VMShareVerification.check(runtime, share: options[1], relative: options[3])
+            print("Saved bytes match for \(options[3]) after \(count) Guest read(s).")
         case "add":
             let selection = try parseAdd(options)
             let boot = runtime.status()

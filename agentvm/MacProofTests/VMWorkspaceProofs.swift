@@ -127,6 +127,25 @@ extension VMGuestCommandProofTests {
             let final = try await command(list, in: library)
             try #require(final.text.contains("This boot only") && final.text.contains("Workspace link verified"))
             try #require(final.text.components(separatedBy: "Workspace link verified").count == 4, "\(final.text)")
+            let file = root.appending(path: "Writing/marker")
+            let verify = ["share", "verify", "--name", selected.name, "--share-name", "Writing", "--file", "marker"]
+            for atomic in [true, false] {
+                let marker = atomic ? "replace" : "inplace"
+                try Data(marker.utf8).write(to: file, options: atomic ? .atomic : [])
+                let check = try await command(verify, in: library)
+                try #require(check.status == 0 && check.text.contains("Saved bytes match"), "\(check.diagnostics)")
+            }
+            try Data().write(to: root.appending(path: "Writing/Empty File"))
+            let empty = try await command(verify.dropLast() + ["Empty File"], in: library)
+            try #require(empty.status == 0 && empty.text.contains("Saved bytes match"))
+            let denied = try await command(verify.dropLast() + ["../Saved/marker"], in: library)
+            try #require(denied.status != 0)
+            let replace = """
+                cd "$HOME/workspace" && test -L Reading && unlink Reading && mkdir Reading &&
+                echo retained >Reading/local
+                """
+            let replacement = try await command(exec + [replace], in: library)
+            try #require(replacement.status == 0, "\(replacement.diagnostics)")
             let current = try #require(next.status())
             try #require(current.id == second.id && current.shutdownSession == second.shutdownSession)
             try #require(current.guestCommandSocket == second.guestCommandSocket && !current.networkConnected)
@@ -139,6 +158,21 @@ extension VMGuestCommandProofTests {
             let removed = try await command(remove + ["Saved"], in: library)
             try #require(removed.status == 0, "\(removed.diagnostics)")
             try #require(FileManager.default.fileExists(atPath: root.appending(path: "Saved/marker").path))
+            let clean = try #require(try library.records().first { $0.id == selected.id })
+            let after = VMRuntime(library: library, record: clean)
+            let third = try await readyForWorkspace(after, commands: true)
+            let deadlineForCleanup = ContinuousClock.now + .seconds(24)
+            while after.status()?.liveProjects() == nil, .now < deadlineForCleanup {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            let inspect = """
+                cd "$HOME/workspace" && test ! -L Saved && test ! -L Writing &&
+                test ! -L Reading && cat Local/marker Reading/local
+                """
+            let cleanup = try await command(exec + [inspect], in: library)
+            try #require(cleanup.status == 0 && cleanup.text == "local\nretained\n")
+            try after.request(.stop, boot: third)
+            try await after.waitForCleanShutdown(bootID: third.id)
         } catch {
             try await retireUnavailableGuest(vm)
             throw error
