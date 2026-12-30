@@ -59,6 +59,8 @@ struct VMBoot: Codable, Equatable, Sendable {
     var workspace: GuestWorkspace.Request?
     var projectReport: GuestWorkspace.Report?
     var projectReportTime: TimeInterval?
+    var activeShares: [VMSharedFolder]?
+    var unconfirmedShare: VMSharedFolder?
     var computerName: GuestComputerName.Reading?
     var unattendedUse: GuestSetupPlan.UnattendedUse?
     var lockReview: GuestComputerName.LockReview?
@@ -864,7 +866,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var temporaryCloneToRetire: VMLibraryTrash.Candidate?
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
-    private var projectFolders: [VMSharedFolder] = []
+    private var savedShares: [VMSharedFolder] = []
     private var guestUpdateController: VMGuestUpdateController?
     private var installerStorage: VMInstallerStorage?
     private var installerService: VMInstallerService?
@@ -1020,7 +1022,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             if privateNetworkProof != nil, boot.privateSetupEnded != true { detachPrivateProofNetwork() }
         }
         let vm = try await startVirtualMachine()
-        projectFolders = runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil)
+        savedShares = runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil)
+        boot.activeShares = savedShares
         guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
         machine = vm
         vm.delegate = self
@@ -1193,6 +1196,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
                 guestUpdateController = try? VMGuestUpdateController(
                     device: device, authorize: { [weak self] in self?.authorizeGuestAction($0) == true },
+                    addShare: { [weak self] vm, request in
+                        self?.addShare(vm: vm, request: request) ?? .init(problem: "The VM has stopped.")
+                    },
                     claim: { [weak self] in self?.claimUpdate($0) == true })
                 boot.guestUpdateControl = guestUpdateController?.path
             }
@@ -1777,7 +1783,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             guestStatus?.workspace = nil
             return
         }
-        let projects = projectFolders.compactMap(\.project)
+        let projects = (boot.activeShares ?? []).compactMap(\.project)
         if boot.workspace?.session == report.session, boot.workspace?.projects == projects { return }
         let request = GuestWorkspace.Request(
             boot: boot.id, session: report.session, revision: UUID(), projects: projects)
@@ -1815,6 +1821,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func authorizeGuestAction(_ approval: VMGuestUpdateController.Approval) -> Bool {
         guard approval.vm == runtime.record.id else { return false }
         switch approval.action {
+        case .addShare: return false
         case .update(let request): return approveUpdate(request)
         case .inventory(let id, let session, let check):
             guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
@@ -1834,6 +1841,49 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 return false
             }
             return (try? installerService.editQueue(edit, revision: revision, session: session)) != nil
+        }
+    }
+
+    private func addShare(vm: UUID, request: VMShareRequest) -> VMShareReply {
+        do {
+            guard vm == runtime.record.id, let machine, machine.state == .running,
+                !finishing, !checkStartupUpdate, pendingUpdate == nil, boot.shutdown == nil,
+                privateNetworkProof == nil, refreshRun == nil, codexMigration == nil,
+                runtime.record.temporaryClone != true, runtime.canStartGuestCommands()
+            else { throw AgentVMError("Finish setup or maintenance before sharing a project with this VM.") }
+            let launch = try VMFileLock(at: runtime.directory.appending(path: "launch.lock"))
+            defer { launch.release() }
+            let catalog = try VMFileLock(at: runtime.library.root.appending(path: "publish.lock"))
+            defer { catalog.release() }
+            let url = runtime.directory.appending(path: "vm.json")
+            var record = try runtime.library.read(VMRecord.self, from: url)
+            guard record.id == vm, record.isCloneSource, record.supportsSharedFolders,
+                (record.sharedFolders ?? []) == savedShares, let active = boot.activeShares
+            else { throw AgentVMError("The VM’s saved folders changed. Reopen Shared Folders.") }
+            try request.validate(against: boot, in: runtime.library)
+            let device = try GuestSetupShare.liveDevice(in: machine)
+            guard let current = device.share as? VZMultipleDirectoryShare else {
+                throw AgentVMError("The VM’s shared folders are unavailable.")
+            }
+            let updated = try GuestSetupShare.adding(request.folder, to: current, active: active)
+            if request.save {
+                record.sharedFolders = savedShares + [request.folder]
+                try runtime.library.write(record, to: url)
+                savedShares.append(request.folder)
+            }
+            device.share = updated
+            guard GuestSetupShare.matches(device.share, expected: updated) else {
+                boot.unconfirmedShare = request.folder
+                try? publish()
+                let prefix = request.save ? "Saved for future starts. " : ""
+                return .init(problem: prefix + "Could not confirm live sharing. Shut down to review access.")
+            }
+            boot.activeShares = active + [request.folder]
+            refreshWorkspace(boot.liveGuestBuild())
+            try publish()
+            return .init()
+        } catch {
+            return .init(problem: error.localizedDescription)
         }
     }
 

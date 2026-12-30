@@ -8,6 +8,7 @@ final class VMGuestUpdateController: NSObject, @preconcurrency VZVirtioSocketLis
     struct Approval: Codable, Sendable {
         enum Action: Codable, Sendable {
             case update(GuestUpdate.Request)
+            case addShare(VMShareRequest)
             case editQueue(
                 boot: UUID, session: GuestShutdown.Session, edit: GuestInstallationQueue.Edit, revision: UUID)
             case inventory(boot: UUID, session: GuestShutdown.Session, check: UUID? = nil)
@@ -20,19 +21,23 @@ final class VMGuestUpdateController: NSObject, @preconcurrency VZVirtioSocketLis
     }
 
     nonisolated static let endpoint = "guest-update"
+    nonisolated static let maximumBytes = 16 * 1024
     let path: String
     private let local: any DispatchSourceRead
     private let listener = VZVirtioSocketListener()
     private let device: VZVirtioSocketDevice
     private let authorize: (Approval) -> Bool
+    private let addShare: (UUID, VMShareRequest) -> VMShareReply
     private let claim: (GuestUpdate.Claim) -> Bool
 
     init(
         device: VZVirtioSocketDevice, authorize: @escaping (Approval) -> Bool,
+        addShare: @escaping (UUID, VMShareRequest) -> VMShareReply,
         claim: @escaping (GuestUpdate.Claim) -> Bool
     ) throws {
         self.device = device
         self.authorize = authorize
+        self.addShare = addShare
         self.claim = claim
         let (descriptor, path) = try VMGuestCommandLocal.listen(endpoint: Self.endpoint)
         self.path = path
@@ -65,9 +70,17 @@ final class VMGuestUpdateController: NSObject, @preconcurrency VZVirtioSocketLis
             let deadline = ContinuousClock.now + .seconds(3)
             let approval = await GuestSocketIO.perform {
                 guard VMGuestCommandLocal.verifyPeer(descriptor) else { return nil as Approval? }
-                return GuestSocketIO.readMessage(Approval.self, on: descriptor, deadline: deadline)
+                return GuestSocketIO.readMessage(
+                    Approval.self, on: descriptor, deadline: deadline, limit: Self.maximumBytes)
             }
             guard let approval, .now < deadline else { return }
+            if case .addShare(let request) = approval.action {
+                let reply = addShare(approval.vm, request)
+                await GuestSocketIO.perform {
+                    _ = GuestSocketIO.writeMessage(reply, on: descriptor, deadline: deadline)
+                }
+                return
+            }
             let accepted = authorize(approval)
             await GuestSocketIO.perform {
                 _ = GuestSocketIO.writeMessage(accepted, on: descriptor, deadline: deadline)

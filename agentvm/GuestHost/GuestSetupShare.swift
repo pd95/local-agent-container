@@ -35,6 +35,38 @@ enum GuestSetupShare {
         configuration.socketDevices = [VZVirtioSocketDeviceConfiguration()]
     }
 
+    static func liveDevice(in machine: VZVirtualMachine) throws -> VZVirtioFileSystemDevice {
+        let devices = machine.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDevice }
+        guard devices.count == 1, let device = devices.first,
+            device.tag == VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
+        else { throw AgentVMError("The VM’s automatic share is unavailable. Shut down and check Shared Folders.") }
+        return device
+    }
+
+    static func adding(
+        _ folder: VMSharedFolder, to current: VZMultipleDirectoryShare, active: [VMSharedFolder]
+    ) throws -> VZMultipleDirectoryShare {
+        var directories = current.directories
+        guard directories[VMSharedFolder.setupName]?.isReadOnly == true,
+            active.allSatisfy({ project in
+                let entry = directories[project.mountName]
+                return entry?.url.path == project.path && entry?.isReadOnly == project.readOnly
+            }),
+            !directories.keys.contains(where: { $0.caseInsensitiveCompare(folder.mountName) == .orderedSame })
+        else { throw AgentVMError("The VM’s shared folders changed. Check their status before continuing.") }
+        directories[folder.mountName] = VZSharedDirectory(url: try folder.resolve(), readOnly: folder.readOnly)
+        return VZMultipleDirectoryShare(directories: directories)
+    }
+
+    static func matches(_ actual: VZDirectoryShare?, expected: VZMultipleDirectoryShare) -> Bool {
+        guard let actual = actual as? VZMultipleDirectoryShare,
+            actual.directories.count == expected.directories.count
+        else { return false }
+        return expected.directories.allSatisfy { name, entry in
+            actual.directories[name]?.url == entry.url && actual.directories[name]?.isReadOnly == entry.isReadOnly
+        }
+    }
+
     static func addInstallers(_ directory: URL, to machine: VZVirtualMachine) throws {
         let name = GuestDeveloperToolsJob.shareName
         guard let device = machine.directorySharingDevices.compactMap({ $0 as? VZVirtioFileSystemDevice }).first,

@@ -87,6 +87,63 @@ struct VMSettingsTests {
         }
     }
 
+    @Test func mergesAProjectWithoutRebuildingExistingShares() throws {
+        try withLibrary { library in
+            let source = try makeFolder("Existing", in: library)
+            let initial = VZSharedDirectory(url: try source.resolve(), readOnly: true)
+            let setup = VZSharedDirectory(url: library.root, readOnly: true)
+            let installers = VZSharedDirectory(url: library.root, readOnly: true)
+            let current = VZMultipleDirectoryShare(directories: [
+                VMSharedFolder.setupName: setup, source.mountName: initial,
+                GuestDeveloperToolsJob.shareName: installers,
+            ])
+            var project = try makeFolder("Widget", in: library)
+            project.workspace = true
+            project.readOnly = false
+            let updated = try GuestSetupShare.adding(project, to: current, active: [source])
+            #expect(updated.directories[source.name] === initial)
+            #expect(updated.directories[VMSharedFolder.setupName] === setup)
+            #expect(updated.directories[GuestDeveloperToolsJob.shareName] === installers)
+            #expect(updated.directories[project.mountName]?.isReadOnly == false)
+            #expect(GuestSetupShare.matches(updated, expected: updated))
+            #expect(!GuestSetupShare.matches(current, expected: updated))
+            #expect(throws: AgentVMError.self) {
+                try GuestSetupShare.adding(project, to: updated, active: [source])
+            }
+        }
+    }
+
+    @Test func rejectsStaleOrOverlappingLiveShares() throws {
+        try withLibrary { library in
+            let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            let child = home.appending(path: "Child")
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: home) }
+            var folder = try VMSharedFolder(directory: child)
+            folder.workspace = true
+            let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+            let uptime = ProcessInfo.processInfo.systemUptime
+            var boot = VMBoot(id: UUID(), networkConnected: false, shutdownSession: session, lastGuestContact: uptime)
+            boot.guestBuild = .init(
+                session: session, installed: .init(identity: Data(repeating: 1, count: 20)), supportsWorkspace: true)
+            boot.guestBuildObservedAt = uptime
+            boot.activeShares = []
+            let revision = UUID()
+            boot.workspace = .init(boot: boot.id, session: session, revision: revision, projects: [])
+            let request = VMShareRequest(
+                boot: boot.id, revision: revision, session: session, folder: folder, save: false)
+            try request.validate(against: boot, in: library)
+            boot.activeShares = [try VMSharedFolder(directory: home, readOnly: false)]
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, in: library) }
+            boot.activeShares = []
+            boot.workspace = .init(boot: boot.id, session: session, revision: UUID(), projects: [])
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, in: library) }
+            boot.workspace = .init(boot: boot.id, session: session, revision: revision, projects: [])
+            boot.shutdownSession = .init(guestBoot: session.guestBoot, user: session.user, app: UUID())
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, in: library) }
+        }
+    }
+
     @Test func refusesToEditUntilAutomaticSetupHasFinished() throws {
         try withLibrary { library in
             var record = try addVM(to: library)
