@@ -912,7 +912,14 @@ test_codex_state_migration_round_trip() {
   begin_test "Codex state migration captures managed backups, preserves directory access, and restores into a fresh container"
   local source target workdir sources destination backup_image report version
   local image="${AGENTCTL_TEST_CODEX_STATE_IMAGE:-agent-plain}"
-  local mount_check
+  local mount_check definition socket="" registry=""
+  local -a target_options=()
+  if [ "${1:-}" = managed ]; then
+    command -v node >/dev/null 2>&1 || fail "Managed MCP restore requires host Node.js"
+    definition="$(jq -cn --arg command "$(command -v node)" --arg server "$TEST_ROOT/tests/fixtures/fake-mcp-server.mjs" \
+      '{name:"fixture",command:$command,args:[$server],shared:true}')"
+    target_options=(--mcp "$definition")
+  fi
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
     || fail "Codex state migration host test requires Python 3.11 or newer"
   source="$(unique_name codex-state-source)"
@@ -989,8 +996,17 @@ EOF
   assert_status 1
   assert_contains "Container not found: $target"
   run_capture "$AGENTCTL" create --name "$target" --image "$image" --workdir "$workdir" \
-    --mount "$destination:/mnt/migration-output:rw"
+    --mount "$destination:/mnt/migration-output:rw" ${target_options[@]+"${target_options[@]}"}
   assert_status 0
+  if [ "${1:-}" = managed ]; then
+    socket="$("$CONTAINER_CMD" inspect "$target" | jq -er '
+      (if type == "array" then .[0] else . end).configuration.mounts[]
+      | select(.destination == "/run/agentctl/mcp-host.sock") | .source
+    ')" || fail "Managed restore fixture has no MCP mount"
+    registry="$HOME/Library/Application Support/agentctl/mcp/$target.json"
+    [ -f "$registry" ] || fail "Managed restore fixture has no registry"
+    cp "$registry" "$workdir/initial-registry.json"
+  fi
   run_capture "$AGENTCTL" start --name "$target"
   assert_status 0
   run_capture "$AGENTCTL" state restore --name "$target" --plan "$workdir/plan.json" --dry-run
@@ -1007,16 +1023,48 @@ EOF
   if container_running "$target"; then
     fail "Dry-run started its stopped target"
   fi
+  if [ -n "$socket" ]; then
+    [ ! -e "$socket" ] && [ ! -e "${socket%.sock}.process.json" ] || fail "Dry-run left an MCP relay"
+  fi
   run_capture "$AGENTCTL" state restore --name "$target" --plan "$workdir/plan.json"
   assert_status 0
   assert_not_contains "preserve ownership"
   if container_running "$target"; then
     fail "Scoped restore left its previously stopped target running"
   fi
+  if [ -n "$socket" ]; then
+    [ ! -e "$socket" ] && [ ! -e "${socket%.sock}.process.json" ] || fail "Successful restore left an MCP relay"
+  fi
   report="$("$AGENTCTL" state inspect --name "$target" --show-paths --json)" || fail "Failed to inspect restored target"
   printf '%s\n' "$report" | jq -e '
     .threads.count == 1 and .threads.working_directories == ["/mnt/migration-output"] and .diagnostics == []
   ' >/dev/null || fail "Restored Codex thread or its project path is missing"
+  if [ -n "$socket" ]; then
+    run_capture "$AGENTCTL" state backup --name "$target" --out "$sources/managed.tar"
+    assert_status 0
+    [ ! -e "$socket" ] && [ ! -e "${socket%.sock}.process.json" ] || fail "Stopped backup left an MCP relay"
+    run_capture "$AGENTCTL" state restore --name "$target" --plan "$workdir/plan.json"
+    assert_status 1
+    assert_contains "Existing history was preserved"
+    if container_running "$target"; then fail "Rejected restore left its target running"; fi
+    [ ! -e "$socket" ] && [ ! -e "${socket%.sock}.process.json" ] || fail "Restore left an MCP relay"
+    cmp -s "$registry" "$workdir/initial-registry.json" || fail "Restore changed the MCP registry"
+    run_capture "$AGENTCTL" state inspect --source "$sources/managed.tar" --json
+    assert_status 0
+    printf '%s\n' "$RUN_OUTPUT" | jq -e '.threads.count == 1 and .diagnostics == []' >/dev/null \
+      || fail "Stopped managed backup is missing the restored conversation"
+    run_capture "$AGENTCTL" start --name "$target"
+    assert_status 0
+    run_capture "$AGENTCTL" exec --name "$target" --no-tty -- curl -fsS --max-time 3 \
+      http://127.0.0.1:47123/.well-known/agentctl-mcp-health
+    assert_status 0
+    run_capture "$AGENTCTL" stop --name "$target"
+    assert_status 0
+  fi
+}
+
+test_codex_state_migration_managed_mcp() {
+  test_codex_state_migration_round_trip managed
 }
 
 test_upgrade_preflight_failure_keeps_container() {
@@ -2487,6 +2535,7 @@ main() {
   run_selected_test test_upgrade_with_backup_creates_recovery_image "upgrade creates a backup image by default" full
   run_selected_test test_upgrade_backup_restores_home_and_boots_rescue_image "upgrade backup restores home state and creates a bootable full-rootfs rescue image" full
   run_selected_test test_codex_state_migration_round_trip "Codex state migration captures managed backups, preserves directory access, and restores into a fresh container" full
+  run_selected_test test_codex_state_migration_managed_mcp "Codex state migration restores into a stopped managed MCP target" full
   run_selected_test test_upgrade_preflight_failure_keeps_container "upgrade preflight failure leaves the original container intact" full
   run_selected_test test_codex_defaults_cleanup "Codex defaults cleanup preserves active configuration until reset" smoke
   run_selected_test test_run_reset_config_restores_image_defaults "run --reset-config restores config, models, and AGENTS symlink" smoke

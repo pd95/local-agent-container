@@ -67,6 +67,7 @@ load_agentctl_functions() {
 }
 
 stub_doctor_transport_checks() {
+  container_published_sockets() { :; }
   doctor_socket_mount_status() { printf '%s\n' 'no user-managed host Unix-socket mappings configured'; }
   doctor_published_socket_status() { printf '%s\n' 'no container-to-host published sockets configured'; }
   doctor_mcp_status() { printf '%s\n' 'managed MCP bridge is disabled'; }
@@ -1307,7 +1308,7 @@ test_remote_control_lock_recovers_abandoned_owner() {
   local temp_runtime
   local lock
   temp_runtime="$(new_workdir)"
-  TMPDIR="$temp_runtime"
+  local TMPDIR="$temp_runtime"
   mcp_process_token() { return 0; }
   lock="$(remote_control_lock_path unit-remote)"
   mkdir -p "$lock"
@@ -1395,6 +1396,7 @@ test_remote_control_modern_stop_propagates_and_verifies_failures() {
   remote_control_runtime_exec() { printf '%s\n' "$*" >>"$calls_file"; return 0; }
   sleep() { :; }
   run_capture modern_stop_wrapper
+  unset -f sleep
   assert_status 1
   [ "$(wc -l <"$calls_file" | tr -d ' ')" -eq 2 ] || fail "Expected both modern stop commands before failed health verification"
 }
@@ -1443,8 +1445,7 @@ test_remote_control_start_rolls_back_auto_started_container() {
   local temp_home
   local stopped_marker
   temp_home="$(new_workdir)"
-  HOME="$temp_home"
-  TMPDIR="$temp_home"
+  local HOME="$temp_home" TMPDIR="$temp_home"
   stopped_marker="$temp_home/stopped"
   require_container() { :; }
   container_exists() { return 0; }
@@ -1467,8 +1468,7 @@ test_remote_control_start_restores_mcp_for_stopped_container() {
   load_agentctl_functions
   local temp_home mcp_test_registry backend_started_file lifecycle="" running=0
   temp_home="$(new_workdir)"
-  HOME="$temp_home"
-  TMPDIR="$temp_home"
+  local HOME="$temp_home" TMPDIR="$temp_home"
   mcp_test_registry="$temp_home/mcp.json"
   backend_started_file="$temp_home/backend-started"
   printf '%s\n' '{"schema_version":1,"container":"unit-remote","port":47123,"servers":[]}' >"$mcp_test_registry"
@@ -1513,8 +1513,7 @@ test_remote_control_start_cleans_mcp_after_proxy_failure() {
   load_agentctl_functions
   local temp_home mcp_test_registry lifecycle_file running_file lifecycle=""
   temp_home="$(new_workdir)"
-  HOME="$temp_home"
-  TMPDIR="$temp_home"
+  local HOME="$temp_home" TMPDIR="$temp_home"
   mcp_test_registry="$temp_home/mcp.json"
   lifecycle_file="$temp_home/lifecycle"
   running_file="$temp_home/running"
@@ -1552,8 +1551,7 @@ test_remote_control_stop_refuses_unowned_direct_server() {
   load_agentctl_functions
   local temp_home
   temp_home="$(new_workdir)"
-  HOME="$temp_home"
-  TMPDIR="$temp_home"
+  local HOME="$temp_home" TMPDIR="$temp_home"
   remote_control_prepare_registry_dir
   printf '%s\n' '{"schema_version":1,"container":"unit-remote","backend":"direct","desired":true,"container_started_by_remote":false,"boot_token":"1","installation_id":"install-1"}' >"$(remote_control_registry_path unit-remote)"
   chmod 600 "$(remote_control_registry_path unit-remote)"
@@ -10611,6 +10609,132 @@ test_state_restore_attaches_stdin_and_leaves_target_stopped() {
   unset -f python3 container
 }
 
+test_state_restore_managed_mcp() {
+  begin_test "state restore temporarily supplies the managed MCP mount without starting guest services"
+
+  load_agentctl_functions
+  local root registry socket metadata failure mounted_socket
+  # Earlier tests can nest TMPDIR beyond the Unix socket path limit.
+  root="$(mktemp -d /tmp/agentctl-state-mcp.XXXXXX)"
+  register_dir_cleanup "$root"
+  mcp_runtime_dir() { printf '%s\n' "$root"; }
+  mcp_registry_path() { printf '%s\n' "$root/registry.json"; }
+  remote_control_registry_path() { printf '%s\n' "$root/remote.json"; }
+  registry="$(mcp_registry_path target)"
+  socket="$(mcp_socket_path target)"
+  mounted_socket="$socket"
+  metadata="${socket%.sock}.process.json"
+  jq -n --arg node "$(command -v node)" --arg fixture "$TEST_ROOT/tests/fixtures/fake-mcp-server.mjs" \
+    '{schema_version:3,container:"target",port:47123,servers:[{name:"fake",command:$node,args:[$fixture]}]}' >"$registry"
+  chmod 600 "$registry"
+  require_container() { :; }
+  container_exists() { [ "$1" = target ]; }
+  container_running() { [ -f "$root/running" ]; }
+  container_published_sockets() { :; }
+  remote_control_registry_available() { [ -e "$root/remote.json" ]; }
+  mcp_configure_guest() { fail "Unexpected guest proxy startup"; }
+  sync_codex_managed_mcp_from_registry() { fail "Unexpected Codex configuration change"; }
+  remote_control_restore_if_desired() { fail "Unexpected Remote Control startup"; }
+  refresh_container_file() { [ "$3" = /usr/local/bin/agent.sh ]; }
+  python3() {
+    if [ "$3" = backup ]; then
+      [ "$4" = --source ] && [ -f "$5" ] || return 1
+      printf 'stopped export\n'
+      return 0
+    fi
+    [ "$3" = migrate ] && [ "$4" = prepare-restore ] || return 1
+    printf 'synthetic history' >"$8"
+    printf '%s\n' '{"verified":true,"verification":"structural"}'
+  }
+  CONTAINER_CMD=container
+  container() {
+    case "$1" in
+      inspect)
+        jq -nc --arg source "$mounted_socket" --arg destination "$MCP_GUEST_SOCKET" \
+          '{status:"stopped",configuration:{mounts:[{source:$source,destination:$destination}]}}'
+        ;;
+      export)
+        [ "$2" = target ] && [ "$3" = --output ] && [ ! -e "$socket" ] && [ ! -e "$root/running" ] || return 1
+        tar -cf "$4" -C "$root" registry.json
+        ;;
+      start)
+        [ -S "$socket" ] && [ -f "$metadata" ] || { echo "Missing managed mount" >&2; return 1; }
+        [ -d "$(remote_control_lock_path target)" ] && [ -f "${socket%.sock}.lock" ] || return 1
+        : >"$root/running"
+        [ "$failure" != start ]
+        ;;
+      exec)
+        [ "$2" = -i ] && [ "$3" = target ] && [ -f "$root/running" ] && [ -S "$socket" ] || return 1
+        [ "$(cat)" = "synthetic history" ] || return 1
+        : >"$root/imported"
+        [ "$failure" != import ]
+        ;;
+      stop)
+        [ -S "$socket" ] && [ -f "$root/running" ] || return 1
+        if [ "$failure" = stop ] && [ ! -e "$root/stop-failed" ]; then
+          : >"$root/stop-failed"
+          echo "Simulated stop failure" >&2
+          return 1
+        fi
+        rm "$root/running"
+        ;;
+      *) return 1 ;;
+    esac
+  }
+  run_capture state_cmd backup --name target --out "$root/backup.tar"
+  assert_status 0
+  assert_contains "stopped export"
+  [ ! -e "$socket" ] && [ ! -e "$metadata" ] || fail "Stopped backup started an MCP relay"
+  mounted_socket="$root/unrelated.sock"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Unexpected managed MCP socket source"
+  mounted_socket="$socket"
+  printf 'existing\n' >"$metadata"
+  run_capture state_restore_cmd --name target --plan fixture.json
+  assert_status 1
+  assert_contains "Managed MCP relay state already exists"
+  [ "$(cat "$metadata")" = existing ] || fail "Restore changed existing relay metadata"
+  rm "$metadata"
+  mv "$registry" "$root/missing.json"
+  run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+  assert_status 1
+  assert_contains "Managed MCP registry"
+  mv "$root/missing.json" "$registry"
+  : >"$root/remote.json"
+  run_capture state_restore_cmd --name target --plan fixture.json
+  assert_status 1
+  assert_contains "without a Remote Control registration"
+  rm "$root/remote.json"
+  printf '{"owner_pid":%s}\n' "$$" >"${socket%.sock}.lease.active.json"
+  run_capture state_restore_cmd --name target --plan fixture.json
+  assert_status 1
+  assert_contains "managed MCP lease(s) are active"
+  rm "${socket%.sock}.lease.active.json"
+  [ ! -e "$socket" ] && [ ! -e "$metadata" ] && [ ! -e "$root/running" ] || fail "Rejected restore started services"
+  for failure in none start import stop; do
+    run_capture state_restore_cmd --name target --plan fixture.json --dry-run
+    assert_status 0
+    [ ! -e "$socket" ] && [ ! -e "$metadata" ] && [ ! -e "$root/running" ] || fail "Preview changed lifecycle"
+    run_capture state_restore_cmd --name target --plan fixture.json
+    if [ "$failure" = none ]; then
+      assert_status 0
+    else
+      assert_status 1
+      assert_not_contains "Restored Codex history"
+    fi
+    [ ! -e "$socket" ] && [ ! -e "$metadata" ] && [ ! -e "$root/running" ] || fail "Restore leaked lifecycle state"
+    [ ! -e "${socket%.sock}.lock" ] && [ ! -e "$(remote_control_lock_path target)" ] || fail "Restore leaked locks"
+    if [ "$failure" = start ]; then
+      [ ! -e "$root/imported" ] || fail "Failed start ran import"
+    else
+      [ -e "$root/imported" ] || fail "Missing import: $RUN_OUTPUT"
+      rm "$root/imported"
+    fi
+  done
+  unset -f python3 container
+}
+
 test_state_restore_dry_run_preflights_destination() {
   begin_test "state restore dry-run preflights destination without starting it or changing lease state"
 
@@ -14086,6 +14210,7 @@ test_container_baseline_manifest_starts_stopped_container_and_restores_state() {
   CONTAINER_CMD=container
   container() {
     case "$1" in
+      inspect) printf '{}\n' ;;
       start)
         start_calls=$((start_calls + 1))
         ;;
@@ -14398,6 +14523,7 @@ test_refresh_updates_managed_files_without_recreate() {
   CONTAINER_CMD=container
   container() {
     case "$1" in
+      inspect) printf '{}\n' ;;
       copy)
         [ "${2:-}" = "--help" ] && return 1
         fail "Unexpected container copy invocation: $*"
@@ -16317,6 +16443,7 @@ test_system_manifest_starts_stopped_container_and_restores_state() {
   CONTAINER_CMD=container
   container() {
     case "$1" in
+      inspect) printf '{}\n' ;;
       start)
         start_calls=$((start_calls + 1))
         ;;
@@ -16355,6 +16482,7 @@ test_runtime_cmd_starts_stopped_container_and_restores_state() {
   CONTAINER_CMD=container
   container() {
     case "$1" in
+      inspect) printf '{}\n' ;;
       start)
         start_calls=$((start_calls + 1))
         ;;
@@ -16427,6 +16555,7 @@ test_use_cmd_sets_preferred_runtime_in_stopped_container() {
   CONTAINER_CMD=container
   container() {
     case "$1" in
+      inspect) printf '{}\n' ;;
       start)
         start_calls=$((start_calls + 1))
         ;;
@@ -16473,6 +16602,7 @@ test_runtime_use_cmd_sets_preferred_runtime_in_stopped_container() {
   CONTAINER_CMD=container
   container() {
     case "$1" in
+      inspect) printf '{}\n' ;;
       start)
         start_calls=$((start_calls + 1))
         ;;
@@ -16727,6 +16857,7 @@ test_build_backup_image_failure_restarts_running_source() {
   container() {
     case "$1" in
       build) return 1 ;;
+      inspect) printf '{}\n' ;;
       start) printf '%s\n' "$2" >"$temp_dir/start.log" ;;
       *) fail "Unexpected container invocation: $*" ;;
     esac
@@ -18212,6 +18343,7 @@ main() {
   run_selected_test test_agent_sh_state_import_with_empty_stdin_preserves_existing_state "test_agent_sh_state_import_with_empty_stdin_preserves_existing_state"
   run_selected_test test_state_backup_keeps_mounted_home_boundary "test_state_backup_keeps_mounted_home_boundary"
   run_selected_test test_state_restore_attaches_stdin_and_leaves_target_stopped "test_state_restore_attaches_stdin_and_leaves_target_stopped"
+  run_selected_test test_state_restore_managed_mcp "test_state_restore_managed_mcp"
   run_selected_test test_state_restore_dry_run_preflights_destination "test_state_restore_dry_run_preflights_destination"
   run_selected_test test_verify_restored_codex_state_passes_when_counts_match "test_verify_restored_codex_state_passes_when_counts_match"
   run_selected_test test_verify_restored_codex_state_fails_when_counts_drop "test_verify_restored_codex_state_fails_when_counts_drop"

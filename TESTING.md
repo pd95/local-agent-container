@@ -598,6 +598,14 @@ fixture image. The test selects the exact version reported by the source image.
 bash tests/run-tests.sh --tier full --filter test_codex_state_migration_round_trip
 ```
 
+For the managed MCP variant, also install Node.js on the host. The test
+uses a disposable local definition and checks relay cleanup after successful
+and rejected restores, stopped backup and bridge health on the next start.
+
+```bash
+bash tests/run-tests.sh --tier full --filter test_codex_state_migration_managed_mcp
+```
+
 The [migration verification guide](docs/codex-state-migration.md#8-verification-and-tests)
 also covers the signed-in resume check for account-scoped conversations.
 
