@@ -82,7 +82,7 @@ extension VMRuntime {
         guard let check = inventory.check else { throw AgentVMError("Check for updates again.") }
         var issues: [String] = []
         if boot.networkConnected, check.systemOffers == nil {
-            issues.append("Couldn’t verify macOS offers. Check Software Update in Guest.")
+            issues.append("Couldn’t verify macOS offers. Check Software Update in Guest or choose Check Again.")
         }
         let library = VMInstallerLibrary(library: self.library)
         var items: [GuestInstallerItem] = []

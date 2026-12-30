@@ -6,6 +6,31 @@ import Testing
 @testable import AgentVM
 
 struct GuestStatusTests {
+    @Test func readsNativeSystemOffersWithoutAMarketingName() {
+        let output = """
+            Software Update Tool
+            Finding available software
+            Software Update found the following new or updated software:
+            * Label: macOS 27.3.1-26C91
+                Title: macOS 27.3.1, Version: 27.3.1, Size: 3023594KiB, Recommended: YES, Action: restart,
+            """
+        let named = """
+            * Label: macOS Golden Gate 27.4-26D81
+                Title: macOS Golden Gate 27.4, Version: 27.4, Recommended: YES, Action: restart
+            """
+        let parse = GuestSoftwareInventory.Check.softwareUpdateList
+        let offer = VMGuestSystem(release: "27.3.1", build: "26C91")
+        #expect(parse(Data(output.utf8)) == [offer])
+        #expect(parse(Data((output + "\n" + named).utf8)) == [offer, .init(release: "27.4", build: "26D81")])
+        let wrongTitle = output.replacingOccurrences(of: "Title: macOS 27", with: "Title: macOS Tahoe 27")
+        #expect(parse(Data(wrongTitle.utf8)) == nil)
+        #expect(parse(Data(output.replacingOccurrences(of: "-26C91", with: "").utf8)) == nil)
+        #expect(parse(Data(output.replacingOccurrences(of: "restart,", with: "install,").utf8)) == nil)
+        #expect(parse(Data((output + "\n* Label: macOS 27.4").utf8)) == nil)
+        #expect(parse(Data("* Label: Command Line Tools-27.3".utf8)) == nil)
+        #expect(parse(Data("Software Update Tool\nFinding available software\nNo new software available.".utf8)) == [])
+    }
+
     @Test func readsOnlyCompleteGuestSystemOffers() {
         let output = """
             Software Update found the following new or updated software:
