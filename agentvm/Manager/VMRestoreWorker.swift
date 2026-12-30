@@ -40,7 +40,7 @@ enum VMRestoreWorker {
         }
         let shares = try VMSharedFolder.validated(
             attempt.options.sharedFolders ?? [],
-            supported: image.operatingSystemVersion.majorVersion >= VMSharedFolder.minimumGuestMajor)
+            supported: image.operatingSystemVersion.majorVersion >= VMSharedFolder.minimumGuestMajor, library: library)
         try attempt.options.installers?.validate(
             guestMajor: image.operatingSystemVersion.majorVersion, sharedFolders: shares ?? [])
         var setupPlan =

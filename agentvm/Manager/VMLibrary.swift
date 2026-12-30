@@ -247,7 +247,7 @@ struct VMLibrary: Sendable {
             throw AgentVMError("A VM already uses the name “\(name)”.")
         }
         if let shares = record.sharedFolders {
-            _ = try VMSharedFolder.validated(shares, supported: record.supportsSharedFolders)
+            _ = try VMSharedFolder.validated(shares, supported: record.supportsSharedFolders, library: self)
         }
         var published = record
         published.name = name

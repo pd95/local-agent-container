@@ -3,7 +3,7 @@ import Foundation
 import Virtualization
 
 struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
-    static let setupName = "AgentVM Setup"
+    static let setupName = GuestSharedFiles.setupName
     static let minimumGuestMajor = 13
 
     static func supported(in release: String) -> Bool {
@@ -15,6 +15,13 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     let bookmark: Data
     var name: String
     var readOnly: Bool
+    var workspace: Bool?
+
+    var project: GuestWorkspace.Project? {
+        workspace == true ? .init(id: id, name: name) : nil
+    }
+
+    var mountName: String { project?.mountName ?? name }
 
     init(directory: URL, name: String? = nil, readOnly: Bool = true, id: UUID = UUID()) throws {
         guard directory.isFileURL, let physical = Self.physicalDirectory(directory) else {
@@ -39,12 +46,20 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     }
 
     static func validateNames(_ folders: [Self], reserveInstallers: Bool = true) throws {
+        try requireCodexNamesAvailable(in: folders)
         if reserveInstallers { try requireInstallerShareNameAvailable(in: folders) }
         var names = Set([setupName, GuestSSHBootstrapRequest.shareName].map(nameKey))
+        guard folders.compactMap(\.project).count <= GuestWorkspace.limit else {
+            throw AgentVMError("Use at most \(GuestWorkspace.limit) workspace projects per VM.")
+        }
         var paths: Set<String> = []
         var ids: Set<UUID> = []
+        var mounts: Set<String> = []
         for folder in folders {
             let name = folder.name
+            guard folder.project?.valid != false, mounts.insert(nameKey(folder.mountName)).inserted else {
+                throw AgentVMError("Choose another project name for “\(folder.path)”.")
+            }
             guard !name.isEmpty, name == name.trimmingCharacters(in: .whitespacesAndNewlines),
                 name != ".", name != "..", name.rangeOfCharacter(from: .controlCharacters) == nil,
                 !name.contains("/"), !name.contains(":"),
@@ -71,18 +86,19 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
         return try folders.map { ($0, try $0.resolve()) }
     }
 
-    static func validated(_ folders: [Self], supported: Bool) throws -> [Self]? {
+    static func validated(_ folders: [Self], supported: Bool, library: VMLibrary) throws -> [Self]? {
         guard !folders.isEmpty else { return nil }
         guard supported else { throw AgentVMError("Shared folders require a macOS 13 or later guest.") }
-        try requireCodexNamesAvailable(in: folders)
         _ = try resolveAll(folders)
+        for folder in folders where folder.project != nil {
+            try folder.validateProject(in: library, alongside: folders.filter { $0.id != folder.id })
+        }
         return folders
     }
 
     static func nameError(in folders: [Self]) -> String? {
         do {
             try validateNames(folders)
-            try requireCodexNamesAvailable(in: folders)
             return nil
         } catch {
             return error.localizedDescription

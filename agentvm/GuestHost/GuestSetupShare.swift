@@ -24,7 +24,7 @@ enum GuestSetupShare {
         } else {
             let folders = try VMSharedFolder.resolveAll(sharedFolders, reserveInstallers: developerTools != nil)
             for (folder, url) in folders {
-                directories[folder.name] = VZSharedDirectory(url: url, readOnly: folder.readOnly)
+                directories[folder.mountName] = VZSharedDirectory(url: url, readOnly: folder.readOnly)
             }
             if let developerTools {
                 directories[GuestDeveloperToolsJob.shareName] = VZSharedDirectory(url: developerTools, readOnly: true)
@@ -33,6 +33,52 @@ enum GuestSetupShare {
         device.share = VZMultipleDirectoryShare(directories: directories)
         configuration.directorySharingDevices = [device]
         configuration.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+    }
+
+    static func liveDevice(in machine: VZVirtualMachine) throws -> VZVirtioFileSystemDevice {
+        let devices = machine.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDevice }
+        guard devices.count == 1, let device = devices.first,
+            device.tag == VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
+        else { throw AgentVMError("The VM’s automatic share is unavailable. Shut down and check Shared Folders.") }
+        return device
+    }
+
+    static func changing(
+        _ folder: VMSharedFolder, in current: VZMultipleDirectoryShare, boot: VMBoot,
+        adding: Bool, mountName: String, setup: URL, installers: URL?
+    ) throws -> VZMultipleDirectoryShare {
+        var directories = current.directories
+        let systemCount = installers == nil ? 1 : 2
+        guard let active = boot.activeShares, directories.count == active.count + systemCount,
+            directories[VMSharedFolder.setupName]?.isReadOnly == true,
+            directories[VMSharedFolder.setupName]?.url.path == setup.path,
+            directories[GuestDeveloperToolsJob.shareName]?.url.path == installers?.path,
+            installers == nil || directories[GuestDeveloperToolsJob.shareName]?.isReadOnly == true,
+            active.allSatisfy({ project in
+                let entry = directories[boot.mountName(for: project)]
+                return entry?.url.path == project.path && entry?.isReadOnly == project.readOnly
+            })
+        else { throw AgentVMError("The VM’s shared folders changed. Check their status before continuing.") }
+        if adding {
+            guard !directories.keys.contains(where: { $0.caseInsensitiveCompare(mountName) == .orderedSame })
+            else { throw AgentVMError("The project is already attached.") }
+            directories[mountName] = VZSharedDirectory(url: try folder.resolve(), readOnly: folder.readOnly)
+        } else {
+            guard folder.project != nil, active.contains(folder), mountName == boot.mountName(for: folder) else {
+                throw AgentVMError("The project changed. Reopen Shared Folders.")
+            }
+            directories.removeValue(forKey: mountName)
+        }
+        return VZMultipleDirectoryShare(directories: directories)
+    }
+
+    static func matches(_ actual: VZDirectoryShare?, expected: VZMultipleDirectoryShare) -> Bool {
+        guard let actual = actual as? VZMultipleDirectoryShare,
+            actual.directories.count == expected.directories.count
+        else { return false }
+        return expected.directories.allSatisfy { name, entry in
+            actual.directories[name]?.url == entry.url && actual.directories[name]?.isReadOnly == entry.isReadOnly
+        }
     }
 
     static func addInstallers(_ directory: URL, to machine: VZVirtualMachine) throws {

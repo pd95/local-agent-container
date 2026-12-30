@@ -17860,6 +17860,16 @@ test_agentvm_command_routes_help_without_a_mac_build() {
   assert_status 0
   assert_contains "exec --name NAME [--tty] -- COMMAND [ARGUMENT ...]"
 
+  run_capture "$BASH" "$AGENTCTL_IMPL" vm share --help
+  assert_status 0
+  assert_contains "share add --name NAME --folder PATH [--share-name NAME] [--read-write] [--this-boot]"
+  assert_contains "share list --name NAME"
+  assert_contains "share verify --name NAME --share-name NAME --file RELATIVE_PATH"
+  assert_contains "share disconnect --name NAME --share-name NAME --confirm"
+  assert_contains "share reconnect --name NAME --share-name NAME --confirm"
+  assert_contains "share remove --name NAME --share-name NAME [--confirm]"
+  assert_contains "Open writes may fail. Mac files stay in place."
+
   run_capture "$BASH" "$AGENTCTL_IMPL" vm xcode-mcp --help
   assert_status 0
   assert_contains "xcode-mcp --name NAME --approval ordinary"

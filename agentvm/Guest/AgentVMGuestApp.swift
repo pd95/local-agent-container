@@ -218,6 +218,7 @@ final class GuestAppState {
     @ObservationIgnored private var administratorService: GuestAdministratorVerificationService?
     @ObservationIgnored private let runningInstallation = GuestInstall.runningInstallation()
     @ObservationIgnored private var statusTask: Task<Void, Never>?
+    @ObservationIgnored private let workspace = GuestWorkspaceWorker()
     @ObservationIgnored private var setupPresentation = GuestSetupPresentation(installed: GuestInstall.isInstalled)
     @ObservationIgnored private var presentedSetup = false
     @ObservationIgnored private let restartPresentation = GuestRestartPresentation()
@@ -339,6 +340,7 @@ final class GuestAppState {
                 self?.refreshMCP(session)
                 let mcp = self?.xcodeMCP
                 let shutdownSession = self?.shutdownSession
+                let projectReport = self?.workspace.current()
                 let computerName = shutdownSession == nil ? nil : self?.nameSync.reading
                 let shutdownResult = self?.shutdownResult
                 let administrator = self?.administratorService?.account
@@ -349,6 +351,7 @@ final class GuestAppState {
                     var restartEvidence = GuestBoot.restartEvidence()
                     restartEvidence?.unattendedSettingsReady = unattendedReadiness
                     let contact = GuestStatusWire.probeHost(
+                        workspace: projectReport,
                         details: GuestDetailsReporter.collect, setupAction: action,
                         restartEvidence: restartEvidence, refreshAction: refresh, execSession: session, xcodeMCP: mcp,
                         shutdownSession: shutdownSession, shutdownResult: shutdownResult,
@@ -360,12 +363,17 @@ final class GuestAppState {
                             supportsUpdate: canUpdate, execSession: session, supportsInstallers: true,
                             supportsQueue: true, supportsXcodeSetup: true, supportsPackages: true,
                             supportsOnlineTools: true, supportsInstallerUpdate: true, supportsHomebrewSearch: true,
-                            supportsSoftwareUpdates: true)
+                            supportsSoftwareUpdates: true, supportsWorkspace: true)
                     }
                     return (contact, GuestDeveloperToolsJob.mountedAdditionalFilesDirectory() != nil)
                 }
                 guard let self else { return }
                 let reachedHost = contact != nil
+                if let request = contact?.workspace, request.session == self.shutdownSession {
+                    workspace.receive(request) { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: $0.path) }
+                } else if !reachedHost || shutdownSession != self.shutdownSession {
+                    workspace.stop()
+                }
                 if let target = contact?.computerName, shutdownSession == self.shutdownSession {
                     nameSync.apply(target)
                 }

@@ -136,11 +136,14 @@ workdir, these paths refer to the same project:
 | --- | --- |
 | Mac | `/Users/me/Projects/Widget/Widget.xcodeproj` |
 | Container | `/workdir/Widget.xcodeproj` |
-| AgentVM guest | `/Volumes/My Shared Files/Widget Source/Widget.xcodeproj` |
+| AgentVM guest, workspace project | `/Users/guest/workspace/Widget Source/Widget.xcodeproj` |
+| AgentVM guest, traditional share | `/Volumes/My Shared Files/Widget Source/Widget.xcodeproj` |
 
-Edit files under `/workdir` in the container. Pass the **guest path** to
-`XcodeOpenWorkspace` on `guest-xcode`. Select **Read & Write** for the share
-if guest Xcode needs to write to the project.
+Edit files under `/workdir` in the container. For a visible Xcode window, open
+the project using **Copy Guest Path** and check `XcodeListWindows`. For a
+headless client that supports `XcodeOpenWorkspace`, use the **My Shared Files**
+path from `agentctl vm share list --name NAME`. Select **Read & Write** if
+guest Xcode needs to write to the project.
 
 The [container proof](../agentvm/TESTING.md#verify-the-temporary-container-route)
 checks an in-place edit. If your editor replaces the file on save, verify

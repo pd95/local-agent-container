@@ -25,6 +25,27 @@ final class VMConsoleStatus {
     var authenticatingPasswordRequest = false
     var administratorEnrollment: GuestAdministratorEnrollmentWire.Offer?
     var authenticatingAdministratorEnrollment = false
+    var shareReview: VMSharedFoldersOverview.LiveSelection?
+    var shareProblem: String?
+
+    func reviewFolder(_ folder: URL, in runtime: VMRuntime) {
+        guard shareReview == nil, shareProblem == nil, !authenticatingPasswordRequest,
+            administratorEnrollment == nil, passwordRequest == nil, shutdownHint == nil
+        else { return }
+        do {
+            guard let boot = runtime.status(), boot.workspace != nil, boot.guestUpdateControl != nil,
+                boot.liveGuestBuild()?.supportsWorkspace == true, boot.shutdown == nil, boot.unconfirmedShare == nil
+            else { throw AgentVMError("Connect or update AgentVM-Guest before sharing a folder.") }
+            let record = try runtime.library.read(VMRecord.self, from: runtime.directory.appending(path: "vm.json"))
+            guard record.id == runtime.record.id, record.isCloneSource, record.temporaryClone != true else {
+                throw AgentVMError("Choose an ordinary VM to share a folder.")
+            }
+            let current = VMRuntime(library: runtime.library, record: record)
+            shareReview = try .init(directory: folder, boot: boot, runtime: current)
+        } catch {
+            shareProblem = error.localizedDescription
+        }
+    }
 }
 
 struct VMConsoleContent<Display: View>: View {
@@ -38,6 +59,7 @@ struct VMConsoleContent<Display: View>: View {
     @State private var confirmingForceStop = false
 
     var body: some View {
+        @Bindable var status = status
         display(status.capturesSystemShortcuts)
             .overlay(alignment: .top) {
                 if status.noticeCount > 0 && !status.noticesHidden {
@@ -48,6 +70,21 @@ struct VMConsoleContent<Display: View>: View {
             }
             .onChange(of: status.administratorEnrollment) { status.noticesHidden = false }
             .onChange(of: status.networkHint) { status.noticesHidden = false }
+            .sheet(item: $status.shareReview) { selection in
+                VMSharedFoldersOverview.LiveShareReview(
+                    selected: selection, reload: {}, dismiss: { status.shareReview = nil }, revealInFinder: true
+                )
+                .frame(width: 440)
+                .interactiveDismissDisabled()
+            }
+            .alert(
+                "Share a Folder",
+                isPresented: Binding(get: { status.shareProblem != nil }, set: { if !$0 { status.shareProblem = nil } })
+            ) {
+                Button("Close") { status.shareProblem = nil }
+            } message: {
+                Text(status.shareProblem ?? "")
+            }
             .alert("Force Stop “\(name)”?", isPresented: $confirmingForceStop) {
                 Button("Cancel", role: .cancel) {}
                 Button("Force Stop", role: .destructive, action: forceStop)
@@ -119,10 +156,13 @@ struct VMConsoleContent<Display: View>: View {
 struct VMConsole: NSViewRepresentable {
     let machine: VZVirtualMachine
     let capturesSystemShortcuts: Bool
+    let dropFolder: (URL) -> Void
 
     func makeNSView(context: Context) -> VMConsoleDisplayView {
         let view = VMConsoleDisplayView()
         view.virtualMachine = machine
+        view.dropFolder = dropFolder
+        view.registerForDraggedTypes([.fileURL])
         Self.applyShortcutCapture(capturesSystemShortcuts, to: view)
         return view
     }

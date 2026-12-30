@@ -6,6 +6,9 @@ struct VMSharedFoldersEditor: View {
     let supported: Bool?
     @Binding var folders: [VMSharedFolder]
     var limitListHeight = true
+    var workspaceSupported = false
+    var newFolderReadOnly = true
+    var onFolderSelected: (UUID, UUID?) -> Void = { _, _ in }
 
     @State private var choosing = false
     @State private var replacing: UUID?
@@ -34,6 +37,10 @@ struct VMSharedFoldersEditor: View {
             if let issue = problem ?? VMSharedFolder.nameError(in: folders) {
                 Text(issue).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
+            if folders.contains(where: { !$0.readOnly }) {
+                Text("Read & Write lets Guest change and delete Mac files in these folders.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
             VMSharedLibraryWarning(library: library, folders: folders)
         }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
@@ -58,6 +65,9 @@ struct VMSharedFoldersEditor: View {
             VStack(alignment: .leading, spacing: 4) {
                 TextField("Guest Name", text: folder.name)
                     .textFieldStyle(.roundedBorder)
+                if value.project != nil {
+                    Text("~/workspace/\(value.name)").font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     VMSharedFolderSource(folder: value)
                     Button("Change…") { pickFolder(replacing: value.id) }
@@ -95,10 +105,18 @@ struct VMSharedFoldersEditor: View {
             if let id {
                 guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
                 let previous = folders[index]
-                folders[index] = try VMSharedFolder(
-                    directory: url, name: previous.name, readOnly: previous.readOnly, id: previous.id)
+                var replacement = try VMSharedFolder(
+                    directory: url, name: previous.name, readOnly: previous.readOnly,
+                    id: previous.project == nil ? previous.id : UUID())
+                replacement.workspace = previous.workspace
+                folders[index] = replacement
+                onFolderSelected(replacement.id, previous.id)
             } else {
-                folders.append(try VMSharedFolder(directory: url))
+                var folder = try VMSharedFolder(directory: url)
+                folder.readOnly = newFolderReadOnly
+                folder.workspace = workspaceSupported
+                folders.append(folder)
+                onFolderSelected(folder.id, nil)
             }
             problem = nil
         } catch CocoaError.userCancelled {

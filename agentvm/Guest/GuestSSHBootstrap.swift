@@ -3,13 +3,12 @@ import Foundation
 
 @MainActor
 enum GuestSSHBootstrap {
-    private static let volume = URL(filePath: "/Volumes/My Shared Files", directoryHint: .isDirectory)
     private static let result =
-        volume.appending(path: GuestSSHBootstrapRequest.shareName, directoryHint: .isDirectory)
+        GuestSharedFiles.volume.appending(path: GuestSSHBootstrapRequest.shareName, directoryHint: .isDirectory)
 
     static func run(_ arguments: [String]) async -> Never {
         do {
-            let source = volume.appending(path: "AgentVM Setup/AgentVM-Guest.app")
+            let source = GuestSharedFiles.setupApp
             guard Bundle.main.bundleURL.standardizedFileURL.path == source.standardizedFileURL.path,
                 arguments.count == 2, let nonce = UUID(uuidString: arguments[1])
             else { throw Failure("This command requires the signed setup mount and a proof nonce.") }

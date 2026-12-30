@@ -79,7 +79,8 @@ struct VMCloneStore: Sendable {
 
         let minimum = try source.resourceMinimum()
         try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
-        let shares = try VMSharedFolder.validated(options.sharedFolders, supported: source.supportsSharedFolders)
+        let shares = try VMSharedFolder.validated(
+            options.sharedFolders, supported: source.supportsSharedFolders, library: library)
         let bases = VMBaseStore(library: library)
         let baseDisk = try source.baseRevisionID.map { id in
             _ = try bases.snapshot(id)
@@ -159,7 +160,8 @@ struct VMCloneStore: Sendable {
         try library.checkNameAvailability(name)
         let minimum = try base.resourceMinimum()
         try VMResourceBounds.host(minimum: minimum).validate(cpu: options.cpuCount, memory: options.memoryGiB)
-        let shares = try VMSharedFolder.validated(options.sharedFolders, supported: base.supportsSharedFolders)
+        let shares = try VMSharedFolder.validated(
+            options.sharedFolders, supported: base.supportsSharedFolders, library: library)
         let stage = library.root.appending(path: ".cloning-\(id.uuidString)", directoryHint: .isDirectory)
         try registerStage(at: stage)
         defer { removeStage(at: stage) }

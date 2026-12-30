@@ -53,7 +53,7 @@ import Testing
 
         private func updateGuestIfNeeded(_ config: Configuration, runtime: VMRuntime, boot: VMBoot) async throws {
             try #require(boot.guestCommandReadiness == .ready, "Restart the proof guest with commands enabled.")
-            let app = "/Volumes/My Shared Files/AgentVM Setup/AgentVM-Guest.app"
+            let app = GuestSharedFiles.setupApp.path
             let exec = ["exec", "--name", name, "--"]
             // The Debug executable is a launcher. The resource seal covers its Swift dylib and build revision.
             let seal = "Contents/_CodeSignature/CodeResources"
@@ -260,7 +260,7 @@ import Testing
             let fixture = try share.resolve().appending(path: token)
             try files.copyItem(at: cli.checkout.appending(path: "agentvm/tests/fixtures/GuestXcodeMCP"), to: fixture)
             defer { try? files.removeItem(at: fixture) }
-            let project = "/Volumes/My Shared Files/\(shareName)/\(token)/GuestXcodeMCP.xcodeproj"
+            let project = GuestSharedFiles.volume.path + "/\(share.mountName)/\(token)/GuestXcodeMCP.xcodeproj"
             let work = cli.checkout.appending(path: "agentvm/.build/guest-xcode-policy-\(token)")
             try files.createDirectory(
                 at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

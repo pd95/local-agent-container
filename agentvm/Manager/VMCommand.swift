@@ -39,6 +39,8 @@ enum VMCommand {
             try await base(options, library: library)
         case "create":
             try await create(options, library: library)
+        case "share":
+            try await VMShareCommand.run(options, library: library)
         case "start", "status", "stop", "console", "exec", "codex", "xcode-mcp":
             guard options.count >= 2, options[0] == "--name" else {
                 throw AgentVMError("Use \(action) --name NAME.")
@@ -159,6 +161,7 @@ enum VMCommand {
                 if runtime.automaticSetupAccount != nil {
                     print("Guest setup: \(automaticSetupStatus(runtime))")
                 }
+                if showDetails { VMShareCommand.list(runtime) }
             case "stop":
                 if waitForStop, record.temporaryClone == true {
                     throw AgentVMError("Use stop without --wait for temporary VMs removed after clean shutdown.")

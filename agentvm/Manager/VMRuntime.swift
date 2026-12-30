@@ -56,6 +56,14 @@ struct VMBoot: Codable, Equatable, Sendable {
     var guestBuild: GuestBuild.Report?
     var guestBuildObservedAt: TimeInterval?
     var sessionSettings: GuestSessionSettings?
+    var workspace: GuestWorkspace.Request?
+    var projectReport: GuestWorkspace.Report?
+    var projectReportTime: TimeInterval?
+    var activeShares: [VMSharedFolder]?
+    var mountIDs: [UUID: UUID]?
+    var retiredProjects: [GuestWorkspace.Project]?
+    var disconnectedShares: [VMSharedFolder]?
+    var unconfirmedShare: VMSharedFolder?
     var computerName: GuestComputerName.Reading?
     var unattendedUse: GuestSetupPlan.UnattendedUse?
     var lockReview: GuestComputerName.LockReview?
@@ -194,6 +202,24 @@ struct VMBoot: Codable, Equatable, Sendable {
             (0...20).contains(uptime - observed), let xcodeMCP, xcodeMCP.isValid
         else { return nil }
         return xcodeMCP
+    }
+
+    func project(for folder: VMSharedFolder) -> GuestWorkspace.Project? {
+        guard var project = folder.project else { return nil }
+        project.connection = mountIDs?[folder.id]
+        return project
+    }
+
+    func mountName(for folder: VMSharedFolder) -> String {
+        project(for: folder)?.mountName ?? folder.name
+    }
+
+    func liveProjects(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GuestWorkspace.Report? {
+        guard let workspace, let projectReport, let projectReportTime, (0...10).contains(uptime - projectReportTime),
+            shutdown == nil, guestIsConnected(at: uptime), workspace.boot == id, workspace.session == shutdownSession,
+            projectReport.matches(workspace)
+        else { return nil }
+        return projectReport
     }
 
     func liveGuestBuild(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GuestBuild.Report? {
@@ -579,12 +605,16 @@ struct VMRuntime {
         }
     }
 
-    func updateSharedFolders(_ folders: [VMSharedFolder], replacing original: [VMSharedFolder]) throws {
+    func updateSharedFolders(
+        _ folders: [VMSharedFolder], replacing original: [VMSharedFolder], rememberAccess: Bool? = nil
+    ) throws {
         try updateEditableSettings(lockCatalog: true) { updated in
             guard (updated.sharedFolders ?? []) == original else {
                 throw AgentVMError("Shared folders changed elsewhere. Cancel this draft to see the saved folders.")
             }
-            updated.sharedFolders = try VMSharedFolder.validated(folders, supported: record.supportsSharedFolders)
+            updated.sharedFolders = try VMSharedFolder.validated(
+                folders, supported: record.supportsSharedFolders, library: library)
+            if let rememberAccess { updated.lastInteractiveShareReadOnly = rememberAccess }
         }
     }
 
@@ -841,6 +871,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
 
     private let runtime: VMRuntime
     private var boot: VMBoot
+    private var revealDeadline: ContinuousClock.Instant?
     private let showOnStart: Bool
     private let privateNetworkProof: VMPrivateSetupProof?
     private var provisioning: VMGuestProvisioning?
@@ -853,6 +884,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private var temporaryCloneToRetire: VMLibraryTrash.Candidate?
     private var sessionLock: VMFileLock?
     private var guestStatus: GuestStatusListener?
+    private var savedShares: [VMSharedFolder] = []
     private var guestUpdateController: VMGuestUpdateController?
     private var installerStorage: VMInstallerStorage?
     private var installerService: VMInstallerService?
@@ -1008,6 +1040,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             if privateNetworkProof != nil, boot.privateSetupEnded != true { detachPrivateProofNetwork() }
         }
         let vm = try await startVirtualMachine()
+        savedShares = runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil)
+        boot.activeShares = savedShares
         guard vm.state == .running else { throw AgentVMError("The VM stopped before it became ready.") }
         machine = vm
         vm.delegate = self
@@ -1180,6 +1214,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
                 guestUpdateController = try? VMGuestUpdateController(
                     device: device, authorize: { [weak self] in self?.authorizeGuestAction($0) == true },
+                    addShare: { [weak self] vm, request in
+                        self?.addShare(vm: vm, request: request) ?? .init(problem: "The VM has stopped.")
+                    },
                     claim: { [weak self] in self?.claimUpdate($0) == true })
                 boot.guestUpdateControl = guestUpdateController?.path
             }
@@ -1216,6 +1253,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 try? publish()
             }
             if let updateDeadline, .now >= updateDeadline { finishUpdate(.unconfirmed) }
+            if let revealDeadline, .now >= revealDeadline || window?.isVisible != true {
+                refreshWorkspace(boot.liveGuestBuild(), changed: true)
+                try? publish()
+            }
             advanceCodexMigration(on: vm)
             if consume(.console) { showConsole() }
             if let request = consoleStatus.attention.first(where: { $0.id.reason == .shutdown }),
@@ -1544,11 +1585,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             try storage.prepare()
             installerStorage = storage
         }
+        let folders = runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil)
+        _ = try VMSharedFolder.validated(
+            folders, supported: runtime.record.supportsSharedFolders, library: runtime.library)
         let configuration = try VMHardware.configuration(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
             privateNetwork: privateNetwork, privateResult: result,
-            sharedFolders: runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil),
+            sharedFolders: folders,
             developerTools: privateNetworkProof == nil ? developerToolsRun?.directory : nil,
             setup: installerStorage?.setup)
         if let platform = configuration.platform as? VZMacPlatformConfiguration {
@@ -1665,12 +1709,24 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.lastGuestContact = uptime
         if boot.waitingForFirstGuestUntil != nil { boot.waitingForFirstBuildUntil = uptime + 5 }
         boot.waitingForFirstGuestUntil = nil
+        if contact.checkedWorkspace {
+            boot.projectReport = contact.workspace
+            boot.projectReportTime = contact.workspace == nil ? nil : uptime
+            if let report = boot.liveProjects(), let cleaned = report.cleaned {
+                boot.retiredProjects?.removeAll { cleaned.contains($0.backing) }
+                let remaining = Set((boot.retiredProjects ?? []).map(\.id))
+                boot.disconnectedShares?.removeAll { folder in
+                    !remaining.contains(folder.id)
+                }
+            }
+        }
         if contact.checkedSystem, xcodeMCPController?.active != true {
             boot.xcodeMCP = contact.xcodeMCP
             boot.xcodeMCPObservedAt = contact.xcodeMCP == nil ? nil : boot.lastGuestContact
         }
         if contact.checkedSystem {
             boot.shutdownSession = contact.shutdownSession
+            refreshWorkspace(contact.guestBuild)
             boot.sessionSettings = contact.sessionSettings
             boot.computerName = contact.computerName
             boot.guestBuild = contact.guestBuild
@@ -1750,6 +1806,28 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
         boot.pendingInstallerJob = try? runtime.installationQueue.read().installerJob(connected: boot.networkConnected)
     }
 
+    private func refreshWorkspace(_ report: GuestBuild.Report?, changed: Bool = false, reveal: UUID? = nil) {
+        guard runtime.record.isCloneSource, privateNetworkProof == nil, refreshRun == nil,
+            let report, report.supportsWorkspace == true, report.session == boot.shutdownSession,
+            boot.shutdown == nil, !finishing
+        else {
+            boot.workspace = nil
+            guestStatus?.workspace = nil
+            revealDeadline = nil
+            return
+        }
+        let projects = (boot.activeShares ?? []).compactMap { boot.project(for: $0) }
+        if !changed, boot.workspace?.session == report.session, boot.workspace?.projects == projects { return }
+        let request = GuestWorkspace.Request(
+            boot: boot.id, session: report.session, revision: UUID(), projects: projects, retired: boot.retiredProjects,
+            reveal: reveal)
+        revealDeadline = reveal == nil ? nil : .now + .seconds(30)
+        boot.workspace = request
+        boot.projectReport = nil
+        boot.projectReportTime = nil
+        guestStatus?.workspace = request
+    }
+
     private func startAutomaticUpdate() {
         guard guestCommands?.pinnedGuest == nil, guestCommands?.readiness != .revoked,
             let report = boot.liveGuestBuild(), let request = boot.updateRequest(for: report)
@@ -1778,6 +1856,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
     private func authorizeGuestAction(_ approval: VMGuestUpdateController.Approval) -> Bool {
         guard approval.vm == runtime.record.id else { return false }
         switch approval.action {
+        case .addShare: return false
         case .update(let request): return approveUpdate(request)
         case .inventory(let id, let session, let check):
             guard id == boot.id, boot.liveGuestBuild()?.supportsInstallers == true else { return false }
@@ -1797,6 +1876,100 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 return false
             }
             return (try? installerService.editQueue(edit, revision: revision, session: session)) != nil
+        }
+    }
+
+    private func addShare(vm: UUID, request: VMShareRequest) -> VMShareReply {
+        do {
+            guard vm == runtime.record.id, let machine, machine.state == .running,
+                !finishing, !checkStartupUpdate, pendingUpdate == nil, boot.shutdown == nil,
+                privateNetworkProof == nil, refreshRun == nil, codexMigration == nil,
+                runtime.record.temporaryClone != true, runtime.canStartGuestCommands()
+            else { throw AgentVMError("Finish setup or maintenance before sharing a project with this VM.") }
+            let launch = try VMFileLock(at: runtime.directory.appending(path: "launch.lock"))
+            defer { launch.release() }
+            let catalog = try VMFileLock(at: runtime.library.root.appending(path: "publish.lock"))
+            defer { catalog.release() }
+            let url = runtime.directory.appending(path: "vm.json")
+            var record = try runtime.library.read(VMRecord.self, from: url)
+            guard record.id == vm, record.isCloneSource, record.supportsSharedFolders,
+                (record.sharedFolders ?? []) == savedShares, let active = boot.activeShares
+            else { throw AgentVMError("The VM’s saved folders changed. Reopen Shared Folders.") }
+            try request.validate(against: boot, saved: savedShares, in: runtime.library)
+            if request.revealInFinder == true, window?.isVisible != true {
+                throw AgentVMError("The console closed. Open it again to share the folder.")
+            }
+            let device = try GuestSetupShare.liveDevice(in: machine)
+            guard let current = device.share as? VZMultipleDirectoryShare, let setup = installerStorage?.setup else {
+                throw AgentVMError("The VM’s shared folders are unavailable.")
+            }
+            let folder = request.folder
+            let attaching: Bool
+            switch request.action {
+            case .add, .reconnect: attaching = true
+            case .disconnect, .remove: attaching = false
+            }
+            if attaching || active.contains(folder) {
+                guard var project = boot.project(for: folder) else {
+                    throw AgentVMError("Missing project identity.")
+                }
+                if attaching { project.connection = UUID() }
+                let updated = try GuestSetupShare.changing(
+                    folder, in: current, boot: boot, adding: attaching, mountName: project.mountName, setup: setup,
+                    installers: developerToolsRun?.directory)
+                if request.action == .add(save: true) {
+                    record.sharedFolders = savedShares + [folder]
+                    try runtime.library.write(record, to: url)
+                    savedShares.append(folder)
+                }
+                device.share = updated
+                guard GuestSetupShare.matches(device.share, expected: updated) else {
+                    boot.unconfirmedShare = folder
+                    try? publish()
+                    let prefix = savedShares.contains(folder) ? "Saved for future starts. " : ""
+                    return .init(problem: prefix + "Access could not be confirmed. Shut down to review sharing.")
+                }
+                if attaching {
+                    boot.activeShares = active + [folder]
+                    var mounts = boot.mountIDs ?? [:]
+                    mounts[folder.id] = project.backing
+                    boot.mountIDs = mounts
+                    boot.disconnectedShares?.removeAll { $0.id == folder.id }
+                } else {
+                    boot.activeShares = active.filter { $0.id != folder.id }
+                    var mounts = boot.mountIDs ?? [:]
+                    mounts[folder.id] = project.backing
+                    boot.mountIDs = mounts
+                    boot.retiredProjects = (boot.retiredProjects ?? []) + [project]
+                    boot.disconnectedShares = (boot.disconnectedShares ?? []) + [folder]
+                }
+            }
+            let reveal = request.revealInFinder == true ? boot.project(for: folder)?.backing : nil
+            refreshWorkspace(boot.liveGuestBuild(), changed: true, reveal: reveal)
+            if case .add = request.action, request.rememberAccess == true, record.newFolderReadOnly != folder.readOnly {
+                record.lastInteractiveShareReadOnly = folder.readOnly
+                do {
+                    try runtime.library.write(record, to: url)
+                } catch {
+                    try? publish()
+                    return .init(problem: "The folder is shared, but AgentVM could not remember the access choice.")
+                }
+            }
+            if request.action == .remove {
+                let remaining = savedShares.filter { $0.id != folder.id }
+                record.sharedFolders = remaining.isEmpty ? nil : remaining
+                do {
+                    try runtime.library.write(record, to: url)
+                    savedShares = remaining
+                } catch {
+                    try? publish()
+                    return .init(problem: "Disconnected for this boot. The project is still saved for future starts.")
+                }
+            }
+            try publish()
+            return .init()
+        } catch {
+            return .init(problem: error.localizedDescription)
         }
     }
 
@@ -2137,7 +2310,12 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                     }
                 })
             let content = VMConsoleContent(
-                display: { VMConsole(machine: machine, capturesSystemShortcuts: $0) },
+                display: { [weak self] captures in
+                    VMConsole(machine: machine, capturesSystemShortcuts: captures) { [weak self] folder in
+                        guard let self, window?.isVisible == true, !finishing else { return }
+                        consoleStatus.reviewFolder(folder, in: runtime)
+                    }
+                },
                 status: consoleStatus, name: runtime.record.name,
                 approveAdministratorEnrollment: { [weak self] offer in
                     guard let self, window?.isKeyWindow == true else { return }
@@ -2153,6 +2331,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             let placement = VMConsolePlacement(runtime: runtime) { [weak self] in
                 guard let self else { return }
                 passwordRequests?.consoleClosed()
+                consoleStatus.shareReview = nil
+                consoleStatus.shareProblem = nil
                 administratorEnrollment?.revoke()
                 // AppKit calls windowWillClose before the window leaves the screen.
                 Task { @MainActor [weak self] in

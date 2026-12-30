@@ -24,7 +24,7 @@ enum GuestInstall {
 
     private static var isFromSetupShare: Bool {
         let source = Bundle.main.bundleURL.standardizedFileURL
-        guard source.path == GuestDeveloperToolsWorker.mountedApp.standardizedFileURL.path else { return false }
+        guard source.path == GuestSharedFiles.setupApp.standardizedFileURL.path else { return false }
         return isMounted(source)
     }
 
@@ -38,7 +38,7 @@ enum GuestInstall {
     }
 
     nonisolated static func signedSetupBuild() -> GuestBuild? {
-        let source = GuestDeveloperToolsWorker.mountedApp
+        let source = GuestSharedFiles.setupApp
         guard isMounted(source) else { return nil }
         return build(at: source)
     }
@@ -52,7 +52,7 @@ enum GuestInstall {
         configuration.createsNewApplicationInstance = true
         if let updateID { configuration.arguments = [GuestUpdate.launchArgument, updateID.uuidString] }
         _ = try await NSWorkspace.shared.openApplication(
-            at: GuestDeveloperToolsWorker.mountedApp, configuration: configuration)
+            at: GuestSharedFiles.setupApp, configuration: configuration)
     }
 
     static func performApprovedUpdate(_ id: UUID) async throws {

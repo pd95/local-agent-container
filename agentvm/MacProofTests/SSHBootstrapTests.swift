@@ -9,6 +9,19 @@ import Virtualization
 @MainActor
 struct SSHBootstrapTests {
     #if DEBUG
+        @Test func usesTheAutomaticGuestMountBeforeLogin() {
+            let volume = "/Volumes/My Shared Files"
+            let executable = volume + "/AgentVM Setup/AgentVM-Guest.app/Contents/MacOS/AgentVM-Guest"
+            #expect(GuestSharedFiles.volume.path == volume)
+            #expect(GuestSharedFiles.setupExecutable.path == executable)
+            #expect(GuestInstallerWire.directory.path == volume + "/AgentVM Setup/installers")
+            #expect(GuestDeveloperToolsJob.guestShare.path == volume + "/AgentVM Installers")
+            let nonce = UUID()
+            let command = VMSetupSSHClient.bootstrapCommand(username: "proof", nonce: nonce)
+            #expect(command.contains("exec '\(executable)' --private-guest-setup arm '\(nonce)'"))
+            #expect(command.contains("'\(executable)' --private-guest-setup install '\(nonce)'"))
+        }
+
         @Test func discoversOnlyUnexpiredEthernetLeasesForTheExactMAC() {
             let leases = """
                 {

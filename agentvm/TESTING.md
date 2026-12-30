@@ -518,8 +518,10 @@ share as above. Start the stopped VM first.
 bash agentvm/tests/verify-guest-xcode-container.sh "$PWD/agentvm/.build/Guest Xcode MCP Proof"
 ```
 
-If the share lives elsewhere, supply its actual Mac path. The script opens
-the proof console. Leave the command running, approve the fresh workspace in
+If the share lives elsewhere, supply its actual Mac path. For a new workspace
+project, pass the **My Shared Files** path from `vm share list` as the second
+argument. The headless proof compares the returned path exactly. The script
+opens the proof console. Leave the command running, approve the fresh workspace in
 the guest if prompted, and close the console. The temporary container must report
 `Codex registered guest-xcode through the container proxy.` and
 `Guest diagnostic, clean build, named native test and session closure passed.`
@@ -533,6 +535,51 @@ If test discovery lags behind the build, the client waits up to 30 seconds
 for the named test and prints the returned list if it is still missing.
 Shut it down with `./agentctl vm stop --name 'AgentVM Proof — Guest Xcode MCP'`
 and confirm shutdown in the guest if prompted.
+
+### Verify workspace projects
+
+Use the reusable restore seed and **AgentVM Console-Free Proof** on My Mac.
+Run `VMGuestCommandProofTests/preparesOfflineInstallerProof()` once to
+prepare the disposable Installer Library fixtures. Then run
+`VMGuestCommandProofTests/sharesProjectsAcrossAnOfflineRestart()`. It uses
+three offline boots to check saved and temporary links, read-only and
+writable access, local files, cleanup after removal, and byte comparisons
+after atomic and in-place saves. The disposable sibling remains stopped.
+
+Run `VMGuestCommandProofTests/reviewsLiveShareInManager()` individually on
+the same fixtures. In **AgentVM — Workspace Proof**, use **Add Folder…**
+to choose the folder in the ignored `tmp/avm-144-manager.json` cue. Leave
+the review open for more than five seconds. Check **Read Only**, choose
+**This Boot Only** and click **Share Now**. Look for the verified Guest path
+and **Copy Guest Path**. The test checks the selected folder, unchanged
+command policy, unsaved lifetime and clean shutdown.
+
+Run `VMGuestCommandProofTests/disconnectsAndReusesWorkspaceNamesWithoutLosingOtherWrites()`
+individually. The CLI proof refuses unconfirmed changes, holds two writable
+descriptors across disconnect, checks that only the disconnected write fails,
+and reuses a temporary name for different contents. It checks saved reconnect,
+restoration on reboot and permanent removal across another boot.
+
+Run `VMGuestCommandProofTests/reviewsProjectDisconnectInManager()` individually.
+In **AgentVM — Workspace Proof**, click **Disconnect Project…** for
+**Manager Project**. Check the warning about lost writes and click **Cancel**.
+Check the link remains verified. Confirm **Disconnect Project…**, wait for
+cleanup, then confirm **Reconnect Project…**. Once the link is verified again,
+confirm **Remove…**. The test checks the same boot, saved state, fresh backing,
+link cleanup and intact Mac folder with commands disabled.
+
+Run `VMGuestCommandProofTests/reviewsConsoleProjectInGuestFinder()` separately.
+The test supplies synthetic folder items to the console review and opens the
+disposable VM’s display. Cancel **Cancel Proof**. For **Writable Proof** select
+**Read & Write**, check the warning, keep **This Boot Only** and click
+**Share Now**. For **Read Only Proof** verify the remembered writable choice,
+select **Read Only** and click **Share Now**. Watch for the corresponding
+marker in Guest Finder after each confirmation. The proof checks the open
+response, VM isolation and the disabled command grant. To check actual drag
+delivery separately, drop a single disposable folder from Mac Finder onto
+the Guest display and cancel the review. No mapping should appear.
+
+Retire the stopped proof library with `VMGuestCommandProofTests/retiresWorkspaceProofVMs()`.
 
 ### Verify guest Xcode MCP approval and restoration
 

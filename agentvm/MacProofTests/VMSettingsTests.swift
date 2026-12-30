@@ -34,6 +34,42 @@ struct VMSettingsTests {
         }
     }
 
+    @Test func remembersOnlyConfirmedAdditionsToThisVM() throws {
+        try withLibrary { library in
+            let first = try addVM(to: library)
+            let second = try addVM(to: library)
+            var writable = try makeFolder("Writable", in: library)
+            writable.readOnly = false
+            let other = try makeFolder("Other", in: library)
+            var draft = VMSharedFoldersOverview.Draft(
+                original: [], folders: [writable, other], additions: [writable.id, other.id])
+            #expect(draft.lastAdded == other)
+            draft.folders.removeLast()
+            #expect(draft.lastAdded == writable)
+            draft.selected(other.id, replacing: writable.id)
+            draft.folders = [other]
+            #expect(draft.lastAdded == other)
+            draft.selected(writable.id, replacing: other.id)
+            draft.folders = [writable]
+            let runtime = VMRuntime(library: library, record: first)
+            try runtime.updateSharedFolders(draft.folders, replacing: [], rememberAccess: draft.lastAdded?.readOnly)
+            let saved = try #require(try library.records().first { $0.id == first.id })
+            #expect(!saved.newFolderReadOnly)
+            #expect(try library.records().first { $0.id == second.id }?.newFolderReadOnly == true)
+            let reopened = VMRuntime(library: library, record: saved)
+            #expect(throws: AgentVMError.self) {
+                try reopened.updateSharedFolders([writable, writable], replacing: [writable], rememberAccess: true)
+            }
+            try reopened.updateSharedFolders([writable, other], replacing: [writable])
+            let changed = try #require(try library.records().first { $0.id == first.id })
+            #expect(!changed.newFolderReadOnly)
+            #expect(changed.sharedFolders == [writable, other])
+            var replacement = VMSharedFoldersOverview.Draft(original: [writable], folders: [other])
+            replacement.selected(other.id, replacing: writable.id)
+            #expect(replacement.lastAdded == nil)
+        }
+    }
+
     @Test func preservesSettingsWhenRunningOrResourcesAreInvalid() throws {
         try withLibrary { library in
             let record = try addVM(to: library)
@@ -71,6 +107,186 @@ struct VMSettingsTests {
             #expect(throws: AgentVMError.self) { try first.resolve() }
             try FileManager.default.removeItem(at: moved)
             #expect(throws: AgentVMError.self) { try first.resolve() }
+        }
+    }
+
+    @Test func preservesLegacyShareNamesAndReservesOnlyActualWorkspaceMounts() throws {
+        try withLibrary { library in
+            var legacy = try makeFolder("AgentVM Project Notes", in: library)
+            var project = try makeFolder("Widget", in: library)
+            project.workspace = true
+            try VMSharedFolder.validateNames([legacy, project])
+            #expect(legacy.mountName == legacy.name)
+            #expect(project.mountName != project.name)
+            legacy.name = project.mountName.lowercased()
+            #expect(throws: AgentVMError.self) { try VMSharedFolder.validateNames([legacy, project]) }
+        }
+    }
+
+    @Test func mergesAProjectWithoutRebuildingExistingShares() throws {
+        try withLibrary { library in
+            let source = try makeFolder("Existing", in: library)
+            let initial = VZSharedDirectory(url: try source.resolve(), readOnly: true)
+            let setup = VZSharedDirectory(url: library.root, readOnly: true)
+            let installers = VZSharedDirectory(url: library.root, readOnly: true)
+            let current = VZMultipleDirectoryShare(directories: [
+                VMSharedFolder.setupName: setup, source.mountName: initial,
+                GuestDeveloperToolsJob.shareName: installers,
+            ])
+            var project = try makeFolder("Widget", in: library)
+            project.workspace = true
+            project.readOnly = false
+            var boot = VMBoot(id: UUID(), networkConnected: false, activeShares: [source])
+            let updated = try GuestSetupShare.changing(
+                project, in: current, boot: boot, adding: true, mountName: project.mountName,
+                setup: library.root, installers: library.root)
+            #expect(updated.directories[source.name] === initial)
+            #expect(updated.directories[VMSharedFolder.setupName] === setup)
+            #expect(updated.directories[GuestDeveloperToolsJob.shareName] === installers)
+            #expect(updated.directories[project.mountName]?.isReadOnly == false)
+            #expect(GuestSetupShare.matches(updated, expected: updated))
+            #expect(!GuestSetupShare.matches(current, expected: updated))
+            #expect(throws: AgentVMError.self) {
+                try GuestSetupShare.changing(
+                    project, in: updated, boot: boot, adding: true, mountName: project.mountName,
+                    setup: library.root, installers: library.root)
+            }
+            boot.activeShares = [source, project]
+            let removed = try GuestSetupShare.changing(
+                project, in: updated, boot: boot, adding: false, mountName: project.mountName,
+                setup: library.root, installers: library.root)
+            #expect(GuestSetupShare.matches(removed, expected: current))
+            #expect(removed.directories[source.name] === initial)
+            #expect(throws: AgentVMError.self) {
+                try GuestSetupShare.changing(
+                    project, in: updated, boot: boot, adding: false, mountName: source.name,
+                    setup: library.root, installers: library.root)
+            }
+        }
+    }
+
+    @Test func shareOptionsDefaultToSavedReadOnlyAndRejectConflicts() throws {
+        try withLibrary { library in
+            let source = try makeFolder("Widget", in: library)
+            let options = ["--folder", source.path]
+            let defaults = try VMShareCommand.parseAdd(options)
+            #expect(defaults.save && defaults.folder.readOnly && defaults.folder.project != nil)
+            let live = try VMShareCommand.parseAdd(options + ["--read-write", "--this-boot", "--share-name", "Demo"])
+            #expect(!live.save && !live.folder.readOnly && live.folder.name == "Demo")
+            let invalid = [
+                ["--read-write", "--read-write"], ["--share-name", "../Demo"], ["--folder"], ["--unknown"],
+                ["--share-name", "AgentVM Codex Data"], ["--share-name", "AgentVM Codex Data 1"],
+            ]
+            for suffix in invalid {
+                #expect(throws: AgentVMError.self) { try VMShareCommand.parseAdd(options + suffix) }
+            }
+            #expect(throws: AgentVMError.self) {
+                try VMSharedFolder.validated([defaults.folder], supported: true, library: library)
+            }
+        }
+    }
+
+    @Test func confinesSavedByteChecksToRegularFilesInTheSelectedFolder() throws {
+        try withLibrary { library in
+            let folder = try makeFolder("Widget", in: library)
+            let root = try folder.resolve()
+            let file = root.appending(path: "File.swift")
+            let bytes = Data([0, 1, 0, 255])
+            try bytes.write(to: file)
+            #expect(try VMShareVerification.read(folder, relative: "File.swift") == bytes)
+            try FileManager.default.createSymbolicLink(at: root.appending(path: "Alias"), withDestinationURL: file)
+            try FileManager.default.createSymbolicLink(at: root.appending(path: "Directory"), withDestinationURL: root)
+            for path in ["../Other", "/file", "Alias", "Directory/File.swift", "a//b", "a/./b", "missing"] {
+                #expect(throws: AgentVMError.self) { try VMShareVerification.read(folder, relative: path) }
+            }
+            let directory = root.appending(path: "Folder")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            #expect(throws: AgentVMError.self) { try VMShareVerification.read(folder, relative: "Folder") }
+            let large = root.appending(path: "Large File")
+            try Data().write(to: large)
+            let handle = try FileHandle(forWritingTo: large)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: UInt64(VMShareVerification.limit + 1))
+            #expect(throws: AgentVMError.self) { try VMShareVerification.read(folder, relative: "Large File") }
+            let empty = Data()
+            #expect(try VMShareVerification.matches(expected: empty, saved: empty, guest: empty))
+            #expect(try !VMShareVerification.matches(expected: empty, saved: empty, guest: nil))
+            #expect(throws: AgentVMError.self) {
+                try VMShareVerification.matches(expected: bytes, saved: empty, guest: bytes)
+            }
+        }
+    }
+
+    @Test func acceptsFinderResultsOnlyForTheVerifiedNewProject() {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let project = GuestWorkspace.Project(id: UUID(), name: "New", connection: UUID())
+        var request = GuestWorkspace.Request(
+            boot: UUID(), session: session, revision: UUID(), projects: [project], reveal: project.backing)
+        func report(_ state: GuestWorkspace.State, opened: Bool = true) -> GuestWorkspace.Report {
+            .init(
+                boot: request.boot, session: session, revision: request.revision, root: "/Users/proof/workspace",
+                states: [project.id: state], opened: opened)
+        }
+        #expect(request.valid)
+        #expect(!report(.collision).matches(request))
+        let ready = report(.ready)
+        #expect(ready.matches(request))
+        #expect(report(.ready, opened: false).matches(request))
+        let stale = GuestWorkspace.Request(
+            boot: request.boot, session: session, revision: UUID(), projects: [project], reveal: project.backing)
+        #expect(!ready.matches(stale))
+        request.reveal = UUID()
+        #expect(!request.valid && !ready.matches(request))
+        request.reveal = nil
+        #expect(request.valid && !ready.matches(request))
+    }
+
+    @Test func rejectsStaleOrOverlappingLiveShares() throws {
+        try withLibrary { library in
+            let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            let child = home.appending(path: "Child")
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: home) }
+            var folder = try VMSharedFolder(directory: child)
+            folder.workspace = true
+            let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+            let uptime = ProcessInfo.processInfo.systemUptime
+            var boot = VMBoot(id: UUID(), networkConnected: false, shutdownSession: session, lastGuestContact: uptime)
+            boot.guestBuild = .init(
+                session: session, installed: .init(identity: Data(repeating: 1, count: 20)), supportsWorkspace: true)
+            boot.guestBuildObservedAt = uptime
+            boot.activeShares = []
+            let revision = UUID()
+            boot.workspace = .init(boot: boot.id, session: session, revision: revision, projects: [])
+            let request = VMShareRequest(
+                boot: boot.id, revision: revision, session: session, folder: folder, action: .add(save: false))
+            try request.validate(against: boot, saved: [], in: library)
+            let disconnect = VMShareRequest(
+                boot: boot.id, revision: revision, session: session, folder: folder, action: .disconnect)
+            boot.activeShares = [folder]
+            try disconnect.validate(against: boot, saved: [], in: library)
+            let remove = VMShareRequest(
+                boot: boot.id, revision: revision, session: session, folder: folder, action: .remove)
+            #expect(throws: AgentVMError.self) { try remove.validate(against: boot, saved: [], in: library) }
+            try remove.validate(against: boot, saved: [folder], in: library)
+            boot.activeShares = []
+            let reconnect = VMShareRequest(
+                boot: boot.id, revision: revision, session: session, folder: folder, action: .reconnect)
+            try reconnect.validate(against: boot, saved: [folder], in: library)
+            #expect(throws: AgentVMError.self) { try reconnect.validate(against: boot, saved: [], in: library) }
+            boot.mountIDs = [folder.id: UUID()]
+            #expect(boot.mountName(for: folder) != folder.mountName)
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, saved: [], in: library) }
+            boot.mountIDs = nil
+            boot.activeShares = [try VMSharedFolder(directory: home, readOnly: false)]
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, saved: [], in: library) }
+            boot.activeShares = []
+            boot.workspace = .init(boot: boot.id, session: session, revision: UUID(), projects: [])
+            #expect(throws: AgentVMError.self) { try remove.validate(against: boot, saved: [folder], in: library) }
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, saved: [], in: library) }
+            boot.workspace = .init(boot: boot.id, session: session, revision: revision, projects: [])
+            boot.shutdownSession = .init(guestBoot: session.guestBoot, user: session.user, app: UUID())
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, saved: [], in: library) }
         }
     }
 
@@ -116,7 +332,9 @@ struct VMSettingsTests {
             let legacy = try JSONDecoder().decode(VMCreation.self, from: originalOptions)
             #expect(legacy.sharedFolders == nil)
             #expect(legacy.networkOnStart != false)
-            #expect(throws: AgentVMError.self) { try VMSharedFolder.validated([share], supported: false) }
+            #expect(throws: AgentVMError.self) {
+                try VMSharedFolder.validated([share], supported: false, library: library)
+            }
             #expect(attempt.options.sharedFolders == [share])
         }
     }

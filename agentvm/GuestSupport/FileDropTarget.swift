@@ -85,7 +85,7 @@ struct FileDropTarget: ViewModifier {
         }
     }
 
-    nonisolated private static func localURL(_ data: Data) -> URL? {
+    nonisolated static func localURL(_ data: Data) -> URL? {
         guard let text = String(data: data, encoding: .utf8), !text.utf8.contains(0), !text.contains("%00") else {
             return nil
         }

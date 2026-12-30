@@ -31,6 +31,10 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
     private var requestsDetails: Bool
     private var prefersExec = true
     private var systemPolling = GuestSystemPolling()
+    private var nextWorkspace = ContinuousClock.now
+    var workspace: GuestWorkspace.Request? {
+        didSet { if workspace != oldValue { nextWorkspace = .now } }
+    }
     var shutdown: GuestShutdown.Request?
     var checkingShutdown = false
     var update: GuestUpdate.Request?
@@ -86,7 +90,11 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
                 at: .now, available: !request && migration == nil && observesSystem(),
                 hasFeatureFrame: plan != nil)
         refreshAdministrator = false
-        let canRequestExec = !request && !sample && migration == nil && requestsExec()
+        let projects =
+            !request && !sample && migration == nil && pending == nil && .now >= nextWorkspace
+            ? workspace : nil
+        if projects != nil { nextWorkspace = .now + .seconds(4) }
+        let canRequestExec = !request && !sample && migration == nil && projects == nil && requestsExec()
         let exec = canRequestExec && (plan == nil || prefersExec)
         if canRequestExec, plan != nil { prefersExec.toggle() }
         Task {
@@ -99,7 +107,7 @@ final class GuestStatusListener: NSObject, @preconcurrency VZVirtioSocketListene
                 return GuestStatusWire.checkGuest(
                     on: descriptor, requestDetails: request, setupPlan: plan,
                     codexMigration: migration, requestSystem: sample, requestExec: exec, shutdown: pending,
-                    administrator: administrator, update: update, computerName: computerName)
+                    administrator: administrator, update: update, computerName: computerName, workspace: projects)
             }
             if let verified {
                 requestsDetails = false
