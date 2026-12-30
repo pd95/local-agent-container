@@ -1010,6 +1010,11 @@ tracking. macOS may still shut down. Check the VM before retrying.
 Choose **Library Options → Enable VM Notifications…** to receive background
 alerts for requests that need interaction. The console, sidebar and
 `vm status` continue to show requests when alerts are disabled.
+Guest name differences stay in Manager and the console. AgentVM sends one
+alert per unresolved background request. Manager checks for obsolete alerts
+when it opens and while it runs. An old alert cannot open a different boot.
+Alerts from older builds without a library identity may remain visible.
+Open the VM directly in Manager to check its current requests.
 
 ### Install during setup or refresh
 

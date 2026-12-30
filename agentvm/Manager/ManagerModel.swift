@@ -572,6 +572,7 @@ final class ManagerModel {
         }
         let trash = VMLibraryTrash(library: library)
         let report = await Task.detached { trash.moveAndForget(item) }.value
+        if report.moveFailure == nil { await VMAttentionNotifications.shared.removeStaleAlerts() }
         pendingTrashCredentials.append(contentsOf: report.credentialRetries)
         let moved = "Moved \(item.displayName) to Finder Trash. The files use disk space until the Trash is emptied."
         let issues = report.credentialFailures

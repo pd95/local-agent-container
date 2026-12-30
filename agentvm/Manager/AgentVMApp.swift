@@ -87,7 +87,7 @@ enum AgentVMEntry {
                 startsGuestCommands: guestCommands, skipGuestUpdate: skipGuestUpdate)
             let application = NSApplication.shared
             application.setActivationPolicy(.accessory)
-            VMAttentionNotifications.shared.register(in: library)
+            VMAttentionNotifications.shared.register(in: library, sweepOnRegistration: false)
             application.delegate = runner
             withExtendedLifetime(runner) { application.run() }
             withExtendedLifetime(runner) { exit(runner.exitCode) }

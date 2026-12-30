@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import SwiftUI
 import Testing
+import UserNotifications
 
 @testable import AgentVM
 
@@ -364,6 +365,100 @@ struct VMGuestCommandProofTests {
             for vm in vms { try await retireUnavailableGuest(vm) }
             throw error
         }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func verifiesNativeAttentionAcrossRunnerLoss() async throws {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        try #require(settings.authorizationStatus == .authorized && settings.notificationCenterSetting == .enabled)
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let records = try work.library.records()
+        let bases = try VMBaseStore(library: work.library).revisions()
+        let checkpoint = try #require(try work.reservation())
+        try #require(records.count == 3 && bases.count == 1)
+        let vms = try ["Enabled", "Disabled"].map { suffix in
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == bases.first?.id && !record.connectsNetworkOnStart)
+            return VMRuntime(library: work.library, record: record)
+        }
+        let items = try makeProofApplications(in: VMInstallerLibrary(library: work.library), multipleApps: true)
+        let item = try #require(items.first)
+        try #require(setenv("AGENTVM_PROOF_NOTIFICATIONS", "1", 1) == 0)
+        defer { unsetenv("AGENTVM_PROOF_NOTIFICATIONS") }
+        let first = vms[0]
+        let other = vms[1]
+        do {
+            let firstID = UUID()
+            let runner = try first.spawn(bootID: firstID, showConsole: false, offline: true)
+            let started = try await first.waitForBoot(runner, id: firstID)
+            let boot = try await readyForQueue(first, boot: started)
+            let sibling = try await startOfflineQueue(other)
+            try await first.install(item, boot: boot)
+            try await other.install(item, boot: sibling)
+            let old = try await nativeInstallerAlert(first, boot: boot)
+            let independent = try await nativeInstallerAlert(other, boot: sibling)
+            try await checkNativeAlerts([old, independent], absent: [])
+            try #require(first.status()?.id == boot.id && runner.isRunning)
+            // Only this disposable child loses its runner. Its installation is waiting for a choice.
+            runner.terminate()
+            let deadline = ContinuousClock.now + .seconds(15)
+            while runner.isRunning, .now < deadline { try await Task.sleep(for: .milliseconds(200)) }
+            try #require(!runner.isRunning && !VMFileLock.isHeld(at: first.lock))
+            try #require(!first.hasCleanShutdown(bootID: boot.id))
+            try await checkNativeAlerts([old, independent], absent: [])
+            let next = try await startOfflineQueue(first)
+            try #require(next.id != boot.id)
+            try await checkNativeAlerts([independent], absent: [old])
+            try first.openAttention(old.id.notificationID)
+            try #require(first.status()?.consoleVisible == false && other.status()?.consoleVisible == false)
+            try first.request(.stop, boot: next)
+            try await first.waitForCleanShutdown(bootID: next.id)
+            try await checkNativeAlerts([independent], absent: [old])
+            try other.openAttention(independent.id.notificationID)
+            let cancel = ContinuousClock.now + .seconds(75)
+            while .now < cancel, other.status()?.installer?.busy == true {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            try #require(other.status()?.installer?.busy != true, "Cancel the chooser in the Disabled proof VM.")
+            try other.request(.stop, boot: sibling)
+            try await other.waitForCleanShutdown(bootID: sibling.id)
+            try await checkNativeAlerts([], absent: [old, independent])
+            try work.removeCloneWorkspace(
+                matching: checkpoint, records: records, revisions: bases, workspace: .installerLibrary)
+        } catch {
+            for vm in vms where vm.status()?.installer?.busy != true { try? await retireUnavailableGuest(vm) }
+            throw error
+        }
+    }
+
+    private func nativeInstallerAlert(_ vm: VMRuntime, boot: VMBoot) async throws -> VMAttentionAlert {
+        let deadline = ContinuousClock.now + .seconds(75)
+        while .now < deadline {
+            let current = try #require(vm.status())
+            try #require(current.id == boot.id && current.consoleVisible == false && current.guestCommandSocket == nil)
+            if let request = current.attention(for: vm.record.id).first(where: { $0.id.reason == .installation }) {
+                return VMAttentionAlert(id: request.id, library: vm.library)
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The installer did not request a choice in \(vm.record.name).")
+    }
+
+    private func checkNativeAlerts(_ expected: [VMAttentionAlert], absent: [VMAttentionAlert]) async throws {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while .now < deadline {
+            let delivered = await UNUserNotificationCenter.current().deliveredNotifications().map(\.request.identifier)
+            if expected.allSatisfy({ alert in delivered.filter { $0 == alert.identifier }.count == 1 }),
+                absent.allSatisfy({ !delivered.contains($0.identifier) })
+            {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw AgentVMError("The proof notifications did not match the expected live and retired requests.")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
