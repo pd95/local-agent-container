@@ -84,10 +84,11 @@ struct GuestWorkspaceLinks {
         guard request.valid, request.session.user == geteuid(), !Task.isCancelled else { return nil }
         let root = home.appending(path: "workspace", directoryHint: .isDirectory)
         var states = Dictionary(uniqueKeysWithValues: request.projects.map { ($0.id, GuestWorkspace.State.blocked) })
+        var cleaned: [UUID] = []
         func report() -> GuestWorkspace.Report {
             .init(
                 boot: request.boot, session: request.session, revision: request.revision,
-                root: root.path, states: states)
+                root: root.path, states: states, cleaned: cleaned)
         }
         let parent = open(home.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parent >= 0 else { return report() }
@@ -109,6 +110,20 @@ struct GuestWorkspaceLinks {
         links.removeAll { link in
             guard !request.projects.contains(link.project), !Task.isCancelled else { return false }
             return retire(link, in: directory)
+        }
+        for project in request.retired ?? [] {
+            guard !Task.isCancelled else { return nil }
+            var info = stat()
+            if fstatat(directory, project.name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { cleaned.append(project.backing) }
+            } else if info.st_mode & S_IFMT != S_IFLNK {
+                cleaned.append(project.backing)
+            } else {
+                let target = Array(project.target.utf8)
+                var bytes = [UInt8](repeating: 0, count: target.count + 1)
+                let count = readlinkat(directory, project.name, &bytes, bytes.count)
+                if count >= 0, bytes.prefix(count) != target[...] { cleaned.append(project.backing) }
+            }
         }
         for project in request.projects {
             guard !Task.isCancelled else { return nil }

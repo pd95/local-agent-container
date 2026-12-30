@@ -50,6 +50,32 @@ struct GuestWorkspaceTests {
         }
     }
 
+    @Test func replacesOnlyItsOwnLinkOnReconnectAndConfirmsCleanup() throws {
+        try exercise { root, service in
+            let old = GuestWorkspace.Project(id: UUID(), name: "Widget")
+            var fresh = old
+            fresh.connection = UUID()
+            let links = GuestWorkspaceLinks(
+                home: service.home, preferences: service.preferences,
+                visible: { [old.mountName, fresh.mountName] }, verify: { _ in true })
+            let item = root.appending(path: old.name)
+            #expect(links.reconcile(request([old]))?.states[old.id] == .ready)
+            var next = request([fresh])
+            next.retired = [old]
+            let receipt = try #require(links.reconcile(next))
+            #expect(receipt.cleaned == [old.backing])
+            #expect(receipt.states[fresh.id] == .ready)
+            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: item.path) == fresh.target)
+            try FileManager.default.removeItem(at: item)
+            try Data("local".utf8).write(to: item)
+            var detached = request([])
+            detached.retired = [fresh]
+            #expect(links.reconcile(detached)?.cleaned == [fresh.backing])
+            #expect(try Data(contentsOf: item) == Data("local".utf8))
+            #expect(links.reconcile(next)?.states[fresh.id] == .collision)
+        }
+    }
+
     @Test func preservesAReplacedLinkAndDoesNotFollowAForeignRoot() throws {
         try exercise { root, service in
             let project = GuestWorkspace.Project(id: UUID(), name: "Widget")

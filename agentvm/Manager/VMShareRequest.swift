@@ -5,17 +5,48 @@ struct VMShareRequest: Codable, Sendable {
     let revision: UUID
     let session: GuestShutdown.Session
     let folder: VMSharedFolder
-    let save: Bool
+    enum Action: Codable, Sendable, Equatable {
+        case add(save: Bool)
+        case disconnect, remove, reconnect
+    }
 
-    func validate(against running: VMBoot, in library: VMLibrary) throws {
+    let action: Action
+
+    func validate(against running: VMBoot, saved: [VMSharedFolder], in library: VMLibrary) throws {
         guard let workspace = running.workspace, boot == running.id, workspace.boot == boot,
             revision == workspace.revision, session == workspace.session, session == running.shutdownSession,
             running.liveGuestBuild()?.supportsWorkspace == true, running.unconfirmedShare == nil,
             let current = running.activeShares
         else { throw AgentVMError("The VM or its shared folders changed. Check Shared Folders and try again.") }
         guard folder.project != nil else { throw AgentVMError("Choose a workspace project.") }
-        try VMSharedFolder.validateNames(current + [folder])
-        try folder.validateProject(in: library, alongside: current)
+        let attached = current.contains(folder)
+        let remembered = saved.contains(folder)
+        switch action {
+        case .add, .reconnect:
+            if action == .reconnect {
+                guard remembered, !attached else { throw AgentVMError("Choose a disconnected saved project.") }
+            } else {
+                guard !remembered else {
+                    throw AgentVMError("This project is already saved. Choose Reconnect Project.")
+                }
+                let retired = running.retiredProjects ?? []
+                guard running.mountIDs?[folder.id] == nil, !retired.contains(where: { $0.id == folder.id }) else {
+                    throw AgentVMError("Choose the project again to get a new connection.")
+                }
+            }
+            let others = current + saved.filter { !current.contains($0) && $0 != folder }
+            try VMSharedFolder.validateNames(others + [folder])
+            try folder.validateProject(in: library, alongside: others)
+        case .disconnect:
+            guard attached else { throw AgentVMError("This project is no longer connected.") }
+        case .remove:
+            guard remembered else { throw AgentVMError("Use Disconnect for a project shared only for this boot.") }
+        }
+        if attached, action == .disconnect || action == .remove {
+            guard (running.retiredProjects?.count ?? 0) < GuestWorkspace.limit else {
+                throw AgentVMError("Wait for Guest to finish cleaning up earlier projects.")
+            }
+        }
     }
 }
 
@@ -56,14 +87,18 @@ extension VMRuntime {
             try updateSharedFolders(saved + [folder], replacing: saved)
             return
         }
+        try await changeShare(folder, action: .add(save: save), selected: selected)
+    }
+
+    func changeShare(_ folder: VMSharedFolder, action: VMShareRequest.Action, selected: VMBoot) async throws {
         guard let workspace = selected.workspace, let current = status(), current.id == selected.id,
             let path = current.guestUpdateControl
         else {
             throw AgentVMError("Wait for Guest to connect or update AgentVM-Guest. You can also share after shutdown.")
         }
         let request = VMShareRequest(
-            boot: selected.id, revision: workspace.revision, session: workspace.session, folder: folder, save: save)
-        try request.validate(against: current, in: library)
+            boot: selected.id, revision: workspace.revision, session: workspace.session, folder: folder, action: action)
+        try request.validate(against: current, saved: record.sharedFolders ?? [], in: library)
         let approval = VMGuestUpdateController.Approval(vm: record.id, action: .addShare(request))
         let reply = try await GuestSocketIO.perform {
             Result {
@@ -79,12 +114,21 @@ extension VMRuntime {
             }
         }.get()
         if let problem = reply?.problem { throw AgentVMError(problem) }
-        guard let running = status(), running.id == selected.id, running.activeShares?.contains(folder) == true else {
+        guard let running = status(), running.id == selected.id, running.unconfirmedShare == nil,
+            let active = running.activeShares, running.workspace?.revision != workspace.revision,
             let savedRecord = try? library.read(VMRecord.self, from: directory.appending(path: "vm.json"))
-            if savedRecord?.sharedFolders?.contains(folder) == true {
-                throw AgentVMError("Saved for future starts. Check Shared Folders for this boot before trying again.")
-            }
-            throw AgentVMError("Could not confirm sharing. Check Shared Folders before trying again.")
+        else { throw AgentVMError("Could not confirm the change. Check Shared Folders before trying again.") }
+        let saved = savedRecord.sharedFolders?.contains(folder) == true
+        let attached = active.contains(folder)
+        switch action {
+        case .add(let save) where attached && saved == save: return
+        case .reconnect where attached && saved: return
+        case .disconnect where !attached && saved == (record.sharedFolders?.contains(folder) == true): return
+        case .remove where !attached && !saved: return
+        default:
+            let now = attached ? "Attached" : "Disconnected"
+            let future = saved ? "saved for future starts" : "not saved"
+            throw AgentVMError("\(now), \(future). Check Shared Folders before trying again.")
         }
     }
 }

@@ -8,27 +8,36 @@ struct VMShareStatus {
     static func all(for record: VMRecord, boot: VMBoot?) -> [Self] {
         let saved = record.sharedFolders ?? []
         var shares = saved.map { Self(folder: $0, saved: true, boot: boot) }
-        for folder in (boot?.activeShares ?? []) + [boot?.unconfirmedShare].compactMap({ $0 }) {
+        let current = (boot?.activeShares ?? []) + (boot?.disconnectedShares ?? [])
+        for folder in current + [boot?.unconfirmedShare].compactMap({ $0 }) {
             if !saved.contains(folder) { shares.append(Self(folder: folder, saved: false, boot: boot)) }
         }
         return shares
     }
 
     var path: String? {
-        guard let boot, boot.activeShares?.contains(folder) == true else { return nil }
+        guard let boot, boot.unconfirmedShare != folder, boot.activeShares?.contains(folder) == true
+        else { return nil }
         guard let project = folder.project else { return mountPath }
         guard let report = boot.liveProjects(), report.states[project.id] == .ready else { return nil }
         return report.root + "/" + project.name
     }
 
-    var mountPath: String { GuestDeveloperToolsJob.guestVolume.path + "/" + folder.mountName }
+    var mountPath: String {
+        GuestDeveloperToolsJob.guestVolume.path + "/" + (boot?.mountName(for: folder) ?? folder.mountName)
+    }
     var lifetime: String { saved ? "Saved" : "This boot only" }
     var access: String { folder.readOnly ? "Read Only" : "Read & Write" }
 
     var status: String {
         guard let boot else { return "On next start" }
         if boot.unconfirmedShare == folder { return "Access unconfirmed. Shut down to review sharing." }
-        guard boot.activeShares?.contains(folder) == true else { return "Not attached. Check on next start." }
+        guard boot.activeShares?.contains(folder) == true else {
+            if boot.disconnectedShares?.contains(folder) == true {
+                return "Disconnected · Workspace link cleanup pending"
+            }
+            return "Disconnected for this boot"
+        }
         guard let project = folder.project else { return "Attached · My Shared Files" }
         if !boot.guestIsConnected() { return "Attached · Waiting for Guest" }
         if let report = boot.liveGuestBuild(), report.supportsWorkspace != true {
@@ -47,8 +56,12 @@ struct VMShareStatus {
         print("\(folder.name) · \(access) · \(lifetime) · \(status)")
         print("  Mac: \(folder.path)")
         if let path { print("  Guest: \(path)") }
-        if folder.project != nil && path == nil { print("  Planned link: ~/workspace/\(folder.name)") }
-        if folder.project != nil { print("  My Shared Files: \(mountPath)") }
+        if folder.project != nil && path == nil && (boot == nil || boot?.activeShares?.contains(folder) == true) {
+            print("  Planned link: ~/workspace/\(folder.name)")
+        }
+        if folder.project != nil && boot?.activeShares?.contains(folder) == true {
+            print("  My Shared Files: \(mountPath)")
+        }
     }
 }
 

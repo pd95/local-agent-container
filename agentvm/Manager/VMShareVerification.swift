@@ -54,6 +54,7 @@ struct VMShareVerification {
         func currentBoot() throws -> VMBoot {
             guard let current = runtime.status(), current.id == boot.id, current.shutdownSession == session,
                 current.guestCommandReadiness == .ready, current.activeShares?.contains(folder) == true,
+                current.mountName(for: folder) == boot.mountName(for: folder),
                 VMShareStatus(folder: folder, saved: false, boot: current).path == guest
             else { throw AgentVMError("The selected VM or project changed. Check vm share list before retrying.") }
             return current

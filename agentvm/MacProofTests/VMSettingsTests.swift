@@ -100,7 +100,10 @@ struct VMSettingsTests {
             var project = try makeFolder("Widget", in: library)
             project.workspace = true
             project.readOnly = false
-            let updated = try GuestSetupShare.adding(project, to: current, active: [source])
+            var boot = VMBoot(id: UUID(), networkConnected: false, activeShares: [source])
+            let updated = try GuestSetupShare.changing(
+                project, in: current, boot: boot, adding: true, mountName: project.mountName,
+                setup: library.root, installers: library.root)
             #expect(updated.directories[source.name] === initial)
             #expect(updated.directories[VMSharedFolder.setupName] === setup)
             #expect(updated.directories[GuestDeveloperToolsJob.shareName] === installers)
@@ -108,7 +111,20 @@ struct VMSettingsTests {
             #expect(GuestSetupShare.matches(updated, expected: updated))
             #expect(!GuestSetupShare.matches(current, expected: updated))
             #expect(throws: AgentVMError.self) {
-                try GuestSetupShare.adding(project, to: updated, active: [source])
+                try GuestSetupShare.changing(
+                    project, in: updated, boot: boot, adding: true, mountName: project.mountName,
+                    setup: library.root, installers: library.root)
+            }
+            boot.activeShares = [source, project]
+            let removed = try GuestSetupShare.changing(
+                project, in: updated, boot: boot, adding: false, mountName: project.mountName,
+                setup: library.root, installers: library.root)
+            #expect(GuestSetupShare.matches(removed, expected: current))
+            #expect(removed.directories[source.name] === initial)
+            #expect(throws: AgentVMError.self) {
+                try GuestSetupShare.changing(
+                    project, in: updated, boot: boot, adding: false, mountName: source.name,
+                    setup: library.root, installers: library.root)
             }
         }
     }
@@ -183,16 +199,34 @@ struct VMSettingsTests {
             let revision = UUID()
             boot.workspace = .init(boot: boot.id, session: session, revision: revision, projects: [])
             let request = VMShareRequest(
-                boot: boot.id, revision: revision, session: session, folder: folder, save: false)
-            try request.validate(against: boot, in: library)
+                boot: boot.id, revision: revision, session: session, folder: folder, action: .add(save: false))
+            try request.validate(against: boot, saved: [], in: library)
+            let disconnect = VMShareRequest(
+                boot: boot.id, revision: revision, session: session, folder: folder, action: .disconnect)
+            boot.activeShares = [folder]
+            try disconnect.validate(against: boot, saved: [], in: library)
+            let remove = VMShareRequest(
+                boot: boot.id, revision: revision, session: session, folder: folder, action: .remove)
+            #expect(throws: AgentVMError.self) { try remove.validate(against: boot, saved: [], in: library) }
+            try remove.validate(against: boot, saved: [folder], in: library)
+            boot.activeShares = []
+            let reconnect = VMShareRequest(
+                boot: boot.id, revision: revision, session: session, folder: folder, action: .reconnect)
+            try reconnect.validate(against: boot, saved: [folder], in: library)
+            #expect(throws: AgentVMError.self) { try reconnect.validate(against: boot, saved: [], in: library) }
+            boot.mountIDs = [folder.id: UUID()]
+            #expect(boot.mountName(for: folder) != folder.mountName)
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, saved: [], in: library) }
+            boot.mountIDs = nil
             boot.activeShares = [try VMSharedFolder(directory: home, readOnly: false)]
-            #expect(throws: AgentVMError.self) { try request.validate(against: boot, in: library) }
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, saved: [], in: library) }
             boot.activeShares = []
             boot.workspace = .init(boot: boot.id, session: session, revision: UUID(), projects: [])
-            #expect(throws: AgentVMError.self) { try request.validate(against: boot, in: library) }
+            #expect(throws: AgentVMError.self) { try remove.validate(against: boot, saved: [folder], in: library) }
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, saved: [], in: library) }
             boot.workspace = .init(boot: boot.id, session: session, revision: revision, projects: [])
             boot.shutdownSession = .init(guestBoot: session.guestBoot, user: session.user, app: UUID())
-            #expect(throws: AgentVMError.self) { try request.validate(against: boot, in: library) }
+            #expect(throws: AgentVMError.self) { try request.validate(against: boot, saved: [], in: library) }
         }
     }
 

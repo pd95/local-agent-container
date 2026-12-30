@@ -7,8 +7,10 @@ enum GuestWorkspace {
     struct Project: Codable, Equatable, Sendable {
         let id: UUID
         let name: String
+        var connection: UUID?
 
-        var mountName: String { "AgentVM Project " + id.uuidString }
+        var backing: UUID { connection ?? id }
+        var mountName: String { "AgentVM Project " + backing.uuidString }
         var target: String { GuestDeveloperToolsJob.guestVolume.path + "/" + mountName }
         var valid: Bool {
             !name.isEmpty && name.utf8.count <= 255 && name != "." && name != ".."
@@ -23,9 +25,12 @@ enum GuestWorkspace {
         let session: GuestShutdown.Session
         let revision: UUID
         let projects: [Project]
+        var retired: [Project]?
 
         var valid: Bool {
             session.user != 0 && projects.count <= limit && projects.allSatisfy(\.valid)
+                && (retired?.count ?? 0) <= limit && (retired ?? []).allSatisfy(\.valid)
+                && Set(projects.map(\.backing)).isDisjoint(with: (retired ?? []).map(\.backing))
                 && Set(projects.map(\.id)).count == projects.count
                 && Set(projects.map { $0.name.precomposedStringWithCanonicalMapping.lowercased() }).count
                     == projects.count
@@ -42,10 +47,13 @@ enum GuestWorkspace {
         let revision: UUID
         let root: String
         let states: [UUID: State]
+        var cleaned: [UUID]?
 
         func matches(_ request: Request) -> Bool {
             boot == request.boot && session == request.session && revision == request.revision
                 && Set(states.keys) == Set(request.projects.map(\.id))
+                && (cleaned?.count ?? 0) <= limit
+                && Set(cleaned ?? []).isSubset(of: (request.retired ?? []).map(\.backing))
                 && root.hasPrefix("/") && root.hasSuffix("/workspace") && root.utf8.count < 1024
                 && !root.contains("//")
                 && root.rangeOfCharacter(from: .controlCharacters) == nil

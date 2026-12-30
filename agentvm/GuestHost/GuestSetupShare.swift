@@ -43,18 +43,32 @@ enum GuestSetupShare {
         return device
     }
 
-    static func adding(
-        _ folder: VMSharedFolder, to current: VZMultipleDirectoryShare, active: [VMSharedFolder]
+    static func changing(
+        _ folder: VMSharedFolder, in current: VZMultipleDirectoryShare, boot: VMBoot,
+        adding: Bool, mountName: String, setup: URL, installers: URL?
     ) throws -> VZMultipleDirectoryShare {
         var directories = current.directories
-        guard directories[VMSharedFolder.setupName]?.isReadOnly == true,
+        let systemCount = installers == nil ? 1 : 2
+        guard let active = boot.activeShares, directories.count == active.count + systemCount,
+            directories[VMSharedFolder.setupName]?.isReadOnly == true,
+            directories[VMSharedFolder.setupName]?.url.path == setup.path,
+            directories[GuestDeveloperToolsJob.shareName]?.url.path == installers?.path,
+            installers == nil || directories[GuestDeveloperToolsJob.shareName]?.isReadOnly == true,
             active.allSatisfy({ project in
-                let entry = directories[project.mountName]
+                let entry = directories[boot.mountName(for: project)]
                 return entry?.url.path == project.path && entry?.isReadOnly == project.readOnly
-            }),
-            !directories.keys.contains(where: { $0.caseInsensitiveCompare(folder.mountName) == .orderedSame })
+            })
         else { throw AgentVMError("The VM’s shared folders changed. Check their status before continuing.") }
-        directories[folder.mountName] = VZSharedDirectory(url: try folder.resolve(), readOnly: folder.readOnly)
+        if adding {
+            guard !directories.keys.contains(where: { $0.caseInsensitiveCompare(mountName) == .orderedSame })
+            else { throw AgentVMError("The project is already attached.") }
+            directories[mountName] = VZSharedDirectory(url: try folder.resolve(), readOnly: folder.readOnly)
+        } else {
+            guard folder.project != nil, active.contains(folder), mountName == boot.mountName(for: folder) else {
+                throw AgentVMError("The project changed. Reopen Shared Folders.")
+            }
+            directories.removeValue(forKey: mountName)
+        }
         return VZMultipleDirectoryShare(directories: directories)
     }
 
