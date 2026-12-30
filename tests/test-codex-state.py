@@ -258,17 +258,21 @@ exec "$FIXTURE_MV" "$@"''',
             file = bin_dir / name
             file.write_text("#!/bin/sh\n" + script + "\n")
             file.chmod(0o755)
-        fixture = io.BytesIO()
         members = {
+            "agentctl-codex.version": b"0.175.0\n",
             ".codex/state_5.sqlite": b"fixture-state",
             ".codex/thread_history_1.sqlite": b"fixture-history",
         }
-        checksums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in members.items())
-        with tarfile.open(fileobj=fixture, mode="w") as archive:
-            for name, data in (members | {"agentctl-codex.sha256": checksums.encode()}).items():
-                info = tarfile.TarInfo(name)
-                info.size = len(data)
-                archive.addfile(info, io.BytesIO(data))
+        def archive_bytes(files, *, checksum_version=True):
+            checksums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
+                                if checksum_version or name != "agentctl-codex.version")
+            archive_data = io.BytesIO()
+            with tarfile.open(fileobj=archive_data, mode="w") as archive:
+                for name, data in (files | {"agentctl-codex.sha256": checksums.encode()}).items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            return archive_data.getvalue()
         env = {
             "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
             "HOME": str(target),
@@ -278,6 +282,34 @@ exec "$FIXTURE_MV" "$@"''',
             "FIXTURE_MV": shutil.which("mv"),
         }
         command = ["bash", AGENTCTL.parent / "agent.sh", "state", "import", "--codex-history"]
+        for version, error in (
+            (b"0.179.0\n", b"This bundle requires Codex 0.179.0"),
+            (b"0.180.0\n", b"This bundle requires Codex 0.180.0"),
+            (b"0.181.0\n", b"Unsupported Codex history version"),
+            (b"0.175.0\n\n", b"Invalid Codex history version"),
+        ):
+            with self.subTest(version=version):
+                data = archive_bytes(members | {"agentctl-codex.version": version})
+                result = subprocess.run(command, env=env, input=data, capture_output=True, timeout=20)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(marker.read_text(), "old")
+                self.assertFalse((home / "state_5.sqlite").exists())
+        for data in (archive_bytes({name: data for name, data in members.items() if name != "agentctl-codex.version"}),
+                     archive_bytes(members, checksum_version=False)):
+            result = subprocess.run(command, env=env, input=data, capture_output=True, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(marker.read_text(), "old")
+            self.assertFalse((home / "state_5.sqlite").exists())
+        fixture = io.BytesIO(archive_bytes(members))
+        binary = bin_dir / "codex"
+        binary.write_text("#!/bin/sh\n" + programs["codex"] + "\nexit 1\n")
+        result = subprocess.run(command, env=env, input=fixture.getvalue(), capture_output=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Unable to check the target Codex version", result.stderr)
+        self.assertEqual(marker.read_text(), "old")
+        self.assertFalse((home / "state_5.sqlite").exists())
+        binary.write_text("#!/bin/sh\n" + programs["codex"] + "\n")
         result = subprocess.run(command, env={**env, "FIXTURE_RACE": "yes"}, input=fixture.getvalue(),
                                 capture_output=True, timeout=20)
         self.assertNotEqual(result.returncode, 0)

@@ -2,9 +2,18 @@
 
 **Technical design, December 10, 2026**
 
-agentctl captures portable state bundles, plans source-specific path mappings, and merges whole paginated stores for the pinned Codex schema. The migration preserves rollout and attachment bytes. It updates operational SQLite metadata and carries the history projections with the original offset values. Use Codex App Server to verify history and restore the verified bundle into a fresh container before switching to it.
+agentctl captures portable state bundles, plans source-specific path mappings, and merges whole stores for the supported Codex schemas. The migration preserves rollout and attachment bytes. It updates operational SQLite metadata and carries the history projections with the original offset values. Use Codex App Server to verify history and restore the verified bundle into a fresh container before switching to it.
 
-The first native target should be Codex CLI **0.175.0**, release commit `e238de1bcd1053af0d24da373a37391f5dd4df63`. The surveyed agentctl checkout is `e3cee1cecb3623aeed9bdc847f9035c20a7091f7`. OpenAI marked 0.175.0 as the latest stable release at the time of this investigation. The installed Linux arm64 binary reports the same version, as do the user's other managed containers. Older producer versions can persist in individual thread records after a binary upgrade. [Codex release](https://github.com/openai/codex/releases/tag/rust-v0.175.0)
+## Supported targets
+
+| Target Codex CLI | State migration | History migration | Indexed history |
+| --- | --- | --- | --- |
+| 0.175.0 | 64 | 9 | Paginated |
+| 0.179.0 or 0.180.0 | 64 | 11 | Legacy, paginated or both |
+
+Each source must match both of the target's SQLx migration and SQLite schema fingerprints. Migration numbers alone are insufficient. The two newer releases share the same pair, so their histories can be combined. A backup may have `codex_version: null` and individual threads may retain earlier producer versions. The plan selects the exact binary version for native verification and restore. The tool rejects mixed schema pairs and does not upgrade a database in place.
+
+The original design and measurements below describe [Codex 0.175.0](https://github.com/openai/codex/releases/tag/rust-v0.175.0).
 
 ## 1. agentctl architecture
 
@@ -69,7 +78,7 @@ This compatibility assessment comes from source inspection and the observed stor
 
 ## 5. First implementation
 
-The state CLI runs wherever agentctl is available with Python 3.11 or newer. Native verification also uses a trusted Codex 0.175.0 binary. The inspector defaults to aggregate JSON. Use `--show-paths` for a private report of the original working directories, their conversation and archive counts, and the explicit project roots. Inspect each source this way before choosing mappings.
+The state CLI runs wherever agentctl is available with Python 3.11 or newer. Native verification also uses a trusted Codex binary matching the plan's target version. The inspector defaults to aggregate JSON. Use `--show-paths` for a private report of the original working directories, their conversation and archive counts, and the explicit project roots. Inspect each source this way before choosing mappings.
 
 ```bash
 agentctl state inspect --codex-home ~/.codex --redact --json
@@ -109,7 +118,7 @@ Capture and migration check inherited rollout paths and referenced byte boundari
 
 Use `--source` for an older home-relative state tar, extracted backup, or portable bundle. Supply `--original-codex-home` when an older capture lacks that boundary and must become a native migration input. Set `--sqlite-home` for an external database location that the tool cannot infer from the native CLI configuration. Pass `--codex-bin` to query a trusted alternate or Desktop-bundled binary. Managed image capture reads the default-home files through the rescue lifecycle. Back up additional mounted or separately configured homes through their explicit source paths.
 
-A versioned manifest names immutable portable sources, source-specific path rules, an empty target, its guest Codex home, and the pinned Codex version. Use paths relative to the manifest for host-side inputs and guest-absolute paths for operational metadata. Configure the corresponding guest mounts at creation. Native migration requires whole paginated bundles with completed metadata backfill and the core SQLite schemas verified against 0.175.0. It checks both the recorded migration history and the actual SQLite schema. A source from another Codex version can pass these checks if its schemas match. The importer rejects UUID and file conflicts, preserves existing project IDs, and assigns each unassigned thread to the longest matching prefix in its own source's mapping.
+A versioned manifest names immutable portable sources, source-specific path rules, an empty target, its guest Codex home, and the pinned Codex version. Use paths relative to the manifest for host-side inputs and guest-absolute paths for operational metadata. Configure the corresponding guest mounts at creation. Use whole bundles with completed metadata backfill and the [supported pair](#supported-targets). Each indexed rollout must match its thread and history mode. Paginated histories require their projections and valid decoded byte boundaries. A legacy thread is read from its rollout without converting it. The importer rejects UUID and file conflicts, preserves existing project IDs, and assigns each unassigned thread to the longest matching prefix in its own source's mapping.
 
 ```json
 {
@@ -144,7 +153,7 @@ A versioned manifest names immutable portable sources, source-specific path rule
     "base": "empty",
     "output": "migration-target",
     "guest_codex_home": "/home/coder/.codex",
-    "codex_version": "0.175.0"
+    "codex_version": "0.180.0"
   },
   "policies": {"conflicts": "error", "configuration": "target"}
 }
@@ -154,11 +163,11 @@ The plan records source hashes, effective mappings, and expected counts. Its `ma
 
 `verify` checks the bundle against the staged plan. Rollout and attachment hashes must match exactly. SQLite files can have different layouts when their schemas and stored records agree. The JSON result reports `verification: "structural"` for those checks and `verification: "native"` when the same invocation also completes App Server verification. The existing `verified` flag indicates that the structural checks passed.
 
-`verify --native` compares paged turns and items by ID and reports the checked conversations in `native_threads_verified`. It checks that the database-only active and archived lists retain the same thread IDs as the sources and that the target's cwd and project filters return the corresponding threads, including noninteractive sources. `native_listed_threads` counts results from that compatibility listing. `native_indexed_unlisted_threads` counts indexed conversations absent from that listing whose metadata and history were still checked by ID. `native_signed_out_list_threads` comes from the separate default signed-out query, which can also scan rollouts. Codex uses the creator IDs recorded on account-scoped threads when filtering the resume picker. The inspector reports a matching-account warning when a creator ID is present and an informational diagnostic when the scope marker has no creator IDs.
+`verify --native` compares complete legacy turns from `thread/read` and cursor-paginated turns and items for paginated threads by ID and reports the checked conversations in `native_threads_verified`. It checks that the database-only active and archived lists retain the same thread IDs as the sources and that the target's cwd and project filters return the corresponding threads, including noninteractive sources. `native_listed_threads` counts results from that compatibility listing. `native_indexed_unlisted_threads` counts indexed conversations absent from that listing whose metadata and history were still checked by ID. `native_signed_out_list_threads` comes from the separate default signed-out query, which can also scan rollouts. Codex uses the creator IDs recorded on account-scoped threads when filtering the resume picker. The inspector reports a matching-account warning when a creator ID is present and an informational diagnostic when the scope marker has no creator IDs.
 
-Run native verification in an isolated migration environment before production cutover. Restore independently rechecks the bundle structurally and streams the files through the guest state transport. It can run on a host without Codex App Server, and its success reports structural verification.
+Run native verification in an isolated migration environment before production cutover. Restore independently rechecks the bundle structurally and streams the files through the guest state transport. It can run on a host without Codex App Server, and its success reports structural verification. Archived threads remain archived. To resume one, use `codex unarchive THREAD_ID` in the restored home first.
 
-`restore --dry-run` checks that the target exists and is stopped without starting it or taking service locks. It also checks Remote Control registration, active managed MCP leases, and published socket paths. The JSON result reports `destination_preflight: "host"` and lists the guest checks still pending. Actual restore rechecks the destination, then starts it to check the Codex version, Codex and SQLite homes, existing history, and running Codex processes. It requires a fresh Codex 0.175.0 target. The guest verifies the transfer and checks the target again at publication. If the container already has a Codex home with configuration or credentials, restore retains that previous home in a private rollback directory.
+`restore --dry-run` checks that the target exists and is stopped without starting it or taking service locks. It also checks Remote Control registration, active managed MCP leases, and published socket paths. The JSON result reports `destination_preflight: "host"` and lists the guest checks still pending. Actual restore rechecks the destination, then starts it to check the Codex version, Codex and SQLite homes, existing history, and running Codex processes. It requires a fresh target with the exact Codex version from the plan. The guest checks the version against the checksummed transfer before publishing the history. The guest verifies the transfer and checks the target again at publication. If the container already has a Codex home with configuration or credentials, restore retains that previous home in a private rollback directory.
 
 ## 6. End-to-end workflow and architecture
 
@@ -220,7 +229,7 @@ Keep Bash responsible for parsing, container lifecycle, locks, backup discovery,
 | Consistency and recovery | Codex Doctor reported a missing inventory row and duplicate logical thread ID for an older retained revert rollout. The selected paths resolved without stale rows or archive mismatches. On a copy with the projection database removed, reads returned no paged turns. `migrate-rollouts --apply` reported the rollouts as already paginated, and an explicit resume did not rebuild the missing pages. With both databases removed, the relocated indexed cwd was also lost. Keep the two databases and payloads together for rollback. |
 | Deployment | The scoped `agent.sh state import` round-tripped a plan-verified bundle into an isolated guest home and preserved an existing target configuration marker. App Server matched every restored thread against its source. A second restore was rejected because the target contained history. |
 
-The source and target fixtures used the pinned Linux binary. Run the focused host test from the checkout on a Mac with Apple Container and Python 3.11 or newer. The test uses `agent-plain` by default and expects Codex 0.175.0 in that image. Set `AGENTCTL_TEST_CODEX_STATE_IMAGE` to an existing fixture image with the pinned runtime if needed.
+The source and target fixtures used the pinned Linux binary. Run the focused host test from the checkout on a Mac with Apple Container and Python 3.11 or newer. The test uses `agent-plain` by default and uses the supported Codex version in that image. Set `AGENTCTL_TEST_CODEX_STATE_IMAGE` to an existing fixture image with a supported runtime if needed.
 
 ```bash
 bash tests/run-tests.sh --tier full --filter test_codex_state_migration_round_trip

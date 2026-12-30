@@ -1,4 +1,4 @@
-"""Relocate and merge whole portable bundles for the tested Codex schema."""
+"""Relocate and merge whole portable bundles for the tested Codex schemas."""
 
 from contextlib import contextmanager
 import hashlib
@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import uuid
 
+from codex_rollout_validation import missing_prefix_boundaries
 from codex_state import (
     ROLLOUT_ROOTS,
     StateError,
@@ -31,17 +32,22 @@ from codex_state import (
 from codex_state_native import verify_native
 
 
-VERSION = "0.175.0"
-SCHEMAS = {
-    # SQLx history and the actual tables, indexes, triggers, and views.
-    "state_5.sqlite": (
-        "ba24d8b9a9b28e84bdb4b6b86510dab9562987958bdac8fe353f3ce65c98b9e9",
-        "fedd5084f7d62a49fb02285a49d4f2c1c361db0b0ca208f0946f33a4f0a796f5",
-    ),
-    "thread_history_1.sqlite": (
+# SQLx history and the actual tables, indexes, triggers, and views.
+STATE_SCHEMA = (
+    "ba24d8b9a9b28e84bdb4b6b86510dab9562987958bdac8fe353f3ce65c98b9e9",
+    "fedd5084f7d62a49fb02285a49d4f2c1c361db0b0ca208f0946f33a4f0a796f5",
+)
+HISTORY_11 = (
+    "b3fb1e9275b5c2498c643c436db9bbb48f1d129b2f006c56e0f6afaf88e265b0",
+    "55c9805099fed1dcaa4b573d8dbe52013334510697a59ad1e5bb810549e32e9c",
+)
+HISTORY_SCHEMAS = {
+    "0.175.0": (
         "a4733f0f0372d60f88cb4d2727dd97875bde1d53ba1df94c2593ce2b864313dc",
         "e83801ec375cc61919a191cbbabebc5c81e38f05857226db68172d0856321a94",
     ),
+    "0.179.0": HISTORY_11,
+    "0.180.0": HISTORY_11,
 }
 STATE_TABLES = (
     "thread_sections", "projects", "project_roots", "threads", "thread_spawn_edges",
@@ -106,8 +112,11 @@ def configuration_plan(path, plan_directory):
     }:
         raise StateError("This migration supports conflict rejection and target-owned configuration")
     target, sources = config.get("target"), config.get("sources")
-    if not isinstance(target, dict) or target.get("base") != "empty" or target.get("codex_version") != VERSION:
-        raise StateError("Target must be a fresh Codex 0.175.0 home")
+    if not isinstance(target, dict) or target.get("base") != "empty":
+        raise StateError("Target must be a fresh Codex home")
+    version = target.get("codex_version")
+    if not isinstance(version, str) or version not in HISTORY_SCHEMAS:
+        raise StateError("Target Codex version must be one of " + ", ".join(HISTORY_SCHEMAS))
     if not isinstance(target.get("output"), str):
         raise StateError("Target output directory is required")
     if not isinstance(sources, list) or not sources:
@@ -135,21 +144,38 @@ def configuration_plan(path, plan_directory):
     return {
         "schema_version": 1,
         "runtime": "codex",
-        "codex_version": VERSION,
+        "codex_version": version,
         "output": os.path.relpath(plan_file(path.parent, target["output"]) / "codex-state.tar", plan_directory),
         "guest_codex_home": absolute_path(target.get("guest_codex_home")),
         "sources": sorted(inputs, key=lambda item: item["id"]),
     }
 
 
-def require_supported(stage, original_home):
+def check_projection_offsets(stage, version):
+    # Projection positions belong to the physical rollout's decoded stream,
+    # including after a revert or compression. Zero is the start of the file.
+    rollouts = {physical_rollout_id(name): path for name, path in rollout_inventory(stage / "codex").items()}
+    columns = "next_rollout_byte_offset"
+    if HISTORY_SCHEMAS[version] == HISTORY_11:
+        columns += ", items_revision_byte_offset"
+    with open_staged_database(stage / "sqlite/thread_history_1.sqlite") as db:
+        for thread, *positions in db.execute(f"SELECT thread_id, {columns} FROM thread_history_projection_state"):
+            path = rollouts.get(thread)
+            if not path or any(type(offset) is not int or offset < 0 for offset in positions if offset is not None):
+                raise StateError("Invalid history projection position")
+            if missing_prefix_boundaries(path, {offset for offset in positions if offset}, validate_stream=False):
+                raise StateError("Invalid history projection byte boundary")
+
+
+def require_supported(stage, original_home, version):
     report = summarize(stage / "codex", stage / "sqlite", original_home, strict_rollouts=True)
     fingerprints = {
         name: (item["migration_fingerprint"], item["schema_fingerprint"])
         for name, item in report["databases"].items()
     }
-    if fingerprints != SCHEMAS or not report["threads"]:
-        raise StateError("Native migration requires the verified Codex 0.175.0 core SQLite schemas")
+    expected = {"state_5.sqlite": STATE_SCHEMA, "thread_history_1.sqlite": HISTORY_SCHEMAS[version]}
+    if fingerprints != expected or not report["threads"]:
+        raise StateError(f"Native migration requires the verified Codex {version} core SQLite schemas")
     if report["threads"]["backfill_complete"] is not True:
         raise StateError("Complete Codex metadata backfill on an isolated source copy before native migration")
     errors = sorted({
@@ -158,8 +184,9 @@ def require_supported(stage, original_home):
     })
     if errors:
         raise StateError("Native migration requires complete rollout and projection state (" + ", ".join(errors) + ")")
-    if any(group["mode"] != "paginated" for group in report["threads"]["groups"]):
+    if version == "0.175.0" and any(group["mode"] != "paginated" for group in report["threads"]["groups"]):
         raise StateError("Normalize legacy threads on an isolated source copy before native migration")
+    check_projection_offsets(stage, version)
     return report
 
 
@@ -291,7 +318,7 @@ def stage_plan(plan, plan_directory):
             if hash_file(bundle) != entry["sha256"]:
                 raise StateError("A source bundle changed during staging")
             original_home = absolute_path(manifest["original_codex_home"])
-            report = require_supported(source, original_home)
+            report = require_supported(source, original_home, plan["codex_version"])
             source_counts.append({"id": entry["id"], "threads": report["threads"]["count"]})
             contents = content_inventory(source)
             for name, digest in contents.items():
@@ -318,7 +345,7 @@ def stage_plan(plan, plan_directory):
                 except sqlite3.IntegrityError as error:
                     raise StateError("Conflicting source metadata or history records") from error
         add_project_associations(stage, mapping_roots)
-        report = require_supported(stage, guest_home)
+        report = require_supported(stage, guest_home, plan["codex_version"])
         if report["threads"]["count"] != sum(row["threads"] for row in source_counts):
             raise StateError("The migrated thread count differs from the source inventory")
         if content_inventory(stage) != expected_content:
@@ -347,7 +374,7 @@ def write_plan(path, plan):
 
 def read_plan(path):
     plan = read_configuration(path)
-    if plan.get("codex_version") != VERSION:
+    if not isinstance(plan.get("codex_version"), str) or plan["codex_version"] not in HISTORY_SCHEMAS:
         raise StateError("Unsupported Codex migration plan")
     absolute_path(plan.get("guest_codex_home"))
     plan_file(path.parent, plan.get("output"))
@@ -404,9 +431,10 @@ def verified_candidate(output, plan, stage):
     with tempfile.TemporaryDirectory(prefix="agentctl-codex-verify-") as directory:
         candidate = Path(directory)
         manifest = extract_archive(output, candidate)
-        if not manifest or manifest.get("migration") != hashlib.sha256(json_bytes(plan)).hexdigest():
+        if (not manifest or manifest.get("codex_version") != plan["codex_version"]
+                or manifest.get("migration") != hashlib.sha256(json_bytes(plan)).hexdigest()):
             raise StateError("The candidate bundle does not match this migration plan")
-        require_supported(candidate, plan["guest_codex_home"])
+        require_supported(candidate, plan["guest_codex_home"], plan["codex_version"])
         files = {path.relative_to(stage).as_posix() for path in stage.rglob("*") if path.is_file()}
         if files != manifest["files"].keys():
             raise StateError("Candidate inventory differs from the verified migration")
@@ -420,9 +448,14 @@ def verified_candidate(output, plan, stage):
         yield candidate
 
 
-def pack_restore(stage, output):
+def pack_restore(stage, output, version):
     with tarfile.open(output, "x", format=tarfile.PAX_FORMAT) as archive:
-        hashes = []
+        data = (version + "\n").encode("ascii")
+        entry = tarfile.TarInfo("agentctl-codex.version")
+        entry.size = len(data)
+        entry.mode = 0o600
+        archive.addfile(entry, io.BytesIO(data))
+        hashes = [f"{hashlib.sha256(data).hexdigest()}  {entry.name}\n"]
         for path in sorted(stage.rglob("*")):
             if not path.is_file():
                 continue
@@ -468,11 +501,11 @@ def run_migration(args):
                 if args.migration_command == "prepare-restore":
                     if plan["guest_codex_home"] != "/home/coder/.codex":
                         raise StateError("Managed restore requires the target guest Codex home /home/coder/.codex")
-                    pack_restore(candidate, args.out)
+                    pack_restore(candidate, args.out, plan["codex_version"])
                 if args.migration_command == "verify" and (args.native or args.codex_bin):
                     binary = args.codex_bin or shutil.which("codex")
-                    if not binary or executable_version(binary) != VERSION:
-                        raise StateError("Native verification requires Codex 0.175.0")
+                    if not binary or executable_version(binary) != plan["codex_version"]:
+                        raise StateError(f"Native verification requires Codex {plan['codex_version']}")
                     sources = [plan_file(plan_directory, entry["path"]) for entry in plan["sources"]]
                     result.update(verify_native(str(Path(binary).resolve()), candidate, plan["guest_codex_home"], sources))
                     verification = "native"
@@ -481,7 +514,7 @@ def run_migration(args):
             return {"bundle": str(output), "dry_run": True, **result}
         output.parent.mkdir(parents=True, exist_ok=True)
         published = publish_bundle(
-            stage, plan["guest_codex_home"], VERSION, output,
+            stage, plan["guest_codex_home"], plan["codex_version"], output,
             "native-metadata-relocation", hashlib.sha256(json_bytes(plan)).hexdigest(),
         )
         return published | result
