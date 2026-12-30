@@ -2,12 +2,13 @@
 set -euo pipefail
 
 die() { printf 'Guest Xcode MCP: %s\n' "$*" >&2; exit 1; }
-[[ $# -eq 1 ]] || die 'Supply the Mac path of the Guest Xcode MCP Proof share.'
+[[ $# -eq 1 || $# -eq 2 ]] || die 'Supply the Mac path and optionally the absolute Guest path of the proof share.'
 [[ $(uname -s) == Darwin ]] || die 'Run this check on the Mac.'
 repo="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)"
 ctl="$repo/agentctl"
 vm='AgentVM Proof — Guest Xcode MCP'
-guest_share='/Volumes/My Shared Files/Guest Xcode MCP Proof'
+guest_share="${2:-/Volumes/My Shared Files/Guest Xcode MCP Proof}"
+[[ $guest_share = /Volumes/My\ Shared\ Files/* ]] || die 'Use the My Shared Files path shown by vm share list.'
 developer_dir='/Applications/Xcode.app/Contents/Developer'
 share="$(CDPATH= cd -- "$1" && pwd -P)"
 

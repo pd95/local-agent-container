@@ -7,6 +7,23 @@ import Testing
 
 extension VMGuestCommandProofTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func retiresWorkspaceProofVMs() throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let checkpoint = try #require(try work.reservation())
+        let records = try work.library.records()
+        let revisions = try VMBaseStore(library: work.library).revisions()
+        try #require(records.count == 3 && revisions.count == 1)
+        for suffix in ["Enabled", "Disabled"] {
+            let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library " + suffix })
+            try #require(record.baseRevisionID == revisions[0].id && record.sharedFolders?.isEmpty != false)
+        }
+        try work.removeCloneWorkspace(
+            matching: checkpoint, records: records, revisions: revisions, workspace: .installerLibrary)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func reviewsLiveShareInManager() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }

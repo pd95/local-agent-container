@@ -106,8 +106,8 @@ independently of the VM’s network setting.
 Select a stopped VM and click its CPU or memory value to open **Hardware
 Settings**. For a guest running macOS 13 or later, edit **Shared Folders** in
 the VM details, choose **Read Only** or **Read & Write**, and click **Apply**.
-Click a folder’s source path to open it in Finder. A running VM shows its saved
-configuration and uses it for that boot.
+Click a folder’s source path to open it in Finder. A running VM shows saved
+and boot-only shares. See [live project sharing](#share-a-project-with-a-running-vm).
 
 Set **Network on Startup** before starting the VM. A VM that starts connected
 can disconnect and reconnect using the console toolbar. To connect a VM that
@@ -352,16 +352,70 @@ terminal, with interrupts and resize events from the Mac terminal.
 Use `--tty` alone to open the user's shell. Closing the CLI ends the command
 session and leaves the VM running.
 
+### Share a project with a running VM
+
+In **Shared Folders**, choose **Add Folder…** or drop one Mac folder on the
+section heading. Check the source and guest name, then choose access and
+duration. **Read Only** is the default. **Read & Write** lets Guest change or
+delete the real Mac files. **This Boot Only** lasts until shutdown, even if you
+close Manager or reopen AgentVM-Guest. **Save & Share Now** also saves the
+project for later starts. While stopped, use **Apply** for changes to saved
+folders. Shut down before removing, renaming or changing access. Removing a
+mapping with a file open can invalidate the file handle and lose writes.
+
+Workspace links require macOS 15 or later and the current installed
+AgentVM-Guest. The signed-in user's `~/workspace` is a writable local
+directory. Each project links to its own folder under **My Shared Files**.
+Local folders can coexist with links. Existing shares retain their original
+paths. Check the absolute Guest path in Manager or with `vm share list`.
+**Attached** means the folder is already exposed to Guest. Wait for
+**Workspace link verified** before using the link. If another item occupies
+the name, preserve it and choose another name after shutdown. If Guest
+cannot see the share, check the connection and try a normal restart. At the
+next ordinary login, Guest removes its own obsolete links and preserves
+replacements. A linked Git worktree can build while Git fails if its
+`.git` file points outside the share.
+
+```bash
+./agentctl vm share add --name "$vm" --folder "$PWD" --share-name Widget
+./agentctl vm share add --name "$vm" --folder "$other" --share-name Demo --read-write --this-boot
+./agentctl vm share list --name "$vm"
+./agentctl vm share remove --name "$vm" --share-name Widget
+```
+
+Run the last command after shutdown. Sharing works without enabling Guest
+Commands or networking. With Guest Commands already enabled, compare a
+saved file up to 16 MiB using a path relative to that project.
+
+```bash
+./agentctl vm share verify --name "$vm" --share-name Widget --file 'Sources/Example.swift'
+```
+
+This retries missing or stale reads for up to eight seconds. A successful
+check applies to the sampled file at that time. Save and check again after
+another edit. A stalled filesystem operation can outlast the retry window.
+An open IDE may still hold an unsaved editor buffer. Check the project's
+active file and build result separately.
+
 ### Use Xcode MCP in a disconnected AgentVM guest
 
 Use a guest with full Xcode, the current AgentVM-Guest, and a signed-in macOS
 user. Complete Xcode first-launch setup in the guest. Enable Xcode MCP with
 ordinary client and workspace approval. In Manager, add the Mac project
-folder to **Shared Folders** on the stopped VM. Choose **Read & Write** if the
-client will edit the project. Xcode sees the project under
+folder to **Shared Folders**. Choose **Read & Write** if the client will edit
+the project. Use the path shown by **Copy Guest Path** or `vm share list`.
+For a workspace project this is the absolute path under the signed-in user's
+`workspace`. For a traditional share it is
 `/Volumes/My Shared Files/<share name>/`. Use that guest path in MCP tool
 calls and edit the corresponding shared files from the Mac. For a container
 client, see [how the same folder appears in all three environments](../docs/managed-mcp.md#offline-xcode-mcp-in-an-agentvm-guest).
+
+With **While Xcode is Open** selected in Guest Xcode’s Intelligence settings,
+open the project in Xcode first and approve the named client. In the Xcode
+27.3 proof, `XcodeListWindows` returned the underlying My Shared Files path
+after opening a workspace link. Use the reported window identifier for builds.
+This visible-window route worked while AgentVM’s separate server status
+showed **Disabled**. Closing Xcode ends this form of access.
 
 On the Mac, select the VM and the developer directory of the Xcode installation
 **inside that VM**.
@@ -378,8 +432,9 @@ developer_dir='/Applications/Xcode.app/Contents/Developer'
 After a Mac editor saves a shared source file, a fresh guest read may briefly
 return the old bytes or report a missing file. This can happen with both
 atomic replacement and in-place writes. Before rebuilding, compare the bytes
-from the guest with the saved file on the Mac. This example uses a share
-named `Project` and runs from its Mac folder.
+from the guest with the saved file on the Mac. Use `vm share verify` above
+or run the following example from the Mac folder of a traditional share
+named `Project`.
 
 ```bash
 (

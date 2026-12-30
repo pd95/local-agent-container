@@ -260,7 +260,7 @@ import Testing
             let fixture = try share.resolve().appending(path: token)
             try files.copyItem(at: cli.checkout.appending(path: "agentvm/tests/fixtures/GuestXcodeMCP"), to: fixture)
             defer { try? files.removeItem(at: fixture) }
-            let project = "/Volumes/My Shared Files/\(shareName)/\(token)/GuestXcodeMCP.xcodeproj"
+            let project = "/Volumes/My Shared Files/\(share.mountName)/\(token)/GuestXcodeMCP.xcodeproj"
             let work = cli.checkout.appending(path: "agentvm/.build/guest-xcode-policy-\(token)")
             try files.createDirectory(
                 at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
