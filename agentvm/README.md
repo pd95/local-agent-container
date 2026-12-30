@@ -52,9 +52,39 @@ Settings**. Display sleep and the screen saver have separate timers.
 
 Use **Review Permissions…** during setup or **Review Guest Permissions…**
 later. Access is optional. Guest checks its own Accessibility and Screen
-Recording status. Choose a request only for the access you need. If macOS
-asks to reopen Guest, do so when idle and recheck. Review Full Disk Access in
-guest Privacy & Security and
+Recording status. Choose a request only for the access you need. Use
+**Request Accessibility…** once, then **Review App Access…** if no prompt
+appears. On macOS 27.3, the Guest opens **Privacy & Security → System & App
+Protection Override**. An empty list can still have an entry under **+ →
+Recently Requested → AgentVM-Guest**.
+
+- For unattended automation across all apps in a dedicated, trusted VM,
+  choose **Override System Protections**. Review the native warnings and
+  confirm in Guest. This lets AgentVM-Guest control apps and settings, read,
+  change or delete all VM data, see background windows and capture keystrokes.
+  Commands running through Guest may also gain access. Guest Commands still
+  require separate approval.
+- To limit access, select **Choose Apps** and add only the targets you need.
+  **Always** permits unattended control of the selected app. **Ask First**
+  can interrupt a command and prompt for temporary access. After approving,
+  retry with a fresh command. The choice **Allow Until Tomorrow** expires.
+- Use the information button beside AgentVM-Guest to review selected apps.
+  To revoke or change scope, select AgentVM-Guest and click **−**. Add it
+  again only if needed. You can skip this setup.
+
+Clones can inherit app permissions from the source disk. Review or revoke
+access before making a reusable snapshot, and check the clone before running
+commands. Recheck after replacing AgentVM-Guest. A new build can change
+which permissions macOS recognizes.
+
+Earlier systems can show
+**Privacy & Security → Accessibility**. Enable the installed app there or
+add `~/Applications/AgentVM-Guest.app` if offered. If macOS asks to reopen
+Guest, do so when idle and recheck. **Allowed** reports the app’s current
+Accessibility check. It does not show which targets are permitted or prove
+that a particular command can control them.
+
+Review Full Disk Access in guest Privacy & Security and
 Automation for the specific app requesting control. Check **AgentVM-Guest →
 System Events** for shutdown and restart. Command and installer workers run
 from AgentVM-Guest.app. Check the actual command or helper separately when it

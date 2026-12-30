@@ -6,6 +6,19 @@ import Testing
 @testable import AgentVM
 
 struct GuestStatusTests {
+    @Test func accessibilityGuidanceSeparatesAppTrustFromTargetSelection() {
+        let older = OperatingSystemVersion(majorVersion: 26, minorVersion: 5, patchVersion: 0)
+        let current = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        let guidance = GuestSessionSettings.accessibilityGuidance
+        #expect(guidance(older, false).contains("~/Applications/AgentVM-Guest.app"))
+        #expect(guidance(current, false).contains("Recently Requested"))
+        #expect(!GuestSessionSettings.offersAppControlScopes(on: older))
+        #expect(GuestSessionSettings.offersAppControlScopes(on: current))
+        #expect(guidance(current, true).contains("ⓘ"))
+        #expect(guidance(current, true).contains("remove AgentVM-Guest"))
+        #expect(GuestSessionSettings.SettingsPane.accessibility.url?.query == "Privacy_Accessibility")
+    }
+
     @Test func readsNativeSystemOffersWithoutAMarketingName() {
         let output = """
             Software Update Tool
