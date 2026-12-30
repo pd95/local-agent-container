@@ -65,21 +65,9 @@ struct VMSetupSSHClient {
         guard request.vmID == runtime.record.id, request.bootID == bootID, request.username == username else {
             throw AgentVMError("The guest installation request does not match the current setup session.")
         }
-        let mount = "/Volumes/My Shared Files/AgentVM Setup/AgentVM-Guest.app/Contents/MacOS/AgentVM-Guest"
         let nonce = request.nonce.uuidString
         let ready = "guest-ready-\(nonce)"
-        let command = """
-            i=0
-            until [ "$(/usr/bin/stat -f %Su /dev/console)" = '\(username)' ]; do
-                [ "$i" -lt 20 ] || exit 1
-                /bin/sleep 1
-                i=$((i + 1))
-            done
-            printf '%s\n' '\(ready)' &&
-            /usr/bin/sudo -k -S -p '' -- /bin/sh -c \
-            "exec '\(mount)' --private-guest-setup arm '\(nonce)' </dev/null" &&
-            '\(mount)' --private-guest-setup install '\(nonce)' </dev/null
-            """
+        let command = Self.bootstrapCommand(username: username, nonce: request.nonce)
         let arguments =
             options + [
                 "-o", "StrictHostKeyChecking=yes", "-o", "PubkeyAuthentication=no",
@@ -94,6 +82,22 @@ struct VMSetupSSHClient {
         guard reply.sentAdministratorPassword else {
             throw AgentVMError("The private SSH install did not complete (exit \(reply.status)).")
         }
+    }
+
+    static func bootstrapCommand(username: String, nonce: UUID) -> String {
+        let mount = GuestSharedFiles.setupExecutable.path
+        return """
+            i=0
+            until [ "$(/usr/bin/stat -f %Su /dev/console)" = '\(username)' ]; do
+                [ "$i" -lt 20 ] || exit 1
+                /bin/sleep 1
+                i=$((i + 1))
+            done
+            printf '%s\n' 'guest-ready-\(nonce)' &&
+            /usr/bin/sudo -k -S -p '' -- /bin/sh -c \
+            "exec '\(mount)' --private-guest-setup arm '\(nonce)' </dev/null" &&
+            '\(mount)' --private-guest-setup install '\(nonce)' </dev/null
+            """
     }
 
     func refusedConnection() async throws -> Bool {

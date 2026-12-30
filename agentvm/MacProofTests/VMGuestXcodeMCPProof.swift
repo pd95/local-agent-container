@@ -28,7 +28,7 @@ import Testing
             try files.copyItem(at: cli.checkout.appending(path: "agentvm/tests/fixtures/GuestXcodeMCP"), to: fixture)
             defer { try? files.removeItem(at: fixture) }
             try Data(token.utf8).write(to: fixture.appending(path: "host-marker"))
-            let guestFixture = "/Volumes/My Shared Files/\(share.mountName)/\(token)"
+            let guestFixture = GuestSharedFiles.volume.path + "/\(share.mountName)/\(token)"
             let work = build.appending(path: "guest-xcode-mcp-proof-\(token)")
             try files.createDirectory(
                 at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

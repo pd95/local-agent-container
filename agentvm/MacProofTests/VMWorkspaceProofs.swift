@@ -103,7 +103,7 @@ extension VMGuestCommandProofTests {
             echo after >&4 || exit 3
             if /bin/echo after >&3; then echo old-write; else echo revoked; fi
             rm "/tmp/$2"
-            test ! -L Saved && test ! -e "/Volumes/My Shared Files/$1" || exit 4
+            test ! -L Saved && test ! -e "\(GuestSharedFiles.volume.path)/$1" || exit 4
             cat Other/marker
             """
         let exec = ["exec", "--name", name, "--", "/bin/sh", "-c"]
@@ -324,7 +324,7 @@ extension VMGuestCommandProofTests {
             let prepare = """
                 mkdir -p "$HOME/workspace/Local"
                 echo local > "$HOME/workspace/Local/marker"
-                test ! -e "$HOME/workspace/Reading" && test ! -e "/Volumes/My Shared Files/Reading"
+                test ! -e "$HOME/workspace/Reading" && test ! -e "\(GuestSharedFiles.volume.path)/Reading"
                 """
             let local = try await command(exec + [prepare], in: library)
             try #require(local.status == 0, "\(local.diagnostics)")

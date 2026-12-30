@@ -445,13 +445,14 @@ After a Mac editor saves a shared source file, a fresh guest read may briefly
 return the old bytes or report a missing file. This can happen with both
 atomic replacement and in-place writes. Before rebuilding, compare the bytes
 from the guest with the saved file on the Mac. Use `vm share verify` above
-or run the following example from the Mac folder of a traditional share
-named `Project`.
+or run the following example from the Mac project folder. Set `guest_project`
+to the verified absolute Guest path from `vm share list`. For a traditional
+share use its path under **My Shared Files**.
 
 ```bash
 (
   set -o pipefail
-  if /path/to/agentctl vm exec --name "$vm" -- /bin/cat '/Volumes/My Shared Files/Project/Example.swift' </dev/null |
+  if /path/to/agentctl vm exec --name "$vm" -- /bin/cat "$guest_project/Example.swift" </dev/null |
     /usr/bin/cmp -s Example.swift -
   then
     printf '%s\n' 'Files match.'

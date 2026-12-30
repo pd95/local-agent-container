@@ -66,7 +66,7 @@ struct GuestWorkspaceLinks {
     init(
         home: URL = FileManager.default.homeDirectoryForCurrentUser, preferences: UserDefaults = .standard,
         visible: @escaping () -> Set<String> = {
-            let volume = GuestDeveloperToolsJob.guestVolume.path
+            let volume = GuestSharedFiles.volume.path
             return Set((try? FileManager.default.contentsOfDirectory(atPath: volume)) ?? [])
         },
         verify: @escaping (GuestWorkspace.Project) -> Bool = { project in

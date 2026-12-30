@@ -11,7 +11,7 @@ enum GuestWorkspace {
 
         var backing: UUID { connection ?? id }
         var mountName: String { "AgentVM Project " + backing.uuidString }
-        var target: String { GuestDeveloperToolsJob.guestVolume.path + "/" + mountName }
+        var target: String { GuestSharedFiles.volume.path + "/" + mountName }
         var valid: Bool {
             !name.isEmpty && name.utf8.count <= 255 && name != "." && name != ".."
                 && name == name.trimmingCharacters(in: .whitespacesAndNewlines)

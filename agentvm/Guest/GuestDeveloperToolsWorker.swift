@@ -10,8 +10,6 @@ enum GuestDeveloperToolsWorker {
     static func installerShare(for id: UUID) -> URL {
         GuestInstallerWire.directory.appending(path: id.uuidString)
     }
-    nonisolated static let mountedApp = GuestDeveloperToolsJob.guestVolume
-        .appending(path: "AgentVM Setup/AgentVM-Guest.app", directoryHint: .isDirectory)
 
     static func progressFile(_ id: UUID) -> URL {
         URL(filePath: "/private/var/run/local.agentctl.developer-tools-\(id.uuidString).json")
@@ -174,7 +172,7 @@ enum GuestDeveloperToolsWorker {
             work=$(/usr/bin/mktemp -d /private/var/tmp/agentvm-tools.XXXXXXXX)
             trap '/bin/rm -rf "$work"' 0
             app="$work/AgentVM-Guest.app"
-            /bin/cp -RP '\(mountedApp.path)' "$app"
+            /bin/cp -RP '\(GuestSharedFiles.setupApp.path)' "$app"
             worker="$app/Contents/MacOS/AgentVM-Guest"
             [ -d "$app" ] && [ ! -L "$app" ] && [ -f "$worker" ] && [ ! -L "$worker" ]
             /usr/bin/codesign --verify --strict -R='cdhash H"\(executable.codeHash)"' "$app"
@@ -440,7 +438,8 @@ enum GuestDeveloperToolsWorker {
         var selfCode: SecCode?
         var mountedCode: SecStaticCode?
         guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode,
-            SecStaticCodeCreateWithPath(mountedApp as CFURL, [], &mountedCode) == errSecSuccess, let mountedCode,
+            SecStaticCodeCreateWithPath(GuestSharedFiles.setupApp as CFURL, [], &mountedCode) == errSecSuccess,
+            let mountedCode,
             SecStaticCodeCheckValidity(mountedCode, SecCSFlags(rawValue: kSecCSStrictValidate), nil) == errSecSuccess
         else { throw GuestDeveloperToolsError("Open the current AgentVM-Guest from the VM’s setup share.") }
         let identity = try signingIdentity(mountedCode)
@@ -452,7 +451,7 @@ enum GuestDeveloperToolsWorker {
         else {
             throw GuestDeveloperToolsError("Choose Update Guest… in Manager to match the signed installer build.")
         }
-        let url = mountedApp.appending(path: "Contents/MacOS/AgentVM-Guest")
+        let url = GuestSharedFiles.setupExecutable
         let (file, size) = try GuestDeveloperToolsJob.openFile(url)
         defer { try? file.close() }
         return (codeHash, try GuestDeveloperToolsJob.digest(of: file, bytes: size))

@@ -79,7 +79,7 @@ enum GuestCodexMigration {
     }
 
     static func share(_ name: String, for request: Request) -> URL {
-        GuestDeveloperToolsJob.guestVolume.appending(path: shareName(name, for: request), directoryHint: .isDirectory)
+        GuestSharedFiles.volume.appending(path: shareName(name, for: request), directoryHint: .isDirectory)
     }
 
     static func read<Value: Decodable>(_ type: Value.Type, at url: URL, limit: Int = 4096) throws -> Value {

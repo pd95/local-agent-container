@@ -4,7 +4,7 @@ import Foundation
 enum GuestInstallerWire {
     static let port: UInt32 = 51811
     static let responseLimit = 60_000
-    static let directory = GuestDeveloperToolsJob.guestVolume.appending(path: "AgentVM Setup/installers")
+    static let directory = GuestSharedFiles.setup.appending(path: "installers", directoryHint: .isDirectory)
 
     enum Operation: Codable, Sendable {
         case catalog

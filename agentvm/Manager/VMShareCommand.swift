@@ -50,7 +50,7 @@ struct VMShareStatus {
     }
 
     var mountPath: String {
-        GuestDeveloperToolsJob.guestVolume.path + "/" + (boot?.mountName(for: folder) ?? folder.mountName)
+        GuestSharedFiles.volume.path + "/" + (boot?.mountName(for: folder) ?? folder.mountName)
     }
     var lifetime: String {
         if saved { return "Saved" }

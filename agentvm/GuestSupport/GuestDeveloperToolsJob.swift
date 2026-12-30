@@ -160,8 +160,7 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
     static let additionalFilesName = "Additional Files"
     static let filename = ".request.json"
     static let maximumRequestBytes = 2048
-    static let guestVolume = URL(filePath: "/Volumes/My Shared Files", directoryHint: .isDirectory)
-    static let guestShare = guestVolume.appending(path: shareName, directoryHint: .isDirectory)
+    static let guestShare = GuestSharedFiles.volume.appending(path: shareName, directoryHint: .isDirectory)
 
     let id: UUID
     let media: [Media]
@@ -239,13 +238,13 @@ struct GuestDeveloperToolsJob: Codable, Equatable, Sendable {
         var volume = statfs()
         var folder = statfs()
         var info = stat()
-        guard statfs(guestVolume.path, &volume) == 0,
+        guard statfs(GuestSharedFiles.volume.path, &volume) == 0,
             statfs(directory.path, &folder) == 0, lstat(directory.path, &info) == 0,
             info.st_mode & S_IFMT == S_IFDIR, memcmp(&volume.f_fsid, &folder.f_fsid, MemoryLayout<fsid_t>.size) == 0
         else { throw GuestDeveloperToolsError("The installer is not on the AgentVM VirtioFS share.") }
         let type = mountText(volume.f_fstypename)
         let mount = mountText(volume.f_mntonname)
-        guard type == "AppleVirtIOFS", mount == guestVolume.path else {
+        guard type == "AppleVirtIOFS", mount == GuestSharedFiles.volume.path else {
             throw GuestDeveloperToolsError("Unexpected installer mount (\(type) at \(mount)).")
         }
     }

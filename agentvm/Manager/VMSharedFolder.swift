@@ -3,7 +3,7 @@ import Foundation
 import Virtualization
 
 struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
-    static let setupName = "AgentVM Setup"
+    static let setupName = GuestSharedFiles.setupName
     static let minimumGuestMajor = 13
 
     static func supported(in release: String) -> Bool {
