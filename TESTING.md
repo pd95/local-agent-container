@@ -577,7 +577,13 @@ interactive Codex validation, or image/toolchain verification that is not yet au
 
 Run the portable-state and native migration tests with Python 3.11 or newer.
 The compressed fixtures require an available Zstandard decoder. The native
-test uses the `codex` executable on `PATH` and skips unless it is 0.175.0.
+test uses the `codex` executable on `PATH`. Run it once per target version
+(0.175.0, 0.179.0 and 0.180.0). The two newer versions also exercise mixed
+legacy and paginated histories, archived compressed rollouts, inherited
+prefixes and resume on a disposable restored home. Install `libzstd` to
+generate the compressed native fixture.
+On Linux this test runs the guest import script. Other hosts extract the
+prepared archive directly before checking list, read and resume.
 
 ```bash
 python3 -B tests/test-codex-state.py
@@ -585,8 +591,8 @@ python3 -B tests/test-codex-state-native.py
 ```
 
 On macOS, run the focused host round trip with an `agent-plain` image containing
-Codex 0.175.0. Set `AGENTCTL_TEST_CODEX_STATE_IMAGE` to use another fixture image
-with the pinned version.
+one of these versions. Set `AGENTCTL_TEST_CODEX_STATE_IMAGE` to use another
+fixture image. The test selects the exact version reported by the source image.
 
 ```bash
 bash tests/run-tests.sh --tier full --filter test_codex_state_migration_round_trip

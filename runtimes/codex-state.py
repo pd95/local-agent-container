@@ -79,7 +79,7 @@ def parse_args(argv):
             operation_cli.add_argument("--dry-run", action="store_true")
         else:
             operation_cli.add_argument("--native", action="store_true", help="compare history through Codex App Server")
-            operation_cli.add_argument("--codex-bin", help="trusted Codex 0.175.0 executable")
+            operation_cli.add_argument("--codex-bin", help="trusted Codex executable matching the plan version")
     operation_cli = operations.add_parser("prepare-restore")
     operation_cli.add_argument("--plan", type=Path, required=True)
     operation_cli.add_argument("--out", type=Path, required=True)

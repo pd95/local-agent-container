@@ -1031,7 +1031,7 @@ state_import() {
 
 state_import_codex_history() (
   local codex_dir="$HOME/.codex" scratch="" archive="" path="" codex_command=""
-  local installed=0 previous="" initial="" current=""
+  local installed=0 previous="" initial="" current="" version="" installed_version=""
 
   state_restore_home_digest() {
     if [ -L "$1" ]; then
@@ -1071,8 +1071,7 @@ state_import_codex_history() (
     die "Codex history restore requires the default SQLite home"
   fi
   state_restore_check_writers
-  codex_command="$(runtime_command_path codex)" || die "Install Codex 0.175.0 in the target"
-  [ "$("$codex_command" --version)" = "codex-cli 0.175.0" ] || die "This bundle requires Codex 0.175.0"
+  codex_command="$(runtime_command_path codex)" || die "Install the plan's Codex version in the target"
   state_restore_check_fresh
   initial="$(state_restore_home_digest "$codex_dir")" || die "Unable to snapshot the target Codex home"
   state_restore_check_fresh
@@ -1101,7 +1100,7 @@ state_import_codex_history() (
   while IFS= read -r path; do
     case "$path/" in *'/../'*|*'/./'*|*'//'*|*\\*) die "Unsafe path in Codex history archive" ;; esac
     case "$path" in
-      .codex/sessions/*|.codex/archived_sessions/*|.codex/attachments/*|.codex/session_index.jsonl|.codex/state_5.sqlite|.codex/thread_history_1.sqlite|agentctl-codex.sha256) ;;
+      .codex/sessions/*|.codex/archived_sessions/*|.codex/attachments/*|.codex/session_index.jsonl|.codex/state_5.sqlite|.codex/thread_history_1.sqlite|agentctl-codex.sha256|agentctl-codex.version) ;;
       *) die "Unexpected file in Codex history archive" ;;
     esac
   done <"$scratch/members"
@@ -1123,6 +1122,19 @@ state_import_codex_history() (
     || die "The Codex history archive is missing its SQLite stores"
   (CDPATH= cd -- "$scratch/new" && sha256sum -c agentctl-codex.sha256 >/dev/null) \
     || die "Codex history checksum failed"
+  [ -f "$scratch/new/agentctl-codex.version" ] || die "Missing Codex history version"
+  version="$(cat "$scratch/new/agentctl-codex.version")"
+  case "$version" in
+    0.175.0|0.179.0|0.180.0) ;;
+    *) die "Unsupported Codex history version" ;;
+  esac
+  printf '%s\n' "$version" | cmp -s - "$scratch/new/agentctl-codex.version" || die "Invalid Codex history version"
+  # Even --version can create helper aliases under CODEX_HOME/tmp.
+  # Keep those writes outside both the target snapshot and the staged home.
+  mkdir "$scratch/probe"
+  installed_version="$(HOME="$scratch/probe" CODEX_HOME="$scratch/probe" CODEX_SQLITE_HOME="$scratch/probe" \
+    "$codex_command" --version)" || die "Unable to check the target Codex version"
+  [ "$installed_version" = "codex-cli $version" ] || die "This bundle requires Codex $version"
 
   state_restore_check_writers
   current="$(state_restore_home_digest "$codex_dir")" || die "Unable to recheck the target Codex home"

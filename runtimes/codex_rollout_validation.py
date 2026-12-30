@@ -172,9 +172,11 @@ def rollout_diagnostics(rollouts, selected, strict):
     scoped = {}
     for name, header in headers.items():
         if name in selected:
-            thread = selected[name]
-            if header.get("id") != thread or header.get("history_mode") != "paginated":
+            thread, mode = selected[name]
+            if header.get("id") != thread or header.get("history_mode", "legacy") != mode:
                 issues["indexed_rollout_header_mismatch", "error"] += 1
+            if mode == "legacy" and header.get("history_base") is not None:
+                issues["invalid_inherited_rollout_reference", "error"] += 1
             account_header = header
             identifier = physical_rollout_id(name)
             if isinstance(thread, str) and identifier is not None and identifier != thread.lower() and not header.get("account_scoped"):

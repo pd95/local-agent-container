@@ -147,12 +147,9 @@ def database_summary(path):
         ).fetchall()
         migrations = []
         if "_sqlx_migrations" in tables:
-            migrations = [
-                (version, checksum.hex())
-                for version, checksum in db.execute(
-                    "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version"
-                )
-            ]
+            records = db.execute("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version").fetchall()
+            if all(success == 1 for _, _, success in records):
+                migrations = [(version, checksum.hex()) for version, checksum, _ in records]
         return {
             "max_migration": migrations[-1][0] if migrations else None,
             "migration_fingerprint": hashlib.sha256(json_bytes(migrations)).hexdigest() if migrations else None,
@@ -273,7 +270,7 @@ def summarize(codex, sqlite, original_home, *, show_paths=False, strict_rollouts
     working_directories = Counter()
     archived_directories = Counter()
     paginated = set()
-    selected_paginated = {}
+    selected = {}
     missing = 0
     placement_mismatch = 0
     for thread_id, value, cwd, archived, mode, version in rows:
@@ -288,8 +285,10 @@ def summarize(codex, sqlite, original_home, *, show_paths=False, strict_rollouts
         physical = matching_rollout(rollouts, relative)
         if mode == "paginated":
             paginated.add((physical_rollout_id(physical) if physical else None) or thread_id)
-            if physical:
-                selected_paginated[physical] = thread_id
+        if physical:
+            if physical in selected:
+                diagnostics.append({"code": "shared_indexed_rollout", "severity": "error"})
+            selected[physical] = (thread_id, mode)
         if not physical:
             missing += 1
         elif physical.startswith("archived_sessions/") != bool(archived):
@@ -341,7 +340,7 @@ def summarize(codex, sqlite, original_home, *, show_paths=False, strict_rollouts
         diagnostics.append({"code": "unknown_history_mode", "severity": "error"})
     if backfill_complete is False:
         diagnostics.append({"code": "metadata_backfill_pending", "severity": "warning"})
-    diagnostics.extend(rollout_diagnostics(rollouts, selected_paginated, strict_rollouts))
+    diagnostics.extend(rollout_diagnostics(rollouts, selected, strict_rollouts))
     return report
 
 

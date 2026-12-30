@@ -910,7 +910,7 @@ echo backup-image-rootfs-valid
 
 test_codex_state_migration_round_trip() {
   begin_test "Codex state migration captures managed backups, preserves directory access, and restores into a fresh container"
-  local source target workdir sources destination backup_image report
+  local source target workdir sources destination backup_image report version
   local image="${AGENTCTL_TEST_CODEX_STATE_IMAGE:-agent-plain}"
   local mount_check
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
@@ -938,10 +938,10 @@ test_codex_state_migration_round_trip() {
   run_capture "$AGENTCTL" run --name "$source" --image "$image" --workdir "$workdir" \
     --mount "$sources:/mnt/migration-sources:ro" --mount "$destination:/mnt/migration-output:rw" --cmd bash -ec '
     version="$(codex --version)"
-    if [ "$version" != "codex-cli 0.175.0" ]; then
-      printf "Expected Codex 0.175.0 in the fixture image, got %s\n" "$version" >&2
-      exit 1
-    fi
+    case "$version" in
+      "codex-cli 0.175.0"|"codex-cli 0.179.0"|"codex-cli 0.180.0") ;;
+      *) printf "Unsupported Codex fixture version %s\n" "$version" >&2; exit 1 ;;
+    esac
     archive="$HOME/.codex/sessions/2025/01/03"
     mkdir -p "$archive"
     cat >"$archive/rollout-2025-01-03T12-00-00-018ccb8b-4560-7000-8000-000000000001.jsonl" <<\EOF
@@ -953,6 +953,7 @@ test_codex_state_migration_round_trip() {
 EOF
     set -o pipefail
     codex migrate-rollouts --apply --json | jq -e ".outcomes | length == 1 and all(.[]; .status == \"migrated\")"
+    printf "%s\n" "${version#codex-cli }" > /mnt/migration-output/codex-version
   '
   assert_status 0
 
@@ -974,9 +975,10 @@ EOF
   run_capture "$AGENTCTL" state backup --image "$backup_image" --out "$sources/image.tar"
   assert_status 0
 
-  jq -n '{
+  version="$(cat "$destination/codex-version")"
+  jq -n --arg version "$version" '{
     schema_version: 1, runtime: "codex",
-    target: {base:"empty",output:"migration-output",codex_version:"0.175.0",guest_codex_home:"/home/coder/.codex"},
+    target: {base:"empty",output:"migration-output",codex_version:$version,guest_codex_home:"/home/coder/.codex"},
     sources: [{id:"fixture",path:"sources/image.tar",path_mappings:[{from:"/workdir",to:"/mnt/migration-output"}]}]
   }' >"$workdir/migration.json"
   run_capture "$AGENTCTL" state migrate plan --manifest "$workdir/migration.json" --out "$workdir/plan.json"

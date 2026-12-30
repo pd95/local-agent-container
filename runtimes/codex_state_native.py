@@ -22,13 +22,13 @@ THREAD_SOURCE_KINDS = (
 
 def rebase_for_read(stage, original):
     with open_staged_database(stage / "sqlite/state_5.sqlite") as db, db:
-        threads = db.execute("SELECT id, rollout_path, cwd, project_id FROM threads ORDER BY id").fetchall()
-        for thread, rollout, _, _ in threads:
+        threads = db.execute("SELECT id, rollout_path, cwd, project_id, history_mode FROM threads ORDER BY id").fetchall()
+        for thread, rollout, _, _, _ in threads:
             relative = stored_rollout_relative(rollout, original)
             if relative is None:
                 raise StateError("Cannot rebase a rollout for native verification")
             db.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(stage / "codex" / relative), thread))
-    return [(thread, cwd, project) for thread, _, cwd, project in threads]
+    return [(thread, cwd, project, mode) for thread, _, cwd, project, mode in threads]
 
 
 def enqueue_messages(stdout, messages):
@@ -113,10 +113,15 @@ def pages(call, method, params):
         used.add(cursor)
 
 
-def history_digest(call, thread, cwd, project):
-    result = call("thread/read", {"threadId": thread, "includeTurns": False})["thread"]
+def history_digest(call, thread, cwd, project, mode):
+    legacy = mode == "legacy"
+    result = call("thread/read", {"threadId": thread, "includeTurns": legacy})["thread"]
     if (result["id"], result["cwd"], result.get("projectId")) != (thread, cwd, project):
         raise StateError("App Server read differs from the expected thread metadata")
+    # Legacy threads have no item projection. Only the full read includes
+    # their conversation, while paginated histories need both cursor lists.
+    if legacy:
+        return hashlib.sha256(json_bytes(result["turns"])).hexdigest()
     digest = hashlib.sha256()
     for turn in pages(call, "thread/turns/list", {"threadId": thread}):
         digest.update(json_bytes(turn))
@@ -141,7 +146,7 @@ def list_native_threads(call, **filters):
 
 
 def verify_filtered_lists(call, target):
-    metadata = {thread: (cwd, project) for thread, cwd, project in target}
+    metadata = {thread: (cwd, project) for thread, cwd, project, _ in target}
     listed = list_native_threads(call)
     for (thread, _), assignment in listed.items():
         if metadata.get(thread) != assignment:
@@ -159,7 +164,7 @@ def verify_filtered_lists(call, target):
 def verify_native(binary, stage, guest_home, sources):
     target = rebase_for_read(stage, guest_home)
     with app_server(binary, stage) as call:
-        expected = {thread: history_digest(call, thread, cwd, project) for thread, cwd, project in target}
+        expected = {thread: history_digest(call, thread, cwd, project, mode) for thread, cwd, project, mode in target}
         listed = verify_filtered_lists(call, target)
         visible = {
             thread["id"] for thread in pages(call, "thread/list", {"currentAccountOnly": True})
@@ -172,14 +177,14 @@ def verify_native(binary, stage, guest_home, sources):
             threads = rebase_for_read(home, manifest["original_codex_home"])
             with app_server(binary, home) as call:
                 listed_at_source.update(list_native_threads(call))
-                for thread, cwd, project in threads:
-                    if history_digest(call, thread, cwd, project) != expected.pop(thread, None):
+                for thread, cwd, project, mode in threads:
+                    if history_digest(call, thread, cwd, project, mode) != expected.pop(thread, None):
                         raise StateError("App Server conversation content differs from the source")
     if expected:
         raise StateError("A thread in the candidate has no verified source")
     if listed != listed_at_source:
         raise StateError("App Server listing differs from the source histories")
-    indexed_ids = {thread for thread, _, _ in target}
+    indexed_ids = {thread for thread, _, _, _ in target}
     listed_ids = {thread for thread, _ in listed}
     return {
         "native_threads_verified": len(target),
