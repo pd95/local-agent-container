@@ -36,7 +36,7 @@ extension GuestInstallationQueue {
         var result = Display()
         for job in visibleJobs {
             switch job.state {
-            case .running where job.progress?.phase == .attention:
+            case .running where job.progress?.phase == .attention && job.progress?.preparingXcode != true:
                 result.attention.append(job)
             case .running, .checking, .downloading:
                 result.active.append(job)
@@ -146,7 +146,7 @@ struct GuestInstallationQueueView: View {
     }
 
     private var xcodeCheckPending: Bool {
-        queue.waiting.contains(where: \.firstLaunchCheck) || queue.running?.firstLaunchCheck == true
+        queue.waiting.contains(where: \.firstLaunchCheck) || queue.running?.target.tool == .xcode
     }
 
     private func status(_ job: GuestInstallationQueue.Job) -> String {
@@ -191,7 +191,7 @@ struct GuestInstallationQueueView: View {
             Button("Cancel") { edit(.cancel(job.id)) }
                 .disabled(job.cancelRequested == true || stopped)
         case .interrupted:
-            Button("Check Installation") { edit(.check(job.id)) }
+            Button(job.xcodeAgreement == nil ? "Check Installation" : "Check First Launch") { edit(.check(job.id)) }
                 .disabled(queue.running != nil || stopped)
             if job.checkInconclusive == true, job.xcodeAgreement == nil {
                 Button("Retry…") { retryUnverified = job }
@@ -208,7 +208,7 @@ struct GuestInstallationQueueView: View {
                 Button("Check Installation") { edit(.check(job.id)) }.disabled(stopped || queue.running != nil)
             }
             if let installed = job.expectedXcode, job.superseded != true, job.xcodeAgreement != nil {
-                Button("Check Installation") { edit(.check(job.id)) }
+                Button("Check First Launch") { edit(.check(job.id)) }
                     .disabled(queue.running != nil || stopped)
                 Button(stopped ? "Finish Setup on Next Startup" : "Finish Setup") { edit(.finishXcode(job.id)) }
                     .help("Verify Xcode \(installed.version) (\(installed.build)) and finish setup in Guest.")

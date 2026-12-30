@@ -105,7 +105,7 @@ struct VMDeveloperToolsProofTests {
             try writeCredential(password, to: credential)
             result = try await inspectManager(
                 record, library: work.library, tool: .xcode, installer: "Xcode_27.3.xip",
-                deadline: ContinuousClock.now + .seconds(230))
+                deadline: ContinuousClock.now + .seconds(1200))
         } catch {
             try work.removeVerifiedLibrary(matching: checkpoint)
             throw error

@@ -375,8 +375,8 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     var failed = progress
                     failed.phase = .failed
                     report(failed)
-                    return false
                 }
+                return false
             }
         }
         report(progress)
@@ -846,7 +846,9 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
             case .checkNativeInstall(let id, let manifest):
                 // A VM socket identifies the VM, not the calling process. Return status only.
                 guard let active, active.session == request.session, active.progress.request == id,
-                    active.progress.phase == .attention, let deadline, .now < deadline,
+                    active.progress.phase == .attention
+                        || (active.progress.phase == .verifying && active.progress.approvalTool == .xcode),
+                    let deadline, .now < deadline,
                     queueSupported(), workerAvailable(), let job = try queue?.read().running,
                     job.state == .running, job.attempt == id, job.boot == boot, job.session == request.session,
                     job.needsInstallerBuild, job.media?.id == active.progress.item,
@@ -855,24 +857,41 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     nativeManifest?.id == id, nativeManifest?.digest == manifest
                 else { return .failed("This installation is no longer current. Review it again in Manager.") }
                 return .accepted
-            case .attention(let id):
-                guard var active, active.session == request.session, active.progress.request == id,
-                    active.progress.phase == .installing || active.progress.phase == .verifying
+            case .attention(let id, let preparing):
+                guard var active, active.session == request.session, active.progress.request == id else {
+                    return .failed("The installer request ended.")
+                }
+                if active.progress.phase == .attention, active.progress.preparingXcode == true,
+                    preparing == false
+                {
+                    active.progress.preparingXcode = nil
+                    self.active = active
+                    publish(active.progress)
+                    return .accepted
+                }
+                guard active.progress.phase == .installing || active.progress.phase == .verifying,
+                    preparing != true || active.progress.approvalTool == .xcode
                 else { return .failed("The installer request ended.") }
                 active.progress.phase = .attention
+                active.progress.preparingXcode = preparing
                 self.active = active
                 deadline = .now + .seconds(6700)
                 publish(active.progress)
                 return .accepted
             case .continuing(let id):
                 guard var active, active.session == request.session, active.progress.request == id,
-                    active.progress.phase == .attention, let deadline, .now < deadline
+                    let deadline, .now < deadline
                 else { return .failed("The installer request ended.") }
+                if active.progress.phase == .verifying, active.progress.approvalTool == .xcode {
+                    return .accepted
+                }
+                guard active.progress.phase == .attention else { return .failed("The installer request ended.") }
                 active.progress.phase = .verifying
+                active.progress.preparingXcode = nil
                 self.active = active
                 publish(active.progress)
                 return .accepted
-            case .xcodeInstalled(let id, let build):
+            case .xcodeInstalled(let id, let build, let step):
                 let job = try queue?.read().running
                 guard var active, active.session == request.session, active.progress.request == id,
                     active.progress.phase == .verifying, job?.attempt == id,
@@ -880,6 +899,7 @@ final class VMInstallerService: NSObject, @preconcurrency VZVirtioSocketListener
                     job?.expectedXcode == nil || job?.expectedXcode == build
                 else { return .failed("The installed Xcode changed. Check First Launch in Guest.") }
                 active.progress.xcodeBuild = build
+                active.progress.xcodeStep = step
                 self.active = active
                 return publish(active.progress) ? .accepted : .failed("Could not save the installed Xcode build.")
             case .finish(

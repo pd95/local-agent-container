@@ -172,32 +172,36 @@ struct GuestAppleToolInstallers {
         return (app, codeHash)
     }
 
-    func installXcode(_ candidate: URL, codeHash: String, owner: uid_t) throws -> GuestDeveloperToolsReport.Result {
+    func installXcode(
+        _ candidate: URL, codeHash: String, owner: uid_t, authorize: () throws -> Void
+    ) throws -> GuestXcodeBuild {
         let destination = URL(filePath: "/Applications/Xcode.app", directoryHint: .isDirectory)
         var source = stat()
-        guard Self.validCodeHash(codeHash), lstat(candidate.path, &source) == 0,
+        guard geteuid() == 0, Self.validCodeHash(codeHash), lstat(candidate.path, &source) == 0,
             source.st_uid == owner, source.st_mode & S_IFMT == S_IFDIR, candidate.pathExtension == "app"
         else { throw GuestDeveloperToolsError("The prepared Xcode application changed.") }
         var existing = stat()
         if lstat(destination.path, &existing) == 0 || errno != ENOENT {
             guard existing.st_mode & S_IFMT == S_IFDIR,
-                let (version, build) = try? verifyXcode(destination, codeHash: codeHash)
+                let installed = try? verifiedBuild(codeHash: codeHash, elevated: true)
             else {
                 throw GuestDeveloperToolsError("Move the existing Xcode.app aside before installing another version.")
             }
-            return .init(tool: .xcode, version: version, build: build)
+            return installed
         }
         let protected = commands.work.appending(path: "Verified-Xcode.app", directoryHint: .isDirectory)
         _ = try commands.run("/bin/cp", ["-cRP", candidate.path, protected.path], timeout: nil)
+        try GuestXcodeSetup.protectCopy(protected)
         let (version, build) = try verifyXcode(protected, codeHash: codeHash)
-        guard renamex_np(protected.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
-            throw GuestDeveloperToolsError("Could not place Xcode in Applications without replacing another copy.")
-        }
-        return .init(tool: .xcode, version: version, build: build)
+        guard let build else { throw GuestDeveloperToolsError("Could not verify the installed Xcode build.") }
+        let signed = GuestXcodeBuild(version: version, build: build, codeHash: codeHash)
+        guard signed.isValid else { throw GuestDeveloperToolsError("The Xcode signature changed.") }
+        try GuestXcodeSetup.place(protected, at: destination, authorize: authorize)
+        return signed
     }
 
     func verifyXcode(
-        _ app: URL, codeHash: String? = nil, timeout: Duration = .seconds(60)
+        _ app: URL, codeHash: String? = nil, timeout: Duration = .seconds(300)
     ) throws -> (version: String, build: String?) {
         var requirement = "-R=anchor apple and identifier \"com.apple.dt.Xcode\""
         if let codeHash { requirement += " and cdhash H\"\(codeHash)\"" }
@@ -219,18 +223,9 @@ struct GuestAppleToolInstallers {
 
     func verifiedBuild(codeHash: String, elevated: Bool) throws -> GuestXcodeBuild {
         let app = GuestSetupXcode.application
-        let executable = app.appending(path: "Contents/Developer/usr/bin/xcodebuild")
         if elevated {
             guard geteuid() == 0 else { throw GuestDeveloperToolsError("Approve Xcode setup in Guest.") }
-            var path = app
-            for component in ["", "Contents", "Developer", "usr", "bin", "xcodebuild"] {
-                if !component.isEmpty { path.append(path: component) }
-                var info = stat()
-                let expected = path == executable ? S_IFREG : S_IFDIR
-                guard lstat(path.path, &info) == 0, info.st_uid == 0,
-                    info.st_mode & S_IFMT == expected, info.st_mode & 0o022 == 0
-                else { throw GuestDeveloperToolsError("Check the ownership of Xcode.app in Applications.") }
-            }
+            try GuestXcodeSetup.verifyExecutablePath(app)
         }
         guard Self.validCodeHash(codeHash) else { throw GuestDeveloperToolsError("The Xcode signature changed.") }
         let (version, build) = try verifyXcode(app, codeHash: codeHash)

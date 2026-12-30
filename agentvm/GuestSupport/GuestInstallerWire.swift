@@ -27,10 +27,10 @@ enum GuestInstallerWire {
             request: UUID, version: String?, manual: Bool = false, verified: Bool = false,
             needsFirstLaunch: Bool = false, build: String? = nil, xcodeBuild: GuestXcodeBuild? = nil,
             setupProblem: String? = nil)
-        case attention(request: UUID)
+        case attention(request: UUID, preparingXcode: Bool? = nil)
         case checkNativeInstall(request: UUID, manifest: String)
         case continuing(request: UUID)
-        case xcodeInstalled(request: UUID, build: GuestXcodeBuild)
+        case xcodeInstalled(request: UUID, build: GuestXcodeBuild, step: GuestXcodeSetup.Step? = nil)
     }
 
     struct Request: Codable, Sendable {
@@ -121,6 +121,8 @@ enum GuestInstallerWire {
         var setupProblem: String?
         var mediaFailure: MediaFailure?
         var approvalTool: GuestDeveloperTool?
+        var preparingXcode: Bool?
+        var xcodeStep: GuestXcodeSetup.Step?
 
         var busy: Bool { phase != .complete && phase != .failed && phase != .manual }
 
@@ -130,9 +132,12 @@ enum GuestInstallerWire {
             case .preparing: return "Preparing installer…"
             case .installing: return "Installing in Guest…"
             case .attention:
+                if preparingXcode == true { return "Preparing the Xcode archive in Guest…" }
                 if let approvalTool { return "Approve \(approvalTool.title) in Guest." }
                 return "Open Console to continue in Guest."
-            case .verifying: return "Verifying installation…"
+            case .verifying:
+                if approvalTool == .xcode { return xcodeStep?.title ?? "Installing and verifying Xcode…" }
+                return "Verifying installation…"
             case .complete:
                 if needsFirstLaunch == true { return "Open Xcode to finish setup." }
                 return version.map { "Installed \($0)" } ?? "Installed"

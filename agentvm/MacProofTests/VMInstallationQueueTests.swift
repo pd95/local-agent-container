@@ -607,6 +607,65 @@ struct VMInstallationQueueTests {
         #expect(probe.next?.media == other)
     }
 
+    @Test func interruptedXcodeRecheckTargetsOnlyTheOriginalSignedAttempt() throws {
+        let installed = GuestXcodeBuild(version: "27.3", build: "27C47", codeHash: String(repeating: "e", count: 40))
+        let boot = UUID()
+        var queue = GuestInstallationQueue(vm: UUID())
+        for digest in ["a", "b"] {
+            let item = GuestInstallerItem(
+                id: String(repeating: digest, count: 64), name: "Xcode.xip", version: nil, bytes: 55, kind: .xcode)
+            try queue.edit(.install(item), revision: queue.revision)
+            let claimed = queue.claim(boot: boot, session: session)
+            let job = try #require(claimed)
+            let attempt = try #require(job.attempt)
+            #expect(job.xcodeSetupSummary == "Installing…")
+            queue.record(
+                .init(request: attempt, item: item.id, phase: .verifying, xcodeBuild: installed, xcodeStep: .checking),
+                session: session)
+            let checkpoint = try #require(queue.running)
+            #expect(checkpoint.xcodeSetupSummary == "27.3 (27C47)")
+            #expect(checkpoint.expectedXcode == installed && queue.firstLaunchJob?.id != checkpoint.id)
+            queue.record(.init(request: attempt, item: item.id, phase: .failed), session: session)
+        }
+        let original = try #require(queue.jobs.first)
+        let otherAttempt = try #require(queue.jobs.last)
+        #expect(original.expectedXcode == installed && original.needsFirstLaunch == true)
+        try queue.edit(.add(other, after: original.id), revision: queue.revision)
+        let hashMismatch = GuestXcodeBuild(
+            version: installed.version, build: installed.build, codeHash: String(repeating: "c", count: 40))
+        for result in [
+            GuestInstallationQueue.Observation.signedXcode(hashMismatch, ready: true),
+            .xcode(version: installed.version, build: installed.build, ready: true),
+            .signedXcode(installed, ready: false),
+            .signedXcode(installed, ready: true),
+        ] {
+            let open = if case .signedXcode(_, ready: false) = result { true } else { false }
+            try queue.edit(open ? .openXcodeForSetup : .checkXcode, revision: queue.revision)
+            let claimed = queue.claim(boot: boot, session: session)
+            let check = try #require(claimed)
+            let attempt = try #require(check.attempt)
+            let token = try #require(check.check)
+            #expect((check.launchForSetup == true) == open)
+            let repeated = queue.claim(boot: boot, session: session)
+            #expect(repeated?.launchForSetup != true && repeated?.check == token)
+            #expect(check.id == original.id && attempt == original.attempt && queue.jobs.count == 3)
+            #expect(throws: GuestDeveloperToolsError.self) {
+                try queue.checked(job: original.id, attempt: attempt, check: UUID(), session: session, result: result)
+            }
+            try queue.checked(job: original.id, attempt: attempt, check: token, session: session, result: result)
+            #expect(queue.jobs[1] == otherAttempt)
+            if case .signedXcode(installed, ready: true) = result {
+                #expect(queue.jobs[0].state == .verified && queue.jobs[0].progress?.phase == .complete)
+                #expect(queue.next?.media == other && queue.firstLaunchJob?.id == otherAttempt.id)
+            } else {
+                #expect(queue.next == nil && queue.firstLaunchJob?.id == original.id)
+                if case .signedXcode(hashMismatch, ready: true) = result {
+                    #expect(queue.jobs[0].state == .interrupted && queue.jobs[0].expectedXcode == installed)
+                }
+            }
+        }
+    }
+
     @Test func checksXcodeWithoutMediaAndResolvesOnlyTheMatchingBuild() throws {
         var queue = GuestInstallationQueue(vm: UUID())
         let boot = UUID()
@@ -1191,6 +1250,30 @@ struct VMInstallationQueueTests {
         }
         #expect(media.xcodeAgreement == media.digest)
         let installed = GuestXcodeBuild(version: "27.3", build: "27C47", codeHash: String(repeating: "e", count: 40))
+        let staged = storage.setup.appending(path: "installers").appending(path: attempt.uuidString)
+        let request = try GuestDeveloperToolsJob.read(from: staged, id: attempt)
+        let status = GuestInstallerWire.Operation.checkNativeInstall(request: attempt, manifest: request.digest)
+        let preparation = GuestInstallerWire.Operation.attention(request: attempt, preparingXcode: true)
+        _ = await service.handle(.init(session: session, operation: preparation))
+        #expect(progress?.title == "Preparing the Xcode archive in Guest…")
+        #expect(try store.read().display.active.count == 1)
+        let approval = GuestInstallerWire.Operation.attention(request: attempt, preparingXcode: false)
+        _ = await service.handle(.init(session: session, operation: approval))
+        #expect(progress?.title == "Approve Xcode in Guest.")
+        _ = await service.handle(.init(session: session, operation: .continuing(request: attempt)))
+        for step in [GuestXcodeSetup.Step.checking, .agreement, .components, .verifying] {
+            let checkpoint = GuestInstallerWire.Operation.xcodeInstalled(request: attempt, build: installed, step: step)
+            guard case .accepted = await service.handle(.init(session: session, operation: checkpoint)),
+                case .accepted = await service.handle(.init(session: session, operation: status))
+            else { throw AgentVMError("Expected a current, approved Xcode installation.") }
+            #expect(progress?.title == step.title && progress?.xcodeBuild == installed)
+            #expect(try store.read().running?.expectedXcode == installed && firstLaunch == nil)
+        }
+        let different = GuestXcodeBuild(version: "27.3", build: "27C48", codeHash: installed.codeHash)
+        let changed = GuestInstallerWire.Operation.xcodeInstalled(request: attempt, build: different)
+        guard case .failed = await service.handle(.init(session: session, operation: changed)) else {
+            throw AgentVMError("A changed signed build passed the original checkpoint.")
+        }
         _ = await service.handle(.init(session: session, operation: .release(request: attempt)))
         let failed = GuestInstallerWire.Operation.finish(
             request: attempt, version: nil, xcodeBuild: installed, setupProblem: "Components failed.")

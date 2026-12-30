@@ -23,6 +23,10 @@ struct GuestDeveloperToolsCommand {
             "PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LC_ALL": "C",
             "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
         ]
+        if tool == GuestSetupXcode.executable.path {
+            let developer = GuestSetupXcode.application.appending(path: "Contents/Developer")
+            process.environment?["DEVELOPER_DIR"] = developer.path
+        }
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = handle
         process.standardError = handle

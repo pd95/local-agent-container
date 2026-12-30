@@ -658,36 +658,67 @@ final class GuestInstallerController {
             }
             let controller = GuestDeveloperToolsController()
             var awaitingApproval = job.needsAdministrator
+            var preparingXcode = tool == .xcode && job.resumeXcode == nil
             if awaitingApproval {
+                let attention = GuestInstallerWire.Operation.attention(
+                    request: request, preparingXcode: preparingXcode ? true : nil)
                 guard job.nativeSession == session,
-                    case .accepted = try await GuestInstallerWire.send(.attention(request: request), session: session)
+                    case .accepted = try await GuestInstallerWire.send(attention, session: session)
                 else { throw GuestDeveloperToolsError("Update Guest and review this installer again in Manager.") }
+                if tool == .xcode { await refreshQueue(session) }
             }
             guard controller.receive(request) else {
                 throw GuestDeveloperToolsError("The installer is unavailable.")
             }
-            var reportedBuild = false
+            var reportedStep: GuestXcodeSetup.Step?
+            var deliveryFailures = 0
             while controller.report?.phase.isFinished != true {
-                if awaitingApproval, controller.elevated {
-                    awaitingApproval = false
-                    _ = try? await GuestInstallerWire.send(.continuing(request: request), session: session)
+                if deliveryFailures >= 3 {
+                    // A lost progress reply does not end the native worker or its approval.
+                    try await Task.sleep(for: .milliseconds(250))
+                    continue
                 }
-                if !reportedBuild,
+                if awaitingApproval, controller.elevated {
+                    let continuing = GuestInstallerWire.Operation.continuing(request: request)
+                    if case .accepted = try? await GuestInstallerWire.send(continuing, session: session) {
+                        awaitingApproval = false
+                        deliveryFailures = 0
+                        if tool == .xcode { await refreshQueue(session) }
+                    } else {
+                        deliveryFailures += 1
+                    }
+                } else if preparingXcode, controller.report?.phase == .approval {
+                    let approval = GuestInstallerWire.Operation.attention(request: request, preparingXcode: false)
+                    if case .accepted = try? await GuestInstallerWire.send(approval, session: session) {
+                        preparingXcode = false
+                        deliveryFailures = 0
+                        await refreshQueue(session)
+                    } else {
+                        deliveryFailures += 1
+                    }
+                }
+                if !awaitingApproval, let step = controller.report?.xcodeStep, step != reportedStep,
                     let build = controller.report?.results.first(where: { $0.tool == .xcode })?.xcodeBuild
                 {
-                    _ = try? await GuestInstallerWire.send(
-                        .xcodeInstalled(request: request, build: build), session: session)
-                    reportedBuild = true
+                    let update = GuestInstallerWire.Operation.xcodeInstalled(request: request, build: build, step: step)
+                    if case .accepted = try? await GuestInstallerWire.send(update, session: session) {
+                        reportedStep = step
+                        deliveryFailures = 0
+                        await refreshQueue(session)
+                    } else {
+                        deliveryFailures += 1
+                    }
                 }
                 try await Task.sleep(for: .milliseconds(250))
             }
             try await release(request, session: session)
             if let result = controller.report?.results.first(where: { $0.tool == .xcode }),
-                let installed = result.xcodeBuild, let failure = result.failure,
+                controller.report?.phase != .complete,
                 job.xcodeAgreement != nil || job.resumeXcode != nil
             {
+                let failure = result.failure ?? "Check Xcode first launch in Guest before continuing."
                 let finished = GuestInstallerWire.Operation.finish(
-                    request: request, version: nil, xcodeBuild: installed, setupProblem: failure)
+                    request: request, version: nil, xcodeBuild: result.xcodeBuild, setupProblem: failure)
                 _ = try await GuestInstallerWire.send(finished, session: session)
                 problem = failure
                 return
@@ -834,9 +865,10 @@ final class GuestDeveloperToolsController {
             if job.needsNetwork { timeout = .seconds(6700) }
             let needsApproval = job.needsAdministrator
             let firstUserTool = job.requestedOnlineTools.first
+            let preparingXcode = job.media.contains { $0.tool == .xcode }
             let initial = GuestDeveloperToolsReport(
-                jobID: id, phase: needsApproval ? .approval : .installing,
-                currentTool: needsApproval ? nil : firstUserTool,
+                jobID: id, phase: needsApproval && !preparingXcode ? .approval : .installing,
+                currentTool: preparingXcode ? .xcode : (needsApproval ? nil : firstUserTool),
                 currentToolIsOnline: !needsApproval && firstUserTool.map(job.requestedOnlineTools.contains) == true
                     ? true : nil)
             try JSONEncoder().encode(initial).write(to: result, options: .withoutOverwriting)

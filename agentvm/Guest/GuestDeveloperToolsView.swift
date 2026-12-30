@@ -15,9 +15,15 @@ struct GuestDeveloperToolsSection: View {
             }
             ForEach(GuestDeveloperTool.installationOrder) { tool in
                 let status = installers.observations.status(for: tool, session: session)
+                let running = installers.queue?.running
+                let activeXcode = tool == .xcode && running?.target.tool == .xcode ? running : nil
+                let pendingXcode = tool == .xcode && installers.queue?.firstLaunchJob != nil
                 VStack(alignment: .leading, spacing: 4) {
                     SetupStatusRow(
-                        marker: marker(for: status), title: tool.title, value: status?.summary ?? "Checking…")
+                        marker: activeXcode != nil ? .working : (pendingXcode ? .attention : marker(for: status)),
+                        title: tool.title,
+                        value: activeXcode?.xcodeSetupSummary
+                            ?? (pendingXcode ? "First launch pending" : status?.summary ?? "Checking…"))
                 }
                 .task(id: session) {
                     await installers.check(tool, session: session)
@@ -47,7 +53,7 @@ struct GuestDeveloperToolsSection: View {
                     GuestPackageInventoryView(snapshot: packages)
                     Button("Refresh Packages") { installers.refreshInventory() }
                 }
-                if let active = queue.running, active.package != nil {
+                if let active = queue.running, active.package != nil || active.target.tool == .xcode {
                     Text("\(active.target.title) · \(active.title)").foregroundStyle(.secondary)
                 }
                 GuestInstallationQueueView(
