@@ -360,6 +360,13 @@ duration. **Read Only** is the initial choice. Manager remembers the last
 confirmed access for new folders on this VM, including boot-only shares.
 Check access each time. **Read & Write** lets Guest change or delete the real
 Mac files. The CLI defaults to **Read Only** unless you pass `--read-write`.
+You can also drop one ordinary Mac folder onto the running VM’s console display.
+The review starts with **This Boot Only** and the same access choice as
+Manager. Choose **Share Now** or **Save & Share Now**. Guest opens the
+verified link in its own Finder. Finder may show the underlying mount name.
+If the folder was shared but Finder did not open, use the verified path in
+**Shared Folders**. Cancel leaves sharing and the remembered choice alone.
+
 **This Boot Only** lasts until shutdown, even if you
 close Manager or reopen AgentVM-Guest. **Save & Share Now** also saves the
 project for later starts. While stopped, use **Apply** for changes to saved

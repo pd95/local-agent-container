@@ -7,6 +7,87 @@ import Testing
 
 extension VMGuestCommandProofTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
+    func reviewsConsoleProjectInGuestFinder() async throws {
+        let seed = try AssistedRestoreCheckpoint()
+        defer { seed.operationLock.release() }
+        let work = try seed.openOwnedWorkspace(.installerLibrary)
+        let library = work.library
+        let records = try library.records()
+        let record = try #require(records.first { $0.name == "AgentVM Proof — Installer Library Disabled" })
+        try #require(record.sharedFolders?.isEmpty != false)
+        let vm = VMRuntime(library: library, record: record)
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cue = checkout.appending(path: "tmp/avm-144-manager.json")
+        do {
+            let boot = try await readyForWorkspace(vm, commands: false)
+            try vm.request(.console, boot: boot)
+            let deadline = ContinuousClock.now + .seconds(15)
+            while vm.status()?.consoleVisible != true, .now < deadline {
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            try #require(vm.status()?.consoleVisible == true)
+            let status = VMConsoleStatus()
+            let content = VMConsoleContent(
+                display: { _ in Color.clear }, status: status, name: record.name, forceStop: {})
+            let window = VMConsolePlacement.makeWindow(rootView: content)
+            window.title = "AgentVM — Workspace Proof"
+            window.setContentSize(.init(width: 630, height: 600))
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            defer { window.close() }
+            let data = try JSONEncoder().encode(["folder": root.path, "pid": String(getpid())])
+            try data.write(to: cue, options: .withoutOverwriting)
+            defer { try? FileManager.default.removeItem(at: cue) }
+            try await reviewConsoleFolders(vm, boot: boot, status: status, root: root)
+            try vm.request(.stop, boot: boot)
+            try await vm.waitForCleanShutdown(bootID: boot.id)
+        } catch {
+            try await retireUnavailableGuest(vm)
+            throw error
+        }
+    }
+
+    private func reviewConsoleFolders(
+        _ vm: VMRuntime, boot: VMBoot, status: VMConsoleStatus, root: URL
+    ) async throws {
+        for (index, name) in ["Cancel Proof", "Writable Proof", "Read Only Proof"].enumerated() {
+            let directory = root.appending(path: name)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try Data().write(to: directory.appending(path: name + " Marker"))
+            let item = NSPasteboardItem()
+            item.setData(directory.dataRepresentation, forType: .fileURL)
+            let folder = try #require(VMConsoleDisplayView.folder(from: [item]))
+            status.reviewFolder(folder, in: vm)
+            let selection = try #require(status.shareReview)
+            try #require(selection.folder.readOnly == (index == 2 ? false : vm.record.newFolderReadOnly))
+            status.reviewFolder(folder, in: vm)
+            try #require(status.shareReview?.id == selection.id)
+            let deadline = ContinuousClock.now + .seconds(90)
+            while status.shareReview != nil, .now < deadline { try await Task.sleep(for: .milliseconds(200)) }
+            try #require(status.shareReview == nil, "The project review did not finish.")
+            let current = try #require(vm.status())
+            try #require(current.id == boot.id && current.shutdownSession == boot.shutdownSession)
+            try #require(current.guestCommandSocket == nil && !current.networkConnected)
+            let saved = try #require(try vm.library.records().first { $0.id == vm.record.id })
+            try #require(saved.sharedFolders?.isEmpty != false)
+            if index == 0 {
+                try #require(current.activeShares?.isEmpty == true && saved == vm.record)
+            } else {
+                let project = try #require(current.activeShares?.first { $0.name == name })
+                try #require(project.readOnly == (index == 2) && saved.newFolderReadOnly == project.readOnly)
+                try #require(current.liveProjects()?.opened == true)
+                try #require(current.workspace?.reveal == current.project(for: project)?.backing)
+                try #require(current.activeShares?.count == index)
+            }
+            try await Task.sleep(for: .seconds(2))
+        }
+        try #require(try vm.library.records().filter { $0.id != vm.record.id }.allSatisfy { $0.newFolderReadOnly })
+        try await Task.sleep(for: .seconds(25))
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTVM_ASSISTED_PROOF"] == "console-free"))
     func disconnectsAndReusesWorkspaceNamesWithoutLosingOtherWrites() async throws {
         let seed = try AssistedRestoreCheckpoint()
         defer { seed.operationLock.release() }

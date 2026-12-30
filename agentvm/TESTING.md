@@ -568,6 +568,17 @@ cleanup, then confirm **Reconnect Project…**. Once the link is verified again,
 confirm **Remove…**. The test checks the same boot, saved state, fresh backing,
 link cleanup and intact Mac folder with commands disabled.
 
+Run `VMGuestCommandProofTests/reviewsConsoleProjectInGuestFinder()` separately.
+The test supplies synthetic folder items to the console review and opens the
+disposable VM’s display. Cancel **Cancel Proof**. For **Writable Proof** select
+**Read & Write**, check the warning, keep **This Boot Only** and click
+**Share Now**. For **Read Only Proof** verify the remembered writable choice,
+select **Read Only** and click **Share Now**. Watch for the corresponding
+marker in Guest Finder after each confirmation. The proof checks the open
+response, VM isolation and the disabled command grant. To check actual drag
+delivery separately, drop a single disposable folder from Mac Finder onto
+the Guest display and cancel the review. No mapping should appear.
+
 Retire the stopped proof library with `VMGuestCommandProofTests/retiresWorkspaceProofVMs()`.
 
 ### Verify guest Xcode MCP approval and restoration

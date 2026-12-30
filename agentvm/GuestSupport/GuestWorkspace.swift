@@ -26,9 +26,17 @@ enum GuestWorkspace {
         let revision: UUID
         let projects: [Project]
         var retired: [Project]?
+        var reveal: UUID?
+
+        var revealProject: Project? {
+            guard let reveal else { return nil }
+            return projects.first { $0.connection == reveal }
+        }
 
         var valid: Bool {
             session.user != 0 && projects.count <= limit && projects.allSatisfy(\.valid)
+                && (reveal == nil || revealProject != nil)
+                && Set(projects.map(\.backing)).count == projects.count
                 && (retired?.count ?? 0) <= limit && (retired ?? []).allSatisfy(\.valid)
                 && Set(projects.map(\.backing)).isDisjoint(with: (retired ?? []).map(\.backing))
                 && Set(projects.map(\.id)).count == projects.count
@@ -48,10 +56,12 @@ enum GuestWorkspace {
         let root: String
         let states: [UUID: State]
         var cleaned: [UUID]?
+        var opened: Bool?
 
         func matches(_ request: Request) -> Bool {
             boot == request.boot && session == request.session && revision == request.revision
                 && Set(states.keys) == Set(request.projects.map(\.id))
+                && (opened == nil || request.revealProject.map { states[$0.id] == .ready } == true)
                 && (cleaned?.count ?? 0) <= limit
                 && Set(cleaned ?? []).isSubset(of: (request.retired ?? []).map(\.backing))
                 && root.hasPrefix("/") && root.hasSuffix("/workspace") && root.utf8.count < 1024

@@ -370,7 +370,7 @@ final class GuestAppState {
                 guard let self else { return }
                 let reachedHost = contact != nil
                 if let request = contact?.workspace, request.session == self.shutdownSession {
-                    workspace.receive(request)
+                    workspace.receive(request) { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: $0.path) }
                 } else if !reachedHost || shutdownSession != self.shutdownSession {
                     workspace.stop()
                 }

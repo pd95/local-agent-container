@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 import UniformTypeIdentifiers
@@ -6,6 +7,29 @@ import UniformTypeIdentifiers
 
 @MainActor
 struct FileDropTests {
+    @Test func consoleAcceptsOnlyOneLocalFolder() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: "File")
+        try Data().write(to: file)
+        let package = folder.appending(path: "Inert.app")
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: false)
+        func item(_ url: URL) -> NSPasteboardItem {
+            let item = NSPasteboardItem()
+            item.setData(url.dataRepresentation, forType: .fileURL)
+            return item
+        }
+        let directory = item(folder)
+        #expect(VMConsoleDisplayView.folder(from: [directory]) == VMSharedFolder.physicalDirectory(folder))
+        #expect(VMConsoleDisplayView.folder(from: [directory, item(file)]) == nil)
+        #expect(VMConsoleDisplayView.folder(from: [item(file)]) == nil)
+        #expect(VMConsoleDisplayView.folder(from: [item(package)]) == nil)
+        #expect(VMConsoleDisplayView.folder(from: [NSPasteboardItem()]) == nil)
+        let remote = try #require(URL(string: "file://example.com/tmp"))
+        #expect(VMConsoleDisplayView.folder(from: [item(remote)]) == nil)
+    }
+
     @Test func resolvesFinderFileAndFolderURLsInSelectionOrder() async throws {
         let file = URL(filePath: "/tmp/Localized File %20 © #1?.xip")
         let folder = URL(filePath: "/tmp/Local Folder", directoryHint: .isDirectory)

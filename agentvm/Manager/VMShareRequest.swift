@@ -12,6 +12,7 @@ struct VMShareRequest: Codable, Sendable {
 
     let action: Action
     var rememberAccess: Bool?
+    var revealInFinder: Bool?
 
     func validate(against running: VMBoot, saved: [VMSharedFolder], in library: VMLibrary) throws {
         guard let workspace = running.workspace, boot == running.id, workspace.boot == boot,
@@ -20,6 +21,9 @@ struct VMShareRequest: Codable, Sendable {
             let current = running.activeShares
         else { throw AgentVMError("The VM or its shared folders changed. Check Shared Folders and try again.") }
         guard folder.project != nil else { throw AgentVMError("Choose a workspace project.") }
+        if revealInFinder == true {
+            guard case .add = action else { throw AgentVMError("Only a new console share can open Finder.") }
+        }
         let attached = current.contains(folder)
         let remembered = saved.contains(folder)
         switch action {
@@ -74,7 +78,10 @@ extension VMSharedFolder {
 }
 
 extension VMRuntime {
-    func addShare(_ folder: VMSharedFolder, save: Bool, selected: VMBoot?, rememberAccess: Bool = false) async throws {
+    func addShare(
+        _ folder: VMSharedFolder, save: Bool, selected: VMBoot?, rememberAccess: Bool = false,
+        revealInFinder: Bool = false
+    ) async throws {
         let saved = record.sharedFolders ?? []
         guard record.isCloneSource, record.supportsSharedFolders else {
             throw AgentVMError("Choose an ordinary VM with macOS 13 or later.")
@@ -89,11 +96,14 @@ extension VMRuntime {
                 saved + [folder], replacing: saved, rememberAccess: rememberAccess ? folder.readOnly : nil)
             return
         }
-        try await changeShare(folder, action: .add(save: save), selected: selected, rememberAccess: rememberAccess)
+        try await changeShare(
+            folder, action: .add(save: save), selected: selected, rememberAccess: rememberAccess,
+            revealInFinder: revealInFinder)
     }
 
     func changeShare(
-        _ folder: VMSharedFolder, action: VMShareRequest.Action, selected: VMBoot, rememberAccess: Bool = false
+        _ folder: VMSharedFolder, action: VMShareRequest.Action, selected: VMBoot, rememberAccess: Bool = false,
+        revealInFinder: Bool = false
     ) async throws {
         guard let workspace = selected.workspace, let current = status(), current.id == selected.id,
             let path = current.guestUpdateControl
@@ -102,7 +112,7 @@ extension VMRuntime {
         }
         let request = VMShareRequest(
             boot: selected.id, revision: workspace.revision, session: workspace.session, folder: folder, action: action,
-            rememberAccess: rememberAccess ? true : nil)
+            rememberAccess: rememberAccess ? true : nil, revealInFinder: revealInFinder ? true : nil)
         try request.validate(against: current, saved: record.sharedFolders ?? [], in: library)
         let approval = VMGuestUpdateController.Approval(vm: record.id, action: .addShare(request))
         let reply = try await GuestSocketIO.perform {

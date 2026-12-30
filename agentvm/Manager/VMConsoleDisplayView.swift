@@ -3,6 +3,32 @@ import Virtualization
 
 @MainActor
 final class VMConsoleDisplayView: VZVirtualMachineView {
+    var dropFolder: ((URL) -> Void)?
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard dropFolder != nil, window?.attachedSheet == nil, sender.draggingSourceOperationMask.contains(.copy),
+            Self.folder(from: sender.draggingPasteboard.pasteboardItems) != nil
+        else { return [] }
+        return .copy
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        guard window?.attachedSheet == nil, sender.draggingSourceOperationMask.contains(.copy), let dropFolder,
+            let folder = Self.folder(from: sender.draggingPasteboard.pasteboardItems)
+        else { return false }
+        dropFolder(folder)
+        return true
+    }
+
+    static func folder(from items: [NSPasteboardItem]?) -> URL? {
+        guard let items, items.count == 1, let data = items.first?.data(forType: .fileURL),
+            let url = FileDropTarget.localURL(data), let directory = VMSharedFolder.physicalDirectory(url),
+            let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
+            values.isDirectory == true, values.isPackage != true
+        else { return nil }
+        return directory
+    }
+
     private static let minimumDesktopSize = CGSize(width: 1440, height: 900)
     private var updateScheduled = false
     private var appliedSize: CGSize?

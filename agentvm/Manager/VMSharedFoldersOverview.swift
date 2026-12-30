@@ -44,11 +44,20 @@ struct VMSharedFoldersOverview: View {
         }
     }
 
-    private struct LiveSelection: Identifiable {
+    struct LiveSelection: Identifiable {
         let folder: VMSharedFolder
         let boot: VMBoot
         let runtime: VMRuntime
         var id: UUID { folder.id }
+
+        init(directory: URL, boot: VMBoot, runtime: VMRuntime) throws {
+            var folder = try VMSharedFolder(directory: directory)
+            folder.readOnly = runtime.record.newFolderReadOnly
+            folder.workspace = true
+            self.folder = folder
+            self.boot = boot
+            self.runtime = runtime
+        }
     }
 
     private var canAddLive: Bool {
@@ -208,10 +217,8 @@ struct VMSharedFoldersOverview: View {
     private func choose(_ result: Result<URL, any Error>) {
         guard canAddLive, let boot else { return }
         do {
-            var folder = try VMSharedFolder(directory: result.get())
-            folder.readOnly = record.newFolderReadOnly
-            folder.workspace = true
-            selection = .init(folder: folder, boot: boot, runtime: VMRuntime(library: library, record: record))
+            let runtime = VMRuntime(library: library, record: record)
+            selection = try .init(directory: result.get(), boot: boot, runtime: runtime)
             problem = nil
         } catch CocoaError.userCancelled {
             return
@@ -220,10 +227,11 @@ struct VMSharedFoldersOverview: View {
         }
     }
 
-    private struct LiveShareReview: View {
+    struct LiveShareReview: View {
         let selected: LiveSelection
         let reload: () -> Void
         let dismiss: () -> Void
+        var revealInFinder = false
         @State private var name = ""
         @State private var readOnly = true
         @State private var save = true
@@ -261,11 +269,18 @@ struct VMSharedFoldersOverview: View {
                     Text("This Boot and Future Starts").tag(true)
                 }
                 Text("Guest can access this Mac folder immediately. The workspace entry is a link.")
+                if revealInFinder {
+                    Text("Guest will open the folder in Finder after verifying the link.")
+                }
                 if !readOnly {
                     Text("Guest can change and delete Mac files in this folder.").foregroundStyle(.orange)
                 }
                 if let issue {
                     Text(issue).foregroundStyle(.red)
+                }
+                if busy {
+                    ProgressView(revealInFinder ? "Sharing and checking the Guest link…" : "Sharing…")
+                        .controlSize(.small)
                 }
                 HStack {
                     Spacer()
@@ -280,6 +295,7 @@ struct VMSharedFoldersOverview: View {
             .onAppear {
                 name = selected.folder.name
                 readOnly = selected.folder.readOnly
+                save = !revealInFinder
             }
         }
 
@@ -292,12 +308,35 @@ struct VMSharedFoldersOverview: View {
                 }
                 do {
                     try await selected.runtime.addShare(
-                        folder, save: save, selected: selected.boot, rememberAccess: true)
+                        folder, save: save, selected: selected.boot, rememberAccess: true,
+                        revealInFinder: revealInFinder)
+                    if revealInFinder { try await waitForFinder() }
                     dismiss()
                 } catch {
                     failure = error.localizedDescription
                 }
             }
+        }
+
+        private func waitForFinder() async throws {
+            let deadline = ContinuousClock.now + .seconds(30)
+            let runtime = selected.runtime
+            let project = folder
+            while .now < deadline, let boot = runtime.status(), boot.id == selected.boot.id,
+                boot.shutdownSession == selected.boot.shutdownSession, boot.activeShares?.contains(project) == true,
+                let backing = boot.project(for: project)?.connection, boot.workspace?.reveal == backing
+            {
+                let share = VMShareStatus(folder: project, saved: save, boot: boot)
+                if let path = share.path, let opened = boot.liveProjects()?.opened {
+                    if opened { return }
+                    throw AgentVMError("Folder shared. Guest could not open Finder. Open \(path) in Guest.")
+                }
+                if let state = boot.liveProjects()?.states[project.id], state == .blocked || state == .collision {
+                    throw AgentVMError("Folder shared. Finder did not open. \(share.status)")
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            throw AgentVMError("Folder shared. Could not confirm Finder opened. Check the path in Shared Folders.")
         }
     }
 

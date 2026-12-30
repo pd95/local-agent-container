@@ -8,18 +8,23 @@ final class GuestWorkspaceWorker {
     private var task: Task<GuestWorkspace.Report?, Never>?
     private var report: GuestWorkspace.Report?
     private var nextCheck = ContinuousClock.now
+    private var opened: [UUID: Bool] = [:]
+    private var revealDeadline: ContinuousClock.Instant?
 
     func stop() {
+        if let backing = request?.reveal, opened[backing] == nil { opened[backing] = false }
+        revealDeadline = nil
         task?.cancel()
         request = nil
         report = nil
     }
 
-    func receive(_ next: GuestWorkspace.Request) {
+    func receive(_ next: GuestWorkspace.Request, open: @escaping (URL) -> Bool) {
         if request != next {
             stop()
             request = next
             nextCheck = .now
+            if next.reveal != nil { revealDeadline = .now + .seconds(10) }
         }
         guard task == nil, .now >= nextCheck else { return }
         let job = Task.detached(priority: .utility) {
@@ -27,10 +32,17 @@ final class GuestWorkspaceWorker {
         }
         task = job
         Task { [weak self] in
-            let result = await job.value
+            var result = await job.value
             guard let self else { return }
             task = nil
             guard !job.isCancelled, request == next else { return }
+            if let project = next.revealProject, result?.states[project.id] == .ready {
+                if opened[project.backing] == nil {
+                    let folder = URL(filePath: project.target, directoryHint: .isDirectory)
+                    opened[project.backing] = revealDeadline.map { .now < $0 } == true && open(folder)
+                }
+                result?.opened = opened[project.backing]
+            }
             report = result
             nextCheck = .now + .seconds(2)
         }

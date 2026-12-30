@@ -217,6 +217,30 @@ struct VMSettingsTests {
         }
     }
 
+    @Test func acceptsFinderResultsOnlyForTheVerifiedNewProject() {
+        let session = GuestShutdown.Session(guestBoot: UUID(), user: 501, app: UUID())
+        let project = GuestWorkspace.Project(id: UUID(), name: "New", connection: UUID())
+        var request = GuestWorkspace.Request(
+            boot: UUID(), session: session, revision: UUID(), projects: [project], reveal: project.backing)
+        func report(_ state: GuestWorkspace.State, opened: Bool = true) -> GuestWorkspace.Report {
+            .init(
+                boot: request.boot, session: session, revision: request.revision, root: "/Users/proof/workspace",
+                states: [project.id: state], opened: opened)
+        }
+        #expect(request.valid)
+        #expect(!report(.collision).matches(request))
+        let ready = report(.ready)
+        #expect(ready.matches(request))
+        #expect(report(.ready, opened: false).matches(request))
+        let stale = GuestWorkspace.Request(
+            boot: request.boot, session: session, revision: UUID(), projects: [project], reveal: project.backing)
+        #expect(!ready.matches(stale))
+        request.reveal = UUID()
+        #expect(!request.valid && !ready.matches(request))
+        request.reveal = nil
+        #expect(request.valid && !ready.matches(request))
+    }
+
     @Test func rejectsStaleOrOverlappingLiveShares() throws {
         try withLibrary { library in
             let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
