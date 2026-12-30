@@ -11,6 +11,7 @@ struct VMShareRequest: Codable, Sendable {
     }
 
     let action: Action
+    var rememberAccess: Bool?
 
     func validate(against running: VMBoot, saved: [VMSharedFolder], in library: VMLibrary) throws {
         guard let workspace = running.workspace, boot == running.id, workspace.boot == boot,
@@ -73,7 +74,7 @@ extension VMSharedFolder {
 }
 
 extension VMRuntime {
-    func addShare(_ folder: VMSharedFolder, save: Bool, selected: VMBoot?) async throws {
+    func addShare(_ folder: VMSharedFolder, save: Bool, selected: VMBoot?, rememberAccess: Bool = false) async throws {
         let saved = record.sharedFolders ?? []
         guard record.isCloneSource, record.supportsSharedFolders else {
             throw AgentVMError("Choose an ordinary VM with macOS 13 or later.")
@@ -84,20 +85,24 @@ extension VMRuntime {
         try folder.validateProject(in: library, alongside: saved)
         guard let selected else {
             guard save else { throw AgentVMError("Start the VM before sharing for this boot only.") }
-            try updateSharedFolders(saved + [folder], replacing: saved)
+            try updateSharedFolders(
+                saved + [folder], replacing: saved, rememberAccess: rememberAccess ? folder.readOnly : nil)
             return
         }
-        try await changeShare(folder, action: .add(save: save), selected: selected)
+        try await changeShare(folder, action: .add(save: save), selected: selected, rememberAccess: rememberAccess)
     }
 
-    func changeShare(_ folder: VMSharedFolder, action: VMShareRequest.Action, selected: VMBoot) async throws {
+    func changeShare(
+        _ folder: VMSharedFolder, action: VMShareRequest.Action, selected: VMBoot, rememberAccess: Bool = false
+    ) async throws {
         guard let workspace = selected.workspace, let current = status(), current.id == selected.id,
             let path = current.guestUpdateControl
         else {
             throw AgentVMError("Wait for Guest to connect or update AgentVM-Guest. You can also share after shutdown.")
         }
         let request = VMShareRequest(
-            boot: selected.id, revision: workspace.revision, session: workspace.session, folder: folder, action: action)
+            boot: selected.id, revision: workspace.revision, session: workspace.session, folder: folder, action: action,
+            rememberAccess: rememberAccess ? true : nil)
         try request.validate(against: current, saved: record.sharedFolders ?? [], in: library)
         let approval = VMGuestUpdateController.Approval(vm: record.id, action: .addShare(request))
         let reply = try await GuestSocketIO.perform {

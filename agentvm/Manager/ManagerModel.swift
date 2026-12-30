@@ -343,9 +343,10 @@ final class ManagerModel {
     }
 
     func updateSharedFolders(
-        _ record: VMRecord, folders: [VMSharedFolder], replacing original: [VMSharedFolder]
+        _ record: VMRecord, folders: [VMSharedFolder], replacing original: [VMSharedFolder], rememberAccess: Bool? = nil
     ) throws {
-        try VMRuntime(library: library, record: record).updateSharedFolders(folders, replacing: original)
+        try VMRuntime(library: library, record: record).updateSharedFolders(
+            folders, replacing: original, rememberAccess: rememberAccess)
         reload()
     }
 

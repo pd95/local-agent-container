@@ -605,13 +605,16 @@ struct VMRuntime {
         }
     }
 
-    func updateSharedFolders(_ folders: [VMSharedFolder], replacing original: [VMSharedFolder]) throws {
+    func updateSharedFolders(
+        _ folders: [VMSharedFolder], replacing original: [VMSharedFolder], rememberAccess: Bool? = nil
+    ) throws {
         try updateEditableSettings(lockCatalog: true) { updated in
             guard (updated.sharedFolders ?? []) == original else {
                 throw AgentVMError("Shared folders changed elsewhere. Cancel this draft to see the saved folders.")
             }
             updated.sharedFolders = try VMSharedFolder.validated(
                 folders, supported: record.supportsSharedFolders, library: library)
+            if let rememberAccess { updated.lastInteractiveShareReadOnly = rememberAccess }
         }
     }
 
@@ -1931,6 +1934,15 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
                 }
             }
             refreshWorkspace(boot.liveGuestBuild(), changed: true)
+            if case .add = request.action, request.rememberAccess == true, record.newFolderReadOnly != folder.readOnly {
+                record.lastInteractiveShareReadOnly = folder.readOnly
+                do {
+                    try runtime.library.write(record, to: url)
+                } catch {
+                    try? publish()
+                    return .init(problem: "The folder is shared, but AgentVM could not remember the access choice.")
+                }
+            }
             if request.action == .remove {
                 let remaining = savedShares.filter { $0.id != folder.id }
                 record.sharedFolders = remaining.isEmpty ? nil : remaining

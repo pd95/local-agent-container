@@ -17,6 +17,7 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var temporaryTest: Bool?
     var refreshSourceRevisionID: UUID?
     var sharedFolders: [VMSharedFolder]?
+    var lastInteractiveShareReadOnly: Bool?
     var setupPlan: VMSetupPlan?
     var upgradeSourceVMID: UUID?
     var copyCodexOnUpgrade: Bool?
@@ -36,6 +37,8 @@ struct VMRecord: Codable, Equatable, Identifiable, Sendable {
     var connectsNetworkOnStart: Bool { networkOnStart != false }
 
     var allowsGuestCommandsOnStart: Bool { guestCommandsOnStart == true }
+
+    var newFolderReadOnly: Bool { lastInteractiveShareReadOnly ?? true }
 
     var isCloneSource: Bool { temporaryTest != true && refreshSourceRevisionID == nil }
 

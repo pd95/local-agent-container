@@ -847,7 +847,9 @@ struct ManagerView: View {
                     record: record, library: model.library, editable: editable, boot: boot,
                     draft: Binding(get: { shareDrafts[record.id] }, set: { shareDrafts[record.id] = $0 }),
                     apply: { draft in
-                        try model.updateSharedFolders(record, folders: draft.folders, replacing: draft.original)
+                        try model.updateSharedFolders(
+                            record, folders: draft.folders, replacing: draft.original,
+                            rememberAccess: draft.lastAdded?.readOnly)
                     },
                     reload: model.reload
                 )

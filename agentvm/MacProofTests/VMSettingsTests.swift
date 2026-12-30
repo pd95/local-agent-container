@@ -34,6 +34,42 @@ struct VMSettingsTests {
         }
     }
 
+    @Test func remembersOnlyConfirmedAdditionsToThisVM() throws {
+        try withLibrary { library in
+            let first = try addVM(to: library)
+            let second = try addVM(to: library)
+            var writable = try makeFolder("Writable", in: library)
+            writable.readOnly = false
+            let other = try makeFolder("Other", in: library)
+            var draft = VMSharedFoldersOverview.Draft(
+                original: [], folders: [writable, other], additions: [writable.id, other.id])
+            #expect(draft.lastAdded == other)
+            draft.folders.removeLast()
+            #expect(draft.lastAdded == writable)
+            draft.selected(other.id, replacing: writable.id)
+            draft.folders = [other]
+            #expect(draft.lastAdded == other)
+            draft.selected(writable.id, replacing: other.id)
+            draft.folders = [writable]
+            let runtime = VMRuntime(library: library, record: first)
+            try runtime.updateSharedFolders(draft.folders, replacing: [], rememberAccess: draft.lastAdded?.readOnly)
+            let saved = try #require(try library.records().first { $0.id == first.id })
+            #expect(!saved.newFolderReadOnly)
+            #expect(try library.records().first { $0.id == second.id }?.newFolderReadOnly == true)
+            let reopened = VMRuntime(library: library, record: saved)
+            #expect(throws: AgentVMError.self) {
+                try reopened.updateSharedFolders([writable, writable], replacing: [writable], rememberAccess: true)
+            }
+            try reopened.updateSharedFolders([writable, other], replacing: [writable])
+            let changed = try #require(try library.records().first { $0.id == first.id })
+            #expect(!changed.newFolderReadOnly)
+            #expect(changed.sharedFolders == [writable, other])
+            var replacement = VMSharedFoldersOverview.Draft(original: [writable], folders: [other])
+            replacement.selected(other.id, replacing: writable.id)
+            #expect(replacement.lastAdded == nil)
+        }
+    }
+
     @Test func preservesSettingsWhenRunningOrResourcesAreInvalid() throws {
         try withLibrary { library in
             let record = try addVM(to: library)

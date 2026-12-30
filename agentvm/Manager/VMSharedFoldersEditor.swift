@@ -7,6 +7,8 @@ struct VMSharedFoldersEditor: View {
     @Binding var folders: [VMSharedFolder]
     var limitListHeight = true
     var workspaceSupported = false
+    var newFolderReadOnly = true
+    var onFolderSelected: (UUID, UUID?) -> Void = { _, _ in }
 
     @State private var choosing = false
     @State private var replacing: UUID?
@@ -34,6 +36,10 @@ struct VMSharedFoldersEditor: View {
             }
             if let issue = problem ?? VMSharedFolder.nameError(in: folders) {
                 Text(issue).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            if folders.contains(where: { !$0.readOnly }) {
+                Text("Read & Write lets Guest change and delete Mac files in these folders.")
+                    .font(.caption).foregroundStyle(.orange)
             }
             VMSharedLibraryWarning(library: library, folders: folders)
         }
@@ -104,10 +110,13 @@ struct VMSharedFoldersEditor: View {
                     id: previous.project == nil ? previous.id : UUID())
                 replacement.workspace = previous.workspace
                 folders[index] = replacement
+                onFolderSelected(replacement.id, previous.id)
             } else {
                 var folder = try VMSharedFolder(directory: url)
+                folder.readOnly = newFolderReadOnly
                 folder.workspace = workspaceSupported
                 folders.append(folder)
+                onFolderSelected(folder.id, nil)
             }
             problem = nil
         } catch CocoaError.userCancelled {

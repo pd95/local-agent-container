@@ -5,6 +5,13 @@ struct VMSharedFoldersOverview: View {
     struct Draft {
         let original: [VMSharedFolder]
         var folders: [VMSharedFolder]
+        var additions: Set<UUID> = []
+        var lastAdded: VMSharedFolder? { folders.last { additions.contains($0.id) } }
+
+        mutating func selected(_ id: UUID, replacing prior: UUID?) {
+            if let prior, additions.remove(prior) == nil { return }
+            additions.insert(id)
+        }
     }
 
     let record: VMRecord
@@ -58,7 +65,8 @@ struct VMSharedFoldersOverview: View {
             VStack(alignment: .leading, spacing: 10) {
                 VMSharedFoldersEditor(
                     library: library, supported: record.supportsSharedFolders, folders: editingFolders,
-                    workspaceSupported: record.supportsAgentVMGuest)
+                    workspaceSupported: record.supportsAgentVMGuest, newFolderReadOnly: record.newFolderReadOnly,
+                    onFolderSelected: { draft?.selected($0, replacing: $1) })
                 if let draft {
                     HStack {
                         Button("Cancel", action: discardDraft)
@@ -201,6 +209,7 @@ struct VMSharedFoldersOverview: View {
         guard canAddLive, let boot else { return }
         do {
             var folder = try VMSharedFolder(directory: result.get())
+            folder.readOnly = record.newFolderReadOnly
             folder.workspace = true
             selection = .init(folder: folder, boot: boot, runtime: VMRuntime(library: library, record: record))
             problem = nil
@@ -244,6 +253,9 @@ struct VMSharedFoldersOverview: View {
                     Text("Read Only").tag(true)
                     Text("Read & Write").tag(false)
                 }
+                if !readOnly && !selected.folder.readOnly {
+                    Text("Last used on this VM").font(.caption).foregroundStyle(.secondary)
+                }
                 Picker("Duration", selection: $save) {
                     Text("This Boot Only").tag(false)
                     Text("This Boot and Future Starts").tag(true)
@@ -265,7 +277,10 @@ struct VMSharedFoldersOverview: View {
             }
             .padding(12).background(.quaternary, in: .rect(cornerRadius: 8))
             .disabled(busy)
-            .onAppear { name = selected.folder.name }
+            .onAppear {
+                name = selected.folder.name
+                readOnly = selected.folder.readOnly
+            }
         }
 
         private func submit() {
@@ -276,7 +291,8 @@ struct VMSharedFoldersOverview: View {
                     reload()
                 }
                 do {
-                    try await selected.runtime.addShare(folder, save: save, selected: selected.boot)
+                    try await selected.runtime.addShare(
+                        folder, save: save, selected: selected.boot, rememberAccess: true)
                     dismiss()
                 } catch {
                     failure = error.localizedDescription
@@ -290,7 +306,8 @@ struct VMSharedFoldersOverview: View {
             get: { draft?.folders ?? saved },
             set: { folders in
                 let original = draft?.original ?? saved
-                draft = folders == original ? nil : Draft(original: original, folders: folders)
+                let additions = draft?.additions ?? []
+                draft = folders == original ? nil : Draft(original: original, folders: folders, additions: additions)
                 problem = nil
             })
     }
