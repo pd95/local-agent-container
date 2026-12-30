@@ -38,6 +38,7 @@ struct GuestSessionSettings: Codable, Equatable, Sendable {
         case lockScreen = "com.apple.Lock-Screen-Settings.extension"
         case softwareUpdate = "com.apple.Software-Update-Settings.extension"
         case privacy = "com.apple.settings.PrivacySecurity.extension"
+        case accessibility = "com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
 
         var url: URL? { URL(string: "x-apple.systempreferences:\(rawValue)") }
 
@@ -47,8 +48,29 @@ struct GuestSessionSettings: Codable, Equatable, Sendable {
             case .lockScreen: "Open Lock Screen Settings…"
             case .softwareUpdate: "Open Software Update…"
             case .privacy: "Open Privacy & Security…"
+            case .accessibility: "Review App Access…"
             }
         }
+    }
+
+    static func accessibilityGuidance(for os: OperatingSystemVersion, allowed: Bool) -> String {
+        if offersAppControlScopes(on: os) {
+            let panel = "Privacy & Security → System & App Protection Override"
+            if allowed {
+                return "In \(panel), use ⓘ to review selected apps. "
+                    + "To revoke or change scope, remove AgentVM-Guest with −. Add it again only if needed."
+            }
+            return "In \(panel), choose + → Recently Requested → AgentVM-Guest. "
+                + "If already listed, use ⓘ. If unavailable, check Accessibility or continue without access."
+        }
+        if allowed { return "Review AgentVM-Guest in Privacy & Security → Accessibility." }
+        return "In Privacy & Security → Accessibility, enable AgentVM-Guest. "
+            + "If needed, use + to add ~/Applications/AgentVM-Guest.app. "
+            + "This permits control of other apps in this VM. If unavailable, continue without access."
+    }
+
+    static func offersAppControlScopes(on os: OperatingSystemVersion) -> Bool {
+        os.majorVersion > 27 || (os.majorVersion == 27 && os.minorVersion >= 3)
     }
 
     static func idleTimerText(seconds: Int?) -> String {

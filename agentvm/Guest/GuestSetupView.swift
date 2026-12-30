@@ -60,7 +60,7 @@ struct GuestSetupView: View {
         }
         .sheet(isPresented: $state.reviewingPermissions) {
             GuestPermissionGuide(
-                openSettings: { openSystemSettings(.privacy) }, status: state.permissions,
+                openSettings: { openSystemSettings($0) }, status: state.permissions,
                 recheck: state.recheckPermissions)
         }
         .sheet(
@@ -386,6 +386,11 @@ struct GuestSetupView: View {
             do {
                 _ = try await workspace.open([url], withApplicationAt: app, configuration: .init())
             } catch {
+                if pane == .accessibility, let privacy = GuestSessionSettings.SettingsPane.privacy.url,
+                    workspace.open(privacy)
+                {
+                    return
+                }
                 workspace.open(app)
             }
         }

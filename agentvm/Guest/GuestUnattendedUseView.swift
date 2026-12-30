@@ -9,23 +9,50 @@ struct GuestPermissionStatus {
 }
 
 struct GuestPermissionGuide: View {
-    let openSettings: () -> Void
+    let openSettings: (GuestSessionSettings.SettingsPane) -> Void
     let status: GuestPermissionStatus
     let recheck: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var requestedAccessibility = false
+    @State private var installationUnavailable = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Guest Permissions").font(.title2.bold())
-            Text("Running AgentVM-Guest.app · Guest Commands remain separate.")
+            Text("These readings are for AgentVM-Guest.app in this VM.")
             permission(
-                "Accessibility", status: status.accessibility ? "Allowed" : "Not allowed",
-                detail: "Control other apps. If no prompt appears, check Accessibility in Privacy & Security.")
-            if !status.accessibility {
-                Button("Request Accessibility…") {
-                    let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-                    _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-                    recheck()
+                "Accessibility check", status: status.accessibility ? "Allowed" : "Not allowed",
+                detail: "Check each target with a fresh vm exec command. Ask First can block unattended work.")
+            HStack {
+                if !status.accessibility, !requestedAccessibility {
+                    Button("Request Accessibility…", action: requestAccessibility)
+                }
+                Button(GuestSessionSettings.SettingsPane.accessibility.buttonTitle) { openSettings(.accessibility) }
+            }
+            if installationUnavailable {
+                Text("Open the installed AgentVM-Guest in ~/Applications, then try again.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(
+                    GuestSessionSettings.accessibilityGuidance(
+                        for: ProcessInfo.processInfo.operatingSystemVersion, allowed: status.accessibility)
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(.secondary)
+                if !status.accessibility,
+                    GuestSessionSettings.offersAppControlScopes(on: ProcessInfo.processInfo.operatingSystemVersion)
+                {
+                    Text(
+                        "For unattended control of all apps in a dedicated VM, choose Override System Protections. "
+                            + "Guest can control settings, read all VM data, see every window and capture keystrokes. "
+                            + "Clones can inherit this access."
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                    Text(
+                        "For selected apps, use Choose Apps and add each target. "
+                            + "Always permits unattended access. Ask First needs approval."
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             permission(
@@ -44,13 +71,13 @@ struct GuestPermissionGuide: View {
                 "Automation", status: "Per app",
                 detail: "For shutdown and restart, check AgentVM-Guest → System Events.")
             Text(
-                "Enable only the requested permission for the app that needs it. If absent, continue without it. "
-                    + "Command access: Not checked. Review each helper separately."
+                "Return and Recheck. If macOS asks, reopen Guest when idle first. "
+                    + "Guest Commands require separate approval."
             )
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("Open Privacy & Security…", action: openSettings)
+                Button("Open Privacy & Security…") { openSettings(.privacy) }
                 Button("Recheck", action: recheck)
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -59,6 +86,23 @@ struct GuestPermissionGuide: View {
         .padding(24)
         .frame(width: 400)
         .onAppear(perform: recheck)
+        .onChange(of: status.accessibility) { _, allowed in
+            if allowed { requestedAccessibility = false }
+        }
+    }
+
+    private func requestAccessibility() {
+        guard GuestInstall.runningInstallation() != nil else {
+            installationUnavailable = true
+            return
+        }
+        installationUnavailable = false
+        requestedAccessibility = true
+        if !AXIsProcessTrusted() {
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        }
+        recheck()
     }
 
     private func permission(_ title: String, status: String, detail: String) -> some View {
