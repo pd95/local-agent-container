@@ -14828,33 +14828,38 @@ test_doctor_checks_sockets_without_rejecting_directory_mounts() {
   begin_test "doctor skips project directory mounts and still reports an unavailable host socket"
 
   load_agentctl_functions
-  local fixture missing_socket=0
+  local fixture
   fixture="$(mktemp -d "${TMPDIR:-/tmp}/agentctl-doctor-mounts.XXXXXX")"
   register_dir_cleanup "$fixture"
   mkdir -p "$fixture/scratch" "$fixture/project one" "$fixture/project two"
+  write_inspect_fixture() {
+    jq -nc --arg root "$fixture" --argjson missing "$1" '[{configuration:{mounts:[
+      {source:($root + "/scratch"),destination:"/workdir",type:{virtiofs:{}}},
+      {source:($root + "/project one"),destination:"/mnt/project-1",type:{virtiofs:{}}},
+      {source:($root + "/project two"),destination:"/mnt/project-2",type:{virtiofs:{}},options:["ro"]},
+      if $missing then {source:($root + "/missing.sock"),destination:"/run/missing.sock",type:{virtiofs:{}}}
+      else empty end
+    ]}}]' >"$fixture/inspect.json"
+  }
   CONTAINER_CMD=container
   container() {
     [ "$1" = inspect ] || fail "Unexpected container invocation: $*"
-    jq -nc --arg root "$fixture" --argjson missing "$missing_socket" '[{configuration:{mounts:[
-      {source:($root + "/scratch"),destination:"/workdir",type:{virtiofs:{}}},
-      {source:($root + "/project one"),destination:"/mnt/project-1",type:{virtiofs:{}}},
-      {source:($root + "/project two"),destination:"/mnt/project-2",type:{virtiofs:{}},options:["ro"]}
-    ] + (if $missing == 1 then [{source:($root + "/missing.sock"),destination:"/run/missing.sock",
-      type:{virtiofs:{}}}] else [] end)}}]'
+    cat "$fixture/inspect.json"
   }
   container_running() { return 1; }
 
+  write_inspect_fixture false
   run_capture doctor_socket_mount_status unit-test-container
   assert_status 0
   assert_contains 'no user-managed host Unix-socket mappings configured'
 
-  missing_socket=1
+  write_inspect_fixture true
   run_capture doctor_socket_mount_status unit-test-container
   assert_status 1
   assert_contains "host mount source unavailable: $fixture/missing.sock"
   assert_not_contains '/mnt/project-1'
   assert_not_contains '/mnt/project-2'
-  unset -f container
+  unset -f container write_inspect_fixture
 }
 
 test_mcp_runtime_paths_normalize_trailing_tmpdir_separator() {
