@@ -247,7 +247,13 @@ class CodexStateTests(unittest.TestCase):
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         programs = {
-            "codex": 'printf "%s\\n" "codex-cli 0.175.0"',
+            "codex": '''set -eu
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/tmp/arg0-linux"
+touch "${CODEX_HOME:-$HOME/.codex}/tmp/arg0-linux/probe"
+if [ "${FIXTURE_WRITE:-}" = yes ]; then
+  printf concurrent >"$FIXTURE_CODEX_HOME/tmp/independent"
+fi
+printf "%s\\n" "codex-cli 0.175.0"''',
             "pgrep": "exit 1",
             "mv": '''if [ "${FIXTURE_RACE:-}" = yes ] && [ "${1:-}" = -T ] && [ "${3:-}" = "$FIXTURE_CODEX_HOME" ]; then
   printf concurrent >"$FIXTURE_CODEX_HOME/target-owned"
@@ -310,6 +316,14 @@ exec "$FIXTURE_MV" "$@"''',
         self.assertEqual(marker.read_text(), "old")
         self.assertFalse((home / "state_5.sqlite").exists())
         binary.write_text("#!/bin/sh\n" + programs["codex"] + "\n")
+        (home / "tmp").mkdir()
+        result = subprocess.run(command, env={**env, "FIXTURE_WRITE": "yes"}, input=fixture.getvalue(),
+                                capture_output=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"changed during restore", result.stderr)
+        self.assertEqual((home / "tmp/independent").read_text(), "concurrent")
+        self.assertFalse((home / "tmp/arg0-linux").exists())
+        self.assertFalse((home / "state_5.sqlite").exists())
         result = subprocess.run(command, env={**env, "FIXTURE_RACE": "yes"}, input=fixture.getvalue(),
                                 capture_output=True, timeout=20)
         self.assertNotEqual(result.returncode, 0)
@@ -319,6 +333,8 @@ exec "$FIXTURE_MV" "$@"''',
         result = subprocess.run(command, env=env, input=fixture.getvalue(), capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(marker.read_text(), "concurrent")
+        self.assertEqual((home / "tmp/independent").read_text(), "concurrent")
+        self.assertFalse((home / "tmp/arg0-linux").exists())
         self.assertEqual(marker.stat().st_mode & 0o777, 0o640)
         self.assertEqual(os.readlink(instructions), "/etc/agentctl/image.md")
 

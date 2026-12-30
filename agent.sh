@@ -1129,7 +1129,11 @@ state_import_codex_history() (
     *) die "Unsupported Codex history version" ;;
   esac
   printf '%s\n' "$version" | cmp -s - "$scratch/new/agentctl-codex.version" || die "Invalid Codex history version"
-  installed_version="$("$codex_command" --version)" || die "Unable to check the target Codex version"
+  # Even --version can create helper aliases under CODEX_HOME/tmp.
+  # Keep those writes outside both the target snapshot and the staged home.
+  mkdir "$scratch/probe"
+  installed_version="$(HOME="$scratch/probe" CODEX_HOME="$scratch/probe" CODEX_SQLITE_HOME="$scratch/probe" \
+    "$codex_command" --version)" || die "Unable to check the target Codex version"
   [ "$installed_version" = "codex-cli $version" ] || die "This bundle requires Codex $version"
 
   state_restore_check_writers

@@ -250,12 +250,24 @@ class NativeCodexStateTests(unittest.TestCase):
         # Isolate the writer check from unrelated processes on the test machine.
         (tools / "pgrep").write_text("#!/bin/sh\nexit 1\n")
         (tools / "pgrep").chmod(0o700)
-        env = {"PATH": str(tools) + os.pathsep + os.environ["PATH"], "HOME": str(guest),
+        # A real container's home is outside its system temporary directory.
+        # Codex skips helper alias creation when the home is inside TMPDIR.
+        temporary = guest / "tmp"
+        temporary.mkdir()
+        home = guest / ".codex"
+        home.mkdir()
+        (home / "AGENTS.md").symlink_to("/etc/agentctl/image.md")
+        (home / "config.toml").write_text("")
+        env = {"PATH": str(tools) + os.pathsep + os.environ["PATH"], "HOME": str(guest), "TMPDIR": str(temporary),
+               "CODEX_HOME": str(home), "CODEX_SQLITE_HOME": str(home),
                "AGENTCTL_TOOLS_BIN_DIR": str(tools),
                "AGENTCTL_RUNTIME_REGISTRY_DIR": str(AGENTCTL.parent / "runtimes.d")}
         command = ["bash", AGENTCTL.parent / "agent.sh", "state", "import", "--codex-history"]
         result = subprocess.run(command, env=env, input=archive.read_bytes(), capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((home / "tmp").exists())
+        self.assertTrue((home / "AGENTS.md").is_symlink())
+        self.assertEqual((home / "config.toml").read_text(), "")
 
     def test_mixed_history_restore_and_resume(self):
         if self.version == "0.175.0":
