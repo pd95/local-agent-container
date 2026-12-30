@@ -2065,8 +2065,8 @@ start_existing_container_safely() {
   local name="$1"
   local published_sockets=""
 
-  published_sockets="$(container_published_sockets "$name")"
-  validate_published_host_paths_for_start "$published_sockets"
+  published_sockets="$(container_published_sockets "$name")" || return 1
+  validate_published_host_paths_for_start "$published_sockets" || return 1
   "$CONTAINER_CMD" start "$name"
 }
 
@@ -2074,8 +2074,8 @@ stop_existing_container_safely() {
   local name="$1"
   local published_sockets=""
 
-  published_sockets="$(container_published_sockets "$name")"
-  "$CONTAINER_CMD" stop "$name"
+  published_sockets="$(container_published_sockets "$name")" || return 1
+  "$CONTAINER_CMD" stop "$name" || return 1
   report_leftover_published_sockets "$published_sockets" || true
 }
 
@@ -12417,20 +12417,34 @@ upgrade_restore_cmd() (
 )
 
 state_restore_check_stopped_target() {
-  local name="$1" status=""
+  local name="$1" status="" inspection="" mounted_source="" registry=""
   container_exists "$name" || die "Container not found: $name"
-  status="$("$CONTAINER_CMD" inspect "$name" 2>/dev/null | jq -er '
+  inspection="$("$CONTAINER_CMD" inspect "$name" 2>/dev/null)" || die "Unable to determine restore target state: $name"
+  status="$(printf '%s\n' "$inspection" | jq -er '
     (if type == "array" then .[0] else . end)
     | (.status | if type == "object" then .state else . end)
     | strings | select(length > 0)
   ')" || die "Unable to determine restore target state: $name"
   [ "$status" = stopped ] || die "Restore requires a stopped target container (state: $status)"
+  mounted_source="$(printf '%s\n' "$inspection" | container_extra_mounts | \
+    awk -F '\t' -v destination="$MCP_GUEST_SOCKET" '$2 == destination { if (!$1 || found++) exit 1; print $1 }')" \
+    || die "Unable to determine managed MCP wiring for restore target: $name"
+  if [ -n "$mounted_source" ]; then
+    mcp_paths_equal "$mounted_source" "$(mcp_socket_path "$name")" \
+      || die "Unexpected managed MCP socket source for restore target: $name"
+    registry="$(mcp_registry_path "$name")"
+    mcp_validate_definition_registry "$name" "$registry"
+    if host_path_exists "$mounted_source" || host_path_exists "${mounted_source%.sock}.process.json"; then
+      die "Managed MCP relay state already exists for stopped restore target $name. Check agentctl doctor --host."
+    fi
+    printf '%s\n' "$mounted_source"
+  fi
 }
 
 state_restore_cmd() (
   local helper="$SCRIPT_DIR/runtimes/codex-state.py" name="" plan="" scratch="" report=""
-  local registry_path="" published_sockets=""
-  local started=0 dry_run=0 json=0
+  local registry_path="" published_sockets="" managed_socket=""
+  local started=0 relay_started=0 dry_run=0 json=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --name) [ "$#" -ge 2 ] || die "Missing value for --name"; name="$2"; shift 2 ;;
@@ -12448,7 +12462,7 @@ state_restore_cmd() (
   done
   [ -n "$name" ] && [ -n "$plan" ] || die "State restore requires --name and --plan"
   require_container
-  state_restore_check_stopped_target "$name"
+  managed_socket="$(state_restore_check_stopped_target "$name")" || return 1
   if [ "$dry_run" -eq 1 ]; then
     registry_path="$(remote_control_registry_path "$name")" || return 1
     if host_path_exists "$registry_path"; then
@@ -12461,7 +12475,10 @@ state_restore_cmd() (
   scratch="$(mktemp -d)"
   trap '
     if [ "$started" -eq 1 ]; then
-      stop_existing_container_safely "$name" >/dev/null || true
+      ( stop_existing_container_safely "$name" ) >/dev/null || warn "Unable to stop restore target $name"
+    fi
+    if [ "$relay_started" -eq 1 ]; then
+      ( mcp_stop_managed "$name" ) || warn "Unable to stop the temporary managed MCP relay for $name"
     fi
     if [ "$dry_run" -eq 0 ]; then
       mcp_lock_release
@@ -12488,17 +12505,30 @@ state_restore_cmd() (
   fi
   remote_control_lock_acquire "$name"
   mcp_lock_acquire "$name"
-  state_restore_check_stopped_target "$name"
+  managed_socket="$(state_restore_check_stopped_target "$name")" || return 1
   mcp_require_no_active_leases "$name" "state restore" || return 1
   if remote_control_registry_available "$name"; then
     die "Restore requires a target without a Remote Control registration"
   fi
-  start_existing_container_safely "$name" >/dev/null
+  # The runtime needs the host socket before boot. Unlike a normal start,
+  # restore must not run a guest proxy or sync Codex configuration.
+  if [ -n "$managed_socket" ]; then
+    mcp_start_from_registry "$name" || die "Unable to start the managed MCP relay for restore target $name"
+    relay_started=1
+  fi
+  if ! start_existing_container_safely "$name" >/dev/null; then
+    if container_running "$name"; then started=1; fi
+    die "Unable to start restore target $name"
+  fi
   started=1
-  refresh_container_file "$name" "$SCRIPT_DIR/agent.sh" "/usr/local/bin/agent.sh" "root:root" "755" >/dev/null
-  "$CONTAINER_CMD" exec -i "$name" "${SETPRIV_ARGS[@]}" bash /usr/local/bin/agent.sh state import --codex-history <"$scratch/history.tar"
-  stop_existing_container_safely "$name" >/dev/null
+  refresh_container_file "$name" "$SCRIPT_DIR/agent.sh" "/usr/local/bin/agent.sh" "root:root" "755" >/dev/null || return 1
+  "$CONTAINER_CMD" exec -i "$name" "${SETPRIV_ARGS[@]}" bash /usr/local/bin/agent.sh state import --codex-history <"$scratch/history.tar" || return 1
+  stop_existing_container_safely "$name" >/dev/null || die "History imported, but stopping restore target $name failed"
   started=0
+  if [ "$relay_started" -eq 1 ]; then
+    mcp_stop_managed "$name" || return 1
+    relay_started=0
+  fi
   if [ "$json" -eq 1 ]; then
     printf '%s\n' "$report" | jq --arg name "$name" '. + {container:$name,restored:true,destination_preflight:"host_and_guest"}'
   else
