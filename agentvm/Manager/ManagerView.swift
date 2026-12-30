@@ -844,11 +844,13 @@ struct ManagerView: View {
             }
             if record.isCloneSource {
                 VMSharedFoldersOverview(
-                    record: record, library: model.library, editable: editable,
-                    draft: Binding(get: { shareDrafts[record.id] }, set: { shareDrafts[record.id] = $0 })
-                ) { draft in
-                    try model.updateSharedFolders(record, folders: draft.folders, replacing: draft.original)
-                }
+                    record: record, library: model.library, editable: editable, boot: boot,
+                    draft: Binding(get: { shareDrafts[record.id] }, set: { shareDrafts[record.id] = $0 }),
+                    apply: { draft in
+                        try model.updateSharedFolders(record, folders: draft.folders, replacing: draft.original)
+                    },
+                    reload: model.reload
+                )
                 .id(record.id)
             }
             if let plan, plan.isComplete {

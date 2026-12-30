@@ -46,6 +46,7 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
     }
 
     static func validateNames(_ folders: [Self], reserveInstallers: Bool = true) throws {
+        try requireCodexNamesAvailable(in: folders)
         if reserveInstallers { try requireInstallerShareNameAvailable(in: folders) }
         var names = Set([setupName, GuestSSHBootstrapRequest.shareName].map(nameKey))
         guard folders.compactMap(\.project).count <= GuestWorkspace.limit else {
@@ -85,18 +86,19 @@ struct VMSharedFolder: Codable, Equatable, Identifiable, Sendable {
         return try folders.map { ($0, try $0.resolve()) }
     }
 
-    static func validated(_ folders: [Self], supported: Bool) throws -> [Self]? {
+    static func validated(_ folders: [Self], supported: Bool, library: VMLibrary) throws -> [Self]? {
         guard !folders.isEmpty else { return nil }
         guard supported else { throw AgentVMError("Shared folders require a macOS 13 or later guest.") }
-        try requireCodexNamesAvailable(in: folders)
         _ = try resolveAll(folders)
+        for folder in folders where folder.project != nil {
+            try folder.validateProject(in: library, alongside: folders.filter { $0.id != folder.id })
+        }
         return folders
     }
 
     static func nameError(in folders: [Self]) -> String? {
         do {
             try validateNames(folders)
-            try requireCodexNamesAvailable(in: folders)
             return nil
         } catch {
             return error.localizedDescription

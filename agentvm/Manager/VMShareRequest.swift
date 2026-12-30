@@ -47,6 +47,9 @@ extension VMRuntime {
         guard record.isCloneSource, record.supportsSharedFolders else {
             throw AgentVMError("Choose an ordinary VM with macOS 13 or later.")
         }
+        guard folder.project == nil || record.supportsAgentVMGuest else {
+            throw AgentVMError("Workspace projects require macOS 15 or later. Use Shared Folders in Manager.")
+        }
         try folder.validateProject(in: library, alongside: saved)
         guard let selected else {
             guard save else { throw AgentVMError("Start the VM before sharing for this boot only.") }

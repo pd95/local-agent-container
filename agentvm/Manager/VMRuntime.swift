@@ -597,7 +597,8 @@ struct VMRuntime {
             guard (updated.sharedFolders ?? []) == original else {
                 throw AgentVMError("Shared folders changed elsewhere. Cancel this draft to see the saved folders.")
             }
-            updated.sharedFolders = try VMSharedFolder.validated(folders, supported: record.supportsSharedFolders)
+            updated.sharedFolders = try VMSharedFolder.validated(
+                folders, supported: record.supportsSharedFolders, library: library)
         }
     }
 
@@ -1563,11 +1564,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, VZVirtualMachineDelegate 
             try storage.prepare()
             installerStorage = storage
         }
+        let folders = runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil)
+        _ = try VMSharedFolder.validated(
+            folders, supported: runtime.record.supportsSharedFolders, library: runtime.library)
         let configuration = try VMHardware.configuration(
             directory: runtime.directory, cpuCount: runtime.record.cpuCount, memoryGiB: runtime.record.memoryGiB,
             networkConnected: boot.networkConnected, offersGuestSetup: true, baseDisk: baseDisk,
             privateNetwork: privateNetwork, privateResult: result,
-            sharedFolders: runtime.sharedFoldersAtStartup(privateSetup: privateNetworkProof != nil),
+            sharedFolders: folders,
             developerTools: privateNetworkProof == nil ? developerToolsRun?.directory : nil,
             setup: installerStorage?.setup)
         if let platform = configuration.platform as? VZMacPlatformConfiguration {

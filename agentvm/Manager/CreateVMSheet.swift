@@ -515,7 +515,8 @@ struct CreateVMSheet: View {
         _ = try settings.validatedImage()
         guard let resourceBounds else { throw AgentVMError("Wait for the restore image check to finish.") }
         try resourceBounds.validate(cpu: settings.cpuCount, memory: settings.memoryGiB)
-        settings.sharedFolders = try VMSharedFolder.validated(sharedFolders, supported: supportsSharedFolders == true)
+        settings.sharedFolders = try VMSharedFolder.validated(
+            sharedFolders, supported: supportsSharedFolders == true, library: library)
         let selection = installerDraft.selection
         settings.installers = selection.isEmpty ? nil : selection
         settings.software = software.waiting.isEmpty ? nil : software

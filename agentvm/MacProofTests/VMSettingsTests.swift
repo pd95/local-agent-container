@@ -113,6 +113,27 @@ struct VMSettingsTests {
         }
     }
 
+    @Test func shareOptionsDefaultToSavedReadOnlyAndRejectConflicts() throws {
+        try withLibrary { library in
+            let source = try makeFolder("Widget", in: library)
+            let options = ["--folder", source.path]
+            let defaults = try VMShareCommand.parseAdd(options)
+            #expect(defaults.save && defaults.folder.readOnly && defaults.folder.project != nil)
+            let live = try VMShareCommand.parseAdd(options + ["--read-write", "--this-boot", "--share-name", "Demo"])
+            #expect(!live.save && !live.folder.readOnly && live.folder.name == "Demo")
+            let invalid = [
+                ["--read-write", "--read-write"], ["--share-name", "../Demo"], ["--folder"], ["--unknown"],
+                ["--share-name", "AgentVM Codex Data"], ["--share-name", "AgentVM Codex Data 1"],
+            ]
+            for suffix in invalid {
+                #expect(throws: AgentVMError.self) { try VMShareCommand.parseAdd(options + suffix) }
+            }
+            #expect(throws: AgentVMError.self) {
+                try VMSharedFolder.validated([defaults.folder], supported: true, library: library)
+            }
+        }
+    }
+
     @Test func rejectsStaleOrOverlappingLiveShares() throws {
         try withLibrary { library in
             let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -186,7 +207,9 @@ struct VMSettingsTests {
             let legacy = try JSONDecoder().decode(VMCreation.self, from: originalOptions)
             #expect(legacy.sharedFolders == nil)
             #expect(legacy.networkOnStart != false)
-            #expect(throws: AgentVMError.self) { try VMSharedFolder.validated([share], supported: false) }
+            #expect(throws: AgentVMError.self) {
+                try VMSharedFolder.validated([share], supported: false, library: library)
+            }
             #expect(attempt.options.sharedFolders == [share])
         }
     }
