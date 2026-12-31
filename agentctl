@@ -2963,8 +2963,8 @@ Upgrade recreates the container from the target image. Before recreation, it
 warns about extra OS packages installed after the container's stored baseline
 snapshot when those packages are not present in the target image.
 
-Use "$CLI_NAME upgrade restore --name NAME --interactive" to resume a saved
-recovery plan or inspect it with --status and --history.
+Inspect a saved plan with "$CLI_NAME upgrade restore --name NAME --status".
+Use --interactive for selectable items and --history for prior inventories.
 
 With --copy, upgrade preserves the source container and creates a second
 container with the requested name and settings instead of replacing it.
@@ -11190,13 +11190,12 @@ upgrade_cmd() {
     return 0
   fi
 
-  # Persist the source inventory before the source container can be removed.
-  # The ledger is user state, so it is included in both the state archive and
-  # the optional backup image.
+  # Include the inventory in the state archive and backup image for replacements.
+  # Copies keep the original ledger intact and save their new record on the target.
   if [ "$was_running" -eq 0 ] && [ "$backup_mode" = export ]; then
     warn "Skipping live recovery-manifest capture because $name cannot be started safely; continuing with exported user state and previously recorded recovery details"
   else
-    recovery_ledger="$(recovery_prepare_upgrade "$name" "$current_image" "$image")"
+    recovery_ledger="$(recovery_prepare_upgrade "$name" "$current_image" "$image" "$copy_mode")"
   fi
 
   if [ "$copy_mode" -eq 0 ] && [ "$was_running" -eq 1 ]; then
@@ -11318,6 +11317,12 @@ upgrade_cmd() {
     echo >&2
   elif [ "$copy_mode" -eq 0 ]; then
     echo "Skipping backup image export for $name" >&2
+    if [ "$used_export_for_config_backup" -eq 1 ]; then
+      warn "Offline capture saves user state and a partial package inventory. Removing $name without a backup image leaves no filesystem rollback."
+      if printf '%s' "$recovery_ledger" | jq -e '(.records[-1].capture_limitations // []) | index("python-lock") != null' >/dev/null; then
+        warn "The exported /opt/venv inventory lacks a verified Python version and exact package lock. Review it after upgrade with: ${CLI_NAME} upgrade restore --name $target_name --status"
+      fi
+    fi
   fi
 
   if [ "$copy_mode" -eq 0 ]; then
@@ -11459,7 +11464,11 @@ upgrade_cmd() {
     warn "No live recovery ledger was captured for $name; automatic package recovery is unavailable for this stopped source"
   else
     recovery_completion="; recovery incomplete (target inspection failed)"
-    warn "Unable to inspect recovery providers in target image $image; saved source ledger remains available in user state"
+    if [ "$used_export_for_config_backup" -eq 1 ] || [ "$copy_mode" -eq 1 ]; then
+      recovery_write_ledger "$target_name" "$recovery_ledger" \
+        || die "Unable to save the recovery inventory in $target_name"
+    fi
+    warn "Unable to inspect recovery providers in target image $image; rebuild the plan with: ${CLI_NAME} upgrade restore --name $target_name --replan"
   fi
   warn_if_preferred_runtime_lost "$target_name" "$current_preferred_runtime" "$target_default_runtime"
   if [ "$overwrite_config" -eq 1 ]; then
@@ -11705,6 +11714,7 @@ recovery_prepare_upgrade() {
   local name="$1"
   local source_image="$2"
   local target_image="$3"
+  local copy_mode="${4:-0}"
   local existing='{}' source='{}' record_id="" parent_id="" ledger=""
   local was_running=0
 
@@ -11727,7 +11737,9 @@ recovery_prepare_upgrade() {
   source="$(jq -c --arg record_id "$record_id" --arg parent_id "$parent_id" \
     '. + {record_id: $record_id, parent_record_id: (if $parent_id == "" then null else $parent_id end)}' <<<"$source")"
   ledger="$(recovery_append_source "$existing" "$source")"
-  recovery_write_ledger "$name" "$ledger" || die "Unable to save upgrade recovery ledger in $name"
+  if [ "$copy_mode" -eq 0 ]; then
+    recovery_write_ledger "$name" "$ledger" || die "Unable to save upgrade recovery ledger in $name"
+  fi
   if [ "$was_running" -eq 0 ]; then
     stop_existing_container_safely "$name" >/dev/null
   fi
@@ -11882,11 +11894,11 @@ recovery_plan_json() {
     | [($source.capture_limitations // [])[] as $limitation
        | if $limitation == "apt-sources" then
            {kind:"manual-recovery", id:"manual:apt-sources",
-            name:"APT source configuration (inspect the backup image)",
+            name:"APT source configuration",
             default_selected:false, status:"manual-required"}
          elif $limitation == "python-lock" then
            {kind:"manual-recovery", id:"manual:python-lock",
-            name:"Exact /opt/venv package lock (inspect the backup image)",
+            name:"Exact /opt/venv package lock",
             default_selected:false, status:"manual-required"}
          else
            {kind:"manual-recovery", id:("manual:" + $limitation), name:$limitation,
@@ -11894,7 +11906,7 @@ recovery_plan_json() {
          end] as $manual_actions
     | [$unresolved_apk_tags[] as $tag
        | {kind:"manual-recovery", id:("manual:apk-repository:" + $tag),
-          name:("APK repository @" + $tag + " (inspect the backup image)"),
+          name:("APK repository @" + $tag),
           default_selected:false, status:"manual-required"}] as $manual_apk_repositories
     | {plan_schema_version:1, created_at:(now | todateiso8601), source_record_id:$source.record_id,
        policy:$policy,
@@ -11934,7 +11946,28 @@ recovery_mark_action_results() {
 recovery_print_plan() {
   local plan="$1"
   printf '%s\n' "Upgrade recovery plan:" >&2
-  printf '%s' "$plan" | jq -r '.actions[]? | "  [" + (if .default_selected and .status == "pending" then "x" else " " end) + "] " + .kind + ": " + .name + (if .version then " (" + .version + ")" else "" end) + " [" + .status + "] (id: " + .id + ")"' >&2
+  printf '%s' "$plan" | jq -r '
+    .actions[]?
+    | (if .status == "manual-required" then .name | rtrimstr(" (inspect the backup image)") else .name end) as $label
+    | "  [" + (if .default_selected and .status == "pending" then "x" else " " end) + "] "
+      + .kind + ": " + $label + (if .version then " (" + .version + ")" else "" end)
+      + " [" + .status + "] (id: " + .id + ")"' >&2
+}
+
+recovery_print_python_inventory() {
+  printf '%s' "$1" | jq -r '
+    .plans[-1] as $plan
+    | select(any($plan.actions[]?; .id == "manual:python-lock" and .status == "manual-required"))
+    | (.records // []) as $records
+    | ($records | map(.record_id) | index($plan.source_record_id)) as $source_index
+    | (if $source_index == null then [] else $records[:$source_index + 1] end
+       | map(select((.capture_limitations // []) | index("python-lock"))) | last) as $source
+    | "Offline /opt/venv inventory (Python version unverified, no exact lock):",
+      (if ($source.python_environment.packages // [] | length) == 0 then "  No saved distributions."
+       else "  Name\tVersion\tRequested",
+         ($source.python_environment.packages[] | [.name, .version, .requested] | @tsv)
+       end),
+      "Review project requirements and any available backup before reinstalling packages manually." ' >&2
 }
 
 recovery_print_summary() {
@@ -11958,15 +11991,23 @@ recovery_outcome_counts() {
 }
 
 recovery_report_outstanding() {
-  local name="$1" plan="$2" counts="" restored=0 failed=0 deferred=0
+  local name="$1" plan="$2" counts="" restored=0 failed=0 deferred=0 selectable=""
   counts="$(recovery_outcome_counts "$plan")" || return 1
   IFS=$'\t' read -r restored failed deferred <<<"$counts"
+  selectable="$(recovery_ids_for_interactive_answer "$plan" "" all)" || return 1
   if [ "$failed" -gt 0 ]; then
     warn "Recovery has $failed failed action(s). Review the failures before retrying: ${CLI_NAME} upgrade restore --name $name --interactive"
     echo "Inspect item IDs with --status; explicitly skip obsolete items with --dismiss ITEM_ID." >&2
   fi
   if [ "$deferred" -gt 0 ]; then
-    echo "Recovery has $deferred deferred action(s). Resume with: ${CLI_NAME} upgrade restore --name $name --interactive" >&2
+    if [ -n "$selectable" ]; then
+      echo "Recovery has $deferred deferred action(s). Resume with: ${CLI_NAME} upgrade restore --name $name --interactive" >&2
+    else
+      echo "Recovery has $deferred deferred action(s). No items are selectable. Review manual or incompatible items with: ${CLI_NAME} upgrade restore --name $name --status" >&2
+    fi
+    if printf '%s' "$plan" | jq -e 'any(.actions[]?; .id == "manual:python-lock" and .status == "manual-required")' >/dev/null; then
+      echo "The offline Python inventory lacks a verified interpreter version and exact lock. Use --status to review distributions for manual recovery." >&2
+    fi
   fi
   return 0
 }
@@ -12023,12 +12064,12 @@ recovery_selected_ids() {
     interactive) ;;
     *) return 0 ;;
   esac
+  table="$(printf '%s' "$plan" | jq -r '.actions[]? | select(.status == "pending" or .status == "failed" or .status == "requires-confirmation") | [.id, (.kind + ": " + .name + (if .version then " (" + .version + ")" else "" end) + " [" + .status + (if .default_selected then ", default" else "" end) + "]")] | @tsv')"
+  [ -n "$table" ] || return 0
   if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
     recovery_print_plan "$plan"
     return 0
   fi
-  table="$(printf '%s' "$plan" | jq -r '.actions[]? | select(.status == "pending" or .status == "failed" or .status == "requires-confirmation") | [.id, (.kind + ": " + .name + (if .version then " (" + .version + ")" else "" end) + " [" + .status + (if .default_selected then ", default" else "" end) + "]")] | @tsv')"
-  [ -n "$table" ] || return 0
   printf '%s\n' "Upgrade recovery selection:" >&2
   printf '%s\n' "$table" | nl -ba -w1 -s '  ' | sed 's/^/  /' >&2
   printf 'Select items [all, none, or comma-separated numbers; default recommended] ' >/dev/tty
@@ -12363,11 +12404,12 @@ upgrade_restore_cmd() (
     and all(.plans[]; (.actions | type == "array") and all(.actions[]; type == "object" and (.id | type == "string") and (.status | type == "string")))
   ' >/dev/null 2>&1 || die "Invalid or unsupported upgrade recovery ledger in $name"
   if [ "$history" -eq 1 ]; then printf '%s' "$ledger" | jq -r '.records[]? | [.record_id, .source_image, .target_image, .captured_at] | @tsv'; return 0; fi
+  local source_record_id="" planned_record_id=""
+  source_record_id="$(printf '%s' "$ledger" | jq -r '.records[-1].record_id // empty')"
+  planned_record_id="$(printf '%s' "$ledger" | jq -r '.plans[-1].source_record_id // empty')"
   if [ "$replan" -eq 1 ]; then
-    local source_record_id="" planned_record_id="" target_image="" target_manifest=""
-    source_record_id="$(printf '%s' "$ledger" | jq -r '.records[-1].record_id // empty')"
+    local target_image="" target_manifest=""
     [ -n "$source_record_id" ] || die "No source inventory found in $name"
-    planned_record_id="$(printf '%s' "$ledger" | jq -r '.plans[-1].source_record_id // empty')"
     if [ "$source_record_id" = "$planned_record_id" ]; then
       echo "A recovery plan already exists for the latest source inventory in $name"
       return 0
@@ -12382,12 +12424,21 @@ upgrade_restore_cmd() (
     ledger="$(recovery_append_plan "$ledger" "$plan")" \
       || die "Unable to append the upgrade recovery plan for $name"
     recovery_write_ledger "$name" "$ledger" || die "Unable to save upgrade recovery ledger in $name"
-    printf 'Recovery plan saved for %s. Resume with: %s upgrade restore --name %s --interactive' "$name" "$CLI_NAME" "$name"
+    printf 'Recovery plan saved for %s.' "$name"
+    selected="$(recovery_ids_for_interactive_answer "$plan" "" all)" || die "Unable to inspect recovery actions in $name"
+    if [ -z "$selected" ]; then
+      printf ' Review with: %s upgrade restore --name %s --status\n' "$CLI_NAME" "$name"
+      return 0
+    fi
+    printf ' Resume with: %s upgrade restore --name %s --interactive' "$CLI_NAME" "$name"
     if [ "$policy_set" -eq 1 ]; then
       printf ' --restore-version-policy %s' "$policy"
     fi
     printf '\n'
     return 0
+  fi
+  if [ -n "$source_record_id" ] && [ "$source_record_id" != "$planned_record_id" ]; then
+    die "The latest source inventory in $name has no recovery plan. Run ${CLI_NAME} upgrade restore --name $name --replan, then use --status to review it."
   fi
   plan="$(printf '%s' "$ledger" | jq -c '.plans[-1] // empty')"
   [ -n "$plan" ] || die "No recovery plan found in $name"
@@ -12399,7 +12450,11 @@ upgrade_restore_cmd() (
     echo "Dismissed recovery item: $dismiss_id" >&2
     return 0
   fi
-  if [ "$status_only" -eq 1 ] || [ "$dry_run" -eq 1 ]; then recovery_print_plan "$plan"; return 0; fi
+  if [ "$status_only" -eq 1 ] || [ "$dry_run" -eq 1 ]; then
+    recovery_print_plan "$plan"
+    recovery_print_python_inventory "$ledger"
+    return 0
+  fi
   if [ "$all" -eq 1 ]; then selected="$(recovery_selected_ids "$plan" default)"; else selected="$(recovery_selected_ids "$plan" interactive)"; fi
   if [ -n "$selected" ]; then
     recovery_apply_selected "$name" "$plan" "$selected" "$policy" || recovery_apply_status=$?

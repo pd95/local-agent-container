@@ -110,7 +110,23 @@ agentctl run --name agent-unified --runtime codex --online \
   --cmd codex -C /mnt/projectA
 ```
 
-To choose from the current host directory, run `agentctl run --name agent-unified --online --project-cwd` from inside a mounted project. Agentctl uses the longest matching project mount and carries any subdirectory into the guest. An explicit project mount wins a tie with `/workdir`. If two project mounts match equally, choose the guest path explicitly. This launch sets the process directory for the new conversation and configures the resume picker to follow each saved conversation's directory. Refresh any container created from an image built before `--project-cwd` was added. This includes a newly created restore target using that image.
+For a migrated conversation on Codex 0.180.0, check the directory before
+continuing. In a two-project test, the local TUI with
+`tui.resume_cwd="session"` opened the mapped directory. The TUI connected to
+a shared App Server with `--remote` reopened the same fork in its historical
+`/workdir` and updated the indexed cwd, even with that setting. An explicit
+`-C` preserved the mapped directory. Use the thread ID and the guest path
+from your migration plan when resuming through a shared server.
+
+```bash
+codex resume --remote unix:///path/to/server.sock THREAD_ID -C /mnt/projectA
+```
+
+The resumed fork kept its ID and inherited turns. A rollout's `history_base`
+can point to an archived ancestor, which may itself depend on an earlier
+rollout. Preserve the full chain when backing up or restoring a fork.
+
+To choose from the current host directory, run `agentctl run --name agent-unified --online --project-cwd` from inside a mounted project. Agentctl uses the longest matching project mount and carries any subdirectory into the guest. An explicit project mount wins a tie with `/workdir`. If two project mounts match equally, choose the guest path explicitly. This launch sets the process directory for the new conversation and passes `tui.resume_cwd="session"` to Codex. The local picker followed the saved directory in testing. For shared-server resume on 0.180.0, use the explicit `-C` example above. Refresh any container created from an image built before `--project-cwd` was added. This includes a newly created restore target using that image.
 
 Stop all writers before capture. For `--name`, stop the managed container first. For a native home, close Codex clients and daemons that use it. The tool checks file stability across the capture window and replays SQLite journals in scratch. The portable tar includes `manifest.json`, rollout trees, attachments, index, and the two core database families where present. Treat the tar as private conversation data. General upgrade backups and source originals remain available for recovering auxiliary state.
 
@@ -188,7 +204,7 @@ Keep Bash responsible for parsing, container lifecycle, locks, backup discovery,
 
 - Match absolute lexical path **components**, per source, using the longest matching prefix. Preserve the unmatched suffix. `/workdir/tools` maps under `/mnt/projectA`, while `/workdir-old` requires its own rule. Reject ambiguous equal-priority rules, unresolved traversal, and incompatible path flavors. Evaluate historical path strings without resolving them on the migration machine. Record the source case policy and validate actual destination mount case rules.
 - Map each worktree according to its intended target checkout. A worktree at a distinct original path can use a more specific mapping or an explicit thread override. Source Git remote and branch can help report candidates. Keep those historical Git facts intact and use the configured destination path as the operational identity. Verify mount existence and access mode, especially for nested mounts and linked worktree metadata.
-- Rebind `threads.rollout_path` to the final guest Codex home and map `threads.cwd`, `project_roots.path`, and project associations. Each conversation resumes in its own mapped cwd, including any subdirectory preserved by the mapping. Preserve rollout headers, historical workspace roots and turn contexts, command outputs, and message text. Use `tui.resume_cwd="session"` for the unified container's picker and reserve `-C` for an intentional override. Direct App Server clients should pass the selected thread's mapped cwd on resume. They can also supply `runtimeWorkspaceRoots` when a thread has additional historical workspace roots that need rebinding. [Cold resume settings](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4323)
+- Rebind `threads.rollout_path` to the final guest Codex home and map `threads.cwd`, `project_roots.path`, and project associations. Preserve rollout headers, historical workspace roots and turn contexts, command outputs, and message text. Use `tui.resume_cwd="session"` for the local picker. For shared-server resume on Codex 0.180.0, pass the intended guest path with `-C`. Direct App Server clients should pass the selected thread's mapped cwd on resume. They can also supply `runtimeWorkspaceRoots` when a thread has additional historical workspace roots that need rebinding. [Cold resume settings](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4323)
 - Treat cwd and explicit Codex project membership as independent fields. Preserve or coalesce projects using a manifest identity and mapped roots, then assign existing threads through a verified project API or the pinned schema. Preserve labels and section associations when supported. Name matches alone can conflate different projects.
 
 ### Native writer and version gates
@@ -225,7 +241,7 @@ Keep Bash responsible for parsing, container lifecycle, locks, backup discovery,
 | Check | Observed on an offline disposable fixture |
 | --- | --- |
 | History and listing | App Server metadata and project/cwd-filtered lists agreed with all four relocated threads from two sources, including two archived threads. The paged turn and item values matched their source histories. All six compressed files had the original hashes at publication. |
-| Resume and restart | With the selected thread's mapped cwd in the request, resume returned the relocated path in both the first process and a fresh App Server. A cold raw `thread/resume` without that field chose the historical cwd. The TUI's session mode supplies the selected thread's mapped cwd. The original rollout header and retained settings remain available to Codex as fallback inputs. |
+| Resume and restart | With the selected thread's mapped cwd in the request, resume returned the relocated path in both the first process and a fresh App Server. A cold raw `thread/resume` without that field chose the historical cwd. The local TUI used the mapped directory with `tui.resume_cwd="session"` on 0.175.0 and in a separate 0.180.0 test. On 0.180.0 the TUI connected to a shared server with `--remote` used the historical `/workdir` despite that setting. Passing the mapped path with `-C` preserved it. |
 | Fork and continuation | A fork retained the source conversation, and a new turn sent the inherited context to an isolated loopback fixture provider. The continuation appeared in the fork's native history. |
 | Archive/unarchive and inherited prefixes | Archive and unarchive kept the archived thread's history readable. The active fixture used native revert to create an inherited prefix with a distinct physical rollout ID. Its original and selected compressed rollouts and positional references survived the merge. |
 | Consistency and recovery | Codex Doctor reported a missing inventory row and duplicate logical thread ID for an older retained revert rollout. The selected paths resolved without stale rows or archive mismatches. On a copy with the projection database removed, reads returned no paged turns. `migrate-rollouts --apply` reported the rollouts as already paginated, and an explicit resume did not rebuild the missing pages. With both databases removed, the relocated indexed cwd was also lost. Keep the two databases and payloads together for rollback. |

@@ -296,11 +296,13 @@ cleaning up its temporary startup. Successful selected actions return 0 even
 when unselected failures remain in the saved plan. Inspection returns 0 when
 the inspection succeeds; operational errors return nonzero.
 
-If recreation restored user state but was interrupted before saving a plan,
-use `agentctl upgrade restore --name my-project --replan` on the replacement.
-This builds the missing plan from the saved source inventory and the current
-container's manifest. Then run `agentctl upgrade restore --name my-project
---interactive` to select actions, or use `--all-compatible` to accept defaults.
+If target inspection fails after recreation, the latest source inventory can
+be saved without a matching plan. This can happen even when an earlier plan
+exists. In either case, `--status` reports that the latest inventory needs a
+plan. Run `agentctl upgrade restore --name my-project --replan` on the
+replacement to build it from that inventory and the current container's
+manifest. Then use `--status` to review it. For selectable actions, use
+`--interactive` to choose items or `--all-compatible` to accept defaults.
 If you pass `--restore-version-policy` when replanning, pass the same policy
 when restoring.
 
@@ -333,10 +335,20 @@ authorization before they are enabled. Package-manager transitions retain OS
 items as pending rather than guessing a cross-distribution package mapping.
 The backup image remains the recovery path for arbitrary filesystem state.
 
-When an upgrade must capture a stopped container from its exported filesystem,
-the recovery plan explicitly marks APT source configuration and exact Python
-environment locks as manual recovery items. Inspect the retained backup image
-before restoring those details.
+When a stopped container cannot start, upgrade can capture its exported
+filesystem. This records a partial package inventory. With `--no-backup`,
+agentctl warns before removing the source because there will be no backup image
+for filesystem recovery.
+
+For offline Python recovery, `upgrade restore --status` lists the distributions
+found under `/opt/venv`, their versions and whether a `REQUESTED` marker was
+present. The export cannot verify the interpreter version or produce an exact
+package lock. Compare the inventory with project requirements and any retained
+backup before reinstalling packages manually. APT source configuration also
+requires manual review after offline capture.
+
+When only manual or incompatible items remain, `upgrade restore` directs you to
+`--status`. Use `--interactive` when the plan still has selectable items.
 
 Compatible missing runtimes and features are preselected in the recovery menu;
 they are installed only when the user accepts or explicitly selects them.
