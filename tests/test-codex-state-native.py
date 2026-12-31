@@ -350,10 +350,16 @@ class NativeCodexStateTests(unittest.TestCase):
         parent_id = json.loads(parent.read_text().splitlines()[0])["payload"]["id"]
         with app_server(CODEX, stage) as call:
             child = call("thread/fork", {"threadId": parent_id, "cwd": "/workdir"})["thread"]
-        path = Path(child["path"])
-        header = json.loads(path.read_text().splitlines()[0])["payload"]
-        self.assertEqual(header["history_base"]["thread_id"], parent_id)
-        self.assertEqual(header["history_base"]["end_byte_offset"], parent.stat().st_size)
+            leaf = call("thread/fork", {"threadId": child["id"], "cwd": "/workdir"})["thread"]
+            for ancestor in (parent_id, child["id"]):
+                call("thread/archive", {"threadId": ancestor})
+        archived = home / "archived_sessions"
+        rollouts = [archived / parent.name, archived / Path(child["path"]).name, Path(leaf["path"])]
+        for ancestor, descendant in zip(rollouts, rollouts[1:]):
+            header = json.loads(descendant.read_text().splitlines()[0])["payload"]
+            ancestor_header = json.loads(ancestor.read_text().splitlines()[0])["payload"]
+            self.assertEqual(header["history_base"]["thread_id"], ancestor_header["id"])
+            self.assertEqual(header["history_base"]["end_byte_offset"], ancestor.stat().st_size)
         source["path"] = "fork.tar"
         self.state("backup", "--source", home, "--original-codex-home", home, "--out", self.root / "fork.tar")
         manifest = self.root / "migration.json"
@@ -366,10 +372,30 @@ class NativeCodexStateTests(unittest.TestCase):
         self.state("migrate", "plan", "--manifest", manifest, "--out", plan)
         self.state("migrate", "apply", "--plan", plan)
         result = self.state("migrate", "verify", "--plan", plan, "--native", "--codex-bin", CODEX)
-        self.assertEqual(result["native_threads_verified"], 2)
+        self.assertEqual(result["native_threads_verified"], 3)
         with tarfile.open(result["bundle"]) as archive:
-            for rollout in (parent, path):
+            for rollout in rollouts:
                 self.assertEqual(archive.extractfile("codex/" + str(rollout.relative_to(home))).read(), rollout.read_bytes())
+
+        restore = self.root / "restore.tar"
+        self.state("migrate", "prepare-restore", "--plan", plan, "--out", restore)
+        guest = self.root / "guest"
+        self.restore_fixture(restore, guest)
+        (guest / "codex").symlink_to(guest / ".codex")
+        (guest / "sqlite").symlink_to(guest / ".codex")
+        rebase_for_read(guest, "/home/coder/.codex")
+        with app_server(CODEX, guest) as call:
+            self.assertEqual(set(list_native_threads(call)), {
+                (parent_id, True), (child["id"], True), (leaf["id"], False),
+            })
+            for tid in (parent_id, child["id"], leaf["id"]):
+                thread = call("thread/read", {"threadId": tid, "includeTurns": True})["thread"]
+                self.assertEqual(thread["cwd"], "/mnt/parent")
+                self.assertIn("parent historical content", json.dumps(thread["turns"]))
+        with app_server(CODEX, guest) as call:
+            resumed = call("thread/resume", {"threadId": leaf["id"], "cwd": "/mnt/parent"})["thread"]
+            self.assertEqual((resumed["id"], resumed["cwd"]), (leaf["id"], "/mnt/parent"))
+            self.assertIn("parent historical content", json.dumps(resumed["turns"]))
 
     def test_rejects_wrong_version_and_unverified_history(self):
         _, source = self.make_source("source", False, mixed=self.version != "0.175.0")
