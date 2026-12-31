@@ -12779,6 +12779,9 @@ test_upgrade_copy_keeps_running_source_container() {
   local rm_log=""
   local persisted_baseline_name=""
   local restored_name=""
+  local source_ledger='{"ledger_schema_version":1,"records":[{"record_id":"original"}],"plans":[{"source_record_id":"original","actions":[]}]}'
+  local copy_ledger=""
+  local inspect_target=1
   local directory_source
   directory_source="$(CDPATH= cd -- "$TEST_ROOT" && pwd -P)"
 
@@ -12809,6 +12812,16 @@ test_upgrade_copy_keeps_running_source_container() {
   image_system_manifest_json() { return 1; }
   sanitize_image_name() { printf '%s\n' "$1"; }
   build_backup_image_from_export() { fail "copy mode should not build a backup image"; }
+  recovery_ledger_json() { printf '%s\n' "$source_ledger"; }
+  recovery_write_ledger() {
+    [ "$1" = copied-container ] || fail "Copy must preserve the original recovery ledger"
+    copy_ledger="$2"
+  }
+  run_agent_sh_in_container() {
+    [ "$2" = recovery ] && [ "$3" = manifest ] || return 1
+    if [ "$1" = copied-container ] && [ "$inspect_target" -eq 0 ]; then return 1; fi
+    printf '%s\n' '{"manifest_schema_version":1,"system":{"package_manager":"apk","requested_packages":[]}}'
+  }
   remote_control_lock_acquire() { :; }
   remote_control_lock_release() { :; }
   mcp_lock_acquire() { :; }
@@ -12856,7 +12869,11 @@ test_upgrade_copy_keeps_running_source_container() {
   assert_contains "Creating copy: copied-container"
   assert_contains "Starting container: copied-container"
   assert_contains "Restoring user state into copied-container"
-  assert_contains "Copy complete; recovery incomplete (ledger unavailable): copied-container (source preserved)"
+  assert_contains "Copy complete: copied-container (source preserved)"
+  printf '%s' "$copy_ledger" | jq -e '
+    (.records | length) == 2 and .records[-1].parent_record_id == "original"
+    and .plans[-1].source_record_id == .records[-1].record_id
+  ' >/dev/null || fail "Copy did not receive a plan for the new inventory"
   printf '%s\n' "$create_args" | grep -F -- "--name copied-container" >/dev/null || fail "Expected create args to include copied container, got: $create_args"
   printf '%s\n' "$create_args" | grep -F -- "--network services,mtu=1400" >/dev/null \
     || fail "Expected copy to preserve network and MTU, got: $create_args"
@@ -12874,6 +12891,16 @@ test_upgrade_copy_keeps_running_source_container() {
   printf '%s\n' "$start_log" | grep -Fx -- "copied-container" >/dev/null || fail "Expected copied container to start, got: $start_log"
   [ "$persisted_baseline_name" = "copied-container" ] || fail "Expected baseline persistence on copied container, got: $persisted_baseline_name"
   [ "$restored_name" = "copied-container" ] || fail "Expected restore on copied container, got: $restored_name"
+
+  inspect_target=0
+  copy_ledger=""
+  run_capture upgrade_cmd --name unit-test-container --new-name copied-container --copy
+  assert_status 0
+  assert_contains "upgrade restore --name copied-container --replan"
+  printf '%s' "$copy_ledger" | jq -e '
+    (.records | length) == 2 and .records[-1].parent_record_id == "original"
+    and .plans[-1].source_record_id == "original"
+  ' >/dev/null || fail "Copy lost its new inventory after target inspection failed"
 }
 
 test_upgrade_copy_requires_new_name() {
@@ -13434,7 +13461,7 @@ test_upgrade_recovery_plan_reports_unknown_apk_repository_tags() {
   assert_status 0
   printf '%s' "$RUN_OUTPUT" | jq -e '
     any(.actions[]; .id == "manual:apk-repository:private"
-      and .name == "APK repository @private (inspect the backup image)"
+      and .name == "APK repository @private"
       and .status == "manual-required")
     and any(.actions[]; .id == "os:apk:tool@private"
       and .status == "manual-required"
@@ -13974,6 +14001,7 @@ test_upgrade_accepts_workdir_override_when_original_mount_is_missing() {
 
   load_agentctl_functions
   refresh_managed_container_tooling() { :; }
+  recovery_write_ledger() { :; }
 
   local create_args=""
   local export_calls=0
@@ -14056,6 +14084,7 @@ test_upgrade_unpublishes_stale_mapping_without_starting_stopped_source() {
 
   load_agentctl_functions
   refresh_managed_container_tooling() { :; }
+  recovery_write_ledger() { :; }
 
   local stale_host="/missing/private/agentctl-stale.sock"
   local create_args=""
@@ -14123,6 +14152,7 @@ test_upgrade_allows_no_backup_for_modern_export_source() {
   local start_calls=0
   local stop_calls=0
   local rm_calls=0
+  local saved_ledger=""
   local export_root
   export_root="$(mktemp -d "${TMPDIR:-/tmp}/agentctl-export-root.XXXXXX")"
   register_dir_cleanup "$export_root"
@@ -14137,6 +14167,10 @@ Usage:
 HELP
 EOF
   chmod +x "$export_root/usr/local/bin/agent.sh"
+  local distribution="$export_root/opt/venv/lib/python3.14/site-packages/example-1.0.dist-info"
+  mkdir -p "$distribution"
+  printf 'Name: example\nVersion: 1.0\n' >"$distribution/METADATA"
+  : >"$distribution/REQUESTED"
 
   require_container() { return 0; }
   require_container_init_support() { return 0; }
@@ -14150,6 +14184,10 @@ EOF
   persist_container_system_manifest_baseline_from_image() { :; }
   sanitize_image_name() { printf '%s\n' "$1"; }
   build_backup_image_from_export() { :; }
+  recovery_write_ledger() {
+    [ "$1" = unit-test-container ] || fail "Unexpected recovery target: $1"
+    saved_ledger="$2"
+  }
   trap() { :; }
 
   CONTAINER_CMD=container
@@ -14190,13 +14228,28 @@ EOF
   run_capture upgrade_cmd --name unit-test-container --workdir "$TEST_ROOT" --no-backup
   assert_status 0
   assert_contains "Exporting container filesystem for state backup: unit-test-container"
+  assert_contains "without a backup image leaves no filesystem rollback"
+  assert_contains "lacks a verified Python version and exact package lock"
+  assert_contains "upgrade restore --name unit-test-container --status"
+  [[ "$RUN_OUTPUT" == *"no filesystem rollback"*"Removing container: unit-test-container"* ]] \
+    || fail "Expected the offline warning before source removal"
   assert_contains "Upgrade complete; recovery incomplete (target inspection failed): unit-test-container (backup skipped)"
+  assert_contains "upgrade restore --name unit-test-container --replan"
+  printf '%s' "$saved_ledger" | jq -e '
+    .records[-1].python_environment.packages == [{name:"example",version:"1.0",requested:true}]
+    and .records[-1].capture_limitations == ["python-lock"]
+  ' >/dev/null || fail "Missing offline inventory after target inspection failed"
   assert_not_contains "Legacy source containers require a backup image for upgrade safety"
   printf '%s\n' "$create_args" | grep -F -- "src=$TEST_ROOT,dst=/workdir" >/dev/null || fail "Expected recreated mount to use override workdir, got: $create_args"
   [ "$export_calls" -eq 1 ] || fail "Expected 1 export call, got: $export_calls"
   [ "$start_calls" -eq 1 ] || fail "Expected 1 start call for recreated container, got: $start_calls"
   [ "$stop_calls" -eq 1 ] || fail "Expected 1 stop call for recreated container, got: $stop_calls"
   [ "$rm_calls" -eq 1 ] || fail "Expected 1 rm call, got: $rm_calls"
+
+  run_capture upgrade_cmd --name unit-test-container --workdir "$TEST_ROOT" --backup-image fixture-backup
+  assert_status 0
+  assert_contains "Reusing exported container state for backup image: fixture-backup"
+  assert_not_contains "no filesystem rollback"
 }
 
 test_container_baseline_manifest_starts_stopped_container_and_restores_state() {
@@ -17401,6 +17454,52 @@ test_upgrade_restore_replans_large_interrupted_ledger() {
   jq -e '(.plans | length) == 2' "$restore_dir/ledger" >/dev/null || fail "Replanning duplicated the current plan"
 }
 
+test_upgrade_restore_requires_plan_for_latest_offline_inventory() {
+  begin_test "upgrade restore requires a current plan after offline target inspection fails"
+  load_agentctl_functions
+  local restore_dir prior_plan mode
+  setup_upgrade_restore_fixture
+  run_agent_sh_in_container() {
+    [ "$*" = 'unit-test-container recovery manifest' ] || fail "Unexpected manifest request: $*"
+    printf '%s\n' '{"manifest_schema_version":1,"system":{"package_manager":"apk"},"python_environment":{"python":"Python 3.14.1","packages":[]}}'
+  }
+  for prior_plan in false true; do
+    : >"$restore_dir/calls"
+    jq -n --argjson prior "$prior_plan" '{
+      ledger_schema_version:1,
+      records:([{record_id:"older"}] + [{
+        record_id:"offline",target_image:"agent-python",capture_limitations:["python-lock"],
+        system:{package_manager:"apk"},
+        python_environment:{python:"unknown",packages:[{name:"latest",version:"1.0",requested:true}]}
+      }]),
+      plans:(if $prior then [{source_record_id:"older",actions:[
+        {id:"runtime:example",kind:"runtime",name:"example",status:"pending",default_selected:true}
+      ]}] else [] end)
+    }' >"$restore_dir/ledger"
+    for mode in --status --interactive --all-compatible; do
+      run_capture upgrade_restore_cmd --name unit-test-container "$mode"
+      assert_status 1
+      assert_contains "latest source inventory in unit-test-container has no recovery plan"
+      assert_contains "upgrade restore --name unit-test-container --replan"
+      assert_contains "then use --status"
+      assert_not_contains "runtime:example"
+      [ ! -f "$restore_dir/running" ] || fail "Stale plan check left the container running"
+    done
+    if grep -Eq '^(apply|write)$' "$restore_dir/calls"; then fail "Stale plan changed recovery state"; fi
+    run_capture upgrade_restore_cmd --name unit-test-container --history
+    assert_status 0
+    assert_contains "offline"
+    run_capture upgrade_restore_cmd --name unit-test-container --replan
+    assert_status 0
+    jq -e '.plans[-1].source_record_id == "offline"' "$restore_dir/ledger" >/dev/null \
+      || fail "Replan did not use the latest inventory"
+    run_capture upgrade_restore_cmd --name unit-test-container --status
+    assert_status 0
+    assert_contains $'latest\t1.0\ttrue'
+    assert_not_contains "--replan"
+  done
+}
+
 test_recovery_write_ledger_preserves_previous_state_on_transfer_failure() {
   begin_test "recovery only replaces the ledger after a successful interactive stdin transfer"
   load_agentctl_functions
@@ -17884,6 +17983,46 @@ test_upgrade_recovery_reports_export_capture_limitations() {
     (.actions[] | select(.id == "manual:apt-sources") | .status == "manual-required")
     and (.actions[] | select(.id == "manual:python-lock") | .status == "manual-required")
   ' >/dev/null || fail "Expected explicit manual recovery items for stopped export limitations, got: $RUN_OUTPUT"
+  assert_not_contains "inspect the backup image"
+}
+
+test_upgrade_restore_reviews_manual_python_inventory() {
+  begin_test "upgrade restore shows the saved offline Python inventory and avoids empty retries"
+  load_agentctl_functions
+  local restore_dir restore_selection=""
+  setup_upgrade_restore_fixture
+  jq -n '{
+    ledger_schema_version:1,
+    records:[
+      {record_id:"older",python_environment:{packages:[{name:"unrelated",version:"3.0",requested:true}]}},
+      {record_id:"offline", capture_limitations:["python-lock"],
+       python_environment:{packages:[{name:"example",version:"1.0",requested:true},
+                                     {name:"dependency",version:"2.0",requested:false}]}}
+    ],
+    plans:[{source_record_id:"offline", actions:[
+      {id:"manual:python-lock",kind:"manual-recovery",status:"manual-required",
+       name:"Exact /opt/venv package lock (inspect the backup image)"}
+    ]}]
+  }' >"$restore_dir/ledger"
+  run_capture upgrade_restore_cmd --name unit-test-container --interactive
+  assert_status 0
+  assert_contains "No items are selectable"
+  assert_contains "upgrade restore --name unit-test-container --status"
+  assert_not_contains "--interactive"
+  run_capture upgrade_restore_cmd --name unit-test-container --status
+  assert_status 0
+  assert_contains "Python version unverified, no exact lock"
+  assert_contains $'example\t1.0\ttrue'
+  assert_contains $'dependency\t2.0\tfalse'
+  assert_not_contains "unrelated"
+  assert_not_contains "inspect the backup image"
+  if grep -Eq '^(apply|write)$' "$restore_dir/calls"; then fail "Review changed the ledger"; fi
+
+  run_capture recovery_report_outstanding unit-test-container \
+    '{"actions":[{"id":"manual:python-lock","status":"manual-required"},{"id":"runtime:example","status":"pending"}]}'
+  assert_status 0
+  assert_contains "upgrade restore --name unit-test-container --interactive"
+  assert_contains "Use --status to review distributions"
 }
 
 test_shared_assertions_handle_long_output() {
@@ -18425,6 +18564,7 @@ main() {
   run_selected_test test_upgrade_recovery_dpkg_locked_missing_version_preserves_installed_state "test_upgrade_recovery_dpkg_locked_missing_version_preserves_installed_state"
   run_selected_test test_upgrade_restore_preserves_stopped_and_running_state "test_upgrade_restore_preserves_stopped_and_running_state"
   run_selected_test test_upgrade_restore_replans_large_interrupted_ledger "test_upgrade_restore_replans_large_interrupted_ledger"
+  run_selected_test test_upgrade_restore_requires_plan_for_latest_offline_inventory "test_upgrade_restore_requires_plan_for_latest_offline_inventory"
   run_selected_test test_recovery_write_ledger_preserves_previous_state_on_transfer_failure "test_recovery_write_ledger_preserves_previous_state_on_transfer_failure"
   run_selected_test test_upgrade_restore_dry_run_and_conflicting_options_do_not_mutate "test_upgrade_restore_dry_run_and_conflicting_options_do_not_mutate"
   run_selected_test test_upgrade_restore_failures_cleanup_and_report_distinct_errors "test_upgrade_restore_failures_cleanup_and_report_distinct_errors"
@@ -18442,6 +18582,7 @@ main() {
   run_selected_test test_upgrade_recovery_restore_selects_failed_actions "test_upgrade_recovery_restore_selects_failed_actions"
   run_selected_test test_upgrade_recovery_interactive_all_confirms_repository_actions "test_upgrade_recovery_interactive_all_confirms_repository_actions"
   run_selected_test test_upgrade_recovery_reports_export_capture_limitations "test_upgrade_recovery_reports_export_capture_limitations"
+  run_selected_test test_upgrade_restore_reviews_manual_python_inventory "test_upgrade_restore_reviews_manual_python_inventory"
   run_selected_test test_container_baseline_manifest_starts_stopped_container_and_restores_state "test_container_baseline_manifest_starts_stopped_container_and_restores_state"
   run_selected_test test_image_system_manifest_removes_temp_container_after_success "test_image_system_manifest_removes_temp_container_after_success"
   run_selected_test test_image_system_manifest_removes_temp_container_after_exec_failure "test_image_system_manifest_removes_temp_container_after_exec_failure"
